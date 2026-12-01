@@ -12,7 +12,7 @@ leaves, and a store may bind its own embed, rerank and chat providers.
 | | |
 |---|---|
 | **Runtime** | Rust — edition 2024, toolchain 1.100.0 (`Cargo.toml`, `rust-toolchain.toml`) |
-| **Depends on** | PostgreSQL 18 + pgvector (`docker-compose.yml`); an embed provider (OpenAI dialect) and a rerank provider (Cohere v2) over HTTP; optional Redis for metering; optional chat provider for `/api/ask` |
+| **Depends on** | PostgreSQL 19 + pgvector (`docker-compose.yml`); an embed provider (OpenAI dialect) and a rerank provider (Cohere v2) over HTTP; optional Redis for metering; optional chat provider for `/api/ask` |
 | **Runs on** | Docker (CI publishes to GHCR) or Kubernetes; a native binary for local development; API on port 8092 |
 
 ## Quick start
@@ -20,7 +20,7 @@ leaves, and a store may bind its own embed, rerank and chat providers.
 ```bash
 git clone https://github.com/nonagenticai/strata_rag.git
 cd strata_rag
-docker compose up -d            # PostgreSQL 18 + pgvector on 127.0.0.1:5440
+docker compose up -d            # PostgreSQL 19 + pgvector on 127.0.0.1:5440
 cargo build --locked
 ```
 
