@@ -549,6 +549,20 @@ pub async fn list_documents(
     Ok(Json(DocumentPage { items, next }))
 }
 
+/// `GET /api/documents/{id}`: the document's provenance and its passages in reading order.
+/// Another tenant's document, or a deleted one, is 404 `not_found` (the delete route's semantics).
+pub async fn get_document(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<documents::DocumentDetail>> {
+    let doc_id = path_id(id)?;
+    let mut conn = engine.pool.acquire().await?;
+    let detail =
+        documents::get_document(&mut conn, tenant, doc_id, documents::PASSAGES_MAX).await?;
+    Ok(Json(detail))
+}
+
 /// `POST /api/eval` body; every field optional.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

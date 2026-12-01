@@ -233,6 +233,65 @@ async fn ingest_text_plain_201_then_200_then_delete_204() {
 }
 
 #[tokio::test]
+async fn get_document_returns_provenance_and_ordered_passages() {
+    let (app, _db) = app().await;
+    let (_root, leaf) = make_tree(&app).await;
+    let text = (0..60)
+        .map(|i| format!("sentence{i} about whales and ships"))
+        .collect::<Vec<_>>()
+        .join(". ");
+
+    let (s, created) = send(
+        &app,
+        text_req(
+            &format!("/api/stores/{leaf}/documents?source=whale.txt&title=Whales"),
+            text,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let doc = id_of(&created);
+
+    let (s, body) = send(&app, bare_req("GET", &format!("/api/documents/{doc}"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "whale.txt");
+    assert_eq!(body["title"], "Whales");
+    assert_eq!(body["truncated"], false);
+    let passages = body["passages"].as_array().expect("passages array");
+    assert!(!passages.is_empty(), "{body}");
+    let ords: Vec<i64> = passages
+        .iter()
+        .map(|p| p["ord"].as_i64().expect("ord"))
+        .collect();
+    let mut sorted = ords.clone();
+    sorted.sort_unstable();
+    assert_eq!(ords, sorted, "passages are in reading order: {body}");
+    let joined = passages
+        .iter()
+        .map(|p| p["text"].as_str().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(joined.contains("sentence0"), "first text present: {joined}");
+    assert!(joined.contains("sentence59"), "last text present: {joined}");
+    assert_eq!(body["chunk_count"].as_i64(), Some(passages.len() as i64));
+
+    // Another tenant's document is 404, never leaked.
+    let mut req = bare_req("GET", &format!("/api/documents/{doc}"));
+    req.headers_mut().insert(
+        "x-tenant-id",
+        axum::http::HeaderValue::from_static(common::OTHER_TENANT),
+    );
+    let (s, v) = send(&app, req).await;
+    assert_error(s, &v, StatusCode::NOT_FOUND, "not_found");
+
+    // A deleted document is 404 on the same route.
+    let (s, _) = send(&app, bare_req("DELETE", &format!("/api/documents/{doc}"))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, v) = send(&app, bare_req("GET", &format!("/api/documents/{doc}"))).await;
+    assert_error(s, &v, StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
 async fn ingest_non_utf8_and_empty_are_422_invalid_input() {
     let (app, _db) = app().await;
     let (_root, leaf) = make_tree(&app).await;
