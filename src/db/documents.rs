@@ -428,6 +428,100 @@ pub(crate) async fn list_documents(
         .collect()
 }
 
+/// One passage (chunk) of a document, in reading order (`ord` ascending within the document).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Passage {
+    pub ord: i32,
+    pub text: String,
+    pub token_count: i32,
+    pub page_start: Option<i32>,
+    pub page_end: Option<i32>,
+}
+
+/// The most passages one `GET /api/documents/{id}` returns; `truncated` names the rest.
+pub const PASSAGES_MAX: i64 = 200;
+
+/// One document's provenance plus its passages (the retrievable text: the full source text is
+/// not stored, only its hash). Another tenant's document, or a deleted one, is `NotFound`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DocumentDetail {
+    pub id: Uuid,
+    pub store_id: Uuid,
+    pub source: String,
+    pub title: Option<String>,
+    pub token_count: i32,
+    pub chunk_count: i64,
+    pub source_id: Option<String>,
+    pub source_run: Option<String>,
+    pub metadata: Map<String, Value>,
+    pub topic_keys: Vec<String>,
+    pub supersedes: Vec<String>,
+    /// RFC 3339, UTC, microsecond precision.
+    pub created_at: String,
+    /// `chunk_count` can exceed the returned passages; `truncated` says whether it does.
+    pub truncated: bool,
+    pub passages: Vec<Passage>,
+}
+
+pub(crate) async fn get_document(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    id: Uuid,
+    limit: i64,
+) -> Result<DocumentDetail> {
+    let head = sqlx::query(
+        "SELECT d.id, d.store_id, d.source, d.title, d.token_count, d.created_at, \
+                d.source_id, d.source_run, d.metadata, d.topic_keys, d.supersedes, \
+                (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count \
+         FROM documents d JOIN stores s ON s.id = d.store_id \
+         WHERE d.id = $1 AND s.tenant = $2",
+    )
+    .bind(id)
+    .bind(tenant.id())
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StrataError::NotFound(format!("document {id}")))?;
+    let created: DateTime<Utc> = head.try_get("created_at")?;
+    let Json(metadata): Json<Map<String, Value>> = head.try_get("metadata")?;
+    let chunk_count: i64 = head.try_get("chunk_count")?;
+    let rows = sqlx::query(
+        "SELECT ord, text, token_count, page_start, page_end FROM chunks \
+         WHERE document_id = $1 ORDER BY ord LIMIT $2",
+    )
+    .bind(id)
+    .bind(limit.clamp(1, PASSAGES_MAX))
+    .fetch_all(&mut *conn)
+    .await?;
+    let passages: Vec<Passage> = rows
+        .iter()
+        .map(|r| {
+            Ok(Passage {
+                ord: r.try_get("ord")?,
+                text: r.try_get("text")?,
+                token_count: r.try_get("token_count")?,
+                page_start: r.try_get("page_start")?,
+                page_end: r.try_get("page_end")?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(DocumentDetail {
+        id: head.try_get("id")?,
+        store_id: head.try_get("store_id")?,
+        source: head.try_get("source")?,
+        title: head.try_get("title")?,
+        token_count: head.try_get("token_count")?,
+        chunk_count,
+        source_id: head.try_get("source_id")?,
+        source_run: head.try_get("source_run")?,
+        metadata,
+        topic_keys: head.try_get("topic_keys")?,
+        supersedes: head.try_get("supersedes")?,
+        created_at: created.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+        truncated: chunk_count > passages.len() as i64,
+        passages,
+    })
+}
+
 /// Opaque page cursor: hex of `created_at` (µs since the epoch, big-endian i64) ‖ id (16 bytes).
 pub fn encode_cursor((ts, id): DocumentCursor) -> String {
     let mut bytes = ts.timestamp_micros().to_be_bytes().to_vec();
