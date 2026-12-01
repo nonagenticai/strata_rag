@@ -17,7 +17,7 @@ use tokio::sync::OnceCell;
 use aes_gcm::aead::Generate;
 
 const IMAGE: &str = "pgvector/pgvector";
-const TAG: &str = "0.8.7-pg18";
+const TAG: &str = "0.8.7-pg19";
 
 /// A fresh random 32-byte key per call: integration tests never hard-code key material.
 pub fn test_key() -> [u8; 32] {
