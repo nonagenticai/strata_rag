@@ -13,8 +13,11 @@ use crate::clients::chat::ChatMessage;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::ExpansionInfo;
+use crate::inference::InferenceHandle;
 use crate::precedence::Layer;
-use crate::query::{QueryRequest, QueryResult, StageProvider, StageProviders, Timings};
+use crate::query::{
+    QueryRequest, QueryResponse, QueryResult, StageProvider, StageProviders, Timings,
+};
 use crate::search::elapsed_ms;
 use crate::tenant::Tenant;
 
@@ -94,6 +97,17 @@ pub struct AskResponse {
     /// Present only when the request asked for `expand` (see `QueryResponse::expansion`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expansion: Option<ExpansionInfo>,
+}
+
+/// An ask after validation and retrieval, before generation. `/api/ask/stream` sends the
+/// documents and the query response as its first frame, then streams the generation; the gate on
+/// the caller's side reads exactly these facts, never the answer prose.
+pub struct PreparedAsk {
+    pub(crate) inf: InferenceHandle,
+    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) max_tokens: u32,
+    pub(crate) documents: Vec<AskDocument>,
+    pub(crate) resp: QueryResponse,
 }
 
 /// The retrieved chunks grouped by document: first-appearance order, each group in `ord` order.
@@ -259,8 +273,10 @@ pub fn extract_citations(answer: &str, documents: &[AskDocument]) -> Vec<Uuid> {
 }
 
 impl Engine {
-    /// `query` within `tenant` (filters included), then generate.
-    pub async fn ask(&self, tenant: Tenant, req: &AskRequest) -> Result<AskResponse> {
+    /// Validation and retrieval for one ask, before generation: the split `/api/ask/stream`
+    /// needs (its first frame is the retrieval, and it goes out before the first token). Every
+    /// failure that can be a real HTTP status happens here, not mid-stream.
+    pub async fn prepare_ask(&self, tenant: Tenant, req: &AskRequest) -> Result<PreparedAsk> {
         // the start store's chat provider (its nearest store binding, else the tenant's, D92); no
         // usable one: 409 provider_not_configured (or the registration's own error) before any
         // retrieval work. An ambiguous, unknown or forbidden target fails here too, as the query would.
@@ -288,24 +304,57 @@ impl Engine {
             &resp.results,
             req.instructions.as_deref(),
         );
+        Ok(PreparedAsk {
+            inf,
+            messages,
+            max_tokens: req.max_tokens,
+            documents,
+            resp,
+        })
+    }
+
+    /// `query` within `tenant` (filters included), then generate.
+    pub async fn ask(&self, tenant: Tenant, req: &AskRequest) -> Result<AskResponse> {
+        let prepared = self.prepare_ask(tenant, req).await?;
         let t = Instant::now();
-        let answer = inf.chat(&messages, req.max_tokens).await?;
-        let generate = elapsed_ms(t);
-        let citations = extract_citations(&answer, &documents);
-        let mut providers = resp.providers;
-        providers.chat = inf.chat_provider().map(StageProvider::from);
-        Ok(AskResponse {
+        let answer = prepared
+            .inf
+            .chat(&prepared.messages, prepared.max_tokens)
+            .await?;
+        Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
+    }
+
+    /// [`Self::ask`] from an already-prepared ask, streamed: `on_delta` receives each content
+    /// delta as it arrives; the returned answer, citations and timings are the same `ask` returns.
+    pub async fn ask_prepared(
+        &self,
+        prepared: PreparedAsk,
+        on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> Result<AskResponse> {
+        let t = Instant::now();
+        let answer = prepared
+            .inf
+            .chat_stream(&prepared.messages, prepared.max_tokens, on_delta)
+            .await?;
+        Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
+    }
+
+    fn finish_ask(prepared: PreparedAsk, answer: String, generate: u64) -> AskResponse {
+        let citations = extract_citations(&answer, &prepared.documents);
+        let mut providers = prepared.resp.providers;
+        providers.chat = prepared.inf.chat_provider().map(StageProvider::from);
+        AskResponse {
             answer,
             citations,
-            documents,
-            results: resp.results,
+            documents: prepared.documents,
+            results: prepared.resp.results,
             timings_ms: AskTimings {
-                query: resp.timings_ms,
+                query: prepared.resp.timings_ms,
                 generate,
             },
             providers,
-            expansion: resp.expansion,
-        })
+            expansion: prepared.resp.expansion,
+        }
     }
 }
 

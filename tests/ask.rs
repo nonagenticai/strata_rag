@@ -8,7 +8,8 @@ use common::tn;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -17,6 +18,7 @@ use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::error::StrataError;
 use strata_rag::query::QueryRequest;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use common::mock::spawn;
@@ -140,6 +142,154 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
         "{user}"
     );
     assert!(user.ends_with("Question: quantum photons"), "{user}");
+}
+
+/// The same provider, streamed: reasoning frames are dropped and the content deltas assemble into
+/// the answer `ask` would have returned.
+async fn chat_sse(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    seen.0.lock().unwrap().push((auth, body));
+    let frames = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n\
+                  data: {\"choices\":[{\"delta\":{\"content\":\"\\n\\nPhotons are emitted on \"}}]}\n\n\
+                  data: {\"choices\":[{\"delta\":{\"content\":\"transitions [2] and carry energy [1].\"}}]}\n\n\
+                  data: [DONE]\n\n";
+    ([(header::CONTENT_TYPE, "text/event-stream")], frames)
+}
+
+#[tokio::test]
+async fn ask_prepared_streams_content_deltas_and_returns_the_same_answer() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_sse))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let req = AskRequest {
+        query: QueryRequest::new("quantum photons"),
+        max_tokens: 800,
+        instructions: None,
+    };
+    let prepared = engine.prepare_ask(tn(), &req).await.unwrap();
+    let mut deltas: Vec<String> = Vec::new();
+    let mut sink = |d: &str| -> strata_rag::error::Result<()> {
+        deltas.push(d.to_string());
+        Ok(())
+    };
+    let resp = engine.ask_prepared(prepared, &mut sink).await.unwrap();
+    assert_eq!(
+        deltas,
+        vec![
+            "\n\nPhotons are emitted on ",
+            "transitions [2] and carry energy [1]."
+        ]
+    );
+    assert_eq!(
+        resp.answer,
+        "Photons are emitted on transitions [2] and carry energy [1]."
+    );
+    assert_eq!(
+        resp.citations,
+        vec![resp.results[1].chunk_id, resp.results[0].chunk_id]
+    );
+    assert_eq!(resp.results.len(), 2);
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["stream"], json!(true));
+}
+
+/// Through the real router: an ask that cannot start still answers the JSON error and its
+/// status — nothing has streamed yet, so there is no SSE error frame to read.
+#[tokio::test]
+async fn the_stream_route_answers_a_pre_stream_failure_as_json() {
+    let (engine, _db) = test_engine().await;
+    let app = strata_rag::api::router(Arc::new(engine));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ask/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"query": "anything"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(common::with_tenant(req)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "application/json",
+        "a pre-stream failure is not an event stream"
+    );
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "provider_not_configured", "{body}");
+}
+
+/// Through the real router: the SSE frames arrive in order — the retrieval before any token,
+/// one delta per content chunk, then `done` carrying the whole AskResponse.
+#[tokio::test]
+async fn the_stream_route_emits_retrieval_deltas_then_done() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_sse))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let app = strata_rag::api::router(Arc::new(engine));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ask/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"query": "quantum photons"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(common::with_tenant(req)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let events: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("event: "))
+        .collect();
+    assert_eq!(events.first(), Some(&"retrieval"), "{text}");
+    assert_eq!(
+        events.iter().filter(|e| **e == "delta").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(events.last(), Some(&"done"), "{text}");
+    let done = text
+        .lines()
+        .skip_while(|l| *l != "event: done")
+        .filter_map(|l| l.strip_prefix("data: "))
+        .next()
+        .expect("the done frame carries its AskResponse");
+    let done: Value = serde_json::from_str(done).unwrap();
+    assert_eq!(
+        done["answer"],
+        "Photons are emitted on transitions [2] and carry energy [1]."
+    );
 }
 
 #[tokio::test]

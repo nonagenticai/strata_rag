@@ -164,6 +164,61 @@ impl Content {
     }
 }
 
+/// One `choices[].delta` frame of an OpenAI-dialect chat stream. `reasoning_content` is
+/// deliberately not read: the visitor never sees the model's thinking.
+#[derive(Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: Option<StreamDelta>,
+}
+
+#[derive(Deserialize)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Incremental SSE framing over a byte stream: complete `data:` payloads as they arrive.
+/// Lines are framed on `\n`; a UTF-8 continuation byte is never `0x0a`, so no line splits a
+/// character. Other fields (`event:`, `id:`, comments) are ignored; blank lines dispatch.
+#[derive(Default)]
+struct SseParser {
+    buf: Vec<u8>,
+    data: String,
+}
+
+impl SseParser {
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=i).collect();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    out.push(std::mem::take(&mut self.data));
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(rest);
+            }
+        }
+        out
+    }
+}
+
 impl ChatClient {
     pub fn new(
         base_url: &str,
@@ -251,6 +306,75 @@ impl ChatClient {
             })
     }
 
+    /// [`Self::complete`], streamed: `stream: true` on the same body; every content delta is
+    /// handed to `on_delta` as it arrives, the model's reasoning is never forwarded, and the
+    /// assembled text is trimmed exactly like [`Self::complete`]. A callback error aborts the
+    /// generation (the response is dropped, closing the connection). Never retried.
+    pub async fn complete_stream_for(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        routed: Option<&RouterIdentity>,
+        on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> Result<String> {
+        let mut body = self.body(messages, max_tokens, self.options);
+        body["stream"] = json!(true);
+        let headers = match routed {
+            Some(id) => id.headers().map_err(|name| {
+                self.http
+                    .error(ErrorClass::InvalidRequest, format!("{name} header"))
+            })?,
+            None => HeaderMap::new(),
+        };
+        let mut resp = self
+            .http
+            .post_stream_with("/chat/completions", &body, &headers)
+            .await?;
+        let mut parser = SseParser::default();
+        let mut answer = String::new();
+        let mut total = 0usize;
+        'stream: while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            self.http.error(
+                ErrorClass::Retryable,
+                format!("stream: {}", e.without_url()),
+            )
+        })? {
+            total += chunk.len();
+            if total > MAX_RESPONSE_BYTES {
+                return Err(self.http.error(
+                    ErrorClass::InvalidResponse,
+                    format!("response body exceeds {MAX_RESPONSE_BYTES} bytes (streamed)"),
+                ));
+            }
+            for data in parser.push(&chunk) {
+                if data.trim() == "[DONE]" {
+                    break 'stream;
+                }
+                let decoded: StreamChunk = serde_json::from_str(&data).map_err(|e| {
+                    self.http
+                        .error(ErrorClass::InvalidResponse, format!("stream decode: {e}"))
+                })?;
+                for choice in decoded.choices {
+                    let Some(delta) = choice.delta.and_then(|d| d.content) else {
+                        continue;
+                    };
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    on_delta(&delta)?;
+                    answer.push_str(&delta);
+                }
+            }
+        }
+        let answer = answer.trim().to_string();
+        if answer.is_empty() {
+            return Err(self
+                .http
+                .error(ErrorClass::InvalidResponse, "empty completion"));
+        }
+        Ok(answer)
+    }
+
     /// Registration probe: one tiny completion (`max_tokens = 1`, never thinking: a provider that
     /// knows the switch gets it off, one that does not never sees it) that must decode as a chat
     /// response; its content may be empty.
@@ -285,6 +409,18 @@ impl Chat for ChatClient {
         routed: Option<&'a RouterIdentity>,
     ) -> BoxFut<'a, Result<String>> {
         Box::pin(ChatClient::complete_for(self, messages, max_tokens, routed))
+    }
+
+    fn complete_stream<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        max_tokens: u32,
+        routed: Option<&'a RouterIdentity>,
+        on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> BoxFut<'a, Result<String>> {
+        Box::pin(ChatClient::complete_stream_for(
+            self, messages, max_tokens, routed, on_delta,
+        ))
     }
 
     fn health(&self) -> BoxFut<'_, Result<()>> {
@@ -499,6 +635,106 @@ mod tests {
         let err = client(&base).complete(&msgs(), 8).await.unwrap_err();
         assert_eq!(error_class(&err), "invalid_response");
         assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    fn sse(body: &'static str) -> Response {
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    }
+
+    #[tokio::test]
+    async fn a_stream_forwards_content_deltas_and_skips_reasoning() {
+        let frames = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n\
+                      data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"\\n\\nLight \"}}]}\n\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"is quantised [1]. \"}}]}\n\n\
+                      data: [DONE]\n\n";
+        let (base, seen) = mock(move || sse(frames)).await;
+        let mut deltas: Vec<String> = Vec::new();
+        let mut sink = |d: &str| -> Result<()> {
+            deltas.push(d.to_string());
+            Ok(())
+        };
+        let out = client(&base)
+            .complete_stream_for(&msgs(), 64, None, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(out, "Light is quantised [1].");
+        assert_eq!(deltas, vec!["\n\nLight ", "is quantised [1]. "]);
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["stream"], json!(true));
+        assert_eq!(calls[0].1["max_tokens"], 64);
+    }
+
+    /// A payload split across read chunks (including in the middle of a multi-byte character) is
+    /// reassembled before it is decoded.
+    #[tokio::test]
+    async fn a_payload_split_across_chunks_is_reassembled() {
+        let frames = "data: {\"choices\":[{\"delta\":{\"content\":\"héllo ✓\"}}]}\n\n";
+        let bytes = frames.as_bytes().to_vec();
+        // three reads: a short prefix, then a cut inside the two-byte "é", then the tail
+        let split = frames.find("hé").unwrap() + 1;
+        let (a, b, c) = (
+            bytes[..3].to_vec(),
+            bytes[3..split].to_vec(),
+            bytes[split..].to_vec(),
+        );
+        let body = move || {
+            let stream = futures_util::stream::iter(vec![
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(a.clone())),
+                Ok(axum::body::Bytes::from(b.clone())),
+                Ok(axum::body::Bytes::from(c.clone())),
+            ]);
+            axum::body::Body::from_stream(stream).into_response()
+        };
+        let (base, _) = mock(body).await;
+        let mut got = String::new();
+        let mut sink = |d: &str| -> Result<()> {
+            got.push_str(d);
+            Ok(())
+        };
+        let out = client(&base)
+            .complete_stream_for(&msgs(), 8, None, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(out, "héllo ✓");
+        assert_eq!(got, "héllo ✓");
+    }
+
+    #[tokio::test]
+    async fn a_sink_error_aborts_the_stream() {
+        let frames = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let (base, _) = mock(move || sse(frames)).await;
+        let mut sink =
+            |_: &str| -> Result<()> { Err(crate::error::StrataError::Model("client gone".into())) };
+        let err = client(&base)
+            .complete_stream_for(&msgs(), 8, None, &mut sink)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("client gone"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_content_is_an_empty_completion() {
+        // reasoning only, then DONE: the model spent its budget thinking, as in the buffered path
+        let frames =
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\ndata: [DONE]\n\n";
+        let (base, _) = mock(move || sse(frames)).await;
+        let mut sink = |_: &str| -> Result<()> { Ok(()) };
+        let err = client(&base)
+            .complete_stream_for(&msgs(), 8, None, &mut sink)
+            .await
+            .unwrap_err();
+        assert_eq!(error_class(&err), "invalid_response", "{err}");
+        assert!(err.to_string().contains("empty completion"), "{err}");
+        // a non-SSE body (a buffered answer) is not a stream
+        let (base, _) = mock(|| content(json!("whole"))).await;
+        let err = client(&base)
+            .complete_stream_for(&msgs(), 8, None, &mut sink)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty completion"), "{err}");
     }
 
     #[tokio::test]

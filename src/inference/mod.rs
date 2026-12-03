@@ -61,6 +61,17 @@ pub trait Chat: Send + Sync {
         routed: Option<&'a crate::clients::chat::RouterIdentity>,
     ) -> BoxFut<'a, Result<String>>;
 
+    /// [`Self::complete`], streamed: every content delta is handed to `on_delta` as it arrives
+    /// (reasoning content is never forwarded), and the same trimmed text is returned. A callback
+    /// error aborts the generation.
+    fn complete_stream<'a>(
+        &'a self,
+        messages: &'a [crate::clients::chat::ChatMessage],
+        max_tokens: u32,
+        routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> BoxFut<'a, Result<String>>;
+
     /// A cheap liveness check for `/health` (no generation).
     fn health(&self) -> BoxFut<'_, Result<()>>;
 }
@@ -585,6 +596,70 @@ impl InferenceHandle {
             && let Some(m) = self.meter.as_deref()
         {
             // the chat client returns no provider usage: tokens counted here
+            m.metering.emit(
+                &m.attr,
+                &m.meta(&lane.meta),
+                Usage {
+                    call: CallKind::Chat,
+                    input: m
+                        .metering
+                        .tokens(messages.iter().map(|msg| msg.content.as_str())),
+                    output: m.metering.tokens([reply.as_str()]),
+                    unit: QuantityUnit::Tokens,
+                    latency_ms: elapsed_ms(t),
+                    extra: meter_extra(&[("max_tokens", json!(max_tokens))], true),
+                },
+            );
+        }
+        Ok(reply)
+    }
+
+    /// [`Self::chat`], streamed: `on_delta` receives each content delta as it arrives; the
+    /// returned text is the same trimmed completion `chat` would return. Slot, routed identity
+    /// and metering behave exactly like `chat`; a callback error aborts the generation.
+    pub async fn chat_stream(
+        &self,
+        messages: &[crate::clients::chat::ChatMessage],
+        max_tokens: u32,
+        on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> Result<String> {
+        let lane = self.chat_lane()?;
+        let _slot = match tokio::time::timeout(CHAT_SLOT_WAIT, lane.slots.acquire()).await {
+            Ok(slot) => {
+                slot.map_err(|_| StrataError::Model("inference handle closed".to_string()))?
+            }
+            Err(_) => {
+                return Err(StrataError::GenerationUnavailable(
+                    "chat: retryable: every chat slot is busy".to_string(),
+                ));
+            }
+        };
+        let routed = if lane.routed {
+            self.meter
+                .as_deref()
+                .map(|m| crate::clients::chat::RouterIdentity {
+                    tenant: m.attr.tenant.id(),
+                    project: m.attr.project_id(),
+                    app: m.attr.caller.app_id.clone(),
+                    actor: m.attr.caller.actor_id,
+                })
+        } else {
+            None
+        };
+        let t = Instant::now();
+        let reply = lane
+            .provider
+            .complete_stream(messages, max_tokens, routed.as_ref(), on_delta)
+            .await
+            .map_err(|e| match e {
+                StrataError::Upstream { message, .. } => {
+                    StrataError::GenerationUnavailable(format!("chat: {message}"))
+                }
+                other => other,
+            })?;
+        if !lane.routed
+            && let Some(m) = self.meter.as_deref()
+        {
             m.metering.emit(
                 &m.attr,
                 &m.meta(&lane.meta),

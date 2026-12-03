@@ -73,6 +73,7 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
         )
         .route("/api/query", post(handlers::query))
         .route("/api/ask", post(handlers::ask))
+        .route("/api/ask/stream", post(handlers::ask_stream))
         .route("/api/eval", post(handlers::eval))
         .route(
             "/api/eval/questions",
