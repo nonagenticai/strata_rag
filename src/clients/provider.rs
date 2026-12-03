@@ -225,6 +225,41 @@ impl ProviderHttp {
         }
     }
 
+    /// POST `body` as JSON and hand the 2xx response back **unread**, for a streamed (SSE) body.
+    /// Failures are classified exactly like [`Self::post_json_with`]; the caller reads and bounds
+    /// the body itself. Never retried (the only caller is chat, which is never retried).
+    pub async fn post_stream_with(
+        &self,
+        path: &str,
+        body: &Value,
+        extra: &HeaderMap,
+    ) -> Result<reqwest::Response> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| self.error(ErrorClass::InvalidRequest, format!("encode: {e}")))?;
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self
+            .http
+            .post(url)
+            .headers(extra.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(bytes);
+        if let Some(auth) = &self.auth {
+            req = req.header(AUTHORIZATION, auth.clone());
+        }
+        let resp = req.send().await.map_err(|e| {
+            let f = transport(e);
+            self.error(f.class, f.detail)
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(self.error(
+                ErrorClass::of_status(status.as_u16()),
+                format!("status {}", status.as_u16()),
+            ));
+        }
+        Ok(resp)
+    }
+
     /// GET `{base_url}{path}` and require a 2xx (a cheap liveness call, e.g. `/models` for
     /// `/health`). No retry; the body is not read.
     pub async fn get_ok(&self, path: &str) -> Result<()> {

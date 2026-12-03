@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -140,6 +141,70 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
         "{user}"
     );
     assert!(user.ends_with("Question: quantum photons"), "{user}");
+}
+
+/// The same provider, streamed: reasoning frames are dropped and the content deltas assemble into
+/// the answer `ask` would have returned.
+async fn chat_sse(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    seen.0.lock().unwrap().push((auth, body));
+    let frames = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n\
+                  data: {\"choices\":[{\"delta\":{\"content\":\"\\n\\nPhotons are emitted on \"}}]}\n\n\
+                  data: {\"choices\":[{\"delta\":{\"content\":\"transitions [2] and carry energy [1].\"}}]}\n\n\
+                  data: [DONE]\n\n";
+    ([(header::CONTENT_TYPE, "text/event-stream")], frames)
+}
+
+#[tokio::test]
+async fn ask_prepared_streams_content_deltas_and_returns_the_same_answer() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_sse))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let req = AskRequest {
+        query: QueryRequest::new("quantum photons"),
+        max_tokens: 800,
+        instructions: None,
+    };
+    let prepared = engine.prepare_ask(tn(), &req).await.unwrap();
+    let mut deltas: Vec<String> = Vec::new();
+    let mut sink = |d: &str| -> strata_rag::error::Result<()> {
+        deltas.push(d.to_string());
+        Ok(())
+    };
+    let resp = engine.ask_prepared(prepared, &mut sink).await.unwrap();
+    assert_eq!(
+        deltas,
+        vec![
+            "\n\nPhotons are emitted on ",
+            "transitions [2] and carry energy [1]."
+        ]
+    );
+    assert_eq!(
+        resp.answer,
+        "Photons are emitted on transitions [2] and carry energy [1]."
+    );
+    assert_eq!(
+        resp.citations,
+        vec![resp.results[1].chunk_id, resp.results[0].chunk_id]
+    );
+    assert_eq!(resp.results.len(), 2);
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["stream"], json!(true));
 }
 
 #[tokio::test]

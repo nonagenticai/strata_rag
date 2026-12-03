@@ -1,6 +1,7 @@
 //! axum handlers. Every extractor rejection is mapped to `StrataError::InvalidInput` so all
 //! client errors share the `{"error":{"code","message"}}` body.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::Json;
@@ -9,6 +10,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -364,6 +366,78 @@ pub async fn ask(
     let resp = engine.ask(tenant, &req).await?;
     crate::metrics::record_ask_timings(&resp.timings_ms);
     Ok(Json(resp))
+}
+
+/// `POST /api/ask/stream`: exactly `/api/ask`'s validation and retrieval, then the generation as
+/// SSE. Frames: `retrieval` (documents, results, providers), one `delta` per content chunk, then
+/// `done` (the whole [`AskResponse`]) — or `error`. Everything that can be a real HTTP status
+/// (bad body, no provider, unknown store) still answers as a JSON error: nothing has streamed yet
+/// when it happens. A slow client loses preview deltas under backpressure; `done` always carries
+/// the authoritative answer.
+pub async fn ask_stream(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    body: std::result::Result<Json<AskRequest>, JsonRejection>,
+) -> Response {
+    let req = match json_body(body) {
+        Ok(req) => req,
+        Err(e) => return e.into_response(),
+    };
+    let prepared = match engine.prepare_ask(tenant, &req).await {
+        Ok(prepared) => prepared,
+        Err(e) => return e.into_response(),
+    };
+    let retrieval = serde_json::json!({
+        "documents": &prepared.documents,
+        "results": &prepared.resp.results,
+        "providers": &prepared.resp.providers,
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<SseEvent, Infallible>>(64);
+    let _ = tx.try_send(Ok(SseEvent::default()
+        .event("retrieval")
+        .data(retrieval.to_string())));
+    tokio::spawn(async move {
+        let mut sink = |delta: &str| -> Result<()> {
+            let frame = Ok(SseEvent::default()
+                .event("delta")
+                .data(serde_json::json!({ "text": delta }).to_string()));
+            match tx.try_send(frame) {
+                Ok(()) => Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(StrataError::Model(
+                    "the stream client disconnected".to_string(),
+                )),
+            }
+        };
+        let frame = match engine.ask_prepared(prepared, &mut sink).await {
+            Ok(resp) => {
+                crate::metrics::record_ask_timings(&resp.timings_ms);
+                SseEvent::default()
+                    .event("done")
+                    .data(serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string()))
+            }
+            Err(e) => {
+                // the same message policy as the JSON error body: a 500 never leaks internals
+                let status =
+                    StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
+                    super::error::INTERNAL_MESSAGE.to_string()
+                } else {
+                    e.to_string()
+                };
+                SseEvent::default()
+                    .event("error")
+                    .data(serde_json::json!({ "code": e.code(), "message": message }).to_string())
+            }
+        };
+        let _ = tx.send(Ok(frame)).await;
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// `GET /api/tenant/providers`: the tenant's embed / rerank providers and where each comes from
