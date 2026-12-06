@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ask::{AskRequest, AskResponse};
+use crate::ask::{AskRequest, AskResponse, StreamedAnswer};
 use crate::db::documents::{self, DocumentListItem, decode_cursor, encode_cursor};
 use crate::db::stores::{self, NewStore, StoreKind};
 use crate::engine::{Engine, HealthReport, StoreView};
@@ -373,7 +373,9 @@ pub async fn ask(
 /// `done` (the whole [`AskResponse`]) — or `error`. Everything that can be a real HTTP status
 /// (bad body, no provider, unknown store) still answers as a JSON error: nothing has streamed yet
 /// when it happens. A slow client loses preview deltas under backpressure; `done` always carries
-/// the authoritative answer.
+/// the authoritative answer. A delta carries the answer text after [`StreamedAnswer`]'s rewrite,
+/// so the concatenated deltas equal `done`'s answer and no delta shows a citation marker that
+/// resolves to a source URL.
 pub async fn ask_stream(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -397,10 +399,15 @@ pub async fn ask_stream(
         .event("retrieval")
         .data(retrieval.to_string())));
     tokio::spawn(async move {
-        let mut sink = |delta: &str| -> Result<()> {
+        // Deltas carry the same text `done` carries: a citation marker that resolves to a source
+        // URL is rewritten as it streams, so a consumer that renders preview text (care-bus's
+        // agent_delta, MCP progress) never shows the visitor a `[1]` it cannot open. The rewriter
+        // holds a marker split across deltas until it is complete.
+        let documents = prepared.documents.clone();
+        let send = |text: &str| -> Result<()> {
             let frame = Ok(SseEvent::default()
                 .event("delta")
-                .data(serde_json::json!({ "text": delta }).to_string()));
+                .data(serde_json::json!({ "text": text }).to_string()));
             match tx.try_send(frame) {
                 Ok(()) => Ok(()),
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
@@ -409,7 +416,19 @@ pub async fn ask_stream(
                 )),
             }
         };
-        let frame = match engine.ask_prepared(prepared, &mut sink).await {
+        let mut streamed = StreamedAnswer::new(&documents);
+        let result = {
+            let mut sink = |delta: &str| -> Result<()> {
+                let text = streamed.push(delta);
+                if text.is_empty() { Ok(()) } else { send(&text) }
+            };
+            engine.ask_prepared(prepared, &mut sink).await
+        };
+        let tail = streamed.finish();
+        if !tail.is_empty() {
+            let _ = send(&tail);
+        }
+        let frame = match result {
             Ok(resp) => {
                 crate::metrics::record_ask_timings(&resp.timings_ms);
                 SseEvent::default()
