@@ -144,6 +144,84 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
     assert!(user.ends_with("Question: quantum photons"), "{user}");
 }
 
+/// A provider answering with one citation marker, for a corpus whose document came from a URL.
+async fn chat_citing_one(State(_seen): State<Seen>, Json(_body): Json<Value>) -> Json<Value> {
+    Json(json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant",
+                    "content": "The article is about Conveyor [1]."}}]}))
+}
+
+#[tokio::test]
+async fn ask_cites_a_web_document_by_its_url() {
+    let (engine, _db) = test_engine().await;
+    let root = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: None,
+                kind: StoreKind::Router,
+                name: "site".to_string(),
+                description: "root".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let leaf = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "blog".to_string(),
+                description: "published articles".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    // A sitemap/url ingest sends the page's final URL as the document `source`.
+    engine
+        .ingest(
+            tn(),
+            leaf,
+            "https://nonagentic.ai/blog/conveyor-as-a-game-of-life".to_string(),
+            Some("Conveyor as a game of life".to_string()),
+            PHOTONS,
+        )
+        .await
+        .unwrap();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_citing_one))
+            .with_state(Seen::default()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+
+    let req = AskRequest {
+        query: QueryRequest::new("quantum photons"),
+        max_tokens: 800,
+        instructions: None,
+    };
+    let resp = engine.ask(tn(), &req).await.unwrap();
+    assert_eq!(
+        resp.answer,
+        "The article is about Conveyor \
+         (https://nonagentic.ai/blog/conveyor-as-a-game-of-life).",
+        "the marker a visitor cannot follow becomes the article's real URL"
+    );
+    assert_eq!(
+        resp.citations,
+        vec![resp.results[0].chunk_id],
+        "citations are extracted before the marker is rewritten"
+    );
+    assert_eq!(
+        resp.documents[0].source, "https://nonagentic.ai/blog/conveyor-as-a-game-of-life",
+        "the document's source is unchanged"
+    );
+}
+
 /// The same provider, streamed: reasoning frames are dropped and the content deltas assemble into
 /// the answer `ask` would have returned.
 async fn chat_sse(

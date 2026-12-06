@@ -649,6 +649,16 @@ list of **chunk** ids — all the retrieved chunks of each cited document, in fi
 order — so a caller that only reads `citations` keeps working. `results` is unchanged: every
 retrieved chunk, in rank order.
 
+In the **answer text**, a marker is resolved where it can be: when every document the marker names
+has an http(s) `source` (a page strata-ingest fetched from the web carries its final URL as the
+source), `[n]` becomes the URL in parentheses — `(https://example.org/article)` — and a document
+already shown is not repeated, so a later marker for it is removed. The URL always comes from
+`documents`, never from the model. A marker naming a document without a URL (an uploaded file) and
+every bracket that is not a citation (`[2026]`, `[x]`, `[5]` over four documents) is left exactly
+as it was, for a client that renders markers itself. `citations` and `documents` are unaffected:
+markers are parsed before the rewrite. `/api/ask/stream` previews the raw generation in its
+`delta` frames; the answer in the final `done` frame carries the URLs.
+
 A caller may pass `instructions` (at most 16 KiB): the job's persona, prepended to the system
 message before strata's fixed citation rules. Omit it and the prompt is exactly the default one.
 
