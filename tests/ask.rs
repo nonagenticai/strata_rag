@@ -88,6 +88,47 @@ async fn physics_corpus(engine: &Engine) -> Uuid {
     leaf
 }
 
+/// One published blog article: a sitemap/url ingest sends the page's final URL as the document
+/// `source`, which is what makes its marker resolvable to a URL.
+async fn site_corpus(engine: &Engine) {
+    let root = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: None,
+                kind: StoreKind::Router,
+                name: "site".to_string(),
+                description: "root".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let leaf = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "blog".to_string(),
+                description: "published articles".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    engine
+        .ingest(
+            tn(),
+            leaf,
+            "https://nonagentic.ai/blog/conveyor-as-a-game-of-life".to_string(),
+            Some("Conveyor as a game of life".to_string()),
+            PHOTONS,
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn ask_generates_from_numbered_sources_and_maps_citations() {
     let (engine, _db) = test_engine().await;
@@ -151,46 +192,23 @@ async fn chat_citing_one(State(_seen): State<Seen>, Json(_body): Json<Value>) ->
                     "content": "The article is about Conveyor [1]."}}]}))
 }
 
+/// The same answer streamed, with its citation marker split across deltas (`[`, `1`, `]`): the
+/// shape that reached the website visitor as a bare `[1]` before the terminal answer replaced it.
+async fn chat_citing_one_sse(
+    State(_seen): State<Seen>,
+    Json(_body): Json<Value>,
+) -> impl IntoResponse {
+    let frames = "data: {\"choices\":[{\"delta\":{\"content\":\"The article is about Conveyor [\"}}]}\n\n\
+                  data: {\"choices\":[{\"delta\":{\"content\":\"1\"}}]}\n\n\
+                  data: {\"choices\":[{\"delta\":{\"content\":\"] and its design.\"}}]}\n\n\
+                  data: [DONE]\n\n";
+    ([(header::CONTENT_TYPE, "text/event-stream")], frames)
+}
+
 #[tokio::test]
 async fn ask_cites_a_web_document_by_its_url() {
     let (engine, _db) = test_engine().await;
-    let root = engine
-        .create_store(
-            tn(),
-            NewStore {
-                parent_id: None,
-                kind: StoreKind::Router,
-                name: "site".to_string(),
-                description: "root".to_string(),
-            },
-        )
-        .await
-        .unwrap()
-        .id;
-    let leaf = engine
-        .create_store(
-            tn(),
-            NewStore {
-                parent_id: Some(root),
-                kind: StoreKind::Leaf,
-                name: "blog".to_string(),
-                description: "published articles".to_string(),
-            },
-        )
-        .await
-        .unwrap()
-        .id;
-    // A sitemap/url ingest sends the page's final URL as the document `source`.
-    engine
-        .ingest(
-            tn(),
-            leaf,
-            "https://nonagentic.ai/blog/conveyor-as-a-game-of-life".to_string(),
-            Some("Conveyor as a game of life".to_string()),
-            PHOTONS,
-        )
-        .await
-        .unwrap();
+    site_corpus(&engine).await;
     let base = spawn(
         Router::new()
             .route("/v1/chat/completions", post(chat_citing_one))
@@ -367,6 +385,79 @@ async fn the_stream_route_emits_retrieval_deltas_then_done() {
     assert_eq!(
         done["answer"],
         "Photons are emitted on transitions [2] and carry energy [1]."
+    );
+}
+
+/// Through the real router: a marker split across deltas never reaches the client as a marker —
+/// every delta carries the rewritten text, and the deltas concatenate to `done`'s answer.
+#[tokio::test]
+async fn the_stream_route_rewrites_a_marker_split_across_deltas() {
+    let (engine, _db) = test_engine().await;
+    site_corpus(&engine).await;
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_citing_one_sse))
+            .with_state(Seen::default()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let app = strata_rag::api::router(Arc::new(engine));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ask/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"query": "quantum photons"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(common::with_tenant(req)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut deltas: Vec<String> = Vec::new();
+    let mut done: Option<Value> = None;
+    let mut event = String::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("event: ") {
+            event = name.to_string();
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            match event.as_str() {
+                "delta" => deltas.push(
+                    serde_json::from_str::<Value>(data).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                ),
+                "done" => done = Some(serde_json::from_str(data).unwrap()),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        deltas.len() >= 2,
+        "the provider streamed it in pieces: {text}"
+    );
+    for delta in &deltas {
+        assert!(
+            !delta.contains('['),
+            "no preview delta shows the marker: {delta:?}"
+        );
+    }
+    let joined = deltas.concat();
+    assert_eq!(
+        joined,
+        "The article is about Conveyor \
+         (https://nonagentic.ai/blog/conveyor-as-a-game-of-life) and its design.",
+        "the visitor reads the article's real URL while the answer streams"
+    );
+    let done = done.expect("the stream ends with done");
+    assert_eq!(
+        joined,
+        done["answer"].as_str().unwrap(),
+        "the deltas concatenate to the answer `done` carries"
     );
 }
 

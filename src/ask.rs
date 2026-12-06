@@ -351,6 +351,77 @@ pub fn with_source_urls(answer: &str, documents: &[AskDocument]) -> String {
     out
 }
 
+/// [`with_source_urls`] for a streamed generation: each content delta is given the rewritten text
+/// that is final at that point, so a consumer that renders deltas as they arrive never shows a
+/// marker — and the concatenation of everything pushed plus [`Self::finish`] is exactly
+/// `with_source_urls` of the whole answer, which `done` carries.
+///
+/// Two boundaries make this more than a per-delta call: a marker can be split across deltas
+/// (`"[1"`, `"]"`), and the rewrite of the space before a marker depends on the character next to
+/// it. The rewriter therefore holds back everything from the last unclosed `[` and any trailing
+/// spaces, rewrites that stable prefix, and hands out only what it has not handed out yet. The
+/// rewrite of a stable prefix never changes when more text arrives, so holding the tail is the
+/// only state needed. Cost is quadratic in the answer's length and the answer is bounded by
+/// `max_tokens`.
+pub struct StreamedAnswer<'a> {
+    documents: &'a [AskDocument],
+    /// Every character received so far, raw.
+    seen: String,
+    /// Bytes of `with_source_urls(stable prefix)` already handed out.
+    emitted: usize,
+}
+
+impl<'a> StreamedAnswer<'a> {
+    pub fn new(documents: &'a [AskDocument]) -> Self {
+        Self {
+            documents,
+            seen: String::new(),
+            emitted: 0,
+        }
+    }
+
+    /// The final rewritten text this delta completes; empty when the delta ended inside a marker
+    /// or its preceding spaces.
+    pub fn push(&mut self, delta: &str) -> String {
+        self.seen.push_str(delta);
+        let stable = stable_prefix_len(&self.seen);
+        self.take(stable)
+    }
+
+    /// Whatever is still held when the answer ends — the tail of the last delta.
+    pub fn finish(&mut self) -> String {
+        let len = self.seen.len();
+        self.take(len)
+    }
+
+    fn take(&mut self, upto: usize) -> String {
+        let rewritten = with_source_urls(&self.seen[..upto], self.documents);
+        debug_assert!(
+            rewritten.len() >= self.emitted,
+            "a stable prefix's rewrite can only grow"
+        );
+        let out = rewritten[self.emitted..].to_string();
+        self.emitted = rewritten.len();
+        out
+    }
+}
+
+/// The byte length of the prefix of `text` whose rewrite cannot change when more text arrives:
+/// up to the last `[` no `]` follows, and back over any trailing spaces (a marker's rewrite takes
+/// the space before it with it). Always a character boundary: it is either a `[`, the end, or one
+/// past a space.
+fn stable_prefix_len(text: &str) -> usize {
+    let mut cut = match (text.rfind('['), text.rfind(']')) {
+        (Some(open), Some(close)) if open > close => open,
+        (Some(open), None) => open,
+        _ => text.len(),
+    };
+    while cut > 0 && text.as_bytes()[cut - 1] == b' ' {
+        cut -= 1;
+    }
+    cut
+}
+
 impl Engine {
     /// Validation and retrieval for one ask, before generation: the split `/api/ask/stream`
     /// needs (its first frame is the retrieval, and it goes out before the first token). Every
@@ -734,6 +805,99 @@ mod tests {
             "unclosed [1",
             "a marker with no closing bracket is prose"
         );
+    }
+
+    /// Feed `answer` to a [`StreamedAnswer`] split at `cuts`, returning every emitted piece.
+    fn stream(answer: &str, docs: &[AskDocument], cuts: &[usize]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut streamed = StreamedAnswer::new(docs);
+        let mut last = 0;
+        for &cut in cuts {
+            let cut = cut.min(answer.len());
+            if cut < last || !answer.is_char_boundary(cut) {
+                continue;
+            }
+            out.push(streamed.push(&answer[last..cut]));
+            last = cut;
+        }
+        out.push(streamed.push(&answer[last..]));
+        out.push(streamed.finish());
+        out
+    }
+
+    #[test]
+    fn streamed_answer_rewrites_a_marker_split_across_deltas() {
+        let docs = docs_with_sources(&["https://nonagentic.ai/blog/x"]);
+        // Every single-byte chunking: "[1]" arrives as "[", "1", "]".
+        let answer = "Conveyor is first [1]. It recurs [1].";
+        let cuts: Vec<usize> = (1..answer.len()).collect();
+        let pieces = stream(answer, &docs, &cuts);
+        let joined: String = pieces.concat();
+        assert_eq!(
+            joined,
+            with_source_urls(answer, &docs),
+            "deltas concatenate to the answer `done` carries"
+        );
+        for piece in &pieces {
+            assert!(
+                !piece.contains("[1"),
+                "no preview piece shows the marker: {piece:?}"
+            );
+            assert!(
+                !piece.contains('['),
+                "nothing unresolved is previewed: {piece:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_answer_matches_the_whole_answer_for_any_split() {
+        let docs = docs_with_sources(&[
+            "https://nonagentic.ai/blog/x",
+            "https://nonagentic.ai/blog/y",
+        ]);
+        let answers = [
+            "Both [1, 2] say so.",
+            "[1] opens it.",
+            "The 2026 [5] review, [x], [] and [1a] stay.",
+            "unclosed [1",
+            "trailing space [1] ",
+            "no marker at all",
+            "",
+        ];
+        for answer in answers {
+            // Every cut, and every cut one byte past the previous: adjacent markers, commas and
+            // trailing spaces are the boundaries that matter.
+            let every: Vec<usize> = (1..=answer.len()).collect();
+            let strided: Vec<usize> = (1..=answer.len()).step_by(3).collect();
+            for cuts in [&every[..], &strided[..]] {
+                let joined: String = stream(answer, &docs, cuts).concat();
+                assert_eq!(
+                    joined,
+                    with_source_urls(answer, &docs),
+                    "answer {answer:?} split at {cuts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_answer_holds_a_marker_until_it_resolves() {
+        let docs = docs_with_sources(&["https://nonagentic.ai/blog/x"]);
+        let mut streamed = StreamedAnswer::new(&docs);
+        assert_eq!(streamed.push("See "), "See");
+        assert_eq!(
+            streamed.push("["),
+            "",
+            "the trailing space is held with the bracket"
+        );
+        assert_eq!(streamed.push("1"), "");
+        assert_eq!(
+            streamed.push("]."),
+            " (https://nonagentic.ai/blog/x).",
+            "the marker resolves as soon as its closing bracket arrives"
+        );
+        assert_eq!(streamed.finish(), "");
     }
 
     #[test]

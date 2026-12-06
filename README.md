@@ -656,8 +656,10 @@ already shown is not repeated, so a later marker for it is removed. The URL alwa
 `documents`, never from the model. A marker naming a document without a URL (an uploaded file) and
 every bracket that is not a citation (`[2026]`, `[x]`, `[5]` over four documents) is left exactly
 as it was, for a client that renders markers itself. `citations` and `documents` are unaffected:
-markers are parsed before the rewrite. `/api/ask/stream` previews the raw generation in its
-`delta` frames; the answer in the final `done` frame carries the URLs.
+markers are parsed before the rewrite. `/api/ask/stream` applies the same rewrite to its
+`delta` frames — a marker split across deltas is held until it is complete — so a consumer that
+renders preview text never shows a marker, and the deltas concatenate to exactly the answer the
+`done` frame carries.
 
 A caller may pass `instructions` (at most 16 KiB): the job's persona, prepended to the system
 message before strata's fixed citation rules. Omit it and the prompt is exactly the default one.
