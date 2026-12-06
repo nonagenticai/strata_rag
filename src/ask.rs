@@ -3,7 +3,8 @@
 //!
 //! One numbered source is one **document**, not one retrieved chunk: a document fetched as four
 //! chunks is `[1]` once, with all four passages under that number, so an answer cites the document
-//! it came from rather than the retrieval split.
+//! it came from rather than the retrieval split. The returned answer resolves a marker to the
+//! document's URL when its source is one (see `with_source_urls`); the model never writes a URL.
 
 use std::time::Instant;
 
@@ -272,6 +273,84 @@ pub fn extract_citations(answer: &str, documents: &[AskDocument]) -> Vec<Uuid> {
     out
 }
 
+/// A document's citation URL: its `source` when that is an absolute http(s) URL. strata_ingest
+/// sends a URL job's final page URL as the document's `source`, so a page ingested from the web
+/// carries one; an upload's filename and a caller-supplied label do not.
+fn document_url(d: &AskDocument) -> Option<&str> {
+    let s = d.source.trim();
+    (s.starts_with("http://") || s.starts_with("https://")).then_some(s)
+}
+
+/// The answer with every resolvable citation marker replaced by the cited documents' URLs.
+///
+/// `[1]` / `[1, 2]` are prompt numbers, not something a reader can open. When every document a
+/// marker names has an http(s) `source`, the marker becomes ` (https://…)` — bare URLs, because
+/// the website widget writes server text with `textContent` and linkifies bare URLs only, never
+/// Markdown. A document is shown once: a later marker for an already-shown document is removed
+/// with its preceding space. A marker naming any document without a URL, and every bracket that
+/// is not a citation (`[2026]`, `[x]`, `[5]` over four documents), is left exactly as it was, so
+/// a client that renders markers itself still can. The URL always comes from `documents`, never
+/// from the model's prose.
+pub fn with_source_urls(answer: &str, documents: &[AskDocument]) -> String {
+    let mut out = String::with_capacity(answer.len());
+    let mut shown: Vec<usize> = Vec::new();
+    let mut rest = answer;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            out.push('[');
+            out.push_str(after);
+            return out;
+        };
+        let inner = &after[..close];
+        // A citation only when every comma-part is an integer naming a document (the same parse
+        // as `extract_citations`, plus the range check the marker's meaning needs).
+        let numbers: Option<Vec<usize>> = inner
+            .split(',')
+            .map(|p| {
+                p.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=documents.len()).contains(n))
+            })
+            .collect();
+        let resolved: Option<Vec<(usize, &str)>> = numbers.as_ref().and_then(|ns| {
+            ns.iter()
+                .map(|&n| document_url(&documents[n - 1]).map(|u| (n, u)))
+                .collect()
+        });
+        let Some(pairs) = resolved else {
+            // Not a citation, or a document we cannot link: leave the bracket for the client.
+            out.push('[');
+            rest = after;
+            continue;
+        };
+        let mut fresh: Vec<(usize, &str)> = Vec::new();
+        for (n, url) in pairs {
+            if !shown.contains(&n) && !fresh.iter().any(|&(seen, _)| seen == n) {
+                fresh.push((n, url));
+            }
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        if !fresh.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let urls: Vec<&str> = fresh.iter().map(|&(_, url)| url).collect();
+            out.push('(');
+            out.push_str(&urls.join(" "));
+            out.push(')');
+            shown.extend(fresh.into_iter().map(|(n, _)| n));
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Engine {
     /// Validation and retrieval for one ask, before generation: the split `/api/ask/stream`
     /// needs (its first frame is the retrieval, and it goes out before the first token). Every
@@ -340,7 +419,10 @@ impl Engine {
     }
 
     fn finish_ask(prepared: PreparedAsk, answer: String, generate: u64) -> AskResponse {
+        // Markers are parsed BEFORE they are rewritten: an answer whose citations have already
+        // become URLs would cite nothing.
         let citations = extract_citations(&answer, &prepared.documents);
+        let answer = with_source_urls(&answer, &prepared.documents);
         let mut providers = prepared.resp.providers;
         providers.chat = prepared.inf.chat_provider().map(StageProvider::from);
         AskResponse {
@@ -569,6 +651,89 @@ mod tests {
             vec![rs[1].chunk_id]
         );
         assert!(extract_citations("unclosed [1", &docs).is_empty());
+    }
+
+    /// Documents numbered 1..n from results whose `source` values are given in rank order.
+    fn docs_with_sources(sources: &[&str]) -> Vec<AskDocument> {
+        let rs: Vec<QueryResult> = sources
+            .iter()
+            .map(|s| QueryResult {
+                source: (*s).to_string(),
+                ..result("text", &["site-blog"])
+            })
+            .collect();
+        documents(&rs)
+    }
+
+    #[test]
+    fn with_source_urls_replaces_a_web_citation() {
+        let docs = docs_with_sources(&["https://nonagentic.ai/blog/x"]);
+        assert_eq!(
+            with_source_urls("Conveyor is a game of life [1].", &docs),
+            "Conveyor is a game of life (https://nonagentic.ai/blog/x)."
+        );
+        assert_eq!(
+            with_source_urls("[1] opens it.", &docs),
+            "(https://nonagentic.ai/blog/x) opens it.",
+            "no leading space when the marker starts the answer"
+        );
+    }
+
+    #[test]
+    fn with_source_urls_keeps_a_document_without_a_url() {
+        let docs = docs_with_sources(&["returns-policy.pdf", "  "]);
+        assert_eq!(
+            with_source_urls("Returns take 30 days [1] [2].", &docs),
+            "Returns take 30 days [1] [2].",
+            "a filename and a blank label are not URLs; the marker stays for the client"
+        );
+    }
+
+    #[test]
+    fn with_source_urls_shows_a_url_once() {
+        let docs = docs_with_sources(&["https://nonagentic.ai/blog/x"]);
+        assert_eq!(
+            with_source_urls("Conveyor [1] is first. It recurs [1].", &docs),
+            "Conveyor (https://nonagentic.ai/blog/x) is first. It recurs.",
+            "the second marker goes with its preceding space"
+        );
+    }
+
+    #[test]
+    fn with_source_urls_expands_a_multi_document_marker() {
+        let docs = docs_with_sources(&[
+            "https://nonagentic.ai/blog/x",
+            "https://nonagentic.ai/blog/y",
+        ]);
+        assert_eq!(
+            with_source_urls("Both [1, 2] say so.", &docs),
+            "Both (https://nonagentic.ai/blog/x https://nonagentic.ai/blog/y) say so."
+        );
+        // One of the two cannot be linked: the whole marker stays, so nothing is half-cited.
+        let mixed = docs_with_sources(&["https://nonagentic.ai/blog/x", "notes.pdf"]);
+        assert_eq!(
+            with_source_urls("Both [1, 2] say so.", &mixed),
+            "Both [1, 2] say so."
+        );
+    }
+
+    #[test]
+    fn with_source_urls_leaves_brackets_that_are_not_citations() {
+        let docs = docs_with_sources(&[
+            "https://nonagentic.ai/blog/x",
+            "https://nonagentic.ai/blog/y",
+            "https://nonagentic.ai/blog/z",
+            "https://nonagentic.ai/blog/w",
+        ]);
+        assert_eq!(
+            with_source_urls("The 2026 [5] review, [x], [] and [1a] stay.", &docs),
+            "The 2026 [5] review, [x], [] and [1a] stay."
+        );
+        assert_eq!(
+            with_source_urls("unclosed [1", &docs),
+            "unclosed [1",
+            "a marker with no closing bracket is prose"
+        );
     }
 
     #[test]
