@@ -283,14 +283,15 @@ fn document_url(d: &AskDocument) -> Option<&str> {
 
 /// The answer with every resolvable citation marker replaced by the cited documents' URLs.
 ///
-/// `[1]` / `[1, 2]` are prompt numbers, not something a reader can open. When every document a
-/// marker names has an http(s) `source`, the marker becomes ` (https://…)` — bare URLs, because
-/// the website widget writes server text with `textContent` and linkifies bare URLs only, never
-/// Markdown. A document is shown once: a later marker for an already-shown document is removed
-/// with its preceding space. A marker naming any document without a URL, and every bracket that
-/// is not a citation (`[2026]`, `[x]`, `[5]` over four documents), is left exactly as it was, so
-/// a client that renders markers itself still can. The URL always comes from `documents`, never
-/// from the model's prose.
+/// `[1]` / `[1, 2]` are prompt numbers, not something a reader can open. A marker that names a
+/// document with an http(s) `source` becomes ` (https://…)` for every such document — bare URLs,
+/// because the website widget writes server text with `textContent` and linkifies bare URLs only,
+/// never Markdown. A marker that names several documents links the ones it can and drops a
+/// document without a URL, rather than losing the whole citation. A document is shown once: a
+/// later marker for an already-shown document is removed with its preceding space. A marker none
+/// of whose documents has a URL, and every bracket that is not a citation (`[2026]`, `[x]`, `[5]`
+/// over four documents), is left exactly as it was, so a client that renders markers itself still
+/// can. The URL always comes from `documents`, never from the model's prose.
 pub fn with_source_urls(answer: &str, documents: &[AskDocument]) -> String {
     let mut out = String::with_capacity(answer.len());
     let mut shown: Vec<usize> = Vec::new();
@@ -315,19 +316,26 @@ pub fn with_source_urls(answer: &str, documents: &[AskDocument]) -> String {
                     .filter(|n| (1..=documents.len()).contains(n))
             })
             .collect();
-        let resolved: Option<Vec<(usize, &str)>> = numbers.as_ref().and_then(|ns| {
-            ns.iter()
-                .map(|&n| document_url(&documents[n - 1]).map(|u| (n, u)))
-                .collect()
-        });
-        let Some(pairs) = resolved else {
-            // Not a citation, or a document we cannot link: leave the bracket for the client.
+        let Some(numbers) = numbers else {
+            // Not a citation: leave the bracket for the client.
             out.push('[');
             rest = after;
             continue;
         };
+        // Resolve each part on its own: one unlinkable document (say a PDF beside an article) must
+        // not sink the URLs the rest of the marker can provide.
+        let linked: Vec<(usize, &str)> = numbers
+            .iter()
+            .filter_map(|&n| document_url(&documents[n - 1]).map(|u| (n, u)))
+            .collect();
+        if linked.is_empty() {
+            // No document this marker names can be linked: leave the bracket for the client.
+            out.push('[');
+            rest = after;
+            continue;
+        }
         let mut fresh: Vec<(usize, &str)> = Vec::new();
-        for (n, url) in pairs {
+        for (n, url) in linked {
             if !shown.contains(&n) && !fresh.iter().any(|&(seen, _)| seen == n) {
                 fresh.push((n, url));
             }
@@ -758,6 +766,11 @@ mod tests {
             "Returns take 30 days [1] [2].",
             "a filename and a blank label are not URLs; the marker stays for the client"
         );
+        assert_eq!(
+            with_source_urls("Returns take 30 days [1, 2].", &docs),
+            "Returns take 30 days [1, 2].",
+            "a multi-document marker none of whose documents is a URL stays whole"
+        );
     }
 
     #[test]
@@ -780,11 +793,12 @@ mod tests {
             with_source_urls("Both [1, 2] say so.", &docs),
             "Both (https://nonagentic.ai/blog/x https://nonagentic.ai/blog/y) say so."
         );
-        // One of the two cannot be linked: the whole marker stays, so nothing is half-cited.
+        // One of the two cannot be linked: the article is still cited and the PDF is dropped,
+        // rather than losing the whole citation.
         let mixed = docs_with_sources(&["https://nonagentic.ai/blog/x", "notes.pdf"]);
         assert_eq!(
             with_source_urls("Both [1, 2] say so.", &mixed),
-            "Both [1, 2] say so."
+            "Both (https://nonagentic.ai/blog/x) say so."
         );
     }
 
