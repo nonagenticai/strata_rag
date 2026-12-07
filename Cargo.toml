@@ -54,7 +54,7 @@ redis = { version = "1.7.1", features = ["tokio-comp", "streams", "aio", "connec
 lru = "0.19.0"
 # GET /metrics: Prometheus text exposition (recorder only; no built-in HTTP listener).
 metrics = "=0.24.6"
-metrics-exporter-prometheus = { version = "=0.18.3", default-features = false }
+metrics-exporter-prometheus = { version = "=0.19.0", default-features = false }
 
 [dev-dependencies]
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis"] }
