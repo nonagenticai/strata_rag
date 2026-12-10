@@ -778,6 +778,7 @@ fn is_poison_code(code: &str) -> bool {
     code.starts_with("22") || code.starts_with("23")
 }
 
+#[derive(Debug)]
 enum WriteFailure {
     Transient(String),
     Poison(String),
@@ -796,11 +797,55 @@ async fn write_batch(pool: &PgPool, events: &[CostEvent]) -> std::result::Result
     }
 }
 
+/// One guarded outbox write. `Panicked` is the case that used to be invisible: a panic inside the
+/// write ended the writer task, the `JoinHandle` was dropped, and billing writes stopped for the
+/// life of the process with nothing logged.
+enum GuardedWrite {
+    Wrote(std::result::Result<(), WriteFailure>),
+    Panicked(String),
+}
+
+/// Test-only: makes the next guarded write panic, so the catch-and-retry path can be exercised.
+/// Compiled out of every other build.
+#[cfg(test)]
+static PANIC_ON_NEXT_WRITE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Runs one outbox write in its own task, so its panic is observed here rather than unwinding the
+/// batch writer. The batch is cloned: on a panic it is kept and retried, never lost.
+async fn guarded_write(pool: PgPool, events: Vec<CostEvent>) -> GuardedWrite {
+    let task = tokio::spawn(async move {
+        #[cfg(test)]
+        if PANIC_ON_NEXT_WRITE.swap(false, Ordering::SeqCst) {
+            panic!("injected outbox write panic");
+        }
+        write_batch(&pool, &events).await
+    });
+    match task.await {
+        Ok(result) => GuardedWrite::Wrote(result),
+        Err(join) if join.is_panic() => {
+            let payload = join.into_panic();
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_string());
+            GuardedWrite::Panicked(message)
+        }
+        Err(join) => GuardedWrite::Panicked(format!("writer task aborted: {join}")),
+    }
+}
+
 /// The batch writer: collects queued events (up to `batch_max`, for at most `linger`, or until a
 /// flush) and INSERTs them in one statement. A transient failure keeps the batch and retries
 /// (`WRITE_RETRY_MIN` doubling to `WRITE_RETRY_MAX`). A batch Postgres REFUSES is not retried as a
 /// batch (it would block every later event forever): its events are inserted one by one, and an
 /// event refused on its own is logged at error with its payload and counted in `dropped`.
+///
+/// Every write runs through [`guarded_write`], so a panic in the write path is logged, counted in
+/// `strata_metering_writer_panics_total` and retried — it cannot end the writer. `strata_metering_
+/// writer_alive` is 1 for as long as this loop runs and 0 only when the channel closes, i.e. at
+/// shutdown, which is the one honest reason for billing writes to stop.
 async fn write_batches(
     pool: PgPool,
     mut rx: mpsc::Receiver<CostEvent>,
@@ -814,14 +859,15 @@ async fn write_batches(
     let mut open = true;
     let mut retry = WRITE_RETRY_MIN;
     let mut failed = Throttle::new(LOG_EVERY);
-    loop {
+    ::metrics::gauge!("strata_metering_writer_alive").set(1.0);
+    'writer: loop {
         if batch.is_empty() {
             if !open {
-                return;
+                break 'writer;
             }
             match rx.recv().await {
                 Some(e) => batch.push(e),
-                None => return,
+                None => break 'writer,
             }
         }
         if open {
@@ -841,13 +887,13 @@ async fn write_batches(
                 }
             }
         }
-        let transient = match write_batch(&pool, &batch).await {
-            Ok(()) => {
+        let transient = match guarded_write(pool.clone(), batch.clone()).await {
+            GuardedWrite::Wrote(Ok(())) => {
                 pending.fetch_sub(batch.len(), Ordering::SeqCst);
                 batch.clear();
                 None
             }
-            Err(WriteFailure::Poison(error)) => {
+            GuardedWrite::Wrote(Err(WriteFailure::Poison(error))) => {
                 tracing::warn!(
                     events = batch.len(),
                     %error,
@@ -856,9 +902,9 @@ async fn write_batches(
                 let mut transient = None;
                 let mut done = 0;
                 for e in &batch {
-                    match write_batch(&pool, std::slice::from_ref(e)).await {
-                        Ok(()) => {}
-                        Err(WriteFailure::Poison(error)) => {
+                    match guarded_write(pool.clone(), vec![e.clone()]).await {
+                        GuardedWrite::Wrote(Ok(())) => {}
+                        GuardedWrite::Wrote(Err(WriteFailure::Poison(error))) => {
                             dropped.fetch_add(1, Ordering::SeqCst);
                             tracing::error!(
                                 event_key = e.get("event_key").unwrap_or_default(),
@@ -867,8 +913,13 @@ async fn write_batches(
                                 "metering: outbox refused a cost event; dropped"
                             );
                         }
-                        Err(WriteFailure::Transient(error)) => {
+                        GuardedWrite::Wrote(Err(WriteFailure::Transient(error))) => {
                             transient = Some(error);
+                            break;
+                        }
+                        GuardedWrite::Panicked(message) => {
+                            // the event is kept (`done` is not advanced past it) and retried
+                            transient = Some(format!("write panicked: {message}"));
                             break;
                         }
                     }
@@ -878,7 +929,20 @@ async fn write_batches(
                 batch.drain(..done);
                 transient
             }
-            Err(WriteFailure::Transient(error)) => Some(error),
+            GuardedWrite::Wrote(Err(WriteFailure::Transient(error))) => Some(error),
+            GuardedWrite::Panicked(message) => {
+                // The batch is kept: a panic is not evidence that the events are unwritable.
+                // Counted and logged at ERROR because this is the class of failure that used to
+                // stop billing writes with no signal at all.
+                ::metrics::counter!("strata_metering_writer_panics_total").increment(1);
+                tracing::error!(
+                    held = batch.len(),
+                    queued = pending.load(Ordering::SeqCst),
+                    panic = %message,
+                    "metering: outbox write panicked; the writer stays up and retries"
+                );
+                Some(format!("write panicked: {message}"))
+            }
         };
         match transient {
             None => retry = WRITE_RETRY_MIN,
@@ -897,6 +961,7 @@ async fn write_batches(
             }
         }
     }
+    ::metrics::gauge!("strata_metering_writer_alive").set(0.0);
 }
 
 /// The outbox backlog: pending rows and the age in seconds of the oldest one (0 when none). An old
@@ -1324,6 +1389,30 @@ mod tests {
 
     fn tenant() -> Tenant {
         Tenant::parse("0195f48b-d000-7000-8000-000000000100").unwrap()
+    }
+
+    /// The writer must never be the thing a panic in the write path kills. `guarded_write` is the
+    /// mechanism: the write runs in its own task and its panic comes back as a value the loop can
+    /// log, count and retry. Before this, `write_batches` awaited the write directly and its
+    /// `JoinHandle` was dropped, so one panic stopped billing writes for the life of the process
+    /// with nothing logged.
+    #[tokio::test]
+    async fn a_panic_in_the_write_is_caught_and_does_not_unwind_the_writer() {
+        PANIC_ON_NEXT_WRITE.store(true, Ordering::SeqCst);
+        // Never reached: the injected panic fires before the first pool use.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/db")
+            .expect("lazy pool");
+        match guarded_write(pool, vec![CostEvent(vec![("event_key", "k".to_string())])]).await {
+            GuardedWrite::Panicked(message) => {
+                assert!(message.contains("injected outbox write panic"), "{message}");
+            }
+            GuardedWrite::Wrote(result) => panic!("the injected panic was not caught: {result:?}"),
+        }
+        assert!(
+            !PANIC_ON_NEXT_WRITE.load(Ordering::SeqCst),
+            "the injection fires once, so a retry writes for real"
+        );
     }
 
     #[test]
