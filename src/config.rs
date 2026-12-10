@@ -194,11 +194,19 @@ pub struct Config {
     /// Query vectors kept in the LRU (`STRATA_QUERY_EMBED_CACHE`, default 1024; 0 = off).
     pub query_embed_cache: usize,
     /// Concurrent async ingests one process runs (`STRATA_INGEST_CONCURRENCY`, default 2): a
-    /// further request is a retryable 409 (`crate::ingest_jobs`).
+    /// further request is a retryable 429 (`crate::ingest_jobs`).
     pub ingest_concurrency: usize,
     /// Concurrent re-embed copies one process runs (`STRATA_REEMBED_COPY_CONCURRENCY`, default
-    /// 2): each one holds a permit for its whole life, and a further request is a retryable 409.
+    /// 2): each one holds a permit for its whole life, and a further request is a retryable 429.
     pub reembed_copy_concurrency: usize,
+    /// Concurrent query/ask requests ONE TENANT may run in this process
+    /// (`STRATA_TENANT_QUERY_CONCURRENCY`, default 8): the next one is a retryable 429 with
+    /// `Retry-After`, and another tenant is unaffected.
+    pub tenant_query_concurrency: usize,
+    /// Background jobs (ingest, re-embed, re-embed copy) ONE TENANT may have running
+    /// (`STRATA_TENANT_JOBS`, default 4): the next submit is a retryable 429, enforced in the
+    /// database so it holds across replicas.
+    pub tenant_jobs: usize,
     /// Most pooled Postgres connections per process (`STRATA_DB_MAX_CONNECTIONS`, default 16).
     /// The deployment's pgbouncer `pool_size` must cover this x (replicas + surge).
     pub db_max_connections: u32,
@@ -268,6 +276,8 @@ impl fmt::Debug for Config {
             .field("db_idle_timeout_s", &self.db_idle_timeout_s)
             .field("db_max_lifetime_s", &self.db_max_lifetime_s)
             .field("ingest_concurrency", &self.ingest_concurrency)
+            .field("tenant_query_concurrency", &self.tenant_query_concurrency)
+            .field("tenant_jobs", &self.tenant_jobs)
             .field("db_statement_timeout_ms", &self.db_statement_timeout_ms)
             .field("request_timeout_ms", &self.request_timeout_ms)
             .field("platform_owner", &self.platform_owner)
@@ -356,6 +366,8 @@ impl Config {
             query_embed_cache: parse(env, "STRATA_QUERY_EMBED_CACHE", "1024")?,
             ingest_concurrency: parse(env, "STRATA_INGEST_CONCURRENCY", "2")?,
             reembed_copy_concurrency: parse(env, "STRATA_REEMBED_COPY_CONCURRENCY", "2")?,
+            tenant_query_concurrency: parse(env, "STRATA_TENANT_QUERY_CONCURRENCY", "8")?,
+            tenant_jobs: parse(env, "STRATA_TENANT_JOBS", "4")?,
             db_max_connections: parse(env, "STRATA_DB_MAX_CONNECTIONS", "16")?,
             db_idle_timeout_s: parse(env, "STRATA_DB_IDLE_TIMEOUT_S", "120")?,
             db_max_lifetime_s: parse(env, "STRATA_DB_MAX_LIFETIME_S", "1800")?,
@@ -457,6 +469,14 @@ impl Config {
             return Err(config_err(
                 "STRATA_REEMBED_COPY_CONCURRENCY must be >= 1".to_string(),
             ));
+        }
+        if self.tenant_query_concurrency == 0 {
+            return Err(config_err(
+                "STRATA_TENANT_QUERY_CONCURRENCY must be >= 1".to_string(),
+            ));
+        }
+        if self.tenant_jobs == 0 {
+            return Err(config_err("STRATA_TENANT_JOBS must be >= 1".to_string()));
         }
         if self.db_max_connections == 0 {
             return Err(config_err(
@@ -873,6 +893,8 @@ mod tests {
             ("STRATA_DB_MAX_LIFETIME_S", "600"),
             ("STRATA_DB_STATEMENT_TIMEOUT_MS", "250"),
             ("STRATA_REQUEST_TIMEOUT_MS", "1500"),
+            ("STRATA_TENANT_QUERY_CONCURRENCY", "3"),
+            ("STRATA_TENANT_JOBS", "2"),
             ("LAYA_LICENSE_TOKEN", "laya-secret-value"),
         ]))
         .expect("valid overrides");
@@ -882,6 +904,7 @@ mod tests {
         assert!((c.profile_alpha - 0.25).abs() < f32::EPSILON);
         assert_eq!((c.chunk_target, c.chunk_overlap), (128, 16));
         assert_eq!(c.rerank_candidates, 16);
+        assert_eq!((c.tenant_query_concurrency, c.tenant_jobs), (3, 2));
         assert_eq!(c.providers_file, PathBuf::from("/srv/providers.toml"));
         assert_eq!(c.provider_key.as_ref().map(Secret::expose), Some(KEY_B64));
         assert_eq!((c.embed_batch, c.provider_bulk_concurrency), (8, 1));
@@ -940,6 +963,8 @@ mod tests {
             ("STRATA_DB_MAX_CONNECTIONS", "0"),
             ("STRATA_DB_IDLE_TIMEOUT_S", "0"),
             ("STRATA_DB_MAX_LIFETIME_S", "60"),
+            ("STRATA_TENANT_QUERY_CONCURRENCY", "0"),
+            ("STRATA_TENANT_JOBS", "0"),
         ];
         for (k, v) in bad {
             let err = match Config::from_map(&map(&[(*k, *v)])) {

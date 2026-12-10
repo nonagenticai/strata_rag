@@ -242,14 +242,15 @@ impl Engine {
             .reembed_slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| StrataError::Conflict {
-                message: format!(
+            .map_err(|_| {
+                StrataError::TooManyRequests(format!(
                     "{} re-embed copies are already running; retry when one finishes",
                     self.cfg.reembed_copy_concurrency
-                ),
-                retryable: true,
+                ))
             })?;
         let job = Uuid::now_v7();
+        let mut tx = self.pool.begin().await?;
+        self.check_tenant_jobs(&mut tx, tenant).await?;
         let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO reembed_copy_jobs (id, tenant, source_store, target_store, embed_model, \
                                             copy_vectors, state, chunks_total) \
@@ -262,7 +263,7 @@ impl Engine {
         .bind(&model)
         .bind(copy_vectors)
         .bind(i32::try_from(total).unwrap_or(i32::MAX))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| match &e {
             sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
@@ -273,6 +274,7 @@ impl Engine {
             }
             _ => StrataError::from(e),
         })?;
+        tx.commit().await?;
         let engine = Arc::clone(self);
         let caller = crate::metering::current_caller();
         tokio::spawn(crate::metering::with_caller(caller, async move {

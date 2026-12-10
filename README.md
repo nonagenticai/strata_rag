@@ -285,9 +285,10 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
   documents are copied with their provenance, every chunk text is embedded again, all in one
   transaction at the end. The target must be another store of the same kind, empty, outside the
   source's subtree (`422 invalid_target`) and in its resolved model (`409 embed_model_mismatch`);
-  one copy per target at a time (`409 conflict`), and one process runs at most
-  `STRATA_REEMBED_COPY_CONCURRENCY` copies (default 2): past that the request is a retryable
-  `409 conflict` and no job row is created. The source is not changed, and keeps taking
+  one copy per target at a time (`409 conflict`), one process runs at most
+  `STRATA_REEMBED_COPY_CONCURRENCY` copies (default 2) and one tenant at most
+  `STRATA_TENANT_JOBS` background jobs (default 4): past either, the request is a retryable
+  `429 too_many_requests` and no job row is created. The source is not changed, and keeps taking
   writes (D91): after the snapshot pass, delta passes embed what the source gained meanwhile
   (new documents, new or renamed stores) until the final transaction, holding the target and the
   source subtree locked, finds nothing new; it then writes the copy and marks the job `done`.
@@ -306,9 +307,10 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
   embed provider — every chunk and every store's description, the rollups recomputed and the tree
   re-tagged, all in one transaction at the end, so queries answer in the old model until it
   finishes. `{id}` must be the tree's root (`422 invalid_input` otherwise); one re-embed per
-  store at a time (`409 conflict`, not retryable) and one process runs at most
-  `STRATA_REEMBED_COPY_CONCURRENCY` re-embeds (`409 conflict`, retryable). The job row carries no
-  work: a job that reads `interrupted` is retried by sending the request again.
+  store at a time (`409 conflict`, not retryable), one process runs at most
+  `STRATA_REEMBED_COPY_CONCURRENCY` re-embeds and one tenant at most `STRATA_TENANT_JOBS`
+  background jobs (`429 too_many_requests`, retryable). The job row carries no work: a job that
+  reads `interrupted` is retried by sending the request again.
 - `GET /api/stores/{id}/reembed/{job}` → the job; `done` adds
   `detail: {stores, chunks, embed_model}`, `failed` carries `error`. Tenant- and store-scoped, and
   it does not answer an ingest job's id (nor the ingest route a re-embed's).
@@ -346,6 +348,8 @@ production), never a tenant's registration.
 | `STRATA_BULK_EMBED_BATCH` / `STRATA_PROVIDER_BULK_CONCURRENCY` | Texts per ingest embed request (default 32) / concurrent ingest embed requests per embed provider (default 2). |
 | `STRATA_HNSW_EF_SEARCH` | `hnsw.ef_search` for the dense search (default 100, 1–1000). See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
+| `STRATA_TENANT_QUERY_CONCURRENCY` | Concurrent `POST /api/query`, `/api/ask` and `/api/ask/stream` requests one tenant may run in one process (default 8). The next one is `429 too_many_requests` with `Retry-After: 1`; another tenant is unaffected. The permit is held for the whole request, including the whole SSE stream, and freed when the client disconnects. |
+| `STRATA_TENANT_JOBS` | Background jobs (async ingest, `POST /api/stores/{id}/reembed`, `/reembed-copy`) one tenant may have running (default 4). The next submit is `429 too_many_requests` with `Retry-After: 1`. Counted in the database under a per-tenant lock, so the cap holds across replicas. |
 | `METERING_REDIS_URL` | billing's Redis (`redis://...`), and the metering switch: set = every process records cost events in `metering_outbox`, `strata serve` drains them to this Redis. Secret (may carry a password). Unset = no cost events. See [Metering](#metering). |
 | `STRATA_PLATFORM_OWNER` / `STRATA_PLATFORM_LICENSES` / `STRATA_PLATFORM_PENALTY` | Platform knowledge: see [Tenants](#tenants) and [Platform knowledge](#platform-knowledge). |
 | `METERING_STREAM` | Stream the cost events go to. Default `billing:costs`; set it explicitly in the deployment (billing's emitter guide). |
@@ -474,8 +478,9 @@ waiting for the chunk + embed + insert — for a document large enough that a pr
 connection at its ~100 s idle timeout. `GET /api/stores/{id}/documents/jobs/{job}` reports it:
 `state` `running` | `done` (`chunks`) | `failed` (`error`); a running job whose process stopped
 beating for 60 s reads `failed` (`interrupted`). One process runs at most
-`STRATA_INGEST_CONCURRENCY` ingests (default 2); past that the request is a retryable `409
-conflict` and no job row is created. Another tenant's job id is `404`.
+`STRATA_INGEST_CONCURRENCY` ingests (default 2) and one tenant at most `STRATA_TENANT_JOBS`
+background jobs (default 4); past either, the request is a retryable `429 too_many_requests` with
+`Retry-After: 1`, and no job row is created. Another tenant's job id is `404`.
 
 ### Document sources and re-sync
 

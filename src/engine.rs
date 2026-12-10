@@ -67,8 +67,11 @@ pub struct Engine {
     pub ingest_slots: Arc<tokio::sync::Semaphore>,
     /// Concurrent re-embed copies this process runs (`STRATA_REEMBED_COPY_CONCURRENCY`). Each
     /// copy holds one permit for its whole life; a request beyond the cap is refused with a
-    /// retryable 409 instead of piling another job onto the pool and the CPU.
+    /// retryable 429 instead of piling another job onto the pool and the CPU.
     pub reembed_slots: Arc<tokio::sync::Semaphore>,
+    /// Concurrent query/ask requests PER TENANT (`STRATA_TENANT_QUERY_CONCURRENCY`): one tenant
+    /// at its cap gets a retryable 429 and never delays another tenant.
+    pub(crate) query_slots: QuerySlots,
 }
 
 /// What [`Engine::purge_tenant`] removed. Metering rows are billing records and are kept.
@@ -262,6 +265,43 @@ impl Drop for EvalSlot<'_> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&self.tenant);
+    }
+}
+
+/// Concurrent query/ask requests per tenant (`STRATA_TENANT_QUERY_CONCURRENCY`). One semaphore
+/// per tenant, created on first use; a request over the cap is refused (429), never queued, so a
+/// tenant that floods the service cannot hold another tenant's requests behind it.
+pub(crate) struct QuerySlots {
+    cap: usize,
+    slots: std::sync::Mutex<std::collections::HashMap<Tenant, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl QuerySlots {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// `tenant`'s query permit, or `None` while it already holds `cap` of them. Released on
+    /// drop — including when the client disconnects mid-stream, because the permit lives in the
+    /// request's future, not in a task of its own.
+    ///
+    /// The map keeps one `Arc` per tenant that has ever queried. It is bounded by the tenant
+    /// count, which the service already bounds by its licences; none of these Arcs is removed,
+    /// because removing one while a request holds its permit would create a second semaphore for
+    /// the same tenant and double its effective cap.
+    pub(crate) fn try_acquire(&self, tenant: Tenant) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let sem = {
+            let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                slots
+                    .entry(tenant)
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.cap))),
+            )
+        };
+        sem.try_acquire_owned().ok()
     }
 }
 
@@ -497,6 +537,7 @@ impl Engine {
             query_cache: crate::query_cache::QueryEmbedCache::new(cfg.query_embed_cache),
             ingest_slots: Arc::new(tokio::sync::Semaphore::new(cfg.ingest_concurrency)),
             reembed_slots: Arc::new(tokio::sync::Semaphore::new(cfg.reembed_copy_concurrency)),
+            query_slots: QuerySlots::new(cfg.tenant_query_concurrency),
             cfg,
             eval_slots: EvalSlots::default(),
             eval_tasks: Arc::default(),
@@ -1064,5 +1105,27 @@ mod tests {
         drop(held);
         assert!(slots.try_acquire(a).is_some(), "a's slot is freed on drop");
         drop(other);
+    }
+
+    #[test]
+    fn query_slots_are_per_tenant_capped_and_freed_on_drop() {
+        let (a, b) = (
+            Tenant::new(Uuid::from_u128(1)).unwrap(),
+            Tenant::new(Uuid::from_u128(2)).unwrap(),
+        );
+        let slots = QuerySlots::new(2);
+        let first = slots.try_acquire(a).expect("a's first query");
+        let second = slots.try_acquire(a).expect("a's second query");
+        assert!(
+            slots.try_acquire(a).is_none(),
+            "a's third query is over the cap"
+        );
+        let other = slots.try_acquire(b).expect("b is not blocked by a");
+        drop(first);
+        assert!(
+            slots.try_acquire(a).is_some(),
+            "a permit returns to the same tenant on drop"
+        );
+        drop((second, other));
     }
 }

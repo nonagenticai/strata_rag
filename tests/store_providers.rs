@@ -911,7 +911,7 @@ async fn reembed_copy_is_tenant_scoped() {
     assert_eq!(n, 1);
 }
 
-/// A copy beyond `STRATA_REEMBED_COPY_CONCURRENCY` is refused with a retryable 409 **before** its
+/// A copy beyond `STRATA_REEMBED_COPY_CONCURRENCY` is refused with a retryable 429 **before** its
 /// job row exists, so a refused request leaves no orphan `running` job; the permit comes back and
 /// the next request starts.
 #[tokio::test]
@@ -930,9 +930,10 @@ async fn a_reembed_copy_beyond_the_concurrency_cap_is_refused_without_a_job_row(
         .start_reembed_copy(tn(), main, gen2, false)
         .await
         .expect_err("the cap is full");
+    assert_eq!(err.status(), 429, "{err}");
     match err {
-        strata_rag::StrataError::Conflict { retryable, .. } => assert!(retryable, "{err}"),
-        other => panic!("expected a retryable conflict, got {other:?}"),
+        strata_rag::StrataError::TooManyRequests(_) => {}
+        other => panic!("expected a retryable 429, got {other:?}"),
     }
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM reembed_copy_jobs")
         .fetch_one(&s.db.pool)
