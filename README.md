@@ -822,9 +822,11 @@ cargo clippy --all-targets --locked -- -D warnings
 ```
 
 The integration tests use Docker (testcontainers) unless `TEST_DATABASE_URL` points at a
-pgvector-enabled database. CI (`.github/workflows/ci-public.yml`) runs the same checks — `cargo fmt`,
-`clippy -D warnings`, nextest plus doctests, `cargo audit` — and the two tree scanners (secret scan
-and private-reference scan).
+pgvector-enabled database. CI (`.github/workflows/ci-public.yml`) is one call to
+`nonagenticai/ci-workflows/.github/workflows/rust-service.yml`, which runs the same checks —
+`cargo fmt`, `clippy -D warnings`, nextest plus doctests, `cargo audit` — and the two tree
+scanners (secret scan and private-reference scan). The gates are shared on purpose: a fix
+lands once, in the archetype, and every public Rust repository gets it.
 
 ## Security
 
