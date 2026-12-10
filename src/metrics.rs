@@ -320,16 +320,21 @@ pub async fn render(State(engine): State<Arc<Engine>>) -> Response {
                         remember_outbox_count(n);
                         ::metrics::gauge!("strata_metering_outbox_pending").set(n as f64);
                     }
-                    // A scrape that cannot read the backlog reports the last known value rather
-                    // than nothing: a silent gap looks like an idle outbox. Both failures are
-                    // WARN, not DEBUG — an operator reading logs needs to see them.
+                    // No cached value and no fresh one: report NaN, never a stale or zero backlog.
+                    // A gap in the series, or the last value from before an outage, reads as an
+                    // idle outbox and silences the backlog alert. Both failures are WARN, not
+                    // DEBUG — an operator reading logs needs to see them.
                     Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "metering outbox backlog count failed")
+                        ::metrics::gauge!("strata_metering_outbox_pending").set(f64::NAN);
+                        tracing::warn!(error = %e, "metering outbox backlog count failed");
                     }
-                    Err(_) => tracing::warn!(
-                        timeout_ms = OUTBOX_COUNT_TIMEOUT.as_millis(),
-                        "metering outbox backlog count timed out"
-                    ),
+                    Err(_) => {
+                        ::metrics::gauge!("strata_metering_outbox_pending").set(f64::NAN);
+                        tracing::warn!(
+                            timeout_ms = OUTBOX_COUNT_TIMEOUT.as_millis(),
+                            "metering outbox backlog count timed out"
+                        );
+                    }
                 }
             }
         }

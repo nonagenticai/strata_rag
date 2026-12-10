@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- One document's share of `top_k` can no longer starve the result set: the per-document cap yields to other documents when it would otherwise return fewer than `top_k` rows (#48).
+- The metering writer's liveness gauge is read when `/metrics` is scraped, after the recorder exists, instead of before it, so it no longer reports a healthy writer as absent (#49).
+- Background jobs owned by a dead process are swept, and the job heartbeat keeps beating while its work is still running rather than stopping at the first panic (#50).
+- An asynchronous document ingest commits the document and its job's `done` row in one transaction, so a job can no longer report `done` for a document that rolled back (#51).
+- Only one eval per tenant runs at a time across replicas and both eval kinds, so two concurrent requests cannot spend two paid evals (#52).
+
 ## [0.2.0] - 2026-12-10
 
 Client-visible changes: the concurrency-cap refusal changed from `409` to `429`
