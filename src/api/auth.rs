@@ -50,10 +50,27 @@ const LICENCE_APP_NOT_ALLOWED_MESSAGE: &str =
 
 /// Digests of the accepted tokens with their scopes, plus the licence introspector when licence
 /// auth is on. Neither = auth off (loopback-only, enforced at serve start).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ApiTokens {
     entries: Arc<Vec<([u8; 32], TokenScope)>>,
     licences: Option<Arc<LicenceIntrospector>>,
+    /// Concurrent licence introspections. A bearer that matches no static entry always misses the
+    /// cache, so without this bound unauthenticated callers could use the API as a request
+    /// amplifier against the licences service; past the slots the answer is the retryable 503.
+    introspect: Arc<tokio::sync::Semaphore>,
+}
+
+/// Concurrent licence introspections per process.
+const INTROSPECT_SLOTS: usize = 8;
+
+impl Default for ApiTokens {
+    fn default() -> Self {
+        Self {
+            entries: Arc::new(Vec::new()),
+            licences: None,
+            introspect: Arc::new(tokio::sync::Semaphore::new(INTROSPECT_SLOTS)),
+        }
+    }
 }
 
 impl ApiTokens {
@@ -66,6 +83,7 @@ impl ApiTokens {
                     .collect(),
             ),
             licences: None,
+            introspect: Arc::new(tokio::sync::Semaphore::new(INTROSPECT_SLOTS)),
         }
     }
 
@@ -93,12 +111,21 @@ impl ApiTokens {
         }
         match &self.licences {
             None => Err(Refusal::Unauthorized),
-            Some(l) => match l.check(presented).await {
-                LicenceCheck::Accepted(tenant) => Ok(TokenScope::Tenant(tenant)),
-                LicenceCheck::Rejected => Err(Refusal::Unauthorized),
-                LicenceCheck::AppNotAllowed => Err(Refusal::AppNotAllowed),
-                LicenceCheck::Unavailable => Err(Refusal::LicenceUnavailable),
-            },
+            Some(l) => {
+                let Ok(slot) = self.introspect.clone().try_acquire_owned() else {
+                    // Every slot is busy verifying someone else: fail closed and retryable, never
+                    // queue an unbounded number of introspections.
+                    return Err(Refusal::LicenceUnavailable);
+                };
+                let checked = l.check(presented).await;
+                drop(slot);
+                match checked {
+                    LicenceCheck::Accepted(tenant) => Ok(TokenScope::Tenant(tenant)),
+                    LicenceCheck::Rejected => Err(Refusal::Unauthorized),
+                    LicenceCheck::AppNotAllowed => Err(Refusal::AppNotAllowed),
+                    LicenceCheck::Unavailable => Err(Refusal::LicenceUnavailable),
+                }
+            }
         }
     }
 

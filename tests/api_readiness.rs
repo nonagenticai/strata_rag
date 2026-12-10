@@ -335,6 +335,46 @@ async fn tokens_gate_every_route_but_health() {
     }
 }
 
+/// A non-empty body without `Content-Type: application/json` is refused, not silently replaced by
+/// the defaults: before this, a caller's `modes`/`questions` were dropped and a costly built-in
+/// eval ran instead.
+#[tokio::test]
+async fn eval_with_a_non_json_body_is_415() {
+    let (engine, _db) = common::test_engine().await;
+    let app = app_of(engine);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/eval")
+        .header(CONTENT_TYPE, "text/plain")
+        .body(Body::from(r#"{"modes":["flat"]}"#))
+        .unwrap();
+    let (s, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
+    assert_eq!(v["error"]["code"], "unsupported_media_type");
+}
+
+/// A misspelt store field is refused, not silently dropped.
+#[tokio::test]
+async fn create_store_rejects_an_unknown_field() {
+    let (engine, _db) = common::test_engine().await;
+    let app = app_of(engine);
+    let (s, v) = send(
+        &app,
+        req(
+            "POST",
+            "/api/stores",
+            None,
+            Some(json!({
+                "kind": "router", "name": "library", "description": "all books",
+                "unexpected": 1
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_input");
+}
+
 #[tokio::test]
 async fn no_tokens_means_open() {
     let (engine, _db) = common::test_engine().await;
