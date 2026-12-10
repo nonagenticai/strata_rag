@@ -1730,6 +1730,8 @@ async fn a_held_eval_lock_refuses_a_tenant_eval() {
     use strata_rag::tenant::Tenant;
 
     let (app, db) = app().await;
+    // question resolution runs before the lock: without one this answers eval_not_ready
+    create_question(&app, json!({"query": "which sea"})).await;
     let holder = EvalLock::try_acquire(&db.pool, Tenant::parse(common::TENANT).expect("tenant"))
         .await
         .expect("acquire")
