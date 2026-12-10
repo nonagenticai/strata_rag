@@ -227,6 +227,14 @@ existing stores 409 until they are re-embedded.
   through a filtering resolver (no proxy, no redirects), so a name that later re-resolves to an
   internal address fails to connect. `providers.toml` defaults are operator-set and exempt.
 
+`DELETE /api/tenant` with `{"confirm":"<your tenant uuid>"}` erases everything the caller's tenant
+owns: its stores (and with them documents, chunks and store providers), tenant providers, eval
+questions/runs/results, re-embed copy jobs, platform exclusions and its generation row. It answers
+`{stores, documents, chunks}`. **Metering/outbox rows are billing records and are never purged.**
+The `confirm` value must be the caller's own tenant id (`422` otherwise), because the route is
+irreversible. The deployment's platform owner (`STRATA_PLATFORM_OWNER`) is refused with `409`: it
+owns the shared packs.
+
 `GET /api/tenant/providers` (and the PUT's answer) shows per capability `source`
 (`tenant` | `default` | `unconfigured`); a registration adds `base_url, dialect, model, model_id,
 dims, regions, zdr, timeout_ms, concurrency, has_api_key, updated_at`, a dev default only
@@ -343,6 +351,18 @@ without that default — `chat` replaced the old `vllm` component and checks `GE
 a down provider adds `embed_error` / `rerank_error` / `chat_error` with its error class), so the healthcheck shows the
 server is up, not that its dependencies are.
 
+`/ready` is the readiness probe: `200 {"ready":true,"db":"ok"}` when the database answers a bare
+`SELECT 1` within 2 s, `503 {"ready":false,"db":"down"}` otherwise. It deliberately does not run the
+provider probes — a probe firing every 10 s must not become recurring embed/rerank traffic — so a
+pod whose database is gone leaves the Ready endpoints instead of staying in.
+
+`STRATA_REQUEST_TIMEOUT_MS` (default `60000`) bounds every non-streaming route; past it the API
+answers `408 {"error":{"code":"request_timeout",...}}`. `/api/ask`, `/api/ask/stream`, `/health`,
+`/ready` and `/metrics` are exempt (a long answer or a probe is not a hung request).
+`STRATA_DB_STATEMENT_TIMEOUT_MS` (default `30000`, `0` = off) sets `statement_timeout` on every
+pooled connection; the migration connection runs without it, so a rewrite migration is not cut
+short.
+
 ```sh
 docker build -t strata-rag .
 docker run -d --name strata-rag -p 127.0.0.1:8092:8092 --read-only \
@@ -403,6 +423,16 @@ candidate search, so a filtered query still returns `top_k` hits whenever enough
 |---|---|
 | `source_ids` | non-empty list (at most 1000): only chunks of documents whose `source_id` is one of them |
 | `metadata` | JSON object: only chunks of documents whose `metadata` contains it (`@>`), e.g. `{"lang":"en"}` |
+
+Ranking knobs (all optional; a request can only make a search cheaper or narrower than the
+deployment's configuration):
+
+| field | rule |
+|---|---|
+| `max_chunks_per_document` | at most this many chunks of any one document in the result (default 3; `0` = no cap) — diversity, so `top_k` is not several passages of one document |
+| `rerank_candidates` | cross-encoder budget, floored at `top_k` (every returned row is reranked) and capped at the deployment's `STRATA_RERANK_CANDIDATES` |
+| `ef_search` | `hnsw.ef_search` for this query, at most the deployment's `STRATA_HNSW_EF_SEARCH` |
+| `exact_scan_max_chunks` | exact-scan cutoff for this query, at most the deployment's `STRATA_EXACT_SCAN_MAX_CHUNKS` (`0` = always HNSW) |
 
 Platform precedence fields (see [Platform knowledge](#platform-knowledge)):
 

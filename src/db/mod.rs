@@ -3,8 +3,8 @@
 use std::future::Future;
 use std::time::Duration;
 
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::error::Result;
 
@@ -25,6 +25,9 @@ pub struct PoolSettings {
     /// former and the loser reads EOF. Keep this below both.
     pub idle_timeout: Duration,
     pub max_lifetime: Duration,
+    /// `statement_timeout` for every pooled connection ([`Duration::ZERO`] = off). Bounds one
+    /// statement, so a pathological query cannot pin a connection of the (bounded) pool.
+    pub statement_timeout: Duration,
 }
 
 impl Default for PoolSettings {
@@ -33,6 +36,7 @@ impl Default for PoolSettings {
             max_connections: 16,
             idle_timeout: Duration::from_secs(120),
             max_lifetime: Duration::from_secs(1800),
+            statement_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -45,15 +49,42 @@ pub async fn connect(url: &str) -> Result<PgPool> {
 /// Open a pool and apply the embedded migrations. sqlx serialises concurrent migrators with an
 /// advisory lock. If the DB is unreachable this returns `StrataError::Db`; the binary exits non-zero.
 pub async fn connect_with(url: &str, settings: PoolSettings) -> Result<PgPool> {
+    let statement_timeout_ms =
+        u64::try_from(settings.statement_timeout.as_millis()).unwrap_or(u64::MAX);
     let pool = PgPoolOptions::new()
         .max_connections(settings.max_connections)
         .idle_timeout(settings.idle_timeout)
         .max_lifetime(settings.max_lifetime)
         .acquire_timeout(Duration::from_secs(5))
+        // Every pooled connection carries the statement timeout. `after_connect` and not a
+        // connect option: deployment reaches Postgres through pgbouncer in session mode, whose
+        // `ignore_startup_parameters` drops both `options` and `statement_timeout`.
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                // A bare integer is milliseconds. `set_config` is parameterisable, `SET` is not.
+                sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                    .bind(statement_timeout_ms.to_string())
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(url)
         .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    migrate(url).await?;
     Ok(pool)
+}
+
+/// Applies the embedded migrations on a connection of its own, with the statement timeout off: a
+/// rewrite migration (for example adding a generated column) may legitimately run for minutes,
+/// and that setting must never be left on a pooled connection.
+async fn migrate(url: &str) -> Result<()> {
+    let mut conn = PgConnection::connect(url).await?;
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut conn)
+        .await?;
+    sqlx::migrate!("./migrations").run(&mut conn).await?;
+    Ok(())
 }
 
 /// Runs a whole transaction `run` and, if it lost a deadlock or serialization race

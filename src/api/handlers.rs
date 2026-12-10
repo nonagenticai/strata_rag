@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::ask::{AskRequest, AskResponse, StreamedAnswer};
 use crate::db::documents::{self, DocumentListItem, decode_cursor, encode_cursor};
 use crate::db::stores::{self, NewStore, StoreKind};
-use crate::engine::{Engine, HealthReport, StoreView};
+use crate::engine::{Engine, HealthReport, StoreView, TenantPurge};
 use crate::error::{Result, StrataError};
 use crate::eval::{
     EvalMode, EvalOptions, ModeReport, TreeSpec, evaluate_with, foreign_stores, parse_questions,
@@ -733,6 +733,67 @@ pub async fn get_reembed_copy(
 /// Always 200; each component reports ok / down / unconfigured.
 pub async fn health(State(engine): State<AppState>) -> Json<HealthReport> {
     Json(engine.health().await)
+}
+
+/// How long `/ready` waits for its bare `SELECT 1` before calling the database down. A pod that
+/// cannot answer this is not serving, and the probe's own `timeoutSeconds` is the outer bound.
+const READY_DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `GET /ready` body. `db` is "ok" or "down"; `ready` mirrors it.
+#[derive(Debug, serde::Serialize)]
+pub struct ReadyReport {
+    pub ready: bool,
+    pub db: &'static str,
+}
+
+/// `GET /ready`: the readiness probe. 200 when the database answers a bare `SELECT 1` within
+/// [`READY_DB_TIMEOUT`], 503 otherwise.
+///
+/// Deliberately **not** `Engine::health`: that probes the providers with real embed/rerank calls
+/// every `STRATA_HEALTH_CACHE_S`, and a probe firing every 10 s must not become recurring provider
+/// traffic (and a cold cache would also make the probe slow). `/health` stays the listener and
+/// component report; this answers only "can this pod reach its database right now".
+pub async fn ready(State(engine): State<AppState>) -> Response {
+    let db = match tokio::time::timeout(
+        READY_DB_TIMEOUT,
+        sqlx::query("SELECT 1").execute(&engine.pool),
+    )
+    .await
+    {
+        Ok(Ok(_)) => "ok",
+        _ => "down",
+    };
+    let ready = db == "ok";
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(ReadyReport { ready, db })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PurgeTenant {
+    pub confirm: String,
+}
+
+/// `DELETE /api/tenant` `{"confirm":"<your tenant uuid>"}`: erases everything the caller's tenant
+/// owns — stores (and with them documents, chunks and store providers), tenant providers, eval
+/// questions/runs/results, re-embed copy jobs, platform exclusions and the generation row. **Metering
+/// rows are billing records and are kept.** Repeated in the body, because the route is irreversible:
+/// `confirm` must name the caller's own tenant (422 otherwise).
+pub async fn purge_tenant(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    body: std::result::Result<Json<PurgeTenant>, JsonRejection>,
+) -> Result<Json<TenantPurge>> {
+    let body = json_body(body)?;
+    if body.confirm.trim() != tenant.to_string() {
+        return Err(StrataError::InvalidInput(
+            "confirm must name the calling tenant's id".to_string(),
+        ));
+    }
+    Ok(Json(engine.purge_tenant(tenant).await?))
 }
 
 pub const DOCUMENTS_DEFAULT_LIMIT: i64 = 50;
