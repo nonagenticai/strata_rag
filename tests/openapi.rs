@@ -101,7 +101,7 @@ fn operations(document: &Value) -> BTreeMap<String, BTreeSet<String>> {
         let item = item.as_object().expect("path item");
         let methods = METHODS
             .iter()
-            .filter(|m| item.contains_key(*m))
+            .filter(|m| item.contains_key(**m))
             .map(|m| m.to_ascii_lowercase())
             .collect();
         out.insert(path.clone(), methods);
