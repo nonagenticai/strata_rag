@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use sqlx::types::chrono::{DateTime, Utc};
 
@@ -104,7 +103,7 @@ fn meta(owner: Owner, spec: &ProviderSpec) -> ProviderMeta {
     }
 }
 
-/// `guarded`: a tenant registration under the SSRF guard (`super::ssrf::GuardedResolver`).
+/// `guarded`: a tenant registration under the SSRF guard (`crate::providers::ssrf::GuardedResolver`).
 fn build_embed(
     spec: &ProviderSpec,
     limits: LaneLimits,
@@ -478,7 +477,7 @@ impl Registry {
         // A stored row is re-checked before any client is built from it: rows stored before the
         // guard existed, and IP literals (which never pass through the connect-time resolver).
         if self.guarded()
-            && let Err(r) = super::ssrf::check_static(cap, &row.base_url)
+            && let Err(r) = crate::providers::ssrf::check_static(cap, &row.base_url)
         {
             tracing::warn!(%tenant, capability = %cap, "stored provider host not allowed; refusing");
             return Err(rejected(r));
@@ -671,7 +670,7 @@ impl Registry {
             });
         }
         if self.guarded() {
-            super::ssrf::check_registration(cap, &spec.base_url)
+            crate::providers::ssrf::check_registration(cap, &spec.base_url)
                 .await
                 .map_err(rejected)?;
         }
