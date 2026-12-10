@@ -176,7 +176,7 @@ impl Engine {
         // The tenant cap and the INSERT are one transaction: the advisory lock taken by
         // `check_tenant_jobs` is released at COMMIT, so a concurrent submit sees this row.
         let mut tx = self.pool.begin().await?;
-        self.check_tenant_jobs(&mut *tx, tenant).await?;
+        self.check_tenant_jobs(&mut tx, tenant).await?;
         let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO ingest_jobs (id, tenant, store_id, state, source) \
              VALUES ($1, $2, $3, 'running', $4) RETURNING {JOB_COLS}"
@@ -367,7 +367,7 @@ impl Engine {
             })?;
         let job = Uuid::now_v7();
         let mut tx = self.pool.begin().await?;
-        self.check_tenant_jobs(&mut *tx, tenant).await?;
+        self.check_tenant_jobs(&mut tx, tenant).await?;
         let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO ingest_jobs (id, tenant, store_id, state, source, kind, detail) \
              VALUES ($1, $2, $3, 'running', 'reembed', 'reembed', $4) RETURNING {JOB_COLS}"

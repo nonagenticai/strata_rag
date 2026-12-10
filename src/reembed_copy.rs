@@ -250,7 +250,7 @@ impl Engine {
             })?;
         let job = Uuid::now_v7();
         let mut tx = self.pool.begin().await?;
-        self.check_tenant_jobs(&mut *tx, tenant).await?;
+        self.check_tenant_jobs(&mut tx, tenant).await?;
         let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO reembed_copy_jobs (id, tenant, source_store, target_store, embed_model, \
                                             copy_vectors, state, chunks_total) \
