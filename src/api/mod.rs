@@ -6,6 +6,7 @@ mod error;
 pub mod eval_api;
 pub mod handlers;
 pub mod licence;
+pub mod openapi;
 pub mod platform;
 
 use std::sync::Arc;
@@ -15,10 +16,12 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::get;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
@@ -37,126 +40,24 @@ pub fn router(engine: Arc<Engine>) -> Result<Router> {
 fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
     // install the Prometheus recorder before the first request records into it
     crate::metrics::handle();
-    // Routes a slow request may legitimately occupy: SSE and generation (a long answer is not a
-    // hung request), and the probes and metrics the kubelet and Prometheus call constantly.
-    let untimed = Router::new()
-        .route("/api/ask", post(handlers::ask))
-        .route("/api/ask/stream", post(handlers::ask_stream))
-        .route("/health", get(handlers::health))
-        .route("/ready", get(handlers::ready))
-        .route(crate::metrics::METRICS_PATH, get(crate::metrics::render));
-    // Everything else answers 408 in the JSON error body once `STRATA_REQUEST_TIMEOUT_MS` is up.
-    let timed = Router::new()
-        .route(
-            "/api/stores",
-            post(handlers::create_store).get(handlers::list_stores),
-        )
-        .route(
-            "/api/stores/{id}",
-            get(handlers::get_store)
-                .patch(handlers::update_store)
-                .delete(handlers::delete_store),
-        )
-        .route(
-            "/api/stores/{id}/providers",
-            get(handlers::get_store_providers)
-                .put(handlers::put_store_providers)
-                .delete(handlers::delete_store_providers),
-        )
-        .route(
-            "/api/stores/{id}/reembed-copy",
-            post(handlers::start_reembed_copy),
-        )
-        .route(
-            "/api/stores/{id}/reembed-copy/{job}",
-            get(handlers::get_reembed_copy),
-        )
-        .route("/api/stores/{id}/reembed", post(handlers::start_reembed))
-        .route("/api/stores/{id}/reembed/{job}", get(handlers::get_reembed))
-        .route(
-            "/api/stores/{id}/documents",
-            post(handlers::ingest_document).get(handlers::list_documents),
-        )
-        .route(
-            "/api/stores/{id}/documents/async",
-            post(handlers::ingest_document_async),
-        )
-        .route(
-            "/api/stores/{id}/documents/jobs/{job}",
-            get(handlers::get_ingest_job),
-        )
-        .route(
-            "/api/documents/{id}",
-            get(handlers::get_document)
-                .put(handlers::replace_document)
-                .delete(handlers::delete_document),
-        )
-        .route(
-            "/api/sources/{source_id}/documents",
-            delete(handlers::prune_source),
-        )
-        .route("/api/query", post(handlers::query))
-        .route("/api/eval", post(handlers::eval))
-        .route(
-            "/api/eval/questions",
-            get(eval_api::list_questions).post(eval_api::create_question),
-        )
-        .route(
-            "/api/eval/questions/import",
-            post(eval_api::import_questions),
-        )
-        .route(
-            "/api/eval/questions/{id}",
-            patch(eval_api::update_question).delete(eval_api::delete_question),
-        )
-        .route("/api/eval/runs", get(eval_api::list_runs))
-        .route("/api/eval/runs/{id}", get(eval_api::get_run))
-        .route("/api/tenant", delete(handlers::purge_tenant))
-        .route(
-            "/api/tenant/providers",
-            get(handlers::get_tenant_providers).put(handlers::put_tenant_providers),
-        )
-        .route(
-            "/api/tenant/providers/test",
-            post(handlers::test_tenant_provider),
-        )
-        .route(
-            "/api/platform/packs",
-            get(platform::list_packs).post(platform::register_pack),
-        )
-        .route(
-            "/api/platform/packs/{key}/{version}/publish",
-            post(platform::publish_pack),
-        )
-        .route(
-            "/api/platform/packs/{key}/{version}/retire",
-            post(platform::retire_pack),
-        )
-        .route(
-            "/api/platform/packs/{key}/{version}/stores",
-            get(platform::list_pack_stores),
-        )
-        .route(
-            "/api/platform/exclusions",
-            get(platform::list_exclusions)
-                .put(platform::put_exclusion)
-                .delete(platform::delete_exclusion),
-        )
+    // The `Router` and the `OpenApi` are two halves of the same value, so every served route is
+    // documented and every documented route is served.
+    let (router, document) = timed_routes()
         // Inner: the budget. Outer: tower-http answers 408 with an empty body, so the rewrite has
         // to sit outside the timeout to see that response.
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_millis(engine.cfg.request_timeout_ms),
         ))
-        .layer(map_response(json_408));
-    timed
-        .merge(untimed)
+        .layer(map_response(json_408))
+        .merge(untimed_routes())
         .with_state(engine)
         // inside the auth layer: the tenant it resolved, for the request's log event
         .layer(axum::middleware::from_fn(crate::metrics::capture_tenant))
-        // Every route (and every unknown path) but `/health`, `/ready` and `/metrics` needs a bearer token when
-        // STRATA_API_TOKENS is set (unauthenticated requests learn nothing about routes), and a
-        // tenant: the token's own, or X-Tenant-Id (see `auth`).
+        // Every route (and every unknown path) but `/health`, `/ready`, `/metrics` and
+        // `/api/openapi.json` needs a bearer token when STRATA_API_TOKENS is set (unauthenticated
+        // requests learn nothing about routes), and a tenant: the token's own, or X-Tenant-Id
+        // (see `auth`).
         .layer(axum::middleware::from_fn_with_state(
             tokens,
             auth::require_token,
@@ -169,6 +70,82 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
         .layer(TraceLayer::new_for_http())
         // outermost: counts and times every request, 401s and 413s included
         .layer(axum::middleware::from_fn(crate::metrics::track))
+        .split_for_parts();
+    openapi::publish(&openapi::finalize(document));
+    router
+}
+
+/// The document's view of the router: the same route-set builders `router_with` uses, without the
+/// runtime layers. `utoipa_axum::routes!` requires each handler to carry `#[utoipa::path]`, so a
+/// route registered here (or in `timed_routes`) without an annotation does not compile.
+pub(crate) fn openapi_router() -> OpenApiRouter<handlers::AppState> {
+    timed_routes().merge(untimed_routes())
+}
+
+/// Routes a slow request may legitimately occupy: SSE and generation (a long answer is not a hung
+/// request), and the probes and metrics the kubelet and Prometheus call constantly.
+fn untimed_routes() -> OpenApiRouter<handlers::AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(handlers::ask))
+        .routes(routes!(handlers::ask_stream))
+        .routes(routes!(handlers::health))
+        .routes(routes!(handlers::ready))
+        .routes(routes!(openapi::metrics))
+        .routes(routes!(openapi::openapi_json))
+}
+
+/// Everything else answers 408 in the JSON error body once `STRATA_REQUEST_TIMEOUT_MS` is up.
+fn timed_routes() -> OpenApiRouter<handlers::AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(handlers::create_store, handlers::list_stores))
+        .routes(routes!(
+            handlers::get_store,
+            handlers::update_store,
+            handlers::delete_store
+        ))
+        .routes(routes!(
+            handlers::get_store_providers,
+            handlers::put_store_providers,
+            handlers::delete_store_providers
+        ))
+        .routes(routes!(handlers::start_reembed_copy))
+        .routes(routes!(handlers::get_reembed_copy))
+        .routes(routes!(handlers::start_reembed))
+        .routes(routes!(handlers::get_reembed))
+        .routes(routes!(handlers::ingest_document, handlers::list_documents))
+        .routes(routes!(handlers::ingest_document_async))
+        .routes(routes!(handlers::get_ingest_job))
+        .routes(routes!(
+            handlers::get_document,
+            handlers::replace_document,
+            handlers::delete_document
+        ))
+        .routes(routes!(handlers::prune_source))
+        .routes(routes!(handlers::query))
+        .routes(routes!(handlers::eval))
+        .routes(routes!(eval_api::list_questions, eval_api::create_question))
+        .routes(routes!(eval_api::import_questions))
+        .routes(routes!(
+            eval_api::update_question,
+            eval_api::delete_question
+        ))
+        .routes(routes!(eval_api::list_runs))
+        .routes(routes!(eval_api::get_run))
+        .routes(routes!(handlers::purge_tenant))
+        .routes(routes!(
+            handlers::get_tenant_providers,
+            handlers::put_tenant_providers
+        ))
+        .routes(routes!(handlers::test_tenant_provider))
+        .routes(routes!(platform::list_packs, platform::register_pack))
+        .routes(routes!(platform::publish_pack))
+        .routes(routes!(platform::retire_pack))
+        .routes(routes!(platform::list_pack_stores))
+        .routes(routes!(
+            platform::list_exclusions,
+            platform::put_exclusion,
+            platform::delete_exclusion
+        ))
 }
 
 /// The metrics-only router: `GET` [`crate::metrics::METRICS_PATH`] and nothing else. Deliberately

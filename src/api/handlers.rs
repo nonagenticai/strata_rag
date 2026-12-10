@@ -39,17 +39,19 @@ use crate::tenant_eval::QuestionInput;
 
 pub type AppState = Arc<Engine>;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateStoreBody {
     #[serde(default)]
     pub parent_id: Option<Uuid>,
+    /// `router` or `leaf`.
+    #[schema(value_type = String)]
     pub kind: StoreKind,
     pub name: String,
     pub description: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateStoreBody {
     #[serde(default)]
@@ -81,7 +83,7 @@ pub struct IngestParams {
     pub source_run: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct IngestJson {
     text: String,
@@ -105,6 +107,7 @@ struct IngestJson {
     /// `{source_url, license, retrieved_at}`, stored as `metadata.provenance`; required in a
     /// platform store.
     #[serde(default)]
+    #[schema(value_type = Object)]
     provenance: Option<Provenance>,
 }
 
@@ -142,6 +145,26 @@ pub(crate) fn media_type(headers: &HeaderMap) -> String {
         .unwrap_or_default()
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/stores",
+    tag = "stores",
+    request_body = CreateStoreBody,
+    responses(
+        (status = 201, description = "The created store", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "parent store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "duplicate name or other store conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store body", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn create_store(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -162,6 +185,21 @@ pub async fn create_store(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/stores",
+    tag = "stores",
+    responses(
+        (status = 200, description = "The caller's store tree", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_stores(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -171,6 +209,24 @@ pub async fn list_stores(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "store id")),
+    responses(
+        (status = 200, description = "The store", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_store(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -179,6 +235,27 @@ pub async fn get_store(
     Ok(Json(engine.get_store(tenant, path_id(id)?).await?))
 }
 
+#[utoipa::path(
+    patch,
+    path = "/api/stores/{id}",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "store id")),
+    request_body = UpdateStoreBody,
+    responses(
+        (status = 200, description = "The updated store", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "duplicate name or other store conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "nothing to update, or an invalid body", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn update_store(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -199,6 +276,28 @@ pub async fn update_store(
     ))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/stores/{id}",
+    tag = "stores",
+    params(
+        ("id" = Uuid, Path, description = "store id"),
+        ("recursive" = Option<bool>, Query, description = "delete a router's children too")
+    ),
+    responses(
+        (status = 204, description = "The store was deleted"),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "the router still has children (recursive=false)", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store id or query", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn delete_store(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -295,6 +394,42 @@ pub(crate) fn parse_ingest_body(
 /// the same `source_id` takes the new `source_run` / `metadata` / keys / title and is answered 200
 /// `existing`, not re-embedded. A platform store requires `provenance` with an allow-listed
 /// licence (422); a store of a published pack is 409.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/documents",
+    tag = "documents",
+    params(
+        ("id" = Uuid, Path, description = "leaf store id"),
+        ("source" = Option<String>, Query, description = "document source (default `api`)"),
+        ("title" = Option<String>, Query, description = "document title"),
+        ("source_id" = Option<String>, Query, description = "stable id: a repeat updates the existing document"),
+        ("source_run" = Option<String>, Query, description = "sync run the document belongs to")
+    ),
+    request_body(
+        content(
+            (IngestJson = "application/json"),
+            (String = "text/plain"),
+            (String = "text/markdown")
+        ),
+        description = "`text/plain`/`text/markdown`: the raw text, with `?source=&title=&source_id=&source_run=`. `application/json`: {text, source?, title?, source_id?, source_run?, metadata?, topic_keys?, supersedes?, provenance?}; JSON fields win over the query."
+    ),
+    responses(
+        (status = 201, description = "A new document was ingested", body = serde_json::Value),
+        (status = 200, description = "The document already existed and its metadata was updated", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "a published pack store, or an embed-model conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid body, unsupported content type, or a platform document without provenance", body = super::openapi::ApiError),
+        (status = 429, description = "the tenant's concurrent-job cap is reached; retry", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn ingest_document(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -335,8 +470,44 @@ pub async fn ingest_document(
 /// `POST /api/stores/{id}/documents/async`: the same body as `POST .../documents`, answered 202
 /// with the job (`{job, store_id, state: "running", source, chunks: 0, started_at}`); the chunk +
 /// embed + insert runs in the background. `GET .../documents/jobs/{job}` reports the outcome (`done`
-/// with `chunks`, or `failed` with `error`). 429 `too_many_requests` (retryable) when
+/// with `chunks`, or `failed` with `error`). A store of a published pack, or an embed-model
+/// conflict, is rejected inside the background run, not by this request: it surfaces as the job's
+/// `failed` state with that rejection in `error`. 429 `too_many_requests` (retryable) when
 /// `STRATA_INGEST_CONCURRENCY` ingests already run, or the tenant is at `STRATA_TENANT_JOBS`.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/documents/async",
+    tag = "documents",
+    params(
+        ("id" = Uuid, Path, description = "leaf store id"),
+        ("source" = Option<String>, Query, description = "document source (default `api`)"),
+        ("title" = Option<String>, Query, description = "document title"),
+        ("source_id" = Option<String>, Query, description = "stable id: a repeat updates the existing document"),
+        ("source_run" = Option<String>, Query, description = "sync run the document belongs to")
+    ),
+    request_body(
+        content(
+            (IngestJson = "application/json"),
+            (String = "text/plain"),
+            (String = "text/markdown")
+        ),
+        description = "The same body as `POST /api/stores/{id}/documents`; the chunk + embed + insert runs in the background."
+    ),
+    responses(
+        (status = 202, description = "The ingest job was started", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id or query parameter, invalid body, or unsupported content type", body = super::openapi::ApiError),
+        (status = 429, description = "the per-process ingest concurrency cap (`STRATA_INGEST_CONCURRENCY`) or the tenant's concurrent-job cap (`STRATA_TENANT_JOBS`) is reached; retry", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn ingest_document_async(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -372,6 +543,27 @@ pub async fn ingest_document_async(
 
 /// `GET /api/stores/{id}/documents/jobs/{job}` → the job; 404 for an id that is not the caller's.
 /// A running job whose process stopped beating for 60 s reads `failed` (`interrupted`).
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/documents/jobs/{job}",
+    tag = "documents",
+    params(
+        ("id" = Uuid, Path, description = "store id"),
+        ("job" = Uuid, Path, description = "ingest job id")
+    ),
+    responses(
+        (status = 200, description = "The job; `failed` when its worker stopped beating", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "job not found for this tenant and store", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_ingest_job(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -402,6 +594,30 @@ pub struct PruneParams {
 /// where none of the source's documents carries `except_run` is left untouched, and then the
 /// answer is 409 `empty_sync_run` with the same four fields next to `error` (unless
 /// `allow_empty=true`).
+#[utoipa::path(
+    delete,
+    path = "/api/sources/{source_id}/documents",
+    tag = "documents",
+    params(
+        ("source_id" = String, Path, description = "source id, URL-encoded"),
+        ("except_run" = Option<String>, Query, description = "keep this run's documents (one of except_run/all is required)"),
+        ("all" = Option<bool>, Query, description = "remove every document of the source"),
+        ("store_id" = Option<Uuid>, Query, description = "scope to one leaf store"),
+        ("allow_empty" = Option<bool>, Query, description = "accept a leaf where no document carried except_run")
+    ),
+    responses(
+        (status = 200, description = "{deleted, kept, stores, refused_stores}; all zero for an unknown source", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "empty_sync_run: a leaf was left untouched (also carries the four report fields)", body = super::openapi::ApiError),
+        (status = 422, description = "neither except_run nor all=true was given", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn prune_source(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -428,6 +644,24 @@ pub async fn prune_source(
     ))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/documents/{id}",
+    tag = "documents",
+    params(("id" = Uuid, Path, description = "document id")),
+    responses(
+        (status = 204, description = "The document was deleted"),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "document not found for this tenant", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid document id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn delete_document(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -441,6 +675,40 @@ pub async fn delete_document(
 /// body as `POST .../documents` (`text/plain` + query params, or `application/json`). Chunking and
 /// embedding run before the transaction, so a failed embed leaves the document untouched. 409
 /// (not retryable) when the new text already belongs to another document in the store.
+#[utoipa::path(
+    put,
+    path = "/api/documents/{id}",
+    tag = "documents",
+    params(
+        ("id" = Uuid, Path, description = "document id"),
+        ("source" = Option<String>, Query, description = "document source (default: unchanged)"),
+        ("title" = Option<String>, Query, description = "document title"),
+        ("source_id" = Option<String>, Query, description = "stable id"),
+        ("source_run" = Option<String>, Query, description = "sync run the document belongs to")
+    ),
+    request_body(
+        content(
+            (IngestJson = "application/json"),
+            (String = "text/plain"),
+            (String = "text/markdown")
+        ),
+        description = "The same body as `POST /api/stores/{id}/documents`: the document's new text."
+    ),
+    responses(
+        (status = 200, description = "The replaced document, keeping its id", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "document not found for this tenant", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "the new text already belongs to another document in the store", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid body or unsupported content type", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn replace_document(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -489,6 +757,28 @@ fn tenant_query_slot(
     })
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/query",
+    tag = "query",
+    request_body(content = serde_json::Value, content_type = "application/json", description = "The QueryRequest fields as accepted by `query`."),
+    responses(
+        (status = 200, description = "QueryResponse: results, providers and timings", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "a named store or leaf is not the caller's", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "the store's embed model or providers conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid query body", body = super::openapi::ApiError),
+        (status = 429, description = "the tenant's concurrent-query cap is reached; retry", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 502, description = "an upstream provider is unavailable; retry", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth, generation or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn query(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -501,6 +791,27 @@ pub async fn query(
     Ok(Json(resp))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/ask",
+    tag = "ask",
+    request_body(content = serde_json::Value, content_type = "application/json", description = "The AskRequest fields as accepted by `ask`."),
+    responses(
+        (status = 200, description = "AskResponse: the answer, citations, providers and timings", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "a named store or leaf is not the caller's", body = super::openapi::ApiError),
+        (status = 409, description = "the store's embed model or providers conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid ask body", body = super::openapi::ApiError),
+        (status = 429, description = "the tenant's concurrent-query cap is reached; retry", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 502, description = "an upstream provider is unavailable; retry", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth, generation or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn ask(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -577,6 +888,27 @@ impl DeltaSink<'_> {
 /// fit are held and sent with the next one (or before `done`), so the concatenated deltas equal
 /// `done`'s answer. A delta carries the answer text after [`StreamedAnswer`]'s rewrite, so no
 /// delta shows a citation marker that resolves to a source URL.
+#[utoipa::path(
+    post,
+    path = "/api/ask/stream",
+    tag = "ask",
+    request_body(content = serde_json::Value, content_type = "application/json", description = "The same AskRequest as `POST /api/ask`."),
+    responses(
+        (status = 200, description = "Server-sent events: `retrieval`, one `delta` per chunk, then `done` (an AskResponse) or `error`", body = String, content_type = "text/event-stream"),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "a named store or leaf is not the caller's", body = super::openapi::ApiError),
+        (status = 409, description = "the store's embed model or providers conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid ask body (nothing has streamed yet)", body = super::openapi::ApiError),
+        (status = 429, description = "the tenant's concurrent-query cap is reached; retry", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 502, description = "an upstream provider is unavailable; retry", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth, generation or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn ask_stream(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -680,6 +1012,21 @@ pub async fn ask_stream(
 
 /// `GET /api/tenant/providers`: the tenant's embed / rerank providers and where each comes from
 /// (`tenant` | `default` | `unconfigured`). Never a key: only `has_api_key`.
+#[utoipa::path(
+    get,
+    path = "/api/tenant/providers",
+    tag = "providers",
+    responses(
+        (status = 200, description = "The tenant's embed/rerank providers and where each comes from; never a key", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_tenant_providers(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -690,6 +1037,26 @@ pub async fn get_tenant_providers(
 /// `PUT /api/tenant/providers`: replaces the tenant's provider set (a capability left out or `null`
 /// is removed). Validated against the deployment policy and probed live; 422 with a specific code
 /// otherwise. Answers the stored view.
+#[utoipa::path(
+    put,
+    path = "/api/tenant/providers",
+    tag = "providers",
+    request_body(content = serde_json::Value, content_type = "application/json", description = "PutProviders: per capability the registration to use; a capability left out or null is removed."),
+    responses(
+        (status = 200, description = "The stored provider view; never a key", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "a provider conflict such as embed_model_mismatch", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "the provider was rejected by the deployment policy or a live probe", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 502, description = "an upstream provider is unavailable; retry", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or the provider key store is unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn put_tenant_providers(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -704,6 +1071,25 @@ pub async fn put_tenant_providers(
 /// any provider answer (a failing provider is `ok: false`); 422 for an invalid body, a refused
 /// host, or `secret_required_for_new_host` (no `api_key`, and `base_url` differs from the stored
 /// registration's).
+#[utoipa::path(
+    post,
+    path = "/api/tenant/providers/test",
+    tag = "providers",
+    request_body(content = serde_json::Value, content_type = "application/json", description = "TestProvider: the registration to try; nothing is stored, cached or metered."),
+    responses(
+        (status = 200, description = "The provider's answer; `ok: false` is still 200", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid body, refused host, or secret_required_for_new_host", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 502, description = "the probed provider is unavailable; retry", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or the provider key store is unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn test_tenant_provider(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -716,6 +1102,24 @@ pub async fn test_tenant_provider(
 /// `GET /api/stores/{id}/providers`: per capability a store can bind (embed, rerank), which
 /// registration a request on this store uses (`store` | `ancestor` + `from_store` | `tenant` |
 /// `default` | `unconfigured`) and its settings, plus the store's `embed_model`. Never a key.
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/providers",
+    tag = "providers",
+    params(("id" = Uuid, Path, description = "store id")),
+    responses(
+        (status = 200, description = "The providers a request on this store uses, per capability; never a key", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_store_providers(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -728,6 +1132,28 @@ pub async fn get_store_providers(
 /// = removed, inherited again). Same body, validation and live probe as `PUT
 /// /api/tenant/providers` minus `chat` (tenant-wide); an embed model other than the store's
 /// `embed_model` is 409 `embed_model_mismatch` unless the store is empty (it is then re-tagged).
+#[utoipa::path(
+    put,
+    path = "/api/stores/{id}/providers",
+    tag = "providers",
+    params(("id" = Uuid, Path, description = "store id")),
+    request_body(content = serde_json::Value, content_type = "application/json", description = "PutStoreProviders: the store's own registrations; a capability left out or null is removed."),
+    responses(
+        (status = 200, description = "The stored store provider view; never a key", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "embed_model_mismatch or another provider conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "the provider was rejected by policy or a live probe", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 502, description = "an upstream provider is unavailable; retry", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or the provider key store is unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn put_store_providers(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -741,6 +1167,24 @@ pub async fn put_store_providers(
 
 /// `DELETE /api/stores/{id}/providers`: removes the store's own registrations; answers the view
 /// (the store now inherits).
+#[utoipa::path(
+    delete,
+    path = "/api/stores/{id}/providers",
+    tag = "providers",
+    params(("id" = Uuid, Path, description = "store id")),
+    responses(
+        (status = 200, description = "The store now inherits its providers", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn delete_store_providers(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -754,7 +1198,7 @@ pub async fn delete_store_providers(
     ))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReembedCopyBody {
     pub target_store: Uuid,
@@ -767,6 +1211,27 @@ pub struct ReembedCopyBody {
 /// `POST /api/stores/{id}/reembed-copy {target_store, copy_vectors?}` → 202 with the `running`
 /// job: re-embeds every document of `id`'s subtree into the empty `target_store` with the
 /// target's providers (or, with `copy_vectors`, copies the source's vectors).
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/reembed-copy",
+    tag = "reembed",
+    params(("id" = Uuid, Path, description = "source store id")),
+    request_body = ReembedCopyBody,
+    responses(
+        (status = 202, description = "The copy job was started", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "source or target store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "the target is not empty, every copy slot / this store's re-embed is busy, or the target is inside a published platform pack (`pack_published`)", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid body", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn start_reembed_copy(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -782,6 +1247,27 @@ pub async fn start_reembed_copy(
 }
 
 /// `GET /api/stores/{id}/reembed-copy/{job}`: `{state, chunks_done, chunks_total, error?, ...}`.
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/reembed-copy/{job}",
+    tag = "reembed",
+    params(
+        ("id" = Uuid, Path, description = "source store id"),
+        ("job" = Uuid, Path, description = "copy job id")
+    ),
+    responses(
+        (status = 200, description = "The job: state, chunks_done, chunks_total, error?", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "job not found for this tenant and store", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_reembed_copy(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -797,6 +1283,25 @@ pub async fn get_reembed_copy(
 /// embed provider, in the background — 202 with the job. `{id}` must be a root. Nothing changes
 /// until the run's single transaction, so queries keep answering in the old model until then.
 /// 409 while a re-embed of this store (not retryable) or every re-embed slot (retryable) is busy.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/reembed",
+    tag = "reembed",
+    params(("id" = Uuid, Path, description = "root store id")),
+    responses(
+        (status = 202, description = "The re-embed job was started", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found, or not a root", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "this store's re-embed or every re-embed slot is busy", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn start_reembed(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -811,6 +1316,27 @@ pub async fn start_reembed(
 
 /// `GET /api/stores/{id}/reembed/{job}`: the re-embed job, tenant- and store-scoped; `done`
 /// carries `{stores, chunks, embed_model}` in `detail`.
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/reembed/{job}",
+    tag = "reembed",
+    params(
+        ("id" = Uuid, Path, description = "store id"),
+        ("job" = Uuid, Path, description = "re-embed job id")
+    ),
+    responses(
+        (status = 200, description = "The job; a done re-embed carries {stores, chunks, embed_model} in detail", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "job not found for this tenant and store", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_reembed(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -823,6 +1349,12 @@ pub async fn get_reembed(
 }
 
 /// Always 200; each component reports ok / down / unconfigured.
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "meta",
+    responses((status = 200, description = "The listener and component report; each component says ok, down or unconfigured", body = serde_json::Value))
+)]
 pub async fn health(State(engine): State<AppState>) -> Json<HealthReport> {
     Json(engine.health().await)
 }
@@ -832,9 +1364,11 @@ pub async fn health(State(engine): State<AppState>) -> Json<HealthReport> {
 const READY_DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `GET /ready` body. `db` is "ok" or "down"; `ready` mirrors it.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ReadyReport {
     pub ready: bool,
+    /// `ok` or `down`.
+    #[schema(value_type = String)]
     pub db: &'static str,
 }
 
@@ -845,6 +1379,15 @@ pub struct ReadyReport {
 /// every `STRATA_HEALTH_CACHE_S`, and a probe firing every 10 s must not become recurring provider
 /// traffic (and a cold cache would also make the probe slow). `/health` stays the listener and
 /// component report; this answers only "can this pod reach its database right now".
+#[utoipa::path(
+    get,
+    path = "/ready",
+    tag = "meta",
+    responses(
+        (status = 200, description = "ready=true, db=ok", body = ReadyReport),
+        (status = 503, description = "ready=false, db=down", body = ReadyReport)
+    )
+)]
 pub async fn ready(State(engine): State<AppState>) -> Response {
     let db = match tokio::time::timeout(
         READY_DB_TIMEOUT,
@@ -864,7 +1407,7 @@ pub async fn ready(State(engine): State<AppState>) -> Response {
     (status, Json(ReadyReport { ready, db })).into_response()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PurgeTenant {
     pub confirm: String,
 }
@@ -874,6 +1417,24 @@ pub struct PurgeTenant {
 /// questions/runs/results, re-embed copy jobs, platform exclusions and the generation row. **Metering
 /// rows are billing records and are kept.** Repeated in the body, because the route is irreversible:
 /// `confirm` must name the caller's own tenant (422 otherwise).
+#[utoipa::path(
+    delete,
+    path = "/api/tenant",
+    tag = "tenant",
+    request_body = PurgeTenant,
+    responses(
+        (status = 200, description = "What was removed; metering (billing) rows are kept", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "confirm must name the calling tenant's id", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn purge_tenant(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -913,6 +1474,29 @@ pub struct DocumentPage {
 /// `source_id`'s when given), newest first,
 /// keyset-paged on `(created_at, id)`. Non-recursive: a router holds no documents, so it answers
 /// an empty page. Unknown store → 404. `limit` defaults to 50; above 500 it is capped at 500.
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/documents",
+    tag = "documents",
+    params(
+        ("id" = Uuid, Path, description = "store id (only a leaf holds documents)"),
+        ("limit" = Option<i64>, Query, description = "page size, default 50, capped at 500"),
+        ("cursor" = Option<String>, Query, description = "opaque next-page cursor"),
+        ("source_id" = Option<String>, Query, description = "only this source's documents")
+    ),
+    responses(
+        (status = 200, description = "{items, next}; next is null on the last page", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "limit below 1, or an invalid cursor", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_documents(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -953,6 +1537,24 @@ pub async fn list_documents(
 
 /// `GET /api/documents/{id}`: the document's provenance and its passages in reading order.
 /// Another tenant's document, or a deleted one, is 404 `not_found` (the delete route's semantics).
+#[utoipa::path(
+    get,
+    path = "/api/documents/{id}",
+    tag = "documents",
+    params(("id" = Uuid, Path, description = "document id")),
+    responses(
+        (status = 200, description = "The document's provenance and passages in reading order", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "document not found for this tenant", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid document id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_document(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -1058,6 +1660,29 @@ fn eval_unconfigured(what: &str) -> StrataError {
 /// instead (`crate::tenant_eval`), asynchronously: 202 with the `running` run and `Location:
 /// /api/eval/runs/{id}`, which the client polls until it is `completed` or `failed`; a second
 /// tenant run meanwhile is 409 `eval_running`. See `super::eval_api::start_tenant_eval`.
+#[utoipa::path(
+    post,
+    path = "/api/eval",
+    tag = "eval",
+    request_body(content = serde_json::Value, content_type = "application/json", description = "EvalBody (all fields optional): modes, beam, min_score, allow_foreign_stores, source (`builtin` | `tenant`), question_ids, questions, root_id. An empty body means all defaults."),
+    responses(
+        (status = 200, description = "The built-in eval: EvalResponse {reports, verdict, contaminated, foreign_stores}", body = serde_json::Value),
+        (status = 202, description = "A tenant eval was started; Location names /api/eval/runs/{id}", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "a question id or root_id is not the caller's", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "an eval is already running, eval_not_ready, or foreign stores would contaminate the score", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 415, description = "a non-empty body without Content-Type: application/json", body = super::openapi::ApiError),
+        (status = 422, description = "invalid eval options or tenant questions", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 502, description = "an upstream provider is unavailable; retry", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth, generation or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn eval(
     State(engine): State<AppState>,
     tenant: Tenant,

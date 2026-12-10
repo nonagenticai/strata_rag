@@ -172,7 +172,8 @@ impl Engine {
     /// 404 when `source` or `target` is not `tenant`'s; 422 `invalid_target` for the same store,
     /// a target inside the source's subtree, a kind mismatch or a target that is not empty; 409
     /// `embed_model_mismatch` when the target (or an ancestor) is not in the target's resolved
-    /// model; 409 `conflict` when a copy into `target` is already running. `copy_vectors`: reuse
+    /// model; 409 `conflict` when a copy into `target` is already running; 409 `pack_published`
+    /// when the target is inside a published platform pack. `copy_vectors`: reuse
     /// the source's vectors instead of embedding again, only when the target's resolved model is
     /// the source's (else 409 `embed_model_mismatch`).
     pub async fn start_reembed_copy(

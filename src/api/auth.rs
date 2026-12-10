@@ -36,9 +36,14 @@ use crate::config::{ApiToken, Config, TokenScope};
 use crate::error::StrataError;
 use crate::tenant::{Tenant, resolve_tenant};
 
-/// The only paths served without a token (and without a tenant): the probes and the Prometheus
-/// scrape. Matched exactly.
-pub const PUBLIC_PATHS: [&str; 3] = ["/health", "/ready", crate::metrics::METRICS_PATH];
+/// The only paths served without a token (and without a tenant): the probes, the Prometheus
+/// scrape and the machine-readable API document. Matched exactly.
+pub const PUBLIC_PATHS: [&str; 4] = [
+    "/health",
+    "/ready",
+    crate::metrics::METRICS_PATH,
+    "/api/openapi.json",
+];
 
 /// The request header naming the tenant: a bare uuid.
 pub const TENANT_HEADER: HeaderName = HeaderName::from_static("x-tenant-id");
@@ -355,9 +360,9 @@ mod tests {
         assert!(err.to_string().contains("licence token"), "{err}");
     }
 
-    /// `/health` and `/metrics` are the only open paths, matched exactly: a prefix match
-    /// (`starts_with("/health")`) or a trailing-slash variant would open every route that happens
-    /// to share the prefix.
+    /// `/health`, `/metrics`, `/ready` and `/api/openapi.json` are the only open paths, matched
+    /// exactly: a prefix match (`starts_with("/health")`) or a trailing-slash variant would open
+    /// every route that happens to share the prefix.
     #[tokio::test]
     async fn only_the_exact_public_paths_are_open() {
         use axum::Router;
@@ -380,6 +385,8 @@ mod tests {
         assert_eq!(status("/health").await, StatusCode::OK);
         assert_eq!(status("/health?verbose=1").await, StatusCode::OK);
         assert_eq!(status("/metrics").await, StatusCode::OK);
+        assert_eq!(status("/ready").await, StatusCode::OK);
+        assert_eq!(status("/api/openapi.json").await, StatusCode::OK);
         for gated in [
             "/healthz",
             "/health-anything",
@@ -392,6 +399,9 @@ mod tests {
             "/metrics/",
             "/metricsx",
             "/api/metrics",
+            "/api/openapi.json/",
+            "/api/openapi",
+            "/api/openapi.jsonx",
         ] {
             assert_eq!(status(gated).await, StatusCode::UNAUTHORIZED, "{gated}");
         }
