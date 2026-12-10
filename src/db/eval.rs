@@ -17,6 +17,118 @@ use crate::tenant_eval::{
     EVAL_MAX_QUESTIONS, Question, QuestionInput, QuestionPatch, ResultRow, RunQuestion,
 };
 
+/// How often an [`EvalLock`] holder stamps its row.
+pub const EVAL_LOCK_BEAT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A lock row whose heartbeat is older than this lost its holder (the process died without
+/// releasing) and is reclaimed by the next `try_acquire`. The same order as `EVAL_STALE_AFTER`.
+pub const EVAL_LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// `eval_locks`: "one eval at a time per tenant", across replicas and across both kinds. A tenant
+/// eval stores a `running` row that also blocks; the built-in run stores none, so this table is the
+/// lock both of them take. The per-process `eval_slots` semaphore stays as the cheap fast path.
+///
+/// A row and not a session advisory lock: connections go through PgBouncer in `pool_mode =
+/// transaction`, where a session lock is not held for the session a client thinks it has.
+///
+/// Liveness is the heartbeat the guard keeps: a process that dies stops stamping, and the next
+/// `try_acquire` reclaims the row after [`EVAL_LOCK_STALE_AFTER`] — so a crash costs one stale
+/// window, never a fixed lockout. Each acquisition carries an `id`, and release deletes by it, so a
+/// preempted holder cannot delete its successor's row.
+pub struct EvalLock {
+    pool: Option<PgPool>,
+    tenant: Tenant,
+    id: Uuid,
+    beat: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EvalLock {
+    /// `Some(lock)` when the tenant has no live eval lock (or the existing one is stale); `None`
+    /// when another replica holds a live one. Takes over a stale row in the same statement.
+    pub async fn try_acquire(pool: &PgPool, tenant: Tenant) -> Result<Option<Self>> {
+        let id = Uuid::now_v7();
+        let got: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO eval_locks (tenant, id, heartbeat_at) VALUES ($1, $2, now()) \
+             ON CONFLICT (tenant) DO UPDATE \
+                SET id = EXCLUDED.id, acquired_at = now(), heartbeat_at = now() \
+              WHERE eval_locks.heartbeat_at < now() - make_interval(secs => $3) \
+             RETURNING id",
+        )
+        .bind(tenant.id())
+        .bind(id)
+        .bind(EVAL_LOCK_STALE_AFTER.as_secs_f64())
+        .fetch_optional(pool)
+        .await?;
+        if got.is_none() {
+            return Ok(None);
+        }
+        let beat = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(EVAL_LOCK_BEAT);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    // scoped by id: a preempted holder only ever stamps nothing
+                    if let Err(e) = sqlx::query(
+                        "UPDATE eval_locks SET heartbeat_at = now() WHERE tenant = $1 AND id = $2",
+                    )
+                    .bind(tenant.id())
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    {
+                        tracing::warn!(error = %e, "cannot beat the tenant's eval lock");
+                    }
+                }
+            })
+        };
+        Ok(Some(Self {
+            pool: Some(pool.clone()),
+            tenant,
+            id,
+            beat: Some(beat),
+        }))
+    }
+
+    /// Releases the tenant's lock. Callers that simply drop the value get the same delete from
+    /// [`Drop`] (spawned), so an early return cannot leave the tenant locked until it goes stale.
+    pub async fn release(mut self) {
+        self.stop_beat();
+        if let Some(pool) = self.pool.take() {
+            delete(&pool, self.tenant, self.id).await;
+        }
+    }
+
+    fn stop_beat(&mut self) {
+        if let Some(beat) = self.beat.take() {
+            beat.abort();
+        }
+    }
+}
+
+impl Drop for EvalLock {
+    fn drop(&mut self) {
+        self.stop_beat();
+        if let Some(pool) = self.pool.take() {
+            let (tenant, id) = (self.tenant, self.id);
+            tokio::spawn(async move { delete(&pool, tenant, id).await });
+        }
+    }
+}
+
+/// Deletes this acquisition's row (and only its own): a holder whose lock went stale is already
+/// someone else's.
+async fn delete(pool: &PgPool, tenant: Tenant, id: Uuid) {
+    if let Err(e) = sqlx::query("DELETE FROM eval_locks WHERE tenant = $1 AND id = $2")
+        .bind(tenant.id())
+        .bind(id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(error = %e, "cannot release the tenant's eval lock");
+    }
+}
+
 fn ts(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
@@ -595,6 +707,17 @@ pub async fn complete_run(
     if updated == 0 {
         return Ok(false);
     }
+    // Free the tenant's eval lock in this same transaction: "the run is finished" and "the lock is
+    // free" must be one commit, or a client that polled the run to `completed` can get a spurious
+    // 409 while the guard's asynchronous `Drop` delete is still queued. Deleting by tenant (and
+    // not by the lock's `id`) is safe here: the UPDATE above matched only a still-`running` run, so
+    // no successor could have acquired this tenant's lock meanwhile (`try_acquire` needs no running
+    // run, and the built-in eval is refused while one exists), and a preempted holder's run would
+    // already be `failed` and would not match. The row can only be this run's own.
+    sqlx::query("DELETE FROM eval_locks WHERE tenant = $1")
+        .bind(tenant.id())
+        .execute(&mut *tx)
+        .await?;
     let idx: Vec<i32> = results.iter().map(|r| r.index as i32).collect();
     let modes: Vec<String> = results.iter().map(|r| r.mode.to_string()).collect();
     let qids: Vec<Option<Uuid>> = results.iter().map(|r| r.question_id).collect();
@@ -617,8 +740,10 @@ pub async fn complete_run(
     Ok(true)
 }
 
-/// Finishes a running run `failed` with `error`. `false` when it was no longer running.
+/// Finishes a running run `failed` with `error`. `false` when it was no longer running. The
+/// tenant's eval lock is freed in the same transaction, for the reason [`complete_run`] gives.
 pub async fn fail_run(pool: &PgPool, tenant: Tenant, id: Uuid, error: &str) -> Result<bool> {
+    let mut tx = pool.begin().await?;
     let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE eval_runs SET status = '{FAILED}', error = $3, finished_at = now() \
          WHERE tenant = $1 AND id = $2 AND status = '{RUNNING}'"
@@ -626,28 +751,48 @@ pub async fn fail_run(pool: &PgPool, tenant: Tenant, id: Uuid, error: &str) -> R
     .bind(tenant.id())
     .bind(id)
     .bind(error)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
-    Ok(updated > 0)
+    if updated == 0 {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM eval_locks WHERE tenant = $1")
+        .bind(tenant.id())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Fails each of `runs` (`(tenant, run id)`) still `running` with `error`; a run that finished
-/// meanwhile, or an id that is not that tenant's, is left alone. Answers how many it failed.
+/// meanwhile, or an id that is not that tenant's, is left alone. Answers how many it failed. The
+/// eval lock of each tenant whose run it failed is freed in the same transaction, as in
+/// [`fail_run`].
 pub async fn fail_runs(pool: &PgPool, runs: &[(Tenant, Uuid)], error: &str) -> Result<u64> {
     let tenants: Vec<Uuid> = runs.iter().map(|(t, _)| t.id()).collect();
     let ids: Vec<Uuid> = runs.iter().map(|(_, id)| *id).collect();
-    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+    let mut tx = pool.begin().await?;
+    let failed: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE eval_runs e SET status = '{FAILED}', error = $3, finished_at = now() \
          FROM unnest($1::uuid[], $2::uuid[]) AS r(tenant, id) \
-         WHERE e.tenant = r.tenant AND e.id = r.id AND e.status = '{RUNNING}'"
+         WHERE e.tenant = r.tenant AND e.id = r.id AND e.status = '{RUNNING}' \
+         RETURNING e.tenant"
     )))
     .bind(&tenants)
     .bind(&ids)
     .bind(error)
-    .execute(pool)
-    .await?
-    .rows_affected())
+    .fetch_all(&mut *tx)
+    .await?;
+    if !failed.is_empty() {
+        // Only the tenants whose run was still `running`: their lock can only be that run's.
+        sqlx::query("DELETE FROM eval_locks WHERE tenant = ANY($1)")
+            .bind(&failed)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(failed.len() as u64)
 }
 
 /// Fails with error `interrupted` every `running` run whose heartbeat is older than `stale_after`
@@ -655,6 +800,11 @@ pub async fn fail_runs(pool: &PgPool, runs: &[(Tenant, Uuid)], error: &str) -> R
 /// worker still beats (on this or another replica) is left alone. Ages
 /// are measured on the database clock only, so replicas' clock skew does not matter. Answers how
 /// many runs it failed. Callers pass [`EVAL_STALE_AFTER`]; tests pass their own.
+///
+/// Unlike the writers above, this one does **not** delete the tenant's `eval_locks` row: the
+/// swept run's lock is already stale (its holder is dead) and the next `try_acquire` reclaims it,
+/// while the row may meanwhile be a live built-in eval's (it preempted the dead lock before the
+/// sweep ran), so deleting by tenant here could free a live eval.
 pub async fn fail_stale_runs(
     pool: &PgPool,
     tenant: Option<Tenant>,

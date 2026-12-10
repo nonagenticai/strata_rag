@@ -1286,6 +1286,13 @@ async fn a_failed_run_is_stored_failed_with_its_error() {
     assert_eq!(s, StatusCode::OK, "{page}");
     assert_eq!(page["items"][0]["status"], "failed", "{page}");
     assert_eq!(page["items"][0]["error"], "internal server error", "{page}");
+    // the failure and the lock's release are one commit: the client that saw `failed` is free
+    let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM eval_locks WHERE tenant = $1")
+        .bind(common::tn().id())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(locks, 0, "a failed run frees the tenant's lock at once");
 
     // a failed run frees the tenant: with the fault gone the next run completes
     sqlx::query("DROP TRIGGER refuse_results ON eval_run_results")
@@ -1625,4 +1632,153 @@ async fn shutdown_fails_this_process_running_runs_only() {
             .await,
         0
     );
+}
+
+/// A finished run and a free eval lock are one commit: the client that polled the run to
+/// `completed` can start the next eval at once, never a spurious 409 from a lock row that the
+/// scoring task has not dropped yet.
+#[tokio::test]
+async fn a_completed_runs_lock_is_free_at_once() {
+    let (app, db) = app().await;
+    loaded_tree(&app).await;
+    create_question(
+        &app,
+        json!({"query":"harpoon whale","expected_document":"sea.txt"}),
+    )
+    .await;
+
+    run_eval(&app, json!({"source":"tenant","modes":["flat"]})).await;
+    let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM eval_locks WHERE tenant = $1")
+        .bind(common::tn().id())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        locks, 0,
+        "the run is completed, so the tenant's lock must already be gone"
+    );
+
+    run_eval(&app, json!({"source":"tenant","modes":["flat"]})).await;
+}
+
+/// One eval at a time per tenant, across replicas and across both kinds: the lock is a row, so a
+/// second pool on the same database (another replica) is refused, another tenant is not, `release`
+/// frees it, a dropped guard frees it too, a dead holder's row is reclaimed after the stale window,
+/// and a preempted holder cannot delete its successor's row.
+#[tokio::test]
+async fn one_eval_per_tenant_across_replicas() {
+    use strata_rag::db::eval::EvalLock;
+    use strata_rag::tenant::Tenant;
+
+    let (_engine, db) = common::test_engine().await;
+    let mine = Tenant::parse(common::TENANT).expect("tenant");
+    let other = Tenant::parse(common::OTHER_TENANT).expect("tenant");
+
+    let first = EvalLock::try_acquire(&db.pool, mine)
+        .await
+        .expect("acquire")
+        .expect("the first eval must be admitted");
+
+    // a second pool to the same database is another replica's view
+    let replica = PgPool::connect(&db.url).await.expect("second pool");
+    assert!(
+        EvalLock::try_acquire(&replica, mine)
+            .await
+            .expect("acquire")
+            .is_none(),
+        "a second replica must be refused"
+    );
+    assert!(
+        EvalLock::try_acquire(&replica, other)
+            .await
+            .expect("acquire")
+            .is_some(),
+        "another tenant must not be blocked"
+    );
+
+    first.release().await;
+    let second = EvalLock::try_acquire(&replica, mine)
+        .await
+        .expect("acquire")
+        .expect("release must free the lock");
+
+    // dropping without release is an early return in the handler: the guard still frees it
+    drop(second);
+    let mut freed = false;
+    for _ in 0..100 {
+        if EvalLock::try_acquire(&replica, mine)
+            .await
+            .expect("acquire")
+            .is_some()
+        {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(freed, "a dropped lock must not hold the tenant");
+}
+
+/// A holder that died (its process stopped beating) is reclaimed after the stale window, and its
+/// late release cannot delete the row its successor now holds.
+#[tokio::test]
+async fn a_dead_holders_eval_lock_is_reclaimed() {
+    use strata_rag::db::eval::EvalLock;
+    use strata_rag::tenant::Tenant;
+
+    let (_engine, db) = common::test_engine().await;
+    let mine = Tenant::parse(common::TENANT).expect("tenant");
+    let dead = EvalLock::try_acquire(&db.pool, mine)
+        .await
+        .expect("acquire")
+        .expect("admitted");
+    // the holder stopped beating long ago
+    sqlx::query(
+        "UPDATE eval_locks SET heartbeat_at = now() - make_interval(secs => 600) WHERE tenant = $1",
+    )
+    .bind(mine.id())
+    .execute(&db.pool)
+    .await
+    .expect("age the row");
+
+    let successor = EvalLock::try_acquire(&db.pool, mine)
+        .await
+        .expect("acquire")
+        .expect("a stale lock must be reclaimed");
+
+    // the preempted holder's release deletes by its own generation only
+    dead.release().await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM eval_locks WHERE tenant = $1")
+        .bind(mine.id())
+        .fetch_one(&db.pool)
+        .await
+        .expect("count");
+    assert_eq!(rows, 1, "the preempted holder deleted its successor's row");
+    successor.release().await;
+}
+
+/// The handler consumes the lock: a tenant eval is refused while another kind's run holds it.
+#[tokio::test]
+async fn a_held_eval_lock_refuses_a_tenant_eval() {
+    use strata_rag::db::eval::EvalLock;
+    use strata_rag::tenant::Tenant;
+
+    let (app, db) = app().await;
+    // question resolution runs before the lock: without one this answers eval_not_ready
+    create_question(&app, json!({"query": "which sea", "expected_text": "sea"})).await;
+    let holder = EvalLock::try_acquire(&db.pool, Tenant::parse(common::TENANT).expect("tenant"))
+        .await
+        .expect("acquire")
+        .expect("admitted");
+    let (s, v) = send(
+        &app,
+        req(
+            "POST",
+            "/api/eval",
+            Some(json!({"source": "tenant", "modes": ["flat"]})),
+        ),
+    )
+    .await;
+    assert_error(s, &v, StatusCode::CONFLICT, "eval_running");
+    holder.release().await;
 }
