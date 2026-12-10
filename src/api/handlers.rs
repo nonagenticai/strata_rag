@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::ask::{AskRequest, AskResponse, StreamedAnswer};
 use crate::db::documents::{self, DocumentListItem, decode_cursor, encode_cursor};
 use crate::db::stores::{self, NewStore, StoreKind};
-use crate::engine::{Engine, HealthReport, StoreView};
+use crate::engine::{Engine, HealthReport, StoreView, TenantPurge};
 use crate::error::{Result, StrataError};
 use crate::eval::{
     EvalMode, EvalOptions, ModeReport, TreeSpec, evaluate_with, foreign_stores, parse_questions,
@@ -681,6 +681,30 @@ pub async fn ready(State(engine): State<AppState>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (status, Json(ReadyReport { ready, db })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PurgeTenant {
+    pub confirm: String,
+}
+
+/// `DELETE /api/tenant` `{"confirm":"<your tenant uuid>"}`: erases everything the caller's tenant
+/// owns — stores (and with them documents, chunks and store providers), tenant providers, eval
+/// questions/runs/results, re-embed copy jobs, platform exclusions and the generation row. **Metering
+/// rows are billing records and are kept.** Repeated in the body, because the route is irreversible:
+/// `confirm` must name the caller's own tenant (422 otherwise).
+pub async fn purge_tenant(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    body: std::result::Result<Json<PurgeTenant>, JsonRejection>,
+) -> Result<Json<TenantPurge>> {
+    let body = json_body(body)?;
+    if body.confirm.trim() != tenant.to_string() {
+        return Err(StrataError::InvalidInput(
+            "confirm must name the calling tenant's id".to_string(),
+        ));
+    }
+    Ok(Json(engine.purge_tenant(tenant).await?))
 }
 
 pub const DOCUMENTS_DEFAULT_LIMIT: i64 = 50;
