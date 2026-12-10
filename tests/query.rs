@@ -1131,11 +1131,12 @@ async fn max_chunks_per_document_diversifies_the_result() {
     let long = "the white whale swam past the harpoon boat in the cold sea. ".repeat(40);
     ingest(&engine, leaf, "moby.txt", &long).await;
     for i in 0..4 {
+        // distinct texts: the same text is the same content_hash and would be ONE document
         ingest(
             &engine,
             leaf,
             &format!("short{i}.txt"),
-            "a white whale harpoon in the sea",
+            &format!("a white whale harpoon in the sea, note {i}"),
         )
         .await;
     }
