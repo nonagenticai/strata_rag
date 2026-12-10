@@ -300,7 +300,9 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
   target to resolve to the source's embed model, else `409 embed_model_mismatch` (no job). The
   job carries `copy_vectors` (migration 0018).
 - `GET /api/stores/{id}/reembed-copy/{job}` → the job; `state` `running` | `done` | `failed`
-  (`error`). A running job whose process stopped beating for 60 s reads `failed` (`interrupted`).
+  (`error`). A running job whose process stopped beating for 60 s is marked `failed`
+  (`interrupted`) by the server itself — at startup, every 30 s, and on every submit — so a
+  crashed process never keeps a tenant at its job cap.
 - `POST /api/stores/{id}/reembed` → `202` with the job
   `{job, store_id, kind: "reembed", state: "running", source: "reembed", chunks, started_at,
   detail}`. A background task re-embeds the whole tree **in place** with the tenant's current
@@ -484,7 +486,9 @@ CLI: `strata query --tenant <uuid> "q" --source-id a --source-id b --metadata '{
 waiting for the chunk + embed + insert — for a document large enough that a proxy would cut the
 connection at its ~100 s idle timeout. `GET /api/stores/{id}/documents/jobs/{job}` reports it:
 `state` `running` | `done` (`chunks`) | `failed` (`error`); a running job whose process stopped
-beating for 60 s reads `failed` (`interrupted`). One process runs at most
+beating for 60 s is marked `failed` (`interrupted`) by the server itself — at startup, every 30 s,
+and on every submit — so a crashed process never keeps a tenant at its job cap. One process runs
+at most
 `STRATA_INGEST_CONCURRENCY` ingests (default 2) and one tenant at most `STRATA_TENANT_JOBS`
 background jobs (default 4); past either, the request is a retryable `429 too_many_requests` with
 `Retry-After: 1`, and no job row is created. Another tenant's job id is `404`.

@@ -183,3 +183,110 @@ async fn a_stale_running_job_reads_as_interrupted() {
     );
     assert!(got.finished_at.is_some());
 }
+
+async fn insert_running(db: &common::TestDb, job: Uuid, tenant: &str, store: Uuid, secs: f64) {
+    sqlx::query(
+        "INSERT INTO ingest_jobs (id, tenant, store_id, state, source, heartbeat_at) \
+         VALUES ($1, $2, $3, 'running', 'job.txt', now() - make_interval(secs => $4))",
+    )
+    .bind(job)
+    .bind(Uuid::parse_str(tenant).expect("tenant uuid"))
+    .bind(store)
+    .bind(secs)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// The sweep alone fails a crashed process's job: no client ever reads it, its tenant's
+/// `STRATA_TENANT_JOBS` cap is released, and a live job of another tenant is left running.
+#[tokio::test]
+async fn a_stale_job_is_swept_without_a_client_read() {
+    let (engine, db) = common::test_engine().await;
+    let leaf = store(&engine).await;
+    let cap = engine.cfg.tenant_jobs;
+    assert!(cap >= 1, "{cap}");
+    let first = Uuid::now_v7();
+    for i in 0..cap {
+        let job = if i == 0 { first } else { Uuid::now_v7() };
+        insert_running(&db, job, TENANT, leaf, 300.0).await;
+    }
+    // another tenant's job, still beating: the sweep must not touch it
+    let live = Uuid::now_v7();
+    insert_running(&db, live, common::OTHER_TENANT, leaf, 0.0).await;
+
+    let swept = engine.sweep_stale_jobs(None).await.expect("sweep");
+    assert_eq!(swept, cap as u64, "every stale row, and only those");
+    let got = engine.ingest_job(tn(), leaf, first).await.expect("job");
+    assert_eq!(got.state, "failed");
+    assert!(
+        got.error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("interrupted"),
+        "{got:?}"
+    );
+    let live_state: String = sqlx::query_scalar("SELECT state FROM ingest_jobs WHERE id = $1")
+        .bind(live)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(live_state, "running", "a beating job was swept");
+
+    // the cap is free: the same tenant's next submit is accepted, and it would be a 429 if the
+    // stale rows still counted.
+    let app = app_of(engine);
+    let resp = app
+        .oneshot(common::with_tenant(post(
+            &format!("/api/stores/{leaf}/documents/async"),
+            "the white whale swam past the harpoon boat",
+        )))
+        .await
+        .expect("infallible");
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+}
+
+/// A panic in the work comes back as an error and takes the heartbeat with it: an orphaned beat
+/// would keep `heartbeat_at` fresh, so the row could never age into `interrupted`.
+#[tokio::test]
+async fn a_panicking_job_stops_its_beat() {
+    let (engine, db) = common::test_engine().await;
+    let leaf = store(&engine).await;
+    let job = Uuid::now_v7();
+    insert_running(&db, job, TENANT, leaf, 0.0).await;
+
+    let outcome: std::result::Result<(), String> = engine
+        .supervised(job, std::time::Duration::from_millis(20), async {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            panic!("injected job panic");
+        })
+        .await;
+    assert!(
+        outcome.is_err(),
+        "a panicking job must come back as an error, not unwind the supervisor"
+    );
+
+    // let any beat already in flight land, then watch for several intervals
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let first: i64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM heartbeat_at) * 1000000)::bigint \
+                            FROM ingest_jobs WHERE id = $1",
+    )
+    .bind(job)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let second: i64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM heartbeat_at) * 1000000)::bigint \
+                            FROM ingest_jobs WHERE id = $1",
+    )
+    .bind(job)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        first, second,
+        "the heartbeat outlived the panicking job: the row can never go stale"
+    );
+}
