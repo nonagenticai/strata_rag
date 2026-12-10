@@ -71,6 +71,8 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
             "/api/stores/{id}/reembed-copy/{job}",
             get(handlers::get_reembed_copy),
         )
+        .route("/api/stores/{id}/reembed", post(handlers::start_reembed))
+        .route("/api/stores/{id}/reembed/{job}", get(handlers::get_reembed))
         .route(
             "/api/stores/{id}/documents",
             post(handlers::ingest_document).get(handlers::list_documents),

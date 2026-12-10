@@ -1,8 +1,10 @@
-//! Async ingest (`POST /api/stores/{id}/documents/async`): the request answers 202 with a job id
-//! and the chunk + embed + insert runs in the background, for a document a proxy would cut at its
-//! ~100 s idle timeout (`POST /api/eval` went async for the same reason). The lifecycle mirrors
-//! `crate::reembed_copy`: a heartbeat while the job runs, and a running row whose process stopped
-//! beating reads `failed` (`interrupted`).
+//! Background jobs on `ingest_jobs`: async ingest (`POST /api/stores/{id}/documents/async`) and
+//! re-embed (`POST /api/stores/{id}/reembed`). The request answers 202 with a job id and the work
+//! runs in the background, for an operation a proxy would cut at its ~100 s idle timeout
+//! (`POST /api/eval` went async for the same reason). The lifecycle mirrors `crate::reembed_copy`:
+//! a heartbeat while the job runs, and a running row whose process stopped beating reads `failed`
+//! (`interrupted`). `kind` tells the two apart; the module name is historical and becomes `jobs`
+//! when the modules are split.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,9 +25,10 @@ const BEAT_EVERY: Duration = Duration::from_secs(10);
 /// What a `failed` job says when its task panicked or the error is a 500 (never internals).
 const INTERNAL_MESSAGE: &str = "internal server error";
 /// What a stale `running` job is rewritten to.
-const INTERRUPTED: &str = "interrupted: the process handling this ingest stopped";
+const INTERRUPTED: &str = "interrupted: the process handling this job stopped";
 
-const JOB_COLS: &str = "id, store_id, state, source, chunks, error, started_at, finished_at";
+const JOB_COLS: &str =
+    "id, store_id, state, source, chunks, error, started_at, finished_at, kind, detail";
 
 type JobRow = (
     Uuid,
@@ -36,6 +39,8 @@ type JobRow = (
     Option<String>,
     DateTime<Utc>,
     Option<DateTime<Utc>>,
+    String,
+    serde_json::Value,
 );
 
 fn rfc3339(t: DateTime<Utc>) -> String {
@@ -52,6 +57,8 @@ fn job_of(r: JobRow) -> IngestJob {
         error: r.5,
         started_at: rfc3339(r.6),
         finished_at: r.7.map(rfc3339),
+        kind: r.8,
+        detail: r.9,
     }
 }
 
@@ -60,6 +67,8 @@ fn job_of(r: JobRow) -> IngestJob {
 pub struct IngestJob {
     pub job: Uuid,
     pub store_id: Uuid,
+    /// `ingest` or `reembed`.
+    pub kind: String,
     pub state: String,
     pub source: String,
     pub chunks: i32,
@@ -68,6 +77,8 @@ pub struct IngestJob {
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    /// Free-form outcome: a re-embed records `{stores, chunks, embed_model}` when it finishes.
+    pub detail: serde_json::Value,
 }
 
 /// The work a job carries: owned, because the background task outlives the request.
@@ -78,6 +89,27 @@ pub struct PendingIngest {
     pub text: String,
     pub tag: SourceTag,
     pub knowledge: KnowledgeTag,
+}
+
+/// A task beating `job`'s `heartbeat_at` every [`BEAT_EVERY`] until it is aborted. Abort it on
+/// every exit path, or the beat outlives the job.
+fn heartbeat(pool: sqlx::PgPool, job: Uuid) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(BEAT_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = sqlx::query(
+                "UPDATE ingest_jobs SET heartbeat_at = now() WHERE id = $1 AND state = 'running'",
+            )
+            .bind(job)
+            .execute(&pool)
+            .await
+            {
+                tracing::warn!(%job, error = %e, "background job heartbeat not stored");
+            }
+        }
+    })
 }
 
 impl Engine {
@@ -132,30 +164,45 @@ impl Engine {
         Ok(job_of(row))
     }
 
-    /// One job of `tenant`'s on `store`: 404 for an id that is not. A `running` job whose process
-    /// stopped beating is rewritten `failed` (`interrupted`) before it is answered.
+    /// One async-ingest job of `tenant`'s on `store`: 404 for an id that is not. A `running` job
+    /// whose process stopped beating is rewritten `failed` (`interrupted`) before it is answered.
     pub async fn ingest_job(&self, tenant: Tenant, store: Uuid, job: Uuid) -> Result<IngestJob> {
+        self.job_of_kind(tenant, store, job, "ingest").await
+    }
+
+    /// The shared read behind both `GET` routes: a job of `kind` — another tenant's, another
+    /// store's or another kind's id is 404 (the two routes cannot answer each other's jobs).
+    pub(super) async fn job_of_kind(
+        &self,
+        tenant: Tenant,
+        store: Uuid,
+        job: Uuid,
+        kind: &str,
+    ) -> Result<IngestJob> {
         sqlx::query(
-            "UPDATE ingest_jobs SET state = 'failed', error = $3, finished_at = now() \
-             WHERE id = $1 AND tenant = $2 AND state = 'running' \
-               AND heartbeat_at < now() - make_interval(secs => $4)",
+            "UPDATE ingest_jobs SET state = 'failed', error = $4, finished_at = now() \
+             WHERE id = $1 AND tenant = $2 AND kind = $3 AND state = 'running' \
+               AND heartbeat_at < now() - make_interval(secs => $5)",
         )
         .bind(job)
         .bind(tenant.id())
+        .bind(kind)
         .bind(INTERRUPTED)
         .bind(INGEST_STALE_AFTER.as_secs_f64())
         .execute(&self.pool)
         .await?;
         let row: Option<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {JOB_COLS} FROM ingest_jobs WHERE id = $1 AND tenant = $2 AND store_id = $3"
+            "SELECT {JOB_COLS} FROM ingest_jobs \
+             WHERE id = $1 AND tenant = $2 AND store_id = $3 AND kind = $4"
         )))
         .bind(job)
         .bind(tenant.id())
         .bind(store)
+        .bind(kind)
         .fetch_optional(&self.pool)
         .await?;
         row.map(job_of)
-            .ok_or_else(|| StrataError::NotFound(format!("ingest job {job}")))
+            .ok_or_else(|| StrataError::NotFound(format!("{kind} job {job}")))
     }
 
     /// Runs the ingest while beating; finishes the job `done` with its chunk count, or `failed`
@@ -167,26 +214,7 @@ impl Engine {
         work: PendingIngest,
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) {
-        let beat = {
-            let pool = self.pool.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(BEAT_EVERY);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tick.tick().await;
-                    if let Err(e) = sqlx::query(
-                        "UPDATE ingest_jobs SET heartbeat_at = now() \
-                         WHERE id = $1 AND state = 'running'",
-                    )
-                    .bind(job)
-                    .execute(&pool)
-                    .await
-                    {
-                        tracing::warn!(%job, error = %e, "async ingest heartbeat not stored");
-                    }
-                }
-            })
-        };
+        let beat = heartbeat(self.pool.clone(), job);
         let outcome = self
             .ingest_document_with(
                 tenant,
@@ -218,33 +246,174 @@ impl Engine {
                 (0, Some(format!("{}: {e}", e.code())))
             }
         };
-        let stored = match &failed {
+        if let Err(e) = self
+            .store_outcome(job, i32::try_from(chunks).unwrap_or(i32::MAX), failed, None)
+            .await
+        {
+            tracing::error!(
+                %job,
+                error = %e,
+                "cannot store an async ingest's outcome; it reads as interrupted once stale"
+            );
+        }
+    }
+
+    /// Marks a still-`running` job `done` (with `chunks` and an optional `detail`) or `failed`.
+    /// The `state = 'running'` guard means a job another path already finished is never rewritten.
+    async fn store_outcome(
+        &self,
+        job: Uuid,
+        chunks: i32,
+        failed: Option<String>,
+        detail: Option<serde_json::Value>,
+    ) -> sqlx::Result<sqlx::postgres::PgQueryResult> {
+        match failed {
             None => {
                 sqlx::query(
                     "UPDATE ingest_jobs SET state = 'done', chunks = $2, finished_at = now(), \
-                     heartbeat_at = now() WHERE id = $1 AND state = 'running'",
+                     heartbeat_at = now(), detail = COALESCE($3::jsonb, detail) \
+                     WHERE id = $1 AND state = 'running'",
                 )
                 .bind(job)
-                .bind(i32::try_from(chunks).unwrap_or(i32::MAX))
+                .bind(chunks)
+                .bind(detail)
                 .execute(&self.pool)
                 .await
             }
             Some(message) => {
                 sqlx::query(
                     "UPDATE ingest_jobs SET state = 'failed', error = $2, finished_at = now() \
-                 WHERE id = $1 AND state = 'running'",
+                     WHERE id = $1 AND state = 'running'",
                 )
                 .bind(job)
                 .bind(message)
                 .execute(&self.pool)
                 .await
             }
+        }
+    }
+
+    /// Checks `store_id` is `tenant`'s root, takes a re-embed slot, stores the job `running` and
+    /// starts [`Engine::reembed_tree`] in the background. 404 when the store is not `tenant`'s;
+    /// 422 when it is not a root (a subtree re-embedded below an ancestor mixes two vector spaces
+    /// in that ancestor's rollup); 409 (retryable) when every
+    /// `STRATA_REEMBED_COPY_CONCURRENCY` slot is busy, or (not retryable) when this store already
+    /// has a re-embed running — enforced by `ingest_jobs_one_running_reembed`, not just here.
+    ///
+    /// The row carries no work: [`Engine::reembed_tree`] re-reads the tree, so a job that reads
+    /// `interrupted` is retried by sending the same request again.
+    pub async fn start_reembed(
+        self: &Arc<Self>,
+        tenant: Tenant,
+        store_id: Uuid,
+    ) -> Result<IngestJob> {
+        let parent: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT parent_id FROM stores WHERE id = $1 AND tenant = $2")
+                .bind(store_id)
+                .bind(tenant.id())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(parent) = parent else {
+            return Err(StrataError::NotFound(format!("store {store_id}")));
         };
-        if let Err(e) = stored {
+        if parent.is_some() {
+            return Err(StrataError::InvalidInput(format!(
+                "store {store_id} is not a root: reembed re-embeds a whole tree, from its root"
+            )));
+        }
+        let permit = self
+            .reembed_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StrataError::Conflict {
+                message: format!(
+                    "{} re-embeds are already running; retry when one finishes",
+                    self.cfg.reembed_copy_concurrency
+                ),
+                retryable: true,
+            })?;
+        let job = Uuid::now_v7();
+        let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO ingest_jobs (id, tenant, store_id, state, source, kind, detail) \
+             VALUES ($1, $2, $3, 'running', 'reembed', 'reembed', $4) RETURNING {JOB_COLS}"
+        )))
+        .bind(job)
+        .bind(tenant.id())
+        .bind(store_id)
+        .bind(serde_json::json!({ "batch": crate::reembed::DEFAULT_REEMBED_BATCH }))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+                StrataError::Conflict {
+                    message: format!("a re-embed of store {store_id} is already running"),
+                    retryable: false,
+                }
+            }
+            _ => StrataError::from(e),
+        })?;
+        let engine = Arc::clone(self);
+        let caller = crate::metering::current_caller();
+        tokio::spawn(crate::metering::with_caller(caller, async move {
+            engine
+                .supervise_reembed(tenant, job, store_id, permit)
+                .await;
+        }));
+        tracing::info!(%tenant, %job, store = %store_id, "re-embed started");
+        Ok(job_of(row))
+    }
+
+    /// `tenant`'s re-embed job `job` on `store`: another tenant's, another store's or an ingest
+    /// job's id is 404. A stale `running` row reads `failed` (`interrupted`).
+    pub async fn reembed_job(&self, tenant: Tenant, store: Uuid, job: Uuid) -> Result<IngestJob> {
+        self.job_of_kind(tenant, store, job, "reembed").await
+    }
+
+    /// Runs [`Engine::reembed_tree`] while beating; finishes the job `done` with the chunk count
+    /// and `{stores, chunks, embed_model}`, or `failed` with the error (generic for a 500/panic).
+    async fn supervise_reembed(
+        self: Arc<Self>,
+        tenant: Tenant,
+        job: Uuid,
+        store: Uuid,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let beat = heartbeat(self.pool.clone(), job);
+        let outcome = self
+            .reembed_tree(tenant, store, crate::reembed::DEFAULT_REEMBED_BATCH)
+            .await;
+        beat.abort();
+        let (chunks, detail, failed) = match outcome {
+            Ok(report) => {
+                tracing::info!(
+                    %tenant, %job, stores = report.stores, chunks = report.chunks,
+                    "re-embed done"
+                );
+                let detail = serde_json::json!({
+                    "stores": report.stores,
+                    "chunks": report.chunks,
+                    "embed_model": report.embed_model,
+                });
+                (
+                    i32::try_from(report.chunks).unwrap_or(i32::MAX),
+                    Some(detail),
+                    None,
+                )
+            }
+            Err(e) if e.status() == 500 => {
+                tracing::error!(%job, error = %e, detail = ?e, "re-embed failed");
+                (0, None, Some(INTERNAL_MESSAGE.to_string()))
+            }
+            Err(e) => {
+                tracing::warn!(%job, error = %e, "re-embed failed");
+                (0, None, Some(format!("{}: {e}", e.code())))
+            }
+        };
+        if let Err(e) = self.store_outcome(job, chunks, failed, detail).await {
             tracing::error!(
                 %job,
                 error = %e,
-                "cannot store an async ingest's outcome; it reads as interrupted once stale"
+                "cannot store a re-embed's outcome; it reads as interrupted once stale"
             );
         }
     }
