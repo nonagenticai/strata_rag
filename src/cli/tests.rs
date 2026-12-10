@@ -1,8 +1,9 @@
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 use uuid::Uuid;
 
 use crate::db::stores::StoreKind;
 use crate::engine::StoreView;
+use crate::error::StrataError;
 use crate::query::{QueryResponse, QueryResult, RoutingInfo, Timings};
 use crate::routing::RouteMode;
 use crate::search::Scores;
