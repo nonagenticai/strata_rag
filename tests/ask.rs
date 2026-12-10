@@ -342,7 +342,7 @@ async fn ask_prepared_streams_content_deltas_and_returns_the_same_answer() {
 #[tokio::test]
 async fn the_stream_route_answers_a_pre_stream_failure_as_json() {
     let (engine, _db) = test_engine().await;
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let req = Request::builder()
         .method("POST")
         .uri("/api/ask/stream")
@@ -380,7 +380,7 @@ async fn the_stream_route_emits_retrieval_deltas_then_done() {
     )
     .await;
     let engine = engine.with_chat(common::chat_at(&base, 5));
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let req = Request::builder()
         .method("POST")
         .uri("/api/ask/stream")
@@ -434,7 +434,7 @@ async fn the_stream_route_rewrites_a_marker_split_across_deltas() {
     )
     .await;
     let engine = engine.with_chat(common::chat_at(&base, 5));
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let req = Request::builder()
         .method("POST")
         .uri("/api/ask/stream")
@@ -508,7 +508,7 @@ async fn the_stream_route_loses_no_delta_when_the_consumer_is_slow() {
     )
     .await;
     let engine = engine.with_chat(common::chat_at(&base, 5));
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let req = Request::builder()
         .method("POST")
         .uri("/api/ask/stream")

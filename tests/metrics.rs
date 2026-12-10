@@ -19,7 +19,7 @@ use strata_rag::engine::Engine;
 use tower::ServiceExt;
 
 fn app_of(engine: Engine) -> Router {
-    strata_rag::api::router(Arc::new(engine))
+    strata_rag::api::router(Arc::new(engine)).expect("router")
 }
 
 /// Status, content type and body text of `req`.
