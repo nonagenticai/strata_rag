@@ -347,7 +347,7 @@ production), never a tenant's registration.
 | `STRATA_PROVIDER_KEY` | Base64 of the 32-byte key sealing tenant provider keys. Secret. Required for `PUT /api/tenant/providers` and whenever a stored key exists. |
 | `STRATA_BULK_EMBED_BATCH` / `STRATA_PROVIDER_BULK_CONCURRENCY` | Texts per ingest embed request (default 32) / concurrent ingest embed requests per embed provider (default 2). |
 | `STRATA_HNSW_EF_SEARCH` | `hnsw.ef_search` for the dense search (default 100, 1–1000). See [Search index](#search-index). |
-| `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Requires migration 0027 (the stored `chunks.tsv_english` column and its GIN index, a one-time rewrite of `chunks`). Off until a measurement shows a recall gain; enabling it later costs no rewrite. See [Search index](#search-index). |
+| `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
 | `STRATA_TENANT_QUERY_CONCURRENCY` | Concurrent `POST /api/query`, `/api/ask` and `/api/ask/stream` requests one tenant may run in one process (default 8). The next one is `429 too_many_requests` with `Retry-After: 1`; another tenant is unaffected. The permit is held for the whole request, including the whole SSE stream, and freed when the client disconnects. |
 | `STRATA_TENANT_JOBS` | Background jobs (async ingest, `POST /api/stores/{id}/reembed`, `/reembed-copy`) one tenant may have running (default 4). The next submit is `429 too_many_requests` with `Retry-After: 1`. Counted in the database under a per-tenant lock, so the cap holds across replicas. |
@@ -586,10 +586,12 @@ between the two (or split them), or it fails with 55006 on any non-empty databas
 
 0022 (platform knowledge) adds `platform_packs`, `platform_exclusions` and
 `documents.topic_keys` / `supersedes` (`text[]`, default `{}`, GIN-indexed); it writes no rows.
-0027 adds `chunks.tsv_english`, an English-stemmed `GENERATED ... STORED` tsvector and its GIN
-index behind the opt-in `STRATA_LEXICAL_STEM` list. `ADD COLUMN ... GENERATED ... STORED` rewrites
-`chunks` once under `ACCESS EXCLUSIVE` (reads and writes blocked), then the non-concurrent GIN build
-takes `SHARE` (writes blocked); see `.env.example` for the cost on a large table.
+0027 adds `chunks.tsv_english`, an English-stemmed `GENERATED ... STORED` tsvector, and 0028 its
+GIN index, behind the opt-in `STRATA_LEXICAL_STEM` list. They are split because sqlx runs each file
+in one transaction: 0027's `ADD COLUMN ... GENERATED ... STORED` rewrites `chunks` under `ACCESS
+EXCLUSIVE` (reads and writes blocked; ~0.16 s per 1000 rows, sub-second at the current 1,949
+chunks, 26–32 s at 200k), and 0028's `CREATE INDEX` builds in a separate transaction under `SHARE`
+(reads continue, writes block; ~3.2 s at 200k). See `.env.example` for the cost.
 
 ### Search index
 
@@ -613,11 +615,17 @@ model took (`"exact"` / `"hnsw"`), and `strata_dense_search_groups_total{path}` 
 The lexical list is Postgres full-text over `chunks.tsv`, a `simple`-config tsvector (migration
 0001): exact lexemes, URLs/hosts kept whole, matches in any language, but `cranes` does not match
 `crane`. `STRATA_LEXICAL_STEM` (default off) adds a second, English-stemmed lexical list over
-`chunks.tsv_english` (`to_tsvector('english', text)`, migration 0027) and fuses it as one more RRF
-list at equal weight (`search::LEXICAL_STEM_WEIGHT`), so either word form finds both. The
-unstemmed list still runs and is fused alongside, so a stemmed match only adds candidates. Keep it
-off until a measurement shows a recall gain; the column and GIN index exist either way, so toggling
-the flag never rewrites the table (the migration does that once).
+`chunks.tsv_english` (`to_tsvector('english', text)`, migrations 0027/0028) and fuses it as one
+more RRF list at equal weight (`search::LEXICAL_STEM_WEIGHT`), so either word form finds both. The
+unstemmed list still runs and is fused alongside, so a stemmed match only adds candidates.
+
+Measured on the live corpus (1,949 chunks, read-only) the english list lifts five sample queries
+from 773 to 1,057 chunk-hits (+284, +37%): `answer` 73→187, `deadline` 23→39, `organisation`
+351→379, `password` 137→168, `request` 189→284. A synthetic 200-row corpus confirmed 9 of 10
+lemma pairs gain 8 rows each, but `wolf`/`wolves` gains **zero** — Snowball stems them to `wolf`
+and `wolv`, so irregular plurals are not conflated. That is the one limitation: this is English
+Snowball stemming, not full lemmatisation. The flag stays **off by default**; the column and GIN
+index exist either way, so toggling the flag never rewrites the table (0027 does that once).
 
 ### Re-embedding after a provider switch
 
