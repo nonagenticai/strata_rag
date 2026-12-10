@@ -184,6 +184,8 @@ pub(super) fn chunk_filter(req: &QueryRequest) -> Result<ChunkFilter> {
     Ok(ChunkFilter {
         source_ids,
         metadata,
+        // The fill loop fills this per extra pass; a request never excludes chunks itself.
+        exclude_chunks: Vec::new(),
     })
 }
 

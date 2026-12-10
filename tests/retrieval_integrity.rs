@@ -12,11 +12,15 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use strata_rag::db::search::{ChunkFilter, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS};
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
+use strata_rag::inference::InferenceHandle;
 use strata_rag::query::QueryRequest;
+use strata_rag::search::{CANDIDATES, DenseGroup, search_groups_ef};
 use uuid::Uuid;
 
 use common::{test_config, tn};
@@ -51,8 +55,6 @@ async fn leaf(engine: &Engine) -> Uuid {
 }
 
 #[tokio::test]
-#[ignore = "known defect: the per-document cap is applied after the CANDIDATES cut, so it can \
-            starve top_k; enable when the fill loop (re-query excluding seen chunks) lands"]
 async fn the_diversity_cap_does_not_starve_top_k_when_other_documents_exist() {
     let db = common::TestDb::start().await;
     let engine = Engine::new(
@@ -111,4 +113,93 @@ async fn the_diversity_cap_does_not_starve_top_k_when_other_documents_exist() {
          got {}",
         documents.len()
     );
+}
+
+/// The fill loop must be inert on the paths that were already correct: a small corpus where the
+/// first pass already fills `top_k` (with or without the cap) runs exactly one search pass, and
+/// nothing is ever excluded — `SearchTimings::passes` is the per-call counter that proves the
+/// extra query did not run.
+#[tokio::test]
+async fn the_fill_loop_does_not_requery_when_the_first_pass_fills_top_k() {
+    let db = common::TestDb::start().await;
+    let engine = Engine::new(
+        db.pool.clone(),
+        InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        test_config(),
+    );
+    let leaf = leaf(&engine).await;
+    // Three one-chunk documents that all match: the first pass yields three distinct documents,
+    // more than top_k, so the cap cannot starve it.
+    for n in 0..3 {
+        engine
+            .ingest(
+                tn(),
+                leaf,
+                format!("doc{n}.txt"),
+                None,
+                &format!("note {n} about a quasar seen once during the survey"),
+            )
+            .await
+            .expect("ingest");
+    }
+
+    let inf = InferenceHandle::fake();
+    let qv = inf.embed_one("quasar".to_string()).await.expect("embed");
+    let leaves = [leaf];
+    let groups = [DenseGroup {
+        leaves: &leaves,
+        q_vecs: std::slice::from_ref(&qv),
+    }];
+    let filter = ChunkFilter::default();
+
+    // The cap is on and the first pass already fills top_k: one pass, no re-query.
+    let (hits, timings, _) = search_groups_ef(
+        &db.pool,
+        tn().into(),
+        &inf,
+        &groups,
+        "quasar",
+        2,
+        CANDIDATES,
+        1,
+        &filter,
+        DEFAULT_EF_SEARCH,
+        DEFAULT_EXACT_SCAN_MAX_CHUNKS,
+        false,
+        None,
+    )
+    .await
+    .expect("capped search");
+    assert_eq!(
+        timings.passes, 1,
+        "the first pass filled top_k: the fill loop must not run another query"
+    );
+    assert_eq!(hits.len(), 2, "top_k");
+    let documents: HashSet<Uuid> = hits.iter().map(|h| h.chunk.document_id).collect();
+    assert_eq!(documents.len(), 2, "cap 1: two rows are two documents");
+
+    // `max_per_document == 0` is exactly the pre-fix path: one pass, never an exclusion.
+    let (hits, timings, _) = search_groups_ef(
+        &db.pool,
+        tn().into(),
+        &inf,
+        &groups,
+        "quasar",
+        2,
+        CANDIDATES,
+        0,
+        &filter,
+        DEFAULT_EF_SEARCH,
+        DEFAULT_EXACT_SCAN_MAX_CHUNKS,
+        false,
+        None,
+    )
+    .await
+    .expect("uncapped search");
+    assert_eq!(
+        timings.passes, 1,
+        "max_per_document == 0 must never enter a second pass"
+    );
+    assert_eq!(hits.len(), 2, "top_k");
 }
