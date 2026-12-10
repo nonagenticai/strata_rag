@@ -424,6 +424,16 @@ candidate search, so a filtered query still returns `top_k` hits whenever enough
 | `source_ids` | non-empty list (at most 1000): only chunks of documents whose `source_id` is one of them |
 | `metadata` | JSON object: only chunks of documents whose `metadata` contains it (`@>`), e.g. `{"lang":"en"}` |
 
+Ranking knobs (all optional; a request can only make a search cheaper or narrower than the
+deployment's configuration):
+
+| field | rule |
+|---|---|
+| `max_chunks_per_document` | at most this many chunks of any one document in the result (default 3; `0` = no cap) — diversity, so `top_k` is not several passages of one document |
+| `rerank_candidates` | cross-encoder budget, floored at `top_k` (every returned row is reranked) and capped at the deployment's `STRATA_RERANK_CANDIDATES` |
+| `ef_search` | `hnsw.ef_search` for this query, at most the deployment's `STRATA_HNSW_EF_SEARCH` |
+| `exact_scan_max_chunks` | exact-scan cutoff for this query, at most the deployment's `STRATA_EXACT_SCAN_MAX_CHUNKS` (`0` = always HNSW) |
+
 Platform precedence fields (see [Platform knowledge](#platform-knowledge)):
 
 | field | rule |
