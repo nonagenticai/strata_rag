@@ -130,9 +130,10 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
         )
         // Inner: the budget. Outer: tower-http answers 408 with an empty body, so the rewrite has
         // to sit outside the timeout to see that response.
-        .layer(TimeoutLayer::new(std::time::Duration::from_millis(
-            engine.cfg.request_timeout_ms,
-        )))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            std::time::Duration::from_millis(engine.cfg.request_timeout_ms),
+        ))
         .layer(map_response(json_408));
     timed
         .merge(untimed)
