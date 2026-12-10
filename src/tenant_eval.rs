@@ -586,18 +586,20 @@ pub async fn prepare(
         .collect();
     let all_leaves: Vec<Uuid> = leaves.iter().map(|(id, _)| *id).collect();
 
-    // (document id) -> (store, source, title), the tenant's documents in scope
-    let docs: Vec<(Uuid, Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT d.id, d.store_id, d.source, d.title FROM documents d \
-         JOIN stores s ON s.id = d.store_id WHERE s.tenant = $1",
+    // (document id) -> (source, title), the evaluated tree's documents. Scoped in SQL by the leaf
+    // set: a tenant whose other trees are large must not have every document it owns loaded and
+    // then filtered in Rust (the pod's memory limit is 1 GiB). Documents only ever belong to
+    // leaves (the schema trigger), so the leaf set is the whole scope. No `LIMIT`: dropping rows
+    // here would turn a valid `expected_document` into "not in tree".
+    let docs: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT d.id, d.source, d.title FROM documents d WHERE d.store_id = ANY($1)",
     )
-    .bind(tenant.id())
+    .bind(&all_leaves)
     .fetch_all(&engine.pool)
     .await?;
     let docs: HashMap<Uuid, (String, Option<String>)> = docs
         .into_iter()
-        .filter(|(_, store, _, _)| scope.contains(store))
-        .map(|(id, _, source, title)| (id, (source, title)))
+        .map(|(id, source, title)| (id, (source, title)))
         .collect();
     let wanted_chunks: Vec<Uuid> = questions
         .iter()

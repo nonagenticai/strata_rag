@@ -12,7 +12,10 @@ use uuid::Uuid;
 
 async fn app() -> (Router, common::TestDb) {
     let (engine, db) = common::test_engine().await;
-    (strata_rag::api::router(Arc::new(engine)), db)
+    (
+        strata_rag::api::router(Arc::new(engine)).expect("router"),
+        db,
+    )
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -503,7 +506,7 @@ async fn health_probes_upstreams_once_per_ttl() {
     engine.laya_health = Some(Arc::new(
         LayaClient::new(&laya, Secret::new("ltok"), "jev-latest", 800).unwrap(),
     ));
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
 
     let ((s1, a), (s2, b)) = tokio::join!(
         send(&app, bare_req("GET", "/health")),

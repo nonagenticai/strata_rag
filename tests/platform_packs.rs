@@ -23,7 +23,11 @@ async fn app(enabled: bool) -> (Router, sqlx::PgPool, common::TestDb) {
         engine.cfg = common::platform_config();
     }
     let pool = db.pool.clone();
-    (strata_rag::api::router(Arc::new(engine)), pool, db)
+    (
+        strata_rag::api::router(Arc::new(engine)).expect("router"),
+        pool,
+        db,
+    )
 }
 
 /// Sends `method uri` as `tenant`, with a JSON `body` when given.

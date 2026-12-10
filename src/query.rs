@@ -39,6 +39,11 @@ const RESOLVE_CONCURRENCY: usize = 8;
 /// Search never returns more than `CANDIDATES` rows, so a larger `top_k` is rejected, not silently capped.
 pub const MAX_TOP_K: usize = CANDIDATES;
 
+/// Widest beam one query may ask for. Routing expands the beam into provider calls
+/// (`embed_select` takes `2 * beam`), so an unbounded beam would let one request fan out across the
+/// whole tree; the cap is the same bound [`MAX_QUERY_STORES`] puts on how many stores a query names.
+pub const MAX_BEAM: usize = MAX_QUERY_STORES;
+
 /// Longest accepted query, in chars (a question, not a document; bounds tokenizer + laya work).
 pub const MAX_QUERY_CHARS: usize = 4096;
 
@@ -295,10 +300,11 @@ fn validate(req: &QueryRequest) -> Result<()> {
             req.top_k
         )));
     }
-    if req.beam == 0 {
-        return Err(StrataError::InvalidInput(
-            "beam must be at least 1".to_string(),
-        ));
+    if !(1..=MAX_BEAM).contains(&req.beam) {
+        return Err(StrataError::InvalidInput(format!(
+            "beam must be between 1 and {MAX_BEAM}, got {}",
+            req.beam
+        )));
     }
     if !req.min_score.is_finite() {
         return Err(StrataError::InvalidInput(
@@ -1115,6 +1121,30 @@ mod tests {
         let n = QueryRequest::new("x");
         assert_eq!((n.top_k, n.beam, n.route_mode), (8, 3, RouteMode::Hybrid));
         assert!((n.min_score - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn beam_is_bounded_like_every_other_knob() {
+        let ok = QueryRequest {
+            beam: MAX_BEAM,
+            ..QueryRequest::new("x")
+        };
+        assert!(validate(&ok).is_ok(), "the cap itself is accepted");
+        for beam in [0, MAX_BEAM + 1] {
+            let bad = QueryRequest {
+                beam,
+                ..QueryRequest::new("x")
+            };
+            match validate(&bad) {
+                Err(StrataError::InvalidInput(m)) => {
+                    assert!(
+                        m.contains(&MAX_BEAM.to_string()),
+                        "message names the cap: {m}"
+                    );
+                }
+                other => panic!("beam {beam} must be rejected, got {other:?}"),
+            }
+        }
     }
 
     #[test]

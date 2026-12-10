@@ -71,7 +71,7 @@ fn post_json(uri: &str, body: Value, headers: &[(&str, String)]) -> Request<Body
 async fn api_calls_emit_one_event_per_provider_call_with_the_callers_attribution() {
     let (engine, _db) = test_engine().await;
     let (engine, mut rx) = metered(engine);
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let (project, app_id, actor, licence) = (
         Uuid::now_v7(),
         Uuid::now_v7(),

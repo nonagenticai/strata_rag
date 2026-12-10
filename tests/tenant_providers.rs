@@ -231,7 +231,7 @@ async fn engine_on(db: &TestDb, toml: &str) -> Arc<Engine> {
 async fn setup(toml: &str) -> (Arc<Engine>, Router, TestDb) {
     let db = TestDb::start().await;
     let engine = engine_on(&db, toml).await;
-    let app = strata_rag::api::router(engine.clone());
+    let app = strata_rag::api::router(engine.clone()).expect("router");
     (engine, app, db)
 }
 
@@ -802,7 +802,7 @@ async fn keys_need_strata_provider_key() {
         Arc::new(strata_rag::text::WhitespaceCounter),
         test_config(),
     ));
-    let app = strata_rag::api::router(no_key);
+    let app = strata_rag::api::router(no_key).expect("router");
     let (s, v) = put(
         &app,
         TENANT,
@@ -814,7 +814,7 @@ async fn keys_need_strata_provider_key() {
 
     // a stored key makes a process without STRATA_PROVIDER_KEY refuse to start
     let with_key = engine_on(&db, LOCAL_EU).await;
-    let app = strata_rag::api::router(with_key);
+    let app = strata_rag::api::router(with_key).expect("router");
     let (s, _) = put(
         &app,
         TENANT,
@@ -929,7 +929,7 @@ async fn a_stored_internal_host_is_refused_without_calling_out() {
     // a tree built through a dev engine that allows the loopback mock ...
     let local = engine_on(&db, LOCAL_EU).await;
     let (s, _) = put(
-        &strata_rag::api::router(local.clone()),
+        &strata_rag::api::router(local.clone()).expect("router"),
         TENANT,
         json!({"embed": embed_reg(&a, "m", None), "rerank": rerank_reg(&a, None)}),
     )
@@ -1495,7 +1495,7 @@ async fn test_probe_emits_no_cost_event() {
         )
         .with_metering(metering),
     );
-    let app = strata_rag::api::router(engine.clone());
+    let app = strata_rag::api::router(engine.clone()).expect("router");
     let drain = |rx: &mut tokio::sync::mpsc::Receiver<strata_rag::metering::CostEvent>| {
         let mut n = 0;
         while rx.try_recv().is_ok() {

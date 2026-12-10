@@ -47,7 +47,11 @@ async fn platform_app() -> (Router, Arc<Engine>, common::TestDb) {
         Arc::new(strata_rag::text::WhitespaceCounter),
         cfg,
     ));
-    (strata_rag::api::router(Arc::clone(&engine)), engine, db)
+    (
+        strata_rag::api::router(Arc::clone(&engine)).expect("router"),
+        engine,
+        db,
+    )
 }
 
 /// A root router with one leaf, owned by `tenant`; returns the leaf.

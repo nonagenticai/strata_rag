@@ -885,7 +885,12 @@ async fn app_with_tree() -> (Router, Arc<Engine>, Tree, common::TestDb) {
     engine.cfg.api_tokens = vec![ApiToken::new(TokenScope::AnyTenant, TOKEN)];
     let t = build_tree(&engine).await;
     let engine = Arc::new(engine);
-    (strata_rag::api::router(Arc::clone(&engine)), engine, t, db)
+    (
+        strata_rag::api::router(Arc::clone(&engine)).expect("router"),
+        engine,
+        t,
+        db,
+    )
 }
 
 fn assert_error(s: StatusCode, v: &Value, want: StatusCode, code: &str) {
