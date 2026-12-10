@@ -90,6 +90,7 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
         )
         .route("/api/eval/runs", get(eval_api::list_runs))
         .route("/api/eval/runs/{id}", get(eval_api::get_run))
+        .route("/api/tenant", delete(handlers::purge_tenant))
         .route(
             "/api/tenant/providers",
             get(handlers::get_tenant_providers).put(handlers::put_tenant_providers),

@@ -68,6 +68,14 @@ pub struct Engine {
     pub reembed_slots: Arc<tokio::sync::Semaphore>,
 }
 
+/// What [`Engine::purge_tenant`] removed. Metering rows are billing records and are kept.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TenantPurge {
+    pub stores: i64,
+    pub documents: i64,
+    pub chunks: i64,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StoreView {
     pub id: Uuid,
@@ -779,6 +787,73 @@ impl Engine {
         crate::db::retry_once(|| self.delete_store_tx(tenant, id, recursive)).await?;
         self.cache.invalidate(tenant).await;
         Ok(())
+    }
+
+    /// Erases everything `tenant` owns, for `DELETE /api/tenant`: its stores (and with them, by
+    /// cascade, documents, chunks and store providers), tenant providers, eval questions, runs and
+    /// results, re-embed copy jobs, platform exclusions and its store-generation row — in one
+    /// transaction. **Metering/outbox rows are billing records and are never purged.**
+    ///
+    /// Refuses the deployment's platform owner (409): that tenant owns the shared packs, which are
+    /// not its private data. A published pack's root also blocks the store delete, as for
+    /// `delete_store` — the pack must be retired first.
+    pub async fn purge_tenant(&self, tenant: Tenant) -> Result<TenantPurge> {
+        if self.cfg.platform_owner == Some(tenant) {
+            return Err(StrataError::Conflict {
+                message: "the platform knowledge owner cannot be purged: it owns the shared packs"
+                    .to_string(),
+                retryable: false,
+            });
+        }
+        let mut tx = self.pool.begin().await?;
+        // counted before the delete: after it the rows are gone with the cascade
+        let (stores, documents, chunks): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM stores WHERE tenant = $1), \
+                    (SELECT count(*) FROM documents d JOIN stores s ON s.id = d.store_id \
+                      WHERE s.tenant = $1), \
+                    (SELECT count(*) FROM chunks c JOIN stores s ON s.id = c.store_id \
+                      WHERE s.tenant = $1)",
+        )
+        .bind(tenant.id())
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM reembed_copy_jobs WHERE tenant = $1")
+            .bind(tenant.id())
+            .execute(&mut *tx)
+            .await?;
+        // `stores.parent_id` is ON DELETE RESTRICT, so the tree goes deepest first: each round
+        // removes every store that no longer has a child (the codebase's own recursive delete does
+        // the same by depth). A cycle is impossible (the FK and the parent-kind trigger).
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM stores s WHERE s.tenant = $1 AND NOT EXISTS \
+                   (SELECT 1 FROM stores c WHERE c.parent_id = s.id)",
+            )
+            .bind(tenant.id())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if deleted == 0 {
+                break;
+            }
+        }
+        for sql in [
+            "DELETE FROM tenant_providers WHERE tenant = $1",
+            "DELETE FROM eval_runs WHERE tenant = $1",
+            "DELETE FROM eval_questions WHERE tenant = $1",
+            "DELETE FROM platform_exclusions WHERE tenant = $1",
+            // last: the stores trigger bumps this row on every store delete
+            "DELETE FROM store_generations WHERE tenant = $1",
+        ] {
+            sqlx::query(sql).bind(tenant.id()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        self.cache.invalidate(tenant).await;
+        Ok(TenantPurge {
+            stores,
+            documents,
+            chunks,
+        })
     }
 
     async fn delete_store_tx(&self, tenant: Tenant, id: Uuid, recursive: bool) -> Result<()> {
