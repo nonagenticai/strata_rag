@@ -778,6 +778,7 @@ fn is_poison_code(code: &str) -> bool {
     code.starts_with("22") || code.starts_with("23")
 }
 
+#[derive(Debug)]
 enum WriteFailure {
     Transient(String),
     Poison(String),
