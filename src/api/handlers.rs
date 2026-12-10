@@ -232,11 +232,12 @@ pub(crate) fn parse_ingest_body(
     let media = media_type(headers);
     let (text, source, title, tag, knowledge) = match media.as_str() {
         "application/json" => {
-            // The body is already bounded by `RequestBodyLimitLayer` (`MAX_BODY_BYTES`, 16 MiB)
-            // before any handler sees it, and the target is a concrete struct with
-            // `deny_unknown_fields`; serde cannot construct behaviour from this type, so the
-            // "unsafe deserialization" alert (code-scanning #13) is a false positive here.
-            // codeql[rust/unsafe-deserialization]
+            // The body is bounded by `RequestBodyLimitLayer` (`MAX_BODY_BYTES`, 16 MiB) before any
+            // handler sees it, and the target is a concrete struct with `deny_unknown_fields`.
+            // CodeQL's `rust/unsafe-deserialization` flags every `serde_json::from_*` in this repo
+            // (code-scanning #12, #13, #14-19, tests included) because Rust has no CodeQL
+            // suppression comments and its only barriers are numeric/boolean/fieldless-enum
+            // types. The alert is a false positive here, and "CodeQL" is not a required check.
             let j: IngestJson = serde_json::from_slice(&body)
                 .map_err(|e| StrataError::InvalidInput(format!("invalid JSON body: {e}")))?;
             let tag = SourceTag {
