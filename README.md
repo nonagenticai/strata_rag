@@ -227,6 +227,14 @@ existing stores 409 until they are re-embedded.
   through a filtering resolver (no proxy, no redirects), so a name that later re-resolves to an
   internal address fails to connect. `providers.toml` defaults are operator-set and exempt.
 
+`DELETE /api/tenant` with `{"confirm":"<your tenant uuid>"}` erases everything the caller's tenant
+owns: its stores (and with them documents, chunks and store providers), tenant providers, eval
+questions/runs/results, re-embed copy jobs, platform exclusions and its generation row. It answers
+`{stores, documents, chunks}`. **Metering/outbox rows are billing records and are never purged.**
+The `confirm` value must be the caller's own tenant id (`422` otherwise), because the route is
+irreversible. The deployment's platform owner (`STRATA_PLATFORM_OWNER`) is refused with `409`: it
+owns the shared packs.
+
 `GET /api/tenant/providers` (and the PUT's answer) shows per capability `source`
 (`tenant` | `default` | `unconfigured`); a registration adds `base_url, dialect, model, model_id,
 dims, regions, zdr, timeout_ms, concurrency, has_api_key, updated_at`, a dev default only
