@@ -211,7 +211,7 @@ async fn the_api_answers_409_embed_model_mismatch() {
     let (engine, _db) = common::test_engine().await;
     let (_root, leaf) = tree(&engine).await;
     set_model(&engine, leaf, "old/embedder@1024").await;
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
 
     let (s, v) = call(&app, "POST", "/api/query", json!({"query": "whale"})).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
@@ -254,7 +254,7 @@ async fn a_new_store_under_a_router_of_another_model_is_refused() {
     // the direct parent mismatching is refused the same way, and through the API as 409
     set_model(&engine, root, "BAAI/bge-m3@1024").await;
     set_model(&engine, mid, "old/embedder@1024").await;
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let (s, v) = call(
         &app,
         "POST",

@@ -62,6 +62,10 @@ pub struct Engine {
     /// One `/health` probe at a time, held by the task running it; callers never wait on it once a
     /// report is cached.
     health_slot: Arc<tokio::sync::Semaphore>,
+    /// Concurrent re-embed copies this process runs (`STRATA_REEMBED_COPY_CONCURRENCY`). Each
+    /// copy holds one permit for its whole life; a request beyond the cap is refused with a
+    /// retryable 409 instead of piling another job onto the pool and the CPU.
+    pub reembed_slots: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -480,6 +484,7 @@ impl Engine {
             laya_health: None,
             metering: None,
             query_cache: crate::query_cache::QueryEmbedCache::new(cfg.query_embed_cache),
+            reembed_slots: Arc::new(tokio::sync::Semaphore::new(cfg.reembed_copy_concurrency)),
             cfg,
             eval_slots: EvalSlots::default(),
             eval_tasks: Arc::default(),

@@ -451,9 +451,15 @@ pub async fn ask_stream(
         "providers": &prepared.resp.providers,
     });
     let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<SseEvent, Infallible>>(64);
-    let _ = tx.try_send(Ok(SseEvent::default()
-        .event("retrieval")
-        .data(retrieval.to_string())));
+    // A fresh channel of capacity 64: the only error is the consumer having left already.
+    if tx
+        .try_send(Ok(SseEvent::default()
+            .event("retrieval")
+            .data(retrieval.to_string())))
+        .is_err()
+    {
+        tracing::debug!("ask stream: client left before the retrieval frame");
+    }
     tokio::spawn(async move {
         // Deltas carry the same text `done` carries: a citation marker that resolves to a source
         // URL is rewritten as it streams, so a consumer that renders preview text (care-bus's
@@ -477,12 +483,16 @@ pub async fn ask_stream(
             engine.ask_prepared(prepared, &mut on_delta).await
         };
         let tail = streamed.finish();
-        if !tail.is_empty() {
-            let _ = sink.push(&tail);
+        if !tail.is_empty()
+            && let Err(e) = sink.push(&tail)
+        {
+            tracing::debug!(error = %e, "ask stream: the held tail was not delivered");
         }
         // Whatever was held while the channel was full goes out before `done`, in order: the
         // deltas concatenate to exactly the answer `done` carries.
-        let _ = sink.flush().await;
+        if let Err(e) = sink.flush().await {
+            tracing::debug!(error = %e, "ask stream: the held deltas were not flushed");
+        }
         let frame = match result {
             Ok(resp) => {
                 crate::metrics::record_ask_timings(&resp.timings_ms);
@@ -504,7 +514,9 @@ pub async fn ask_stream(
                     .data(serde_json::json!({ "code": e.code(), "message": message }).to_string())
             }
         };
-        let _ = tx.send(Ok(frame)).await;
+        if tx.send(Ok(frame)).await.is_err() {
+            tracing::debug!("ask stream: client left before the final frame");
+        }
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))

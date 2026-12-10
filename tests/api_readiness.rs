@@ -20,7 +20,7 @@ use uuid::Uuid;
 const TOKEN: &str = "s3cret-token-1";
 
 fn app_of(engine: Engine) -> Router {
-    strata_rag::api::router(Arc::new(engine))
+    strata_rag::api::router(Arc::new(engine)).expect("router")
 }
 
 async fn send_full(app: &Router, req: Request<Body>) -> (StatusCode, Value, axum::http::HeaderMap) {
