@@ -772,6 +772,7 @@ async fn search_helpers_return_nothing_for_another_tenants_ids() {
     let filtered = ChunkFilter {
         source_ids: None,
         metadata: Some(json!({})),
+        exclude_chunks: Vec::new(),
     };
     // the owner finds the chunk, through both the plain and the filtered statements
     for filter in [&f, &filtered] {

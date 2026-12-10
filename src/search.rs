@@ -21,6 +21,10 @@ use crate::tenant::Tenant;
 
 pub const RRF_K: f32 = 60.0;
 pub const CANDIDATES: usize = 50;
+/// Total search passes `search_groups_ef` may run when the per-document cap starves `top_k`: the
+/// first pass plus at most three re-queries excluding the chunk ids each completed pass fetched.
+/// Each extra pass is bounded by `CANDIDATES` rows per list, like the first.
+const MAX_FILL_PASSES: usize = 4;
 /// RRF weight of the English-stemmed lexical list when `STRATA_LEXICAL_STEM` is on. Equal to the
 /// unstemmed lexical list's 1.0: it is a different matcher over the same query (stemmed vs exact
 /// lexeme), not a supplement of the same one, and a document matching both legitimately earns both
@@ -78,6 +82,9 @@ pub struct Precedence {
 pub struct SearchTimings {
     pub search: u64,
     pub rerank: u64,
+    /// Dense+lexical search passes run: 1 unless the per-document cap starved `top_k` and the fill
+    /// loop re-queried (`search_groups_ef`). Diagnostic only — not reported in `Timings`.
+    pub passes: u32,
 }
 
 pub(crate) fn elapsed_ms(t: Instant) -> u64 {
@@ -217,6 +224,15 @@ pub struct GroupSearch {
 /// path at most `exact_max_chunks` (0 = never), else the HNSW path (`choose_dense_path`). Also
 /// answers each non-empty group's dense-search time and path, in `groups` order. Only `owners`'
 /// leaves and chunks are read; `prec` (when given) ranks platform rows under tenant rows.
+///
+/// `max_per_document > 0` caps how many chunks one document contributes. Because the cap runs
+/// after a pass' fetch, one document can fill the candidate pool and starve `top_k`; when that
+/// happens, up to `MAX_FILL_PASSES - 1` more passes re-query excluding the chunk ids each
+/// completed pass fetched, and their fused order is appended after the previous pass'. That bound
+/// is finite: at most `MAX_FILL_PASSES` (4) passes of `CANDIDATES` (50) fetched rows each, so a
+/// single document with more than ~200 high-ranking chunks still floods every pass and can leave
+/// `top_k` unfilled. With `max_per_document == 0`, or when the first pass already fills `top_k`,
+/// exactly one pass runs.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_groups_ef(
     pool: &sqlx::PgPool,
@@ -241,87 +257,12 @@ pub async fn search_groups_ef(
     if groups.is_empty() || top_k == 0 {
         return Ok((Vec::new(), SearchTimings::default(), Vec::new()));
     }
-    let all_leaves: Vec<Uuid> = groups
-        .iter()
-        .flat_map(|g| g.leaves.iter().copied())
-        .collect();
     let t_search = Instant::now();
     let limit = CANDIDATES as i64;
-    let dense_fut = futures_util::future::try_join_all(groups.iter().map(|g| async move {
-        let t = Instant::now();
-        let path = if exact_max_chunks == 0 {
-            DensePath::Hnsw // no count needed
-        } else {
-            choose_dense_path(
-                leaf_set_chunks(pool, owners, g.leaves).await?,
-                exact_max_chunks,
-            )
-        };
-        crate::metrics::record_dense_path(path);
-        let lists =
-            futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
-                dense_search_path(pool, owners, g.leaves, v, limit, filter, ef_search, path)
-            }))
-            .await?;
-        Ok::<_, StrataError>((
-            lists,
-            GroupSearch {
-                ms: elapsed_ms(t),
-                path,
-            },
-        ))
-    }));
-    let lex_fut = lexical_search(pool, owners, &all_leaves, q_text, limit, filter);
-    // `STRATA_LEXICAL_STEM` (default off): a third, English-stemmed lexical list. Off = the
-    // stemmed statement is never run and the fused input is exactly the pre-existing lists.
-    let (dense_groups, lexical, lexical_stem) = if lexical_stem {
-        let (dense, lexical, stem) = tokio::join!(
-            dense_fut,
-            lex_fut,
-            lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter)
-        );
-        (dense?, lexical?, Some(stem?))
-    } else {
-        let (dense, lexical) = tokio::join!(dense_fut, lex_fut);
-        (dense?, lexical?, None)
-    };
-    let group_searches: Vec<GroupSearch> = dense_groups.iter().map(|(_, g)| *g).collect();
-    let mut lists: Vec<Vec<Uuid>> = Vec::new();
-    let mut weights: Vec<f32> = Vec::new();
-    for (group_lists, _) in &dense_groups {
-        lists.extend(
-            group_lists
-                .iter()
-                .map(|l| l.iter().map(|(id, _)| *id).collect::<Vec<Uuid>>()),
-        );
-        weights.extend(crate::expand::dense_weights(group_lists.len()));
-    }
-    let dense_lists: Vec<&Vec<(Uuid, f32)>> =
-        dense_groups.iter().flat_map(|(l, _)| l.iter()).collect();
-    // the best similarity over the chunk's own model's vectors (a chunk sits in one leaf, so in
-    // one group: similarities of different models never meet here)
-    let mut dense_by: HashMap<Uuid, f32> = HashMap::new();
-    for (id, sim) in dense_lists.iter().copied().flatten() {
-        let best = dense_by.entry(*id).or_insert(*sim);
-        *best = best.max(*sim);
-    }
-    let mut lexical_by: HashMap<Uuid, f32> = lexical.iter().copied().collect();
-    lists.push(lexical.iter().map(|(id, _)| *id).collect());
-    weights.push(1.0);
-    // The optional third list: English-stemmed lexical. Appended last, so an off flag (None) is
-    // byte-identical to the pre-existing dense + lexical fusion. A chunk found only by the stemmed
-    // list still reports a lexical score (`scores.lexical`), so no row is left with no list score.
-    if let Some(stem) = lexical_stem.as_ref() {
-        for (id, score) in stem {
-            lexical_by.entry(*id).or_insert(*score);
-        }
-        lists.push(stem.iter().map(|(id, _)| *id).collect());
-        weights.push(LEXICAL_STEM_WEIGHT);
-    }
-    let fused = rrf_weighted(&lists, &weights, RRF_K);
     // Every returned row must carry a rerank score (an unreranked row ranks below every reranked
     // one), so the budget is at least `top_k`. A per-document cap can drop rows, so the FETCH
-    // budget grows with it (cheap SQL) while the rerank budget stays bounded by CANDIDATES.
+    // budget of a pass grows with it (cheap SQL) while the rerank budget stays bounded by
+    // CANDIDATES.
     let rerank_budget = rerank_candidates.max(top_k).min(CANDIDATES);
     // With a diversity cap the fetch spans the whole candidate budget: a document that floods the
     // fused list must not starve top_k of the other documents.
@@ -330,43 +271,107 @@ pub async fn search_groups_ef(
     } else {
         CANDIDATES
     };
-    let ids: Vec<Uuid> = fused.iter().take(fetch_budget).map(|(id, _)| *id).collect();
-    let mut by_id: HashMap<Uuid, ChunkText> = fetch_chunks(pool, owners, &ids)
-        .await?
-        .into_iter()
-        .map(|c| (c.chunk_id, c))
-        .collect();
-    // RRF order; a chunk deleted between search and fetch simply drops out.
-    let mut candidates: Vec<ScoredChunk> = ids
-        .iter()
-        .filter_map(|id| by_id.remove(id))
-        .map(|chunk| ScoredChunk {
-            scores: Scores {
-                dense: dense_by.get(&chunk.chunk_id).copied(),
-                lexical: lexical_by.get(&chunk.chunk_id).copied(),
-                rerank: None,
-            },
-            layer: owners.layer_of(chunk.owner),
-            chunk,
-        })
-        .collect();
-    // shadowing, strongest precedence rule: before the rerank, so a shadowed platform row never
-    // takes a rerank slot
-    if let Some(p) = prec {
-        candidates.retain(|c| {
-            c.layer != Layer::Platform || !precedence::shadowed(&c.chunk.topic_keys, &p.shadow)
-        });
+    // The per-document cap is applied AFTER a pass' fetch, so one document's chunks can fill the
+    // whole fused pool and leave fewer than `top_k` rows. When that happens (and only then), run
+    // further passes that exclude the chunk ids already fetched — the caller's `exclude_chunks`
+    // plus every completed pass' `ids` — and append each pass' fused order after the previous one.
+    // Only FETCHED ids are excluded: an id fused past the fetch budget was never fetched and must
+    // stay eligible for a later pass. The cap counts across all passes, so a later pass can never
+    // add a second chunk of a document an earlier pass already filled. At most `MAX_FILL_PASSES`
+    // passes (4 x 50 fetched rows), so a document with more than ~200 high-ranking chunks still
+    // floods every pass that remains; `max_per_document == 0` never enters a second pass and never
+    // sets `exclude_chunks`.
+    let mut paths: Option<Vec<DensePath>> = None;
+    let mut group_searches: Vec<GroupSearch> = Vec::new();
+    let mut seen: HashSet<Uuid> = filter.exclude_chunks.iter().copied().collect();
+    let mut pass_filter = filter.clone();
+    let mut candidates: Vec<ScoredChunk> = Vec::new();
+    let mut per_doc: HashMap<Uuid, usize> = HashMap::new();
+    let mut pass_no: usize = 0;
+    loop {
+        pass_no += 1;
+        let pass = search_pass(
+            pool,
+            owners,
+            &groups,
+            paths.as_deref(),
+            q_text,
+            limit,
+            &pass_filter,
+            ef_search,
+            exact_max_chunks,
+            lexical_stem,
+        )
+        .await?;
+        if pass_no == 1 {
+            group_searches = pass.group_searches;
+            paths = Some(pass.paths);
+        }
+        let fused = rrf_weighted(&pass.lists, &pass.weights, RRF_K);
+        let ids: Vec<Uuid> = fused.iter().take(fetch_budget).map(|(id, _)| *id).collect();
+        let mut by_id: HashMap<Uuid, ChunkText> = fetch_chunks(pool, owners, &ids)
+            .await?
+            .into_iter()
+            .map(|c| (c.chunk_id, c))
+            .collect();
+        // RRF order; a chunk deleted between search and fetch simply drops out. Shadowing (the
+        // strongest precedence rule) drops a platform row before the cap or the rerank sees it.
+        for id in &ids {
+            let Some(chunk) = by_id.remove(id) else {
+                continue;
+            };
+            let layer = owners.layer_of(chunk.owner);
+            if prec.is_some_and(|p| {
+                layer == Layer::Platform && precedence::shadowed(&chunk.topic_keys, &p.shadow)
+            }) {
+                continue;
+            }
+            if max_per_document > 0 {
+                let n = per_doc.entry(chunk.document_id).or_insert(0);
+                if *n >= max_per_document {
+                    continue;
+                }
+                *n += 1;
+            }
+            candidates.push(ScoredChunk {
+                scores: Scores {
+                    dense: pass.dense_by.get(&chunk.chunk_id).copied(),
+                    lexical: pass.lexical_by.get(&chunk.chunk_id).copied(),
+                    rerank: None,
+                },
+                layer,
+                chunk,
+            });
+        }
+        // Stop once the cap has not starved top_k (the common case, and every pass with
+        // `max_per_document == 0`), once no list filled — nothing more exists — or once the
+        // extra-pass budget is spent.
+        let starved = max_per_document > 0 && candidates.len() < top_k;
+        if !starved || pass.all_short || pass_no >= MAX_FILL_PASSES {
+            break;
+        }
+        // Grow the exclusion by exactly the ids this pass FETCHED, never its whole fused list: an
+        // id fused past `fetch_budget` was never fetched, so excluding it would hide a genuinely
+        // eligible chunk from every later pass forever. `seen` began as the caller's
+        // `exclude_chunks`, so after each pass it is the union of those exclusions and the ids
+        // fetched by every completed pass — exactly what a later pass must not fetch again.
+        seen.extend(ids.iter().copied());
+        pass_filter.exclude_chunks = seen.iter().copied().collect();
     }
     let search = elapsed_ms(t_search);
-    // Diversity before the rerank slot is spent: without this, top_k can be N chunks of one
-    // document even when the tree holds N better answers.
-    let mut candidates = cap_per_document(candidates, max_per_document);
+    let passes = u32::try_from(pass_no).unwrap_or(u32::MAX);
+    // Across all passes the rerank budget is still the first `rerank_budget` rows of the combined
+    // order, never one budget per pass: extra passes add candidates, not rerank calls.
     let n_rerank = rerank_budget.min(candidates.len());
     if n_rerank == 0 {
         let candidates = apply_precedence(candidates, prec, top_k);
         return Ok((
             candidates,
-            SearchTimings { search, rerank: 0 },
+            SearchTimings {
+                search,
+                rerank: 0,
+                passes,
+            },
             group_searches,
         ));
     }
@@ -401,26 +406,137 @@ pub async fn search_groups_ef(
         SearchTimings {
             search,
             rerank: elapsed_ms(t_rerank),
+            passes,
         },
         group_searches,
     ))
 }
 
-/// Keeps at most `max` chunks of any one document, preserving order (`0` = no cap). Diversity
-/// control, applied before the rerank budget is spent: without it `top_k` can be several chunks of
-/// one document while the tree holds better answers elsewhere.
-fn cap_per_document(hits: Vec<ScoredChunk>, max: usize) -> Vec<ScoredChunk> {
-    if max == 0 {
-        return hits;
+/// One fill pass of `search_groups_ef`: every dense group's vectors plus the lexical list (and
+/// the English-stemmed list when `lexical_stem`) over one `ChunkFilter`, returned as fused-input
+/// lists with the same order and weights the first pass uses. `paths` is `None` on the first pass
+/// (choose the dense path from the leaf counts and time that choice with the searches); later
+/// passes reuse the chosen paths, since the leaf counts cannot have changed.
+struct PassResult {
+    group_searches: Vec<GroupSearch>,
+    paths: Vec<DensePath>,
+    lists: Vec<Vec<Uuid>>,
+    weights: Vec<f32>,
+    dense_by: HashMap<Uuid, f32>,
+    lexical_by: HashMap<Uuid, f32>,
+    /// Every list held fewer than `CANDIDATES` rows: excluding more chunks cannot find any.
+    all_short: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_pass(
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    groups: &[DenseGroup<'_>],
+    paths: Option<&[DensePath]>,
+    q_text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+    ef_search: u32,
+    exact_max_chunks: u64,
+    lexical_stem: bool,
+) -> Result<PassResult> {
+    let all_leaves: Vec<Uuid> = groups
+        .iter()
+        .flat_map(|g| g.leaves.iter().copied())
+        .collect();
+    let dense_fut =
+        futures_util::future::try_join_all(groups.iter().enumerate().map(|(i, g)| async move {
+            let t = Instant::now();
+            let path = match paths {
+                Some(p) => p[i],
+                None => {
+                    let path = if exact_max_chunks == 0 {
+                        DensePath::Hnsw // no count needed
+                    } else {
+                        choose_dense_path(
+                            leaf_set_chunks(pool, owners, g.leaves).await?,
+                            exact_max_chunks,
+                        )
+                    };
+                    crate::metrics::record_dense_path(path);
+                    path
+                }
+            };
+            let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
+                dense_search_path(pool, owners, g.leaves, v, limit, filter, ef_search, path)
+            }))
+            .await?;
+            Ok::<_, StrataError>((
+                lists,
+                GroupSearch {
+                    ms: elapsed_ms(t),
+                    path,
+                },
+            ))
+        }));
+    let lex_fut = lexical_search(pool, owners, &all_leaves, q_text, limit, filter);
+    // `STRATA_LEXICAL_STEM` (default off): a third, English-stemmed lexical list. Off = the
+    // stemmed statement is never run and the fused input is exactly the pre-existing lists.
+    let (dense_groups, lexical, stem) = if lexical_stem {
+        let (dense, lexical, stem) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter)
+        );
+        (dense?, lexical?, Some(stem?))
+    } else {
+        let (dense, lexical) = tokio::join!(dense_fut, lex_fut);
+        (dense?, lexical?, None)
+    };
+
+    let mut group_searches: Vec<GroupSearch> = Vec::with_capacity(dense_groups.len());
+    let mut paths_used: Vec<DensePath> = Vec::with_capacity(dense_groups.len());
+    let mut lists: Vec<Vec<Uuid>> = Vec::new();
+    let mut weights: Vec<f32> = Vec::new();
+    let mut all_short = true;
+    for (group_lists, group) in &dense_groups {
+        for list in group_lists {
+            all_short &= (list.len() as i64) < limit;
+            lists.push(list.iter().map(|(id, _)| *id).collect());
+        }
+        weights.extend(crate::expand::dense_weights(group_lists.len()));
+        group_searches.push(*group);
+        paths_used.push(group.path);
     }
-    let mut per_doc: HashMap<Uuid, usize> = HashMap::new();
-    hits.into_iter()
-        .filter(|h| {
-            let n = per_doc.entry(h.chunk.document_id).or_insert(0);
-            *n += 1;
-            *n <= max
-        })
-        .collect()
+    all_short &= (lexical.len() as i64) < limit;
+    let dense_lists: Vec<&Vec<(Uuid, f32)>> =
+        dense_groups.iter().flat_map(|(l, _)| l.iter()).collect();
+    // the best similarity over the chunk's own model's vectors (a chunk sits in one leaf, so in
+    // one group: similarities of different models never meet here)
+    let mut dense_by: HashMap<Uuid, f32> = HashMap::new();
+    for (id, sim) in dense_lists.iter().copied().flatten() {
+        let best = dense_by.entry(*id).or_insert(*sim);
+        *best = best.max(*sim);
+    }
+    let mut lexical_by: HashMap<Uuid, f32> = lexical.iter().copied().collect();
+    lists.push(lexical.iter().map(|(id, _)| *id).collect());
+    weights.push(1.0);
+    // The optional third list: English-stemmed lexical. Appended last, so an off flag (None) is
+    // byte-identical to the pre-existing dense + lexical fusion. A chunk found only by the stemmed
+    // list still reports a lexical score (`scores.lexical`), so no row is left with no list score.
+    if let Some(stem) = stem.as_ref() {
+        all_short &= (stem.len() as i64) < limit;
+        for (id, score) in stem {
+            lexical_by.entry(*id).or_insert(*score);
+        }
+        lists.push(stem.iter().map(|(id, _)| *id).collect());
+        weights.push(LEXICAL_STEM_WEIGHT);
+    }
+    Ok(PassResult {
+        group_searches,
+        paths: paths_used,
+        lists,
+        weights,
+        dense_by,
+        lexical_by,
+        all_short,
+    })
 }
 
 /// `precedence::apply` (which cuts to `top_k` itself, so the near-duplicate dedup only counts
