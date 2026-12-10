@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -26,7 +26,7 @@ use common::{OTHER_TENANT, TENANT, other, tn};
 /// An embedder that reports when it is called, then holds the call long enough for a second
 /// request to arrive while the first is still in flight.
 struct SlowEmbedder {
-    started: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl Embedder for SlowEmbedder {
@@ -122,8 +122,8 @@ async fn a_tenant_at_its_query_cap_is_429_while_another_tenant_is_served() {
     let db = common::TestDb::start().await;
     let mut cfg = common::test_config();
     cfg.tenant_query_concurrency = 1;
-    let (tx, rx) = mpsc::channel();
-    let started: Arc<Mutex<Option<mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
     let engine = Engine::new(
         db.pool.clone(),
         InferenceHandle::in_process(
@@ -143,9 +143,13 @@ async fn a_tenant_at_its_query_cap_is_429_while_another_tenant_is_served() {
     let app = app_of(engine);
 
     // First request is admitted and reaches the embedder, which reports it: no sleep-and-hope.
+    // Awaiting (not blocking on) the signal matters: the test runtime is single-threaded, so a
+    // blocking recv would park the only thread the spawned request needs.
     let first = tokio::spawn(app.clone().oneshot(query_request(TENANT, leaf_a)));
-    rx.recv_timeout(Duration::from_secs(10))
-        .expect("the first query reaches the embedder");
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("the first query reaches the embedder")
+        .expect("the embedder signals");
 
     let second = app
         .clone()
