@@ -505,7 +505,7 @@ fn render_tree_indents_children_sorted_by_name() {
 library [router] tokens=300 chunks=9 id=00000000-0000-0000-0000-000000000001
   art [leaf] tokens=100 chunks=3 id=00000000-0000-0000-0000-000000000004
   science [router] tokens=200 chunks=6 id=00000000-0000-0000-0000-000000000002
-physics [leaf] tokens=200 chunks=6 id=00000000-0000-0000-0000-000000000003
+    physics [leaf] tokens=200 chunks=6 id=00000000-0000-0000-0000-000000000003
 ";
     assert_eq!(render_tree(&sample_tree()), expected);
 }
