@@ -152,6 +152,16 @@ impl QueryEmbedCache {
             let vecs = inf
                 .embed_queries(misses.iter().map(|i| normalised[*i].clone()).collect())
                 .await?;
+            // A short reply would otherwise be zipped away silently: the queries it omits keep no
+            // vector, `out` loses them at `flatten`, and a group with none of its vectors is
+            // skipped in search — the query degrades to lexical-only with no error anywhere.
+            if vecs.len() != misses.len() {
+                return Err(crate::error::StrataError::Model(format!(
+                    "embed provider returned {} vectors for {} queries",
+                    vecs.len(),
+                    misses.len()
+                )));
+            }
             for (i, v) in misses.into_iter().zip(vecs) {
                 self.put(keys[i].clone(), v.clone());
                 out[i] = Some(v);
@@ -206,6 +216,34 @@ mod tests {
         assert_eq!(c.get(&k("b")), None);
         assert_eq!(c.get(&k("a")), Some(vec![1.0]));
         assert_eq!(c.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_short_embed_reply_is_an_error_not_a_silent_drop() {
+        use crate::inference::{Embedder, FakeReranker};
+
+        /// One vector whatever the batch: a provider answering short (or truncating a batch).
+        struct Short;
+        impl Embedder for Short {
+            fn embed(&mut self, texts: &[String]) -> crate::Result<Vec<Vec<f32>>> {
+                Ok(if texts.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![vec![1.0; 1024]]
+                })
+            }
+        }
+
+        let c = QueryEmbedCache::new(8);
+        let t = Tenant::new(uuid::Uuid::from_u128(1)).unwrap();
+        let inf = InferenceHandle::in_process(Box::new(Short), Box::new(FakeReranker))
+            .with_embed_model_id("short@1024");
+        let err = c
+            .embed_queries(t, &inf, vec!["whale".into(), "ship".into()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("1 vectors for 2 queries"), "{err}");
+        assert_eq!(c.len(), 0, "nothing is cached from a short reply");
     }
 
     #[tokio::test]
