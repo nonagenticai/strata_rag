@@ -233,8 +233,8 @@ async fn a_job_of_the_other_kind_is_404() {
     let (root, _leaf) = tree(&engine).await;
     let ingest_job = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO ingest_jobs (id, tenant, store_id, state, source) \
-         VALUES ($1, $2, $3, 'done', 'whale.txt')",
+        "INSERT INTO ingest_jobs (id, tenant, store_id, state, source, finished_at) \
+         VALUES ($1, $2, $3, 'done', 'whale.txt', now())",
     )
     .bind(ingest_job)
     .bind(Uuid::parse_str(TENANT).expect("tenant uuid"))
