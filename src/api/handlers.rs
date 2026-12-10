@@ -335,8 +335,8 @@ pub async fn ingest_document(
 /// `POST /api/stores/{id}/documents/async`: the same body as `POST .../documents`, answered 202
 /// with the job (`{job, store_id, state: "running", source, chunks: 0, started_at}`); the chunk +
 /// embed + insert runs in the background. `GET .../documents/jobs/{job}` reports the outcome (`done`
-/// with `chunks`, or `failed` with `error`). 409 `conflict` (retryable) when
-/// `STRATA_INGEST_CONCURRENCY` ingests already run.
+/// with `chunks`, or `failed` with `error`). 429 `too_many_requests` (retryable) when
+/// `STRATA_INGEST_CONCURRENCY` ingests already run, or the tenant is at `STRATA_TENANT_JOBS`.
 pub async fn ingest_document_async(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -473,12 +473,29 @@ pub async fn replace_document(
     ))
 }
 
+/// One of `tenant`'s concurrent query/ask slots (`STRATA_TENANT_QUERY_CONCURRENCY`). Held for the
+/// whole request — for `ask_stream`, the whole stream — and released on drop, so a caller that
+/// disconnects frees it at once. Taken before any retrieval work, so a refused request costs
+/// nothing.
+fn tenant_query_slot(
+    engine: &crate::engine::Engine,
+    tenant: Tenant,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    engine.query_slots.try_acquire(tenant).ok_or_else(|| {
+        StrataError::TooManyRequests(format!(
+            "{} concurrent queries are already running for this tenant; retry when one finishes",
+            engine.cfg.tenant_query_concurrency
+        ))
+    })
+}
+
 pub async fn query(
     State(engine): State<AppState>,
     tenant: Tenant,
     body: std::result::Result<Json<QueryRequest>, JsonRejection>,
 ) -> Result<Json<QueryResponse>> {
     let req = json_body(body)?;
+    let _slot = tenant_query_slot(&engine, tenant)?;
     let resp = engine.query(tenant, &req).await?;
     crate::metrics::record_query_timings(&resp.timings_ms);
     Ok(Json(resp))
@@ -490,6 +507,7 @@ pub async fn ask(
     body: std::result::Result<Json<AskRequest>, JsonRejection>,
 ) -> Result<Json<AskResponse>> {
     let req = json_body(body)?;
+    let _slot = tenant_query_slot(&engine, tenant)?;
     let resp = engine.ask(tenant, &req).await?;
     crate::metrics::record_ask_timings(&resp.timings_ms);
     Ok(Json(resp))
@@ -568,6 +586,10 @@ pub async fn ask_stream(
         Ok(req) => req,
         Err(e) => return e.into_response(),
     };
+    let slot = match tenant_query_slot(&engine, tenant) {
+        Ok(slot) => slot,
+        Err(e) => return e.into_response(),
+    };
     let prepared = match engine.prepare_ask(tenant, &req).await {
         Ok(prepared) => prepared,
         Err(e) => return e.into_response(),
@@ -588,6 +610,9 @@ pub async fn ask_stream(
         tracing::debug!("ask stream: client left before the retrieval frame");
     }
     tokio::spawn(async move {
+        // the tenant's query permit: held for the stream's whole life, released when it ends or
+        // the client disconnects (the task is dropped with the body)
+        let _slot = slot;
         // Deltas carry the same text `done` carries: a citation marker that resolves to a source
         // URL is rewritten as it streams, so a consumer that renders preview text (care-bus's
         // agent_delta, MCP progress) never shows the visitor a `[1]` it cannot open. The rewriter

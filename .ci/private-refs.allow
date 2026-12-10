@@ -1,4 +1,9 @@
-# Allowlist for scripts/ci/no-private-refs.sh — a security decision, not a convenience.
+# Allowlist for the private-reference scan — a security decision, not a convenience.
+#
+# The scanner is the shared one in nonagenticai/ci-workflows (`scripts/no-private-refs.sh`),
+# run by `rust-service.yml`; this file is the consumer's adjudicated exceptions to it. A local
+# copy used to live at `scripts/ci/no-private-refs.sh` and is deleted: two scanners drift apart,
+# one does not.
 #
 # One rule per line, `path/glob:pattern  # justification`. The glob matches the repo-relative
 # path; the pattern is an ERE matched against the whole `git grep` hit (`path:line:text`).

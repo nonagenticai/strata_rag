@@ -41,7 +41,17 @@ impl IntoResponse for StrataError {
         if let (Some(serde_json::Value::Object(fields)), Some(b)) = (report, body.as_object_mut()) {
             b.extend(fields);
         }
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        // A concurrency limit answers 429 with the retry hint the callers act on. One second is
+        // the shortest honest hint: the next request is admitted as soon as any running one
+        // finishes, and the queue is never held open for a caller that is over its cap.
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
+        resp
     }
 }
 
@@ -137,6 +147,21 @@ mod tests {
         let (s, v) = parts(StrataError::InvalidInput("empty".into())).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
         assert_shape(&v, "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn a_concurrency_limit_is_429_with_retry_after_and_a_two_key_body() {
+        let resp = StrataError::TooManyRequests("8 queries are running".into()).into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_shape(&v, "too_many_requests");
     }
 
     #[tokio::test]

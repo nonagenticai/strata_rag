@@ -42,6 +42,11 @@ pub enum StrataError {
     /// A write would take the tenant past `tenant_eval::EVAL_MAX_QUESTIONS` questions.
     #[error("too many questions: {0}")]
     TooManyQuestions(String),
+    /// A per-tenant concurrency limit is full (`STRATA_TENANT_QUERY_CONCURRENCY`,
+    /// `STRATA_TENANT_JOBS`) or a per-process job cap is. 429 with `Retry-After`: the request was
+    /// well-formed and will be accepted once the tenant's running work drains.
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     /// A write into a store of a published platform pack's subtree: published packs are frozen
     /// (a new version is a new root).
     #[error("pack {key}@{version} is published")]
@@ -183,6 +188,7 @@ impl StrataError {
             StrataError::EvalRunning(_) => "eval_running",
             StrataError::DuplicateQuestion(_) => "question_exists",
             StrataError::TooManyQuestions(_) => "too_many_questions",
+            StrataError::TooManyRequests(_) => "too_many_requests",
             StrataError::TenantRequired(_) => "tenant_required",
             StrataError::InvalidTenant(_) => "invalid_tenant",
             StrataError::TenantMismatch(_) => "tenant_mismatch",
@@ -218,6 +224,7 @@ impl StrataError {
             | StrataError::TooManyQuestions(_) => 422,
             StrataError::PayloadTooLarge(_) => 413,
             StrataError::UnsupportedMediaType(_) => 415,
+            StrataError::TooManyRequests(_) => 429,
             StrataError::TenantRequired(_) | StrataError::InvalidTenant(_) => 400,
             StrataError::TenantMismatch(_) | StrataError::Forbidden(_) => 403,
             StrataError::Upstream { .. } => 502,
@@ -239,7 +246,7 @@ mod tests {
     #[test]
     fn every_variant_maps_to_contract_code_and_status() {
         let id = uuid::Uuid::nil();
-        let cases: [(StrataError, &str, u16); 27] = [
+        let cases: [(StrataError, &str, u16); 28] = [
             (StrataError::NotFound("store x".into()), "not_found", 404),
             (
                 StrataError::LeafFull {
@@ -336,6 +343,11 @@ mod tests {
                 StrataError::PayloadTooLarge("body".into()),
                 "payload_too_large",
                 413,
+            ),
+            (
+                StrataError::TooManyRequests("tenant is at its query cap".into()),
+                "too_many_requests",
+                429,
             ),
             (StrataError::EvalNotReady("x".into()), "eval_not_ready", 409),
             (StrataError::EvalRunning("x".into()), "eval_running", 409),
