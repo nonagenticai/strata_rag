@@ -520,7 +520,9 @@ async fn the_stream_route_loses_no_delta_when_the_consumer_is_slow() {
     let resp = app.oneshot(common::with_tenant(req)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     // Nothing polls the body yet, so the spawned producer runs to completion against the queue.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // A second is far more than the mock provider and one local query need; the point is that the
+    // producer has finished (and filled the queue) before the first poll.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
     let bytes = http_body_util::BodyExt::collect(resp.into_body())
         .await
         .unwrap()
