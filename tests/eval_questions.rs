@@ -1678,3 +1678,76 @@ async fn tenant_eval_requires_the_document_inside_the_named_leaf() {
         "nothing was scored"
     );
 }
+
+/// A chunk expectation is checked where a document expectation is: inside the question's
+/// `expected_leaf` when one is named, and against the whole tree when none is. A chunk of
+/// another leaf is refused at prepare, not scored 0 against something it could never retrieve.
+#[tokio::test]
+async fn tenant_eval_requires_the_chunk_inside_the_named_leaf() {
+    let (app, db) = app().await;
+    loaded_tree(&app).await;
+    // stars.txt's chunk is ingested in `stars`, never in `sea`
+    let stars_chunk = chunk_of(&db.pool, "stars.txt").await;
+    let foreign_chunk = Uuid::now_v7();
+    let foreign_doc = Uuid::now_v7();
+    // 1: a chunk of another leaf, named leaf -> refused, naming the chunk and the leaf
+    create_question(
+        &app,
+        json!({"query":"planet orbit","expected_chunk_ids":[stars_chunk],"expected_leaf":"sea"}),
+    )
+    .await;
+    // 2: the same chunk with no expected_leaf is in the tree -> accepted (no problem)
+    create_question(
+        &app,
+        json!({"query":"planet orbit","expected_chunk_ids":[stars_chunk]}),
+    )
+    .await;
+    // 3: an unknown chunk id is "not in the evaluated tree", not "not in leaf"
+    create_question(
+        &app,
+        json!({"query":"planet orbit","expected_chunk_ids":[foreign_chunk],"expected_leaf":"sea"}),
+    )
+    .await;
+    // 4: an unknown document id is likewise "not in the evaluated tree"
+    create_question(
+        &app,
+        json!({"query":"planet orbit","expected_document_ids":[foreign_doc],"expected_leaf":"sea"}),
+    )
+    .await;
+
+    let (s, v) = send(
+        &app,
+        req("POST", "/api/eval", Some(json!({"source":"tenant"}))),
+    )
+    .await;
+    assert_error(s, &v, StatusCode::CONFLICT, "eval_not_ready");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!(
+            "question 1: chunk {stars_chunk} is not in leaf `sea`"
+        )),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("question 2"),
+        "no expected_leaf: a chunk in the tree is accepted: {msg}"
+    );
+    assert!(
+        msg.contains(&format!(
+            "question 3: chunk {foreign_chunk} is not in the evaluated tree"
+        )),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&format!(
+            "question 4: document {foreign_doc} is not in the evaluated tree"
+        )),
+        "{msg}"
+    );
+    let (s, v) = send(&app, req("GET", "/api/eval/runs", None)).await;
+    assert_eq!(
+        (s, v["items"].clone()),
+        (StatusCode::OK, json!([])),
+        "nothing was scored"
+    );
+}

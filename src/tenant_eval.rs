@@ -602,8 +602,12 @@ pub async fn prepare(
         .iter()
         .flat_map(|q| q.expected_chunk_ids.iter().copied())
         .collect();
-    let chunks_in_scope: HashSet<Uuid> = if wanted_chunks.is_empty() {
-        HashSet::new()
+    // The evaluated tree's chunks, with the leaf each belongs to. Chunks only ever belong to
+    // leaves (the schema trigger ties `chunks.store_id` to `documents.store_id`, and documents
+    // live in leaves), so, like `docs`, this is the whole scope. The map (not a set) lets
+    // preparation tell "not in the tree" from "in the tree but outside the named leaf".
+    let chunk_stores: HashMap<Uuid, Uuid> = if wanted_chunks.is_empty() {
+        HashMap::new()
     } else {
         let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT c.id, c.store_id FROM chunks c JOIN stores s ON s.id = c.store_id \
@@ -615,7 +619,6 @@ pub async fn prepare(
         .await?;
         rows.into_iter()
             .filter(|(_, store)| scope.contains(store))
-            .map(|(id, _)| id)
             .collect()
     };
 
@@ -659,25 +662,37 @@ pub async fn prepare(
             }
         }
         for id in &q.expected_document_ids {
-            if !docs
-                .iter()
-                .any(|(doc, store, _, _)| doc == id && in_leaf(*store))
-            {
-                match (q.expected_leaf.as_deref(), leaf) {
-                    (Some(spec), Some(_)) => problems.push(format!(
-                        "question {n}: document {id} is not in leaf `{spec}`"
-                    )),
-                    _ => problems.push(format!(
-                        "question {n}: document {id} is not in the evaluated tree"
-                    )),
+            // Distinguish an id absent from the whole tree from one that is present but in
+            // another leaf of it: only the latter is a leaf mistake.
+            match docs.iter().find(|(doc, _, _, _)| doc == id) {
+                None => problems.push(format!(
+                    "question {n}: document {id} is not in the evaluated tree"
+                )),
+                Some((_, store, _, _)) => {
+                    if let (Some(spec), Some(leaf)) = (q.expected_leaf.as_deref(), leaf)
+                        && *store != leaf
+                    {
+                        problems.push(format!(
+                            "question {n}: document {id} is not in leaf `{spec}`"
+                        ));
+                    }
                 }
             }
         }
         for id in &q.expected_chunk_ids {
-            if !chunks_in_scope.contains(id) {
-                problems.push(format!(
+            // As for documents: an id absent from the tree is "not in the tree"; one present in
+            // another leaf of it only fails a question that named a leaf.
+            match chunk_stores.get(id) {
+                None => problems.push(format!(
                     "question {n}: chunk {id} is not in the evaluated tree"
-                ));
+                )),
+                Some(store) => {
+                    if let (Some(spec), Some(leaf)) = (q.expected_leaf.as_deref(), leaf)
+                        && *store != leaf
+                    {
+                        problems.push(format!("question {n}: chunk {id} is not in leaf `{spec}`"));
+                    }
+                }
             }
         }
     }
