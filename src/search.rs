@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
     choose_dense_path, dense_search_path, fetch_chunks, leaf_set_chunks, lexical_search,
+    lexical_stem_search,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -20,10 +21,17 @@ use crate::tenant::Tenant;
 
 pub const RRF_K: f32 = 60.0;
 pub const CANDIDATES: usize = 50;
+/// RRF weight of the English-stemmed lexical list when `STRATA_LEXICAL_STEM` is on. Equal to the
+/// unstemmed lexical list's 1.0: it is a different matcher over the same query (stemmed vs exact
+/// lexeme), not a supplement of the same one, and a document matching both legitimately earns both
+/// votes. When the flag is off the list is never queried or fused (output is unchanged).
+pub const LEXICAL_STEM_WEIGHT: f32 = 1.0;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Scores {
     pub dense: Option<f32>,
+    /// The unstemmed lexical `ts_rank_cd`; when `STRATA_LEXICAL_STEM` is on, a row found only by
+    /// the English-stemmed list carries that list's score instead (never both).
     pub lexical: Option<f32>,
     /// `None` = not reranked: the row fell outside the rerank budget (stitching note 9).
     pub rerank: Option<f32>,
@@ -107,7 +115,8 @@ pub fn rrf_weighted(lists: &[Vec<Uuid>], weights: &[f32], k: f32) -> Vec<(Uuid, 
 }
 
 /// Dense top `CANDIDATES` per query vector + lexical top `CANDIDATES` over `leaves`
-/// (concurrently), fused by RRF and cut to `CANDIDATES`. `q_vecs[0]` is the question itself; any
+/// (concurrently), fused by RRF and cut to `CANDIDATES`. `lexical_stem` adds an English-stemmed
+/// lexical list (`STRATA_LEXICAL_STEM`; see `search_groups_ef`). `q_vecs[0]` is the question itself; any
 /// further vectors are expansion variants (see `expand`), and then the question's dense list
 /// carries `expand::ORIGINAL_QUERY_WEIGHT`. `scores.dense` is the best similarity over all vectors.
 /// At least `max(rerank_candidates, top_k)` fused rows are reranked (capped at `CANDIDATES`), so
@@ -126,6 +135,7 @@ pub async fn search_leaves(
     top_k: usize,
     rerank_candidates: usize,
     filter: &ChunkFilter,
+    lexical_stem: bool,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings)> {
     search_leaves_ef(
         pool,
@@ -139,6 +149,7 @@ pub async fn search_leaves(
         filter,
         DEFAULT_EF_SEARCH,
         DEFAULT_EXACT_SCAN_MAX_CHUNKS,
+        lexical_stem,
     )
     .await
 }
@@ -158,6 +169,7 @@ pub async fn search_leaves_ef(
     filter: &ChunkFilter,
     ef_search: u32,
     exact_max_chunks: u64,
+    lexical_stem: bool,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings)> {
     // No diversity control on the eval path: an eval measures the raw ranking.
     let (hits, timings, _) = search_groups_ef(
@@ -172,6 +184,7 @@ pub async fn search_leaves_ef(
         filter,
         ef_search,
         exact_max_chunks,
+        lexical_stem,
         None,
     )
     .await?;
@@ -197,7 +210,9 @@ pub struct GroupSearch {
 /// `search_leaves_ef` over leaves in several embedding models (spec §6.3): each group's dense
 /// searches run over its own leaves with its own vectors, all groups concurrently; the lexical
 /// search (model-free) runs once over every group's leaves. One RRF fuses every list: it is
-/// rank-based, so similarities from different models are never compared. `inf` reranks the fused
+/// rank-based, so similarities from different models are never compared. When `lexical_stem` is
+/// on (`STRATA_LEXICAL_STEM`), an English-stemmed lexical search runs as one more list (see
+/// `LEXICAL_STEM_WEIGHT`); off, it is never queried and the output is unchanged. `inf` reranks the fused
 /// candidates. Each group first counts its leaves' chunks (`leaf_set_chunks`) and takes the exact
 /// path at most `exact_max_chunks` (0 = never), else the HNSW path (`choose_dense_path`). Also
 /// answers each non-empty group's dense-search time and path, in `groups` order. Only `owners`'
@@ -215,6 +230,7 @@ pub async fn search_groups_ef(
     filter: &ChunkFilter,
     ef_search: u32,
     exact_max_chunks: u64,
+    lexical_stem: bool,
     prec: Option<&Precedence>,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     let groups: Vec<DenseGroup<'_>> = groups
@@ -231,33 +247,44 @@ pub async fn search_groups_ef(
         .collect();
     let t_search = Instant::now();
     let limit = CANDIDATES as i64;
-    let (dense_groups, lexical) = tokio::join!(
-        futures_util::future::try_join_all(groups.iter().map(|g| async move {
-            let t = Instant::now();
-            let path = if exact_max_chunks == 0 {
-                DensePath::Hnsw // no count needed
-            } else {
-                choose_dense_path(
-                    leaf_set_chunks(pool, owners, g.leaves).await?,
-                    exact_max_chunks,
-                )
-            };
-            crate::metrics::record_dense_path(path);
-            let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
+    let dense_fut = futures_util::future::try_join_all(groups.iter().map(|g| async move {
+        let t = Instant::now();
+        let path = if exact_max_chunks == 0 {
+            DensePath::Hnsw // no count needed
+        } else {
+            choose_dense_path(
+                leaf_set_chunks(pool, owners, g.leaves).await?,
+                exact_max_chunks,
+            )
+        };
+        crate::metrics::record_dense_path(path);
+        let lists =
+            futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
                 dense_search_path(pool, owners, g.leaves, v, limit, filter, ef_search, path)
             }))
             .await?;
-            Ok::<_, StrataError>((
-                lists,
-                GroupSearch {
-                    ms: elapsed_ms(t),
-                    path,
-                },
-            ))
-        })),
-        lexical_search(pool, owners, &all_leaves, q_text, limit, filter)
-    );
-    let (dense_groups, lexical) = (dense_groups?, lexical?);
+        Ok::<_, StrataError>((
+            lists,
+            GroupSearch {
+                ms: elapsed_ms(t),
+                path,
+            },
+        ))
+    }));
+    let lex_fut = lexical_search(pool, owners, &all_leaves, q_text, limit, filter);
+    // `STRATA_LEXICAL_STEM` (default off): a third, English-stemmed lexical list. Off = the
+    // stemmed statement is never run and the fused input is exactly the pre-existing lists.
+    let (dense_groups, lexical, lexical_stem) = if lexical_stem {
+        let (dense, lexical, stem) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter)
+        );
+        (dense?, lexical?, Some(stem?))
+    } else {
+        let (dense, lexical) = tokio::join!(dense_fut, lex_fut);
+        (dense?, lexical?, None)
+    };
     let group_searches: Vec<GroupSearch> = dense_groups.iter().map(|(_, g)| *g).collect();
     let mut lists: Vec<Vec<Uuid>> = Vec::new();
     let mut weights: Vec<f32> = Vec::new();
@@ -278,9 +305,19 @@ pub async fn search_groups_ef(
         let best = dense_by.entry(*id).or_insert(*sim);
         *best = best.max(*sim);
     }
-    let lexical_by: HashMap<Uuid, f32> = lexical.iter().copied().collect();
+    let mut lexical_by: HashMap<Uuid, f32> = lexical.iter().copied().collect();
     lists.push(lexical.iter().map(|(id, _)| *id).collect());
     weights.push(1.0);
+    // The optional third list: English-stemmed lexical. Appended last, so an off flag (None) is
+    // byte-identical to the pre-existing dense + lexical fusion. A chunk found only by the stemmed
+    // list still reports a lexical score (`scores.lexical`), so no row is left with no list score.
+    if let Some(stem) = lexical_stem.as_ref() {
+        for (id, score) in stem {
+            lexical_by.entry(*id).or_insert(*score);
+        }
+        lists.push(stem.iter().map(|(id, _)| *id).collect());
+        weights.push(LEXICAL_STEM_WEIGHT);
+    }
     let fused = rrf_weighted(&lists, &weights, RRF_K);
     // Every returned row must carry a rerank score (an unreranked row ranks below every reranked
     // one), so the budget is at least `top_k`. A per-document cap can drop rows, so the FETCH
@@ -477,6 +514,7 @@ mod tests {
             8,
             8,
             &ChunkFilter::default(),
+            false,
         )
         .await
         .unwrap();

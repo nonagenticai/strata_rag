@@ -736,6 +736,7 @@ impl Engine {
                 .map_or(self.cfg.exact_scan_max_chunks, |n| {
                     n.min(self.cfg.exact_scan_max_chunks)
                 }),
+            self.cfg.lexical_stem,
             precedence.as_ref(),
         )
         .await?;

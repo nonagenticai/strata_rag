@@ -393,6 +393,28 @@ fn exact_scan_max_chunks_defaults_to_5000_and_0_disables() {
 }
 
 #[test]
+fn lexical_stem_defaults_off_and_parses_a_bool() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert!(
+        !c.lexical_stem,
+        "the stemmed lexical list stays off by default"
+    );
+    let c = Config::from_map(&map(&[("STRATA_LEXICAL_STEM", "true")])).unwrap();
+    assert!(c.lexical_stem);
+    let c = Config::from_map(&map(&[("STRATA_LEXICAL_STEM", "false")])).unwrap();
+    assert!(!c.lexical_stem);
+    for bad in ["1", "yes", "on", ""] {
+        // "" is treated as unset, so it takes the default rather than erroring.
+        let got = Config::from_map(&map(&[("STRATA_LEXICAL_STEM", bad)]));
+        if bad.is_empty() {
+            assert!(!got.unwrap().lexical_stem);
+        } else {
+            assert!(got.is_err(), "{bad}");
+        }
+    }
+}
+
+#[test]
 fn hnsw_ef_search_defaults_to_100_within_pgvector_bounds() {
     let c = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(c.hnsw_ef_search, 100);
