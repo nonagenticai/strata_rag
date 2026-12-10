@@ -1286,6 +1286,13 @@ async fn a_failed_run_is_stored_failed_with_its_error() {
     assert_eq!(s, StatusCode::OK, "{page}");
     assert_eq!(page["items"][0]["status"], "failed", "{page}");
     assert_eq!(page["items"][0]["error"], "internal server error", "{page}");
+    // the failure and the lock's release are one commit: the client that saw `failed` is free
+    let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM eval_locks WHERE tenant = $1")
+        .bind(common::tn().id())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(locks, 0, "a failed run frees the tenant's lock at once");
 
     // a failed run frees the tenant: with the fault gone the next run completes
     sqlx::query("DROP TRIGGER refuse_results ON eval_run_results")
@@ -1625,6 +1632,33 @@ async fn shutdown_fails_this_process_running_runs_only() {
             .await,
         0
     );
+}
+
+/// A finished run and a free eval lock are one commit: the client that polled the run to
+/// `completed` can start the next eval at once, never a spurious 409 from a lock row that the
+/// scoring task has not dropped yet.
+#[tokio::test]
+async fn a_completed_runs_lock_is_free_at_once() {
+    let (app, db) = app().await;
+    loaded_tree(&app).await;
+    create_question(
+        &app,
+        json!({"query":"harpoon whale","expected_document":"sea.txt"}),
+    )
+    .await;
+
+    run_eval(&app, json!({"source":"tenant","modes":["flat"]})).await;
+    let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM eval_locks WHERE tenant = $1")
+        .bind(common::tn().id())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        locks, 0,
+        "the run is completed, so the tenant's lock must already be gone"
+    );
+
+    run_eval(&app, json!({"source":"tenant","modes":["flat"]})).await;
 }
 
 /// One eval at a time per tenant, across replicas and across both kinds: the lock is a row, so a
