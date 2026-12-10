@@ -103,7 +103,7 @@ fn id_of(v: &Value) -> Uuid {
 async fn token_and_header_resolve_the_tenant() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.api_tokens = tokens();
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let list =
         |token: Option<&str>, tenant: Option<&str>| req("GET", "/api/stores", token, tenant, None);
 
@@ -174,7 +174,7 @@ async fn token_and_header_resolve_the_tenant() {
 async fn open_mode_still_requires_a_tenant() {
     let (engine, _db) = test_engine().await;
     assert!(engine.cfg.api_tokens.is_empty());
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let (s, v) = send(&app, req("GET", "/api/stores", None, None, None)).await;
     assert_eq!(
         (s, code(&v)),
@@ -256,7 +256,7 @@ async fn a_tree(app: &Router, a: As<'_>) -> ATree {
 async fn another_tenants_stores_documents_and_chunks_are_invisible() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.api_tokens = tokens();
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let a = As { token: TOK_A };
     let b = As { token: TOK_B };
     let t = a_tree(&app, a).await;
@@ -722,7 +722,7 @@ async fn ask_passes_filters_through() {
     ))
     .await;
     let engine = Arc::new(engine.with_chat(common::chat_at(&base, 5)));
-    let app = strata_rag::api::router(engine);
+    let app = strata_rag::api::router(engine).expect("router");
     let (s, v) = send(
         &app,
         req(
@@ -818,7 +818,7 @@ async fn search_helpers_return_nothing_for_another_tenants_ids() {
 async fn a_document_cursor_never_crosses_tenants() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.api_tokens = tokens();
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let (a, b) = (As { token: TOK_A }, As { token: TOK_B });
     let mut leaves = Vec::new();
     for (who, tag) in [(a, "alpha"), (b, "beta")] {
@@ -891,7 +891,7 @@ async fn a_mismatched_tenant_header_on_a_write_is_403_and_writes_nothing() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.api_tokens = tokens();
     let engine = Arc::new(engine);
-    let app = strata_rag::api::router(Arc::clone(&engine));
+    let app = strata_rag::api::router(Arc::clone(&engine)).expect("router");
     let a = As { token: TOK_A };
     let t = a_tree(&app, a).await;
     let writes: Vec<(&str, String, Value)> = vec![
@@ -966,7 +966,7 @@ async fn ask_over_http_is_isolated() {
             .await
             .unwrap();
     }
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     for (token, tenant, tag) in [
         (TOK_A, None, "alpha"),
         (TOK_B, None, "beta"),
@@ -1018,7 +1018,7 @@ async fn eval_over_http_is_isolated() {
     std::fs::write(dir.join("tree.json"), EVAL_TREE).unwrap();
     std::fs::write(dir.join("questions.jsonl"), EVAL_QUESTIONS).unwrap();
     engine.cfg.eval_questions = dir.join("questions.jsonl");
-    let app = strata_rag::api::router(Arc::new(engine));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
     let (a, b) = (As { token: TOK_A }, As { token: TOK_B });
 
     let create = |who: As<'static>, body: Value| {

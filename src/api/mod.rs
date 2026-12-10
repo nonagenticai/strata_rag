@@ -26,11 +26,12 @@ use crate::error::{Result, StrataError};
 /// Largest accepted request body (ingest of a whole book fits comfortably).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// The API router with auth from `engine.cfg`. Panics only if the licence HTTP client cannot be
-/// built (TLS backend init); [`serve`] builds it first and reports that as a startup error.
-pub fn router(engine: Arc<Engine>) -> Router {
-    let tokens = auth::ApiTokens::from_config(&engine.cfg).expect("licence http client");
-    router_with(engine, tokens)
+/// The API router with auth from `engine.cfg`. Fails only if the licence HTTP client cannot be
+/// built (TLS backend init) — an embedder gets that as an error, not a panic ([`serve`] reports
+/// it as a startup error).
+pub fn router(engine: Arc<Engine>) -> Result<Router> {
+    let tokens = auth::ApiTokens::from_config(&engine.cfg)?;
+    Ok(router_with(engine, tokens))
 }
 
 fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
