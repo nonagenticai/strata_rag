@@ -361,8 +361,9 @@ Other tuning knobs are in `.env.example`.
 
 ### Docker
 
-Base images are `debian:12-slim` from Docker Hub. There is no glibc Rust image, so the builder is
-`debian:12-slim` with Rust installed through rustup, and the runtime is `debian:12-slim`. The image runs as uid 65532 and has a `HEALTHCHECK` on
+Base images are `debian:13-slim` from Docker Hub, pinned by digest in the `Dockerfile`. There is no
+glibc Rust image, so the builder is `debian:13-slim` with Rust installed through rustup, and the
+runtime is `debian:13-slim`. The image runs as uid 65532 and has a `HEALTHCHECK` on
 `/health`. `/health` returns 200 with a per-component JSON body (`db`, `embed`, `rerank`, `chat`,
 `laya`; `embed` / `rerank` / `chat` are the dev default providers, `unconfigured` in production or
 without that default — `chat` replaced the old `vllm` component and checks `GET {base_url}/models`;
@@ -610,7 +611,7 @@ afterwards.
 That alone fails small leaf sets on a big shared index: the planner estimates the leaf filter at
 ~5,040 rows whatever its real size, so it always takes the index, and the filtered iterative scan
 stops on its memory budget first. At ~1M chunks a 61-chunk tenant leaf set got recall@10 0.66–0.71
-and 75–82% short results (`scripts/scale_harness/RESULTS.md`). So each embedding model's leaf set is
+and 75–82% short results (`scripts/scale_harness/out/tables.md`). So each embedding model's leaf set is
 first counted (sum of `stores.content_chunks`, kept exact by migration 0020's triggers); at most
 `STRATA_EXACT_SCAN_MAX_CHUNKS` (default 5000) runs the same statement with `SET LOCAL
 enable_indexscan = off`, i.e. exactly (bitmap on `chunks_store_idx` + sort; recall 1.0, p95 ~6 ms in

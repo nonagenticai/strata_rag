@@ -1,5 +1,6 @@
 # One Rust toolchain for this repo, everywhere: the same release CI installs
-# (`.github/workflows/ci.yml` `rust_toolchain`) and the image builds with
+# (`.github/workflows/ci-public.yml`, through the shared rust-service archetype)
+# and `.github/workflows/preflight.yml` checks, and the image builds with
 # (`Dockerfile` `ARG RUST_TOOLCHAIN`). Pin it locally too, so every host and
 # every worktree compiles the release the service ships on.
 [toolchain]

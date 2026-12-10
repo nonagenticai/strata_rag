@@ -5,10 +5,10 @@
 # (library/rust is 1-alpine only), so the builder is debian:13-slim with a
 # pinned Rust toolchain installed by rustup. That keeps builder and runtime on the same
 # glibc, which the tokenizers (C++ esaxx, onig) / aws-lc native builds expect.
-# Pin both FROM lines by digest when promoting this into a pipeline.
+# Both FROM lines are pinned to the debian:13-slim multi-arch index digest.
 ARG RUST_TOOLCHAIN=1.100.0
 
-FROM debian:13-slim AS build
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
 ARG RUST_TOOLCHAIN
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # hadolint ignore=DL3008
@@ -42,7 +42,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked \
     && install -D -m 0755 target/release/strata /out/strata
 
-FROM debian:13-slim AS runtime
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 # ca-certificates: rustls-native-certs (providers / laya over https). curl: the HEALTHCHECK.
 # hadolint ignore=DL3008
 RUN apt-get update \
