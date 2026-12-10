@@ -9,6 +9,7 @@ pub mod licence;
 pub mod openapi;
 pub mod platform;
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 
 use axum::Router;
@@ -357,8 +358,11 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
     // server future is pending for the process's whole life, so the timer is armed only once
     // `on_signal` reports the signal: on the deadline the listener is abandoned, the timeout is
     // logged, and shutdown continues.
-    let server =
-        axum::serve(listener, router_with(engine, tokens)).with_graceful_shutdown(on_signal);
+    // `WithGracefulShutdown` is `IntoFuture`, not `Future`; convert once so the pinned future can
+    // be polled by both arms below.
+    let server = axum::serve(listener, router_with(engine, tokens))
+        .with_graceful_shutdown(on_signal)
+        .into_future();
     tokio::pin!(server);
     tokio::select! {
         r = &mut server => r?,
