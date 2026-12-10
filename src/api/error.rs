@@ -20,13 +20,21 @@ impl IntoResponse for StrataError {
             StrataError::EmptySyncRun { report, .. } => serde_json::to_value(report.as_ref()).ok(),
             _ => None,
         };
+        // Every 5xx logs the real error and answers a generic message: upstream names, provider
+        // text and internal paths never reach a client. The `code` still names the class, which is
+        // what a caller can act on (and 502/503 say they are worth retrying).
         let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, detail = ?self, code, "request failed");
             INTERNAL_MESSAGE.to_string()
-        } else {
-            if status.is_server_error() {
-                tracing::warn!(error = %self, code, "upstream failure");
+        } else if status.is_server_error() {
+            tracing::warn!(error = %self, detail = ?self, code, "upstream failure");
+            match status.as_u16() {
+                502 => "upstream service unavailable; retry",
+                503 => "service temporarily unavailable; retry",
+                _ => INTERNAL_MESSAGE,
             }
+            .to_string()
+        } else {
             self.to_string()
         };
         let mut body = json!({ "error": { "code": code, "message": message } });
@@ -67,6 +75,33 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
         assert_shape(&v, "not_found");
         assert!(v["error"]["message"].as_str().unwrap().contains("store 42"));
+    }
+
+    /// Every 5xx body is generic: upstream names and provider text never reach a client, while
+    /// the code and the retry hint stay actionable.
+    #[tokio::test]
+    async fn server_errors_do_not_leak_upstream_text() {
+        let (s, v) = parts(StrataError::Upstream {
+            service: "acme-embed",
+            message: "token=secret rejected".into(),
+        })
+        .await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert_shape(&v, "upstream_unavailable");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("retry"), "{v}");
+        assert!(
+            !msg.contains("acme") && !msg.contains("secret"),
+            "no internals: {v}"
+        );
+
+        let (s, v) = parts(StrataError::GenerationUnavailable(
+            "chat: retryable: status 502".into(),
+        ))
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_shape(&v, "generation_unavailable");
+        assert!(!v["error"]["message"].as_str().unwrap().contains("chat"));
     }
 
     #[tokio::test]

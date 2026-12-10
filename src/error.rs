@@ -26,6 +26,9 @@ pub enum StrataError {
     InvalidInput(String),
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
+    /// A non-empty body was sent without `Content-Type: application/json`.
+    #[error("unsupported media type: {0}")]
+    UnsupportedMediaType(String),
     /// `POST /api/eval` cannot run: the server's eval files are unusable, or the caller's tenant
     /// has not loaded the eval tree. The message never carries a server path or an OS error.
     #[error("eval not ready: {0}")]
@@ -175,6 +178,7 @@ impl StrataError {
             StrataError::AmbiguousRoot(_) => "ambiguous_root",
             StrataError::InvalidInput(_) => "invalid_input",
             StrataError::PayloadTooLarge(_) => "payload_too_large",
+            StrataError::UnsupportedMediaType(_) => "unsupported_media_type",
             StrataError::EvalNotReady(_) => "eval_not_ready",
             StrataError::EvalRunning(_) => "eval_running",
             StrataError::DuplicateQuestion(_) => "question_exists",
@@ -213,6 +217,7 @@ impl StrataError {
             | StrataError::ProviderRejected { .. }
             | StrataError::TooManyQuestions(_) => 422,
             StrataError::PayloadTooLarge(_) => 413,
+            StrataError::UnsupportedMediaType(_) => 415,
             StrataError::TenantRequired(_) | StrataError::InvalidTenant(_) => 400,
             StrataError::TenantMismatch(_) | StrataError::Forbidden(_) => 403,
             StrataError::Upstream { .. } => 502,

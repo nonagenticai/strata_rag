@@ -376,6 +376,12 @@ answers `408 {"error":{"code":"request_timeout",...}}`. `/api/ask`, `/api/ask/st
 pooled connection; the migration connection runs without it, so a rewrite migration is not cut
 short.
 
+Every error is `{"error":{"code","message"}}`. A 4xx message is specific; a **5xx body is always
+generic** — `internal server error`, `upstream service unavailable; retry` (502) or `service
+temporarily unavailable; retry` (503) — while the full error goes to the log, so a provider name or
+upstream text never reaches a client. Unknown JSON fields on a store body are `422 invalid_input`
+rather than silently ignored.
+
 ```sh
 docker build -t strata-rag .
 docker run -d --name strata-rag -p 127.0.0.1:8092:8092 --read-only \
@@ -727,7 +733,9 @@ message before strata's fixed citation rules. Omit it and the prompt is exactly 
 
 `POST /api/eval` with no body, or with only `modes` / `beam` / `min_score` /
 `allow_foreign_stores`, is unchanged: it scores the server's question file
-(`STRATA_EVAL_QUESTIONS`) and stores nothing. A tenant can also keep its own golden questions
+(`STRATA_EVAL_QUESTIONS`) and stores nothing. A body must be sent as `application/json` — a
+non-empty body without that content type is `415 unsupported_media_type`, never silently replaced
+by the defaults. A tenant can also keep its own golden questions
 (migration 0012, at most 200 per tenant) and score those:
 
 | Route | Body / answer |

@@ -40,6 +40,7 @@ use crate::tenant_eval::QuestionInput;
 pub type AppState = Arc<Engine>;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateStoreBody {
     #[serde(default)]
     pub parent_id: Option<Uuid>,
@@ -49,6 +50,7 @@ pub struct CreateStoreBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateStoreBody {
     #[serde(default)]
     pub name: Option<String>,
@@ -999,12 +1001,21 @@ pub async fn eval(
     State(engine): State<AppState>,
     tenant: Tenant,
     headers: HeaderMap,
-    body: std::result::Result<Json<EvalBody>, JsonRejection>,
+    body: Bytes,
 ) -> Result<Response> {
-    // An empty body (no Content-Type) means all defaults.
-    let b = match body {
-        Err(JsonRejection::MissingJsonContentType(_)) => EvalBody::default(),
-        other => json_body(other)?,
+    // An empty body means all defaults. A non-empty body must be JSON: the old extractor treated
+    // *any* body without that content type as "no body", so a caller's modes/questions/root_id
+    // were silently dropped and a costly built-in eval ran instead.
+    let b: EvalBody = if body.is_empty() {
+        EvalBody::default()
+    } else {
+        if media_type(&headers) != "application/json" {
+            return Err(StrataError::UnsupportedMediaType(
+                "POST /api/eval with a body needs Content-Type: application/json".to_string(),
+            ));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|e| StrataError::InvalidInput(format!("invalid JSON body: {e}")))?
     };
     let defaults = EvalOptions::default();
     let opts = EvalOptions {
