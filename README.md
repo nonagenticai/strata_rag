@@ -415,6 +415,17 @@ Every result carries `layer` (`"tenant"` / `"platform"`) and, for platform hits,
 
 CLI: `strata query --tenant <uuid> "q" --source-id a --source-id b --metadata '{"lang":"en"}'`.
 
+### Async ingest
+
+`POST /api/stores/{id}/documents/async` takes exactly the body of `POST .../documents` and answers
+`202` with the job (`{job, store_id, state: "running", source, chunks: 0, started_at}`) instead of
+waiting for the chunk + embed + insert — for a document large enough that a proxy would cut the
+connection at its ~100 s idle timeout. `GET /api/stores/{id}/documents/jobs/{job}` reports it:
+`state` `running` | `done` (`chunks`) | `failed` (`error`); a running job whose process stopped
+beating for 60 s reads `failed` (`interrupted`). One process runs at most
+`STRATA_INGEST_CONCURRENCY` ingests (default 2); past that the request is a retryable `409
+conflict` and no job row is created. Another tenant's job id is `404`.
+
 ### Document sources and re-sync
 
 Each document can carry its caller-side provenance. Send these fields in the JSON ingest body of

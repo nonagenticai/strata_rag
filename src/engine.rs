@@ -62,6 +62,9 @@ pub struct Engine {
     /// One `/health` probe at a time, held by the task running it; callers never wait on it once a
     /// report is cached.
     health_slot: Arc<tokio::sync::Semaphore>,
+    /// Concurrent async ingests this process runs (`STRATA_INGEST_CONCURRENCY`); a job holds one
+    /// permit for its whole life (`crate::ingest_jobs`).
+    pub ingest_slots: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -480,6 +483,7 @@ impl Engine {
             laya_health: None,
             metering: None,
             query_cache: crate::query_cache::QueryEmbedCache::new(cfg.query_embed_cache),
+            ingest_slots: Arc::new(tokio::sync::Semaphore::new(cfg.ingest_concurrency)),
             cfg,
             eval_slots: EvalSlots::default(),
             eval_tasks: Arc::default(),

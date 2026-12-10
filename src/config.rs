@@ -193,6 +193,9 @@ pub struct Config {
     pub metering_stream: String,
     /// Query vectors kept in the LRU (`STRATA_QUERY_EMBED_CACHE`, default 1024; 0 = off).
     pub query_embed_cache: usize,
+    /// Concurrent async ingests one process runs (`STRATA_INGEST_CONCURRENCY`, default 2): a
+    /// further request is a retryable 409 (`crate::ingest_jobs`).
+    pub ingest_concurrency: usize,
     /// Most pooled Postgres connections per process (`STRATA_DB_MAX_CONNECTIONS`, default 16).
     /// The deployment's pgbouncer `pool_size` must cover this x (replicas + surge).
     pub db_max_connections: u32,
@@ -252,6 +255,7 @@ impl fmt::Debug for Config {
             .field("db_max_connections", &self.db_max_connections)
             .field("db_idle_timeout_s", &self.db_idle_timeout_s)
             .field("db_max_lifetime_s", &self.db_max_lifetime_s)
+            .field("ingest_concurrency", &self.ingest_concurrency)
             .field("platform_owner", &self.platform_owner)
             .field("platform_licenses", &self.platform_licenses)
             .field("platform_penalty", &self.platform_penalty)
@@ -336,6 +340,7 @@ impl Config {
                 .unwrap_or(crate::metering::DEFAULT_STREAM)
                 .to_string(),
             query_embed_cache: parse(env, "STRATA_QUERY_EMBED_CACHE", "1024")?,
+            ingest_concurrency: parse(env, "STRATA_INGEST_CONCURRENCY", "2")?,
             db_max_connections: parse(env, "STRATA_DB_MAX_CONNECTIONS", "16")?,
             db_idle_timeout_s: parse(env, "STRATA_DB_IDLE_TIMEOUT_S", "120")?,
             db_max_lifetime_s: parse(env, "STRATA_DB_MAX_LIFETIME_S", "1800")?,
@@ -425,6 +430,11 @@ impl Config {
                 "STRATA_EXACT_SCAN_MAX_CHUNKS must be within [0, {MAX_EXACT_SCAN_MAX_CHUNKS}], got {}",
                 self.exact_scan_max_chunks
             )));
+        }
+        if self.ingest_concurrency == 0 {
+            return Err(config_err(
+                "STRATA_INGEST_CONCURRENCY must be >= 1".to_string(),
+            ));
         }
         if self.db_max_connections == 0 {
             return Err(config_err(

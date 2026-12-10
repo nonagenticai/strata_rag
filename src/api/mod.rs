@@ -64,6 +64,14 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
             post(handlers::ingest_document).get(handlers::list_documents),
         )
         .route(
+            "/api/stores/{id}/documents/async",
+            post(handlers::ingest_document_async),
+        )
+        .route(
+            "/api/stores/{id}/documents/jobs/{job}",
+            get(handlers::get_ingest_job),
+        )
+        .route(
             "/api/documents/{id}",
             get(handlers::get_document).delete(handlers::delete_document),
         )
