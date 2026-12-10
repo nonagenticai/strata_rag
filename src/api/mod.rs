@@ -29,6 +29,14 @@ use crate::error::{Result, StrataError};
 /// Largest accepted request body (ingest of a whole book fits comfortably).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Longest the HTTP server's drain may run after a shutdown signal. Strictly below the pod's 30 s
+/// `terminationGracePeriodSeconds`, so a stalled SSE reader cannot hold the process past the grace
+/// and take the caller's metering flush (`stop_metering`, run after [`serve`] returns) with it.
+/// Same idiom as [`crate::engine::EVAL_SHUTDOWN_TIMEOUT`]: a bound, logged when it elapses, after
+/// which shutdown continues; metering's own bounds run outside this deadline, and whatever the
+/// last outbox pass does not send stays for the next replica.
+pub const HTTP_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The API router with auth from `engine.cfg`. Fails only if the licence HTTP client cannot be
 /// built (TLS backend init) — an embedder gets that as an error, not a panic ([`serve`] reports
 /// it as a startup error).
@@ -334,9 +342,18 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
                 .await;
         }
     };
-    axum::serve(listener, router_with(engine, tokens))
-        .with_graceful_shutdown(on_signal)
-        .await?;
+    // The drain is bounded: a client that stops reading an SSE stream would otherwise hold the
+    // server open until the pod is killed, and the caller's metering flush would never run. On
+    // the deadline the listener is abandoned, the timeout is logged, and shutdown continues.
+    let served =
+        axum::serve(listener, router_with(engine, tokens)).with_graceful_shutdown(on_signal);
+    match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, served).await {
+        Ok(served) => served?,
+        Err(_) => tracing::warn!(
+            timeout_s = HTTP_DRAIN_TIMEOUT.as_secs(),
+            "HTTP drain exceeded its deadline; abandoned stalled connections so metering can flush"
+        ),
+    }
     if let Some(t) = metrics_task {
         match t.await {
             Ok(Ok(())) => {}
