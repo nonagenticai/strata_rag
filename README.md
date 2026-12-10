@@ -487,7 +487,9 @@ waiting for the chunk + embed + insert — for a document large enough that a pr
 connection at its ~100 s idle timeout. `GET /api/stores/{id}/documents/jobs/{job}` reports it:
 `state` `running` | `done` (`chunks`) | `failed` (`error`); a running job whose process stopped
 beating for 60 s is marked `failed` (`interrupted`) by the server itself — at startup, every 30 s,
-and on every submit — so a crashed process never keeps a tenant at its job cap. One process runs
+and on every submit — so a crashed process never keeps a tenant at its job cap. A job swept
+`failed` while a new document was still being embedded creates nothing: the document and the job's
+`done` row are one transaction, so sending the ingest again is the retry. One process runs
 at most
 `STRATA_INGEST_CONCURRENCY` ingests (default 2) and one tenant at most `STRATA_TENANT_JOBS`
 background jobs (default 4); past either, the request is a retryable `429 too_many_requests` with

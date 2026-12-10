@@ -170,6 +170,38 @@ async fn sweep_stale_jobs_on(conn: &mut sqlx::PgConnection, only: Option<Tenant>
     Ok(ingest + copies)
 }
 
+/// Finishes `job` `done` with `chunks`, inside the caller's transaction — the one that writes the
+/// document — so the two commit together or not at all. Scoped to the job's own tenant and store,
+/// so a caller cannot finish someone else's job by id. A job another path already finished (the
+/// stale sweep) matches no `running` row and is a **non-retryable conflict**: the document must not
+/// commit under a `failed` job. The caller returns the error and the transaction rolls back.
+pub(crate) async fn finish_job_in_tx(
+    conn: &mut sqlx::PgConnection,
+    job: Uuid,
+    tenant: Tenant,
+    store_id: Uuid,
+    chunks: i32,
+) -> Result<()> {
+    let done = sqlx::query(
+        "UPDATE ingest_jobs SET state = 'done', chunks = $4, finished_at = now(), \
+         heartbeat_at = now() \
+         WHERE id = $1 AND tenant = $2 AND store_id = $3 AND state = 'running'",
+    )
+    .bind(job)
+    .bind(tenant.id())
+    .bind(store_id)
+    .bind(chunks)
+    .execute(&mut *conn)
+    .await?;
+    if done.rows_affected() != 1 {
+        return Err(StrataError::Conflict {
+            message: format!("job {job} is no longer running; nothing was written"),
+            retryable: false,
+        });
+    }
+    Ok(())
+}
+
 impl Engine {
     /// `tenant`'s running background jobs are below `STRATA_TENANT_JOBS`, or this is a retryable
     /// 429. Counts every kind (`ingest_jobs` holds ingest and re-embed; `reembed_copy_jobs` holds
@@ -360,7 +392,7 @@ impl Engine {
         let outcome = self
             .supervised(job, BEAT_EVERY, async move {
                 engine
-                    .ingest_document_with(
+                    .ingest_document_for_job(
                         tenant,
                         IngestRequest {
                             store_id: work.store_id,
@@ -370,6 +402,7 @@ impl Engine {
                             tag: work.tag.clone(),
                         },
                         work.knowledge.clone(),
+                        job,
                     )
                     .await
             })
