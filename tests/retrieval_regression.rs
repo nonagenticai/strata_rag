@@ -311,6 +311,7 @@ async fn fused_candidate_order(
         weights.push(LEXICAL_STEM_WEIGHT);
     }
     rrf_weighted(&lists, &weights, RRF_K)
+        .expect("one weight per list")
         .into_iter()
         .map(|(id, _)| id)
         .collect()
