@@ -185,6 +185,12 @@ pub struct Config {
     /// (`STRATA_EXACT_SCAN_MAX_CHUNKS`, default 5000, at most 1000000; 0 = always HNSW). See
     /// `db::search::choose_dense_path`.
     pub exact_scan_max_chunks: u64,
+    /// Fuse an English-stemmed lexical list as a third RRF list (`STRATA_LEXICAL_STEM`, default
+    /// false): "cranes" then matches "crane". English-only; migration 0027 added the stored
+    /// `chunks.tsv_english` column and its GIN index (a one-time full heap rewrite under ACCESS
+    /// EXCLUSIVE on a populated table). Off until a measurement shows a recall gain; enabling it
+    /// costs no rewrite. See `search::search_groups_ef`.
+    pub lexical_stem: bool,
     /// `METERING_REDIS_URL`: billing's Redis, and the one metering switch: set = every process
     /// records cost events in `metering_outbox` and `strata serve` drains them to this Redis;
     /// unset = off (`crate::metering`). May carry a password, so it is a `Secret`.
@@ -269,6 +275,7 @@ impl fmt::Debug for Config {
             .field("health_cache_s", &self.health_cache_s)
             .field("hnsw_ef_search", &self.hnsw_ef_search)
             .field("exact_scan_max_chunks", &self.exact_scan_max_chunks)
+            .field("lexical_stem", &self.lexical_stem)
             .field("metering_redis_url", &self.metering_redis_url)
             .field("metering_stream", &self.metering_stream)
             .field("query_embed_cache", &self.query_embed_cache)
@@ -359,6 +366,7 @@ impl Config {
             health_cache_s: parse(env, "STRATA_HEALTH_CACHE_S", "10")?,
             hnsw_ef_search: parse(env, "STRATA_HNSW_EF_SEARCH", "100")?,
             exact_scan_max_chunks: parse(env, "STRATA_EXACT_SCAN_MAX_CHUNKS", "5000")?,
+            lexical_stem: parse(env, "STRATA_LEXICAL_STEM", "false")?,
             metering_redis_url: get(env, "METERING_REDIS_URL").map(Secret::new),
             metering_stream: get(env, "METERING_STREAM")
                 .unwrap_or(crate::metering::DEFAULT_STREAM)
@@ -1141,6 +1149,28 @@ mod tests {
                 Config::from_map(&map(&[("STRATA_EXACT_SCAN_MAX_CHUNKS", bad)])).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn lexical_stem_defaults_off_and_parses_a_bool() {
+        let c = Config::from_map(&HashMap::new()).unwrap();
+        assert!(
+            !c.lexical_stem,
+            "the stemmed lexical list stays off by default"
+        );
+        let c = Config::from_map(&map(&[("STRATA_LEXICAL_STEM", "true")])).unwrap();
+        assert!(c.lexical_stem);
+        let c = Config::from_map(&map(&[("STRATA_LEXICAL_STEM", "false")])).unwrap();
+        assert!(!c.lexical_stem);
+        for bad in ["1", "yes", "on", ""] {
+            // "" is treated as unset, so it takes the default rather than erroring.
+            let got = Config::from_map(&map(&[("STRATA_LEXICAL_STEM", bad)]));
+            if bad.is_empty() {
+                assert!(!got.unwrap().lexical_stem);
+            } else {
+                assert!(got.is_err(), "{bad}");
+            }
         }
     }
 

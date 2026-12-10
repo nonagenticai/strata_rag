@@ -12,9 +12,14 @@ mod common;
 
 use std::sync::Arc;
 
+use strata_rag::db::search::{
+    ChunkFilter, DEFAULT_EF_SEARCH, choose_dense_path, dense_search_path, fetch_chunks,
+    leaf_set_chunks, lexical_search, lexical_stem_search,
+};
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::query::QueryRequest;
+use strata_rag::search::{CANDIDATES, LEXICAL_STEM_WEIGHT, RRF_K, rrf_weighted};
 use strata_rag::tenant::Tenant;
 use uuid::Uuid;
 
@@ -211,5 +216,242 @@ async fn the_per_document_cap_limits_chunks_of_one_document() {
     assert!(
         resp.results.iter().any(|r| r.document_id == cranes),
         "the capped document still wins a slot; the cap is a diversity control, not a filter"
+    );
+}
+
+/// A corpus where the stem matters: one document says `crane` (singular), one `cranes` (plural).
+/// The `simple` tsv (migration 0001) keeps the two lexemes apart; the `english` stemmed tsv
+/// (migration 0027) does not.
+async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, text: &str) -> Uuid {
+    let outcome = engine
+        .ingest(tn(), leaf, name.to_string(), None, text)
+        .await
+        .expect("ingest");
+    match outcome {
+        strata_rag::ingest::IngestOutcome::Created(row)
+        | strata_rag::ingest::IngestOutcome::Existing(row) => row.id,
+    }
+}
+
+async fn stem_corpus(engine: &Engine) -> (Uuid, Uuid, Uuid) {
+    let leaf = tree(engine, tn()).await;
+    let singular = ingest_doc(
+        engine,
+        leaf,
+        "singular.txt",
+        "a crane lifts cargo at the dock",
+    )
+    .await;
+    let plural = ingest_doc(
+        engine,
+        leaf,
+        "plural.txt",
+        "the cranes lift containers at the quay",
+    )
+    .await;
+    (leaf, singular, plural)
+}
+
+/// The document ids behind a lexical result list (one fetch for the whole list).
+async fn document_ids(
+    pool: &sqlx::PgPool,
+    hits: &[(Uuid, f32)],
+) -> std::collections::HashSet<Uuid> {
+    let ids: Vec<Uuid> = hits.iter().map(|(id, _)| *id).collect();
+    fetch_chunks(pool, tn(), &ids)
+        .await
+        .expect("fetch")
+        .into_iter()
+        .map(|c| c.document_id)
+        .collect()
+}
+
+/// The RRF order `search_groups_ef` should produce for one leaf, computed independently from the
+/// exact same legs it fuses: the dense list (on the path the engine would choose), the unstemmed
+/// lexical list, and, when `include_stem`, the English-stemmed list at `LEXICAL_STEM_WEIGHT`.
+async fn fused_candidate_order(
+    pool: &sqlx::PgPool,
+    leaf: Uuid,
+    q_vec: &[f32],
+    query: &str,
+    exact_max_chunks: u64,
+    include_stem: bool,
+) -> Vec<Uuid> {
+    let limit = CANDIDATES as i64;
+    let filter = ChunkFilter::default();
+    let path = choose_dense_path(
+        leaf_set_chunks(pool, tn(), &[leaf])
+            .await
+            .expect("chunk count"),
+        exact_max_chunks,
+    );
+    let dense = dense_search_path(
+        pool,
+        tn(),
+        &[leaf],
+        q_vec,
+        limit,
+        &filter,
+        DEFAULT_EF_SEARCH,
+        path,
+    )
+    .await
+    .expect("dense");
+    let lexical = lexical_search(pool, tn(), &[leaf], query, limit, &filter)
+        .await
+        .expect("lexical");
+    let ids = |v: &[(Uuid, f32)]| v.iter().map(|(id, _)| *id).collect::<Vec<Uuid>>();
+    let mut lists = vec![ids(&dense), ids(&lexical)];
+    let mut weights = vec![1.0f32, 1.0f32];
+    if include_stem {
+        let stem = lexical_stem_search(pool, tn(), &[leaf], query, limit, &filter)
+            .await
+            .expect("stemmed lexical");
+        lists.push(ids(&stem));
+        weights.push(LEXICAL_STEM_WEIGHT);
+    }
+    rrf_weighted(&lists, &weights, RRF_K)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// (b) The stemmed list finds a document the unstemmed list misses: `cranes` matches only the
+/// plural document under the `simple` tsv, but both documents under the English stemmer.
+#[tokio::test]
+async fn the_stemmed_lexical_list_finds_a_document_the_unstemmed_list_misses() {
+    let db = common::TestDb::start().await;
+    let engine = Engine::new(
+        db.pool.clone(),
+        strata_rag::inference::InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        test_config(),
+    );
+    let (leaf, singular, plural) = stem_corpus(&engine).await;
+    let limit = CANDIDATES as i64;
+    let filter = ChunkFilter::default();
+
+    let unstemmed = lexical_search(&db.pool, tn(), &[leaf], "cranes", limit, &filter)
+        .await
+        .expect("unstemmed");
+    let stemmed = lexical_stem_search(&db.pool, tn(), &[leaf], "cranes", limit, &filter)
+        .await
+        .expect("stemmed");
+    let unstemmed_docs = document_ids(&db.pool, &unstemmed).await;
+    let stemmed_docs = document_ids(&db.pool, &stemmed).await;
+
+    assert!(
+        unstemmed_docs.contains(&plural),
+        "the plural document matches the unstemmed tsv"
+    );
+    assert!(
+        !unstemmed_docs.contains(&singular),
+        "'cranes' must NOT match the singular 'crane' in the 'simple' tsv: {unstemmed_docs:?}"
+    );
+    assert!(
+        stemmed_docs.contains(&singular),
+        "the English stemmer makes 'cranes' find 'crane': {stemmed_docs:?}"
+    );
+    assert!(stemmed_docs.contains(&plural));
+}
+
+/// (a) With the flag off the engine returns exactly the pre-existing two-list (dense + unstemmed
+/// lexical) RRF #1; with it on, exactly the three-list RRF #1 that also fuses the stemmed list.
+/// `rerank_candidates = 1` and `top_k = 1` fetch and "rerank" one candidate, so the returned row
+/// is the fused #1 and the assertion isolates the flag's effect on FUSION, not on reranking.
+#[tokio::test]
+async fn flag_off_is_the_two_list_fusion_and_flag_on_fuses_the_stemmed_third_list() {
+    let db = common::TestDb::start().await;
+    let mut cfg = test_config();
+    cfg.rerank_candidates = 1;
+    let off = Engine::new(
+        db.pool.clone(),
+        strata_rag::inference::InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        cfg.clone(),
+    );
+    let (leaf, _singular, _plural) = stem_corpus(&off).await;
+    let query = "cranes";
+    let q_vec = off
+        .inference(tn())
+        .await
+        .expect("inference")
+        .embed_one(query.to_string())
+        .await
+        .expect("embed");
+
+    let off_expected = fused_candidate_order(
+        &db.pool,
+        leaf,
+        &q_vec,
+        query,
+        cfg.exact_scan_max_chunks,
+        false,
+    )
+    .await;
+    let off_resp = off
+        .query(tn(), &request(query, leaf, 1))
+        .await
+        .expect("off query");
+    assert_eq!(off_resp.results.len(), 1);
+    assert_eq!(
+        off_resp.results[0].chunk_id, off_expected[0],
+        "flag off: dense + unstemmed lexical only, exactly today's fusion"
+    );
+
+    let mut on_cfg = cfg.clone();
+    on_cfg.lexical_stem = true;
+    let on = Engine::new(
+        db.pool.clone(),
+        strata_rag::inference::InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        on_cfg,
+    );
+    let on_expected = fused_candidate_order(
+        &db.pool,
+        leaf,
+        &q_vec,
+        query,
+        cfg.exact_scan_max_chunks,
+        true,
+    )
+    .await;
+    let on_resp = on
+        .query(tn(), &request(query, leaf, 1))
+        .await
+        .expect("on query");
+    assert_eq!(on_resp.results.len(), 1);
+    assert_eq!(
+        on_resp.results[0].chunk_id, on_expected[0],
+        "flag on: the English-stemmed list is a third RRF list at LEXICAL_STEM_WEIGHT"
+    );
+
+    // Non-vacuous: the stemmed list really carries a chunk the unstemmed list does not, so the two
+    // fusions above are not trivially identical.
+    let unstemmed = lexical_search(
+        &db.pool,
+        tn(),
+        &[leaf],
+        query,
+        CANDIDATES as i64,
+        &ChunkFilter::default(),
+    )
+    .await
+    .expect("unstemmed");
+    let stemmed = lexical_stem_search(
+        &db.pool,
+        tn(),
+        &[leaf],
+        query,
+        CANDIDATES as i64,
+        &ChunkFilter::default(),
+    )
+    .await
+    .expect("stemmed");
+    assert!(
+        stemmed.len() > unstemmed.len(),
+        "the stemmed list adds the singular-crane chunk (unstemmed {}, stemmed {})",
+        unstemmed.len(),
+        stemmed.len()
     );
 }
