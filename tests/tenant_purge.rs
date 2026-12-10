@@ -18,7 +18,7 @@ use uuid::Uuid;
 use common::{PLATFORM, TENANT, other, platform, tn};
 
 fn app_of(engine: Engine) -> axum::Router {
-    strata_rag::api::router(Arc::new(engine))
+    strata_rag::api::router(Arc::new(engine)).expect("router")
 }
 
 /// One root + leaf + document for `tenant`.
