@@ -12,6 +12,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
+use strata_rag::error::StrataError;
+use strata_rag::ingest::{IngestOutcome, IngestRequest, KnowledgeTag, SourceTag};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -295,4 +297,70 @@ async fn a_panicking_job_stops_its_beat() {
         first, second,
         "the heartbeat outlived the panicking job: the row can never go stale"
     );
+}
+
+fn ingest_req<'a>(leaf: Uuid, text: &'a str) -> IngestRequest<'a> {
+    IngestRequest {
+        store_id: leaf,
+        source: "async.txt".to_string(),
+        title: None,
+        text,
+        tag: SourceTag::default(),
+    }
+}
+
+/// The document and the job's `done` row are one transaction: a job the sweep failed while the
+/// ingest was in flight must not leave a document behind, and the retry under a live job writes.
+#[tokio::test]
+async fn a_swept_job_cannot_commit_its_document() {
+    let (engine, db) = common::test_engine().await;
+    let leaf = store(&engine).await;
+    let job = Uuid::now_v7();
+    insert_running(&db, job, TENANT, leaf, 0.0).await;
+    // what the stale sweep (or its read path) would have done while the ingest embedded
+    sqlx::query(
+        "UPDATE ingest_jobs SET state = 'failed', \
+         error = 'interrupted: the process handling this job stopped', finished_at = now() \
+         WHERE id = $1",
+    )
+    .bind(job)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let out = engine
+        .ingest_document_for_job(
+            tn(),
+            ingest_req(leaf, "the white whale swam past the harpoon boat"),
+            KnowledgeTag::default(),
+            job,
+        )
+        .await;
+    match out {
+        Err(StrataError::Conflict { retryable, .. }) => assert!(!retryable),
+        other => panic!("a swept job must not commit a document: {other:?}"),
+    }
+    let docs: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE store_id = $1")
+        .bind(leaf)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(docs, 0, "a document was committed under a failed job");
+
+    // a live job writes the document and finishes itself, with no supervisor involved
+    let retry = Uuid::now_v7();
+    insert_running(&db, retry, TENANT, leaf, 0.0).await;
+    let created = engine
+        .ingest_document_for_job(
+            tn(),
+            ingest_req(leaf, "the white whale swam past the harpoon boat"),
+            KnowledgeTag::default(),
+            retry,
+        )
+        .await
+        .expect("retry");
+    assert!(matches!(created, IngestOutcome::Created(_)), "{created:?}");
+    let done = engine.ingest_job(tn(), leaf, retry).await.expect("job");
+    assert_eq!(done.state, "done", "{done:?}");
+    assert!(done.chunks >= 1, "{done:?}");
 }

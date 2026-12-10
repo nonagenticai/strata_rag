@@ -403,6 +403,33 @@ impl Engine {
         req: IngestRequest<'_>,
         knowledge: KnowledgeTag,
     ) -> Result<IngestOutcome> {
+        self.ingest_document_inner(tenant, req, knowledge, None)
+            .await
+    }
+
+    /// [`Engine::ingest_document_with`] for an async-ingest job: a **new** document's commit also
+    /// finishes `job` `done`, in the same transaction, so no document can commit under a job the
+    /// stale sweep already failed (the update matches no `running` row and the transaction rolls
+    /// back). An `Existing` outcome writes no document, so the supervisor's own outcome write
+    /// finishes the job. Public for tests.
+    pub async fn ingest_document_for_job(
+        &self,
+        tenant: Tenant,
+        req: IngestRequest<'_>,
+        knowledge: KnowledgeTag,
+        job: Uuid,
+    ) -> Result<IngestOutcome> {
+        self.ingest_document_inner(tenant, req, knowledge, Some(job))
+            .await
+    }
+
+    async fn ingest_document_inner(
+        &self,
+        tenant: Tenant,
+        req: IngestRequest<'_>,
+        knowledge: KnowledgeTag,
+        job: Option<Uuid>,
+    ) -> Result<IngestOutcome> {
         let IngestRequest {
             store_id,
             source,
@@ -500,6 +527,7 @@ impl Engine {
                 &chunks,
                 &embeddings,
                 &origin,
+                job,
             )
         })
         .await?;
@@ -746,6 +774,7 @@ impl Engine {
         chunks: &[Chunk],
         embeddings: &[Vec<f32>],
         origin: &SourceFields,
+        job: Option<Uuid>,
     ) -> Result<std::result::Result<Uuid, DocumentRow>> {
         let mut tx = self.pool.begin().await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
@@ -766,6 +795,17 @@ impl Engine {
                 .await?;
         documents::insert_chunks(&mut tx, doc_id, store_id, chunks, embeddings).await?;
         stores::recompute_upwards(&mut tx, tenant, store_id, self.cfg.profile_alpha).await?;
+        // The job's terminal row commits with the document: a job the stale sweep already failed
+        // matches no `running` row here, the conflict rolls the whole transaction back, and no
+        // document is left behind a `failed` job.
+        if let Some(job) = job {
+            crate::ingest_jobs::finish_job_in_tx(
+                &mut tx,
+                job,
+                i32::try_from(chunks.len()).unwrap_or(i32::MAX),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(Ok(doc_id))
     }
