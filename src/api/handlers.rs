@@ -956,7 +956,8 @@ pub async fn eval(
 mod tests {
     use super::DeltaSink;
 
-    /// The queue holds two; text past it is held, not dropped, and `flush` sends it in order.
+    /// The queue holds two; text past it is held, not dropped, and `flush` sends it once the
+    /// consumer has made room — as the HTTP body does, concurrently, in the route.
     #[tokio::test]
     async fn held_text_is_coalesced_and_never_dropped() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
@@ -973,6 +974,10 @@ mod tests {
             sink.pending, "cd",
             "text that does not fit is held, not dropped"
         );
+        // Drain the two queued frames: `flush` waits for room, and a stalled consumer is the
+        // one case where it does not get any.
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_some());
         sink.flush().await.unwrap();
         assert!(sink.pending.is_empty());
         drop(tx);
@@ -980,7 +985,7 @@ mod tests {
         while rx.recv().await.is_some() {
             frames += 1;
         }
-        assert_eq!(frames, 3, "a, b, then the held cd");
+        assert_eq!(frames, 1, "the held cd, sent as one coalesced frame");
     }
 
     /// A client that disconnected is an error, not a silent no-op.
