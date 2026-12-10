@@ -270,6 +270,26 @@ fn assert_not_router_404(template: &str, method: &str, status: StatusCode, body:
     }
 }
 
+/// The prune route's documented failures come from its handler: an unknown/other-tenant
+/// `store_id` is a 404, and the 422 covers both the missing choice and a router store.
+#[tokio::test]
+async fn prune_source_documents_documents_its_404_and_both_422_reasons() {
+    let (app, _db) = app().await;
+    let document = served_document(&app).await;
+    let responses = &document["paths"]["/api/sources/{source_id}/documents"]["delete"]["responses"];
+    assert!(
+        responses.get("404").is_some(),
+        "an unknown/other-tenant store_id is a documented 404: {responses}"
+    );
+    let description = responses["422"]["description"]
+        .as_str()
+        .expect("the 422 has a description");
+    assert!(
+        description.contains("router") && description.contains("except_run"),
+        "the 422 names the missing choice and the router-store refusal: {description}"
+    );
+}
+
 /// `routes!` requires `#[utoipa::path]`, so a route registered through it cannot be undocumented.
 /// The only way to add one silently is `OpenApiRouter::route`/`route_service`, which registers an
 /// axum route without a path item; this scans the whole route composition from `fn router_with`
