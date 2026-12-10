@@ -115,6 +115,68 @@ async fn the_diversity_cap_does_not_starve_top_k_when_other_documents_exist() {
     );
 }
 
+/// The residual the 4 x `CANDIDATES` fill budget admitted: one document owns more than the whole
+/// budget (here `CANDIDATES * 5` chunks), so a fixed four-pass loop can never walk past it.
+/// The fill window now doubles and the pass budget grows with the cap's starvation, so `top_k` is
+/// still honoured.
+#[tokio::test]
+async fn the_diversity_cap_fills_top_k_past_a_document_larger_than_the_fill_budget() {
+    let db = common::TestDb::start().await;
+    let engine = Engine::new(
+        db.pool.clone(),
+        strata_rag::inference::InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        test_config(),
+    );
+    let leaf = leaf(&engine).await;
+
+    // One document owning more than the fixed 4 x 50 fill budget: 250 sections at ~24 tokens
+    // each, so the flood is > 200 chunks whether the chunker splits per section or merges them.
+    let mut flood = String::new();
+    for n in 0..CANDIDATES * 5 {
+        flood.push_str(&format!(
+            "section {n} quasar beacon quasar beacon quasar beacon quasar beacon \
+             quasar beacon quasar beacon calibration tidewater breakwater lighthouse \
+             harbour pilot vessel crane dock quay\n"
+        ));
+    }
+    engine
+        .ingest(tn(), leaf, "flood.txt".to_string(), None, &flood)
+        .await
+        .expect("flood ingest");
+
+    // Twelve other documents that match weakly: the term appears once among unrelated words.
+    for n in 0..12 {
+        let text = format!(
+            "note {n} records that a quasar was logged once during the survey of \
+             the northern ridge by the field team in a notebook that also holds \
+             sketches of the shoreline and a list of supplies"
+        );
+        engine
+            .ingest(tn(), leaf, format!("note{n}.txt"), None, &text)
+            .await
+            .expect("note ingest");
+    }
+
+    let mut req = QueryRequest::new("quasar beacon");
+    req.leaf_ids = Some(vec![leaf]);
+    req.top_k = 10;
+    req.max_chunks_per_document = 1;
+    let resp = engine.query(tn(), &req).await.expect("query");
+
+    let documents: HashSet<Uuid> = resp.results.iter().map(|r| r.document_id).collect();
+    assert_eq!(
+        resp.results.len(),
+        10,
+        "top_k is honoured even when one document owns more than the whole fill budget"
+    );
+    assert_eq!(
+        documents.len(),
+        10,
+        "max_chunks_per_document=1 means ten rows are ten documents"
+    );
+}
+
 /// The fill loop must be inert on the paths that were already correct: a small corpus where the
 /// first pass already fills `top_k` (with or without the cap) runs exactly one search pass, and
 /// nothing is ever excluded — `SearchTimings::passes` is the per-call counter that proves the
