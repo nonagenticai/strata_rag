@@ -812,9 +812,27 @@ impl Engine {
         .bind(tenant.id())
         .fetch_one(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM reembed_copy_jobs WHERE tenant = $1")
+            .bind(tenant.id())
+            .execute(&mut *tx)
+            .await?;
+        // `stores.parent_id` is ON DELETE RESTRICT, so the tree goes deepest first: each round
+        // removes every store that no longer has a child (the codebase's own recursive delete does
+        // the same by depth). A cycle is impossible (the FK and the parent-kind trigger).
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM stores s WHERE s.tenant = $1 AND NOT EXISTS \
+                   (SELECT 1 FROM stores c WHERE c.parent_id = s.id)",
+            )
+            .bind(tenant.id())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if deleted == 0 {
+                break;
+            }
+        }
         for sql in [
-            "DELETE FROM reembed_copy_jobs WHERE tenant = $1",
-            "DELETE FROM stores WHERE tenant = $1",
             "DELETE FROM tenant_providers WHERE tenant = $1",
             "DELETE FROM eval_runs WHERE tenant = $1",
             "DELETE FROM eval_questions WHERE tenant = $1",
