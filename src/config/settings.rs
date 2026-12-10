@@ -473,3 +473,28 @@ impl Config {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::Config;
+
+    /// The sample env file must agree with the real default, so copying it does not silently
+    /// change behaviour (`STRATA_EXACT_SCAN_MAX_CHUNKS` was advertised as 10000 while both the
+    /// README and `from_map` said 5000).
+    #[test]
+    fn env_example_uses_the_exact_scan_default() {
+        let cfg = Config::from_map(&HashMap::new()).expect("defaults");
+        assert_eq!(cfg.exact_scan_max_chunks, 5000);
+        let sample = include_str!("../../.env.example");
+        let line = sample
+            .lines()
+            .find(|l| l.starts_with("STRATA_EXACT_SCAN_MAX_CHUNKS="))
+            .expect(".env.example sets STRATA_EXACT_SCAN_MAX_CHUNKS");
+        assert_eq!(
+            line,
+            format!("STRATA_EXACT_SCAN_MAX_CHUNKS={}", cfg.exact_scan_max_chunks)
+        );
+    }
+}
