@@ -703,7 +703,7 @@ impl Registry {
         let mut spec = match self.checked_spec(cap, input).await {
             Ok(spec) => spec,
             Err(e) if Self::probe_internal(&e) => {
-                return Ok(Self::probe_unavailable(cap, &model));
+                return Ok(Self::probe_unavailable(cap, &model, &e));
             }
             Err(e) => return Err(e),
         };
@@ -711,7 +711,7 @@ impl Registry {
             let stored = match rows::list(&self.pool, tenant).await {
                 Ok(stored) => stored,
                 Err(e) if Self::probe_internal(&e) => {
-                    return Ok(Self::probe_unavailable(cap, &model));
+                    return Ok(Self::probe_unavailable(cap, &model, &e));
                 }
                 Err(e) => return Err(e),
             };
@@ -719,7 +719,7 @@ impl Registry {
                 Ok(Some(sealed)) => match self.open_key(tenant, cap, Some(sealed)) {
                     Ok(key) => key,
                     Err(e) if Self::probe_internal(&e) => {
-                        return Ok(Self::probe_unavailable(cap, &model));
+                        return Ok(Self::probe_unavailable(cap, &model, &e));
                     }
                     Err(e) => return Err(e),
                 },
@@ -740,7 +740,7 @@ impl Registry {
         let outcome = match probe_outcome(cap, &spec, self.guarded()).await {
             Ok(outcome) => outcome,
             Err(e) if Self::probe_internal(&e) => {
-                return Ok(Self::probe_unavailable(cap, &model));
+                return Ok(Self::probe_unavailable(cap, &model, &e));
             }
             Err(e) => return Err(e),
         };
@@ -782,18 +782,65 @@ impl Registry {
         e.status() >= 500
     }
 
-    fn probe_unavailable(cap: Capability, model: &str) -> ProviderTestResult {
+    /// An error no retry can fix: the deployment has no provider key store
+    /// (`STRATA_PROVIDER_KEY` unset) or an unusable configuration. Reported as `misconfigured`,
+    /// with advice that does not tell the caller to retry.
+    fn probe_permanent(e: &StrataError) -> bool {
+        matches!(
+            e,
+            StrataError::ProviderKeyUnavailable(_) | StrataError::Config(_)
+        )
+    }
+
+    /// `ok: false` for an error the service itself hit. The real error is logged server-side —
+    /// WARN for a permanent misconfiguration, ERROR for a transient fault — with the capability
+    /// and provider model, never the URL or key. The answer carries only the class and a safe
+    /// detail; the error's own text can name a database or a provider URL, so it stays in the log.
+    fn probe_unavailable(cap: Capability, model: &str, e: &StrataError) -> ProviderTestResult {
+        let permanent = Self::probe_permanent(e);
+        if permanent {
+            tracing::warn!(
+                capability = %cap,
+                model = %model,
+                code = e.code(),
+                error = %e,
+                "provider test probe cannot run: deployment misconfigured"
+            );
+        } else {
+            tracing::error!(
+                capability = %cap,
+                model = %model,
+                code = e.code(),
+                error = %e,
+                "provider test probe could not run"
+            );
+        }
+        let (error_class, detail) = if permanent {
+            (
+                "misconfigured",
+                format!(
+                    "{cap}: the probe could not run because this deployment's provider \
+                     configuration is incomplete; an operator must fix it before the probe can \
+                     succeed"
+                ),
+            )
+        } else {
+            (
+                "internal",
+                format!(
+                    "{cap}: the probe could not run because the service is temporarily \
+                     unavailable; retry"
+                ),
+            )
+        };
         ProviderTestResult {
             ok: false,
             capability: cap.as_str(),
             model: model.to_string(),
             latency_ms: 0,
             dims: None,
-            error_class: Some("internal"),
-            detail: format!(
-                "{cap}: the probe could not run because the service is temporarily unavailable; \
-                 retry"
-            ),
+            error_class: Some(error_class),
+            detail,
         }
     }
 

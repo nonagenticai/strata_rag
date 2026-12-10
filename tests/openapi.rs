@@ -270,23 +270,31 @@ fn assert_not_router_404(template: &str, method: &str, status: StatusCode, body:
     }
 }
 
-/// The prune route's documented failures come from its handler: an unknown/other-tenant
-/// `store_id` is a 404, and the 422 covers both the missing choice and a router store.
+/// The prune route's documented outcomes, pinned as a hand-verified set (the same mechanism as
+/// `golden_operations`): the handler answers 200 for a prune (and an unknown source), 404 for an
+/// unknown/other-tenant `store_id`, 409 `empty_sync_run`, 422 for a malformed choice, blank id/run
+/// or unparseable query, and the shared 4xx/5xx envelope. Adding, removing or renumbering a
+/// documented outcome fails this test instead of shipping prose the handler no longer produces.
 #[tokio::test]
-async fn prune_source_documents_documents_its_404_and_both_422_reasons() {
+async fn prune_source_documents_documents_its_outcome_statuses() {
     let (app, _db) = app().await;
     let document = served_document(&app).await;
     let responses = &document["paths"]["/api/sources/{source_id}/documents"]["delete"]["responses"];
-    assert!(
-        responses.get("404").is_some(),
-        "an unknown/other-tenant store_id is a documented 404: {responses}"
-    );
-    let description = responses["422"]["description"]
-        .as_str()
-        .expect("the 422 has a description");
-    assert!(
-        description.contains("router") && description.contains("except_run"),
-        "the 422 names the missing choice and the router-store refusal: {description}"
+    let documented: BTreeSet<&str> = responses
+        .as_object()
+        .expect("the operation documents its responses")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected: BTreeSet<&str> = [
+        "200", "400", "401", "403", "404", "408", "409", "422", "500", "503",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        documented, expected,
+        "the documented statuses for DELETE /api/sources/{{source_id}}/documents drifted from \
+         the handler's outcomes"
     );
 }
 

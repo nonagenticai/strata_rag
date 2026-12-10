@@ -613,7 +613,7 @@ pub struct PruneParams {
         (status = 404, description = "store_id names an unknown store or another tenant's", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
         (status = 409, description = "empty_sync_run: a leaf was left untouched (also carries the four report fields)", body = super::openapi::ApiError),
-        (status = 422, description = "except_run and all=true are both absent or both given, or store_id names a router store (documents live in leaves)", body = super::openapi::ApiError),
+        (status = 422, description = "the request was rejected: missing or conflicting except_run/all, a blank or oversized source id or run, an unparseable query parameter, or store_id naming a router store (documents live in leaves)", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
     ),

@@ -131,8 +131,9 @@ pub struct ProviderTestResult {
     /// other than the schema's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dims: Option<usize>,
-    /// On failure: `auth`, `retryable`, `invalid_request`, `invalid_response`, `timeout` or
-    /// `internal`.
+    /// On failure: `auth`, `retryable`, `invalid_request`, `invalid_response`, `timeout`,
+    /// `internal` (a transient service-side fault; retry) or `misconfigured` (a permanent
+    /// deployment fault such as an unset `STRATA_PROVIDER_KEY`; retrying will not help).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_class: Option<&'static str>,
     pub detail: String,
