@@ -374,9 +374,14 @@ server is up, not that its dependencies are.
 provider probes — a probe firing every 10 s must not become recurring embed/rerank traffic — so a
 pod whose database is gone leaves the Ready endpoints instead of staying in.
 
+`GET /api/openapi.json` is the OpenAPI 3 document for the running server (public, no token). It is
+generated from the same `routes!`/`#[utoipa::path]` declarations that serve traffic, so every served
+route is described and a route added without an annotation does not compile.
+
 `STRATA_REQUEST_TIMEOUT_MS` (default `60000`) bounds every non-streaming route; past it the API
 answers `408 {"error":{"code":"request_timeout",...}}`. `/api/ask`, `/api/ask/stream`, `/health`,
-`/ready` and `/metrics` are exempt (a long answer or a probe is not a hung request).
+`/ready`, `/metrics` and `/api/openapi.json` are exempt (a long answer or a probe is not a hung
+request).
 `STRATA_DB_STATEMENT_TIMEOUT_MS` (default `30000`, `0` = off) sets `statement_timeout` on every
 pooled connection; the migration connection runs without it, so a rewrite migration is not cut
 short.
