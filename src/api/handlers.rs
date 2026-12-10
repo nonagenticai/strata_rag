@@ -368,14 +368,70 @@ pub async fn ask(
     Ok(Json(resp))
 }
 
+/// The SSE `delta` writer. A delta goes out as its own frame when the consumer has room; text
+/// produced while it does not is held in `pending` and sent with the next frame, or by
+/// [`Self::flush`] before `done`. Nothing is discarded: a slow client gets fewer, larger deltas,
+/// so the concatenated deltas still equal the answer `done` carries. The held text is at most one
+/// answer, which the response already holds, so the buffer adds no new growth. Holding rather
+/// than awaiting keeps generation from being throttled to the client's read rate.
+struct DeltaSink<'a> {
+    tx: &'a tokio::sync::mpsc::Sender<std::result::Result<SseEvent, Infallible>>,
+    pending: String,
+}
+
+impl DeltaSink<'_> {
+    fn frame(text: &str) -> std::result::Result<SseEvent, Infallible> {
+        Ok(SseEvent::default()
+            .event("delta")
+            .data(serde_json::json!({ "text": text }).to_string()))
+    }
+
+    /// Queue `text` behind anything already held and try to send. `Full` is not an error: the
+    /// text stays held for the next attempt. `Closed` means the client is gone.
+    fn push(&mut self, text: &str) -> Result<()> {
+        self.pending.push_str(text);
+        self.try_flush()
+    }
+
+    fn try_flush(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        match self.tx.try_send(Self::frame(&self.pending)) {
+            Ok(()) => {
+                self.pending.clear();
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(StrataError::Model(
+                "the stream client disconnected".to_string(),
+            )),
+        }
+    }
+
+    /// Send whatever is still held, waiting for room. Called only once the producer is done, so
+    /// it cannot hold generation back.
+    async fn flush(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let frame = Self::frame(&self.pending);
+        self.pending.clear();
+        self.tx
+            .send(frame)
+            .await
+            .map_err(|_| StrataError::Model("the stream client disconnected".to_string()))
+    }
+}
+
 /// `POST /api/ask/stream`: exactly `/api/ask`'s validation and retrieval, then the generation as
 /// SSE. Frames: `retrieval` (documents, results, providers), one `delta` per content chunk, then
 /// `done` (the whole [`AskResponse`]) — or `error`. Everything that can be a real HTTP status
 /// (bad body, no provider, unknown store) still answers as a JSON error: nothing has streamed yet
-/// when it happens. A slow client loses preview deltas under backpressure; `done` always carries
-/// the authoritative answer. A delta carries the answer text after [`StreamedAnswer`]'s rewrite,
-/// so the concatenated deltas equal `done`'s answer and no delta shows a citation marker that
-/// resolves to a source URL.
+/// when it happens. Under backpressure a slow client is never dropped from: deltas that do not
+/// fit are held and sent with the next one (or before `done`), so the concatenated deltas equal
+/// `done`'s answer. A delta carries the answer text after [`StreamedAnswer`]'s rewrite, so no
+/// delta shows a citation marker that resolves to a source URL.
 pub async fn ask_stream(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -404,30 +460,29 @@ pub async fn ask_stream(
         // agent_delta, MCP progress) never shows the visitor a `[1]` it cannot open. The rewriter
         // holds a marker split across deltas until it is complete.
         let documents = prepared.documents.clone();
-        let send = |text: &str| -> Result<()> {
-            let frame = Ok(SseEvent::default()
-                .event("delta")
-                .data(serde_json::json!({ "text": text }).to_string()));
-            match tx.try_send(frame) {
-                Ok(()) => Ok(()),
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(StrataError::Model(
-                    "the stream client disconnected".to_string(),
-                )),
-            }
+        let mut sink = DeltaSink {
+            tx: &tx,
+            pending: String::new(),
         };
         let mut streamed = StreamedAnswer::new(&documents);
         let result = {
-            let mut sink = |delta: &str| -> Result<()> {
+            let mut on_delta = |delta: &str| -> Result<()> {
                 let text = streamed.push(delta);
-                if text.is_empty() { Ok(()) } else { send(&text) }
+                if text.is_empty() {
+                    Ok(())
+                } else {
+                    sink.push(&text)
+                }
             };
-            engine.ask_prepared(prepared, &mut sink).await
+            engine.ask_prepared(prepared, &mut on_delta).await
         };
         let tail = streamed.finish();
         if !tail.is_empty() {
-            let _ = send(&tail);
+            let _ = sink.push(&tail);
         }
+        // Whatever was held while the channel was full goes out before `done`, in order: the
+        // deltas concatenate to exactly the answer `done` carries.
+        let _ = sink.flush().await;
         let frame = match result {
             Ok(resp) => {
                 crate::metrics::record_ask_timings(&resp.timings_ms);
@@ -895,4 +950,48 @@ pub async fn eval(
         foreign_stores: foreign,
     })
     .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeltaSink;
+
+    /// The queue holds two; text past it is held, not dropped, and `flush` sends it in order.
+    #[tokio::test]
+    async fn held_text_is_coalesced_and_never_dropped() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut sink = DeltaSink {
+            tx: &tx,
+            pending: String::new(),
+        };
+        sink.push("a").unwrap();
+        sink.push("b").unwrap();
+        assert!(sink.pending.is_empty(), "both fit");
+        sink.push("c").unwrap();
+        sink.push("d").unwrap();
+        assert_eq!(
+            sink.pending, "cd",
+            "text that does not fit is held, not dropped"
+        );
+        sink.flush().await.unwrap();
+        assert!(sink.pending.is_empty());
+        drop(tx);
+        let mut frames = 0;
+        while rx.recv().await.is_some() {
+            frames += 1;
+        }
+        assert_eq!(frames, 3, "a, b, then the held cd");
+    }
+
+    /// A client that disconnected is an error, not a silent no-op.
+    #[tokio::test]
+    async fn a_disconnected_client_is_an_error() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let mut sink = DeltaSink {
+            tx: &tx,
+            pending: String::new(),
+        };
+        assert!(sink.push("a").is_err());
+    }
 }
