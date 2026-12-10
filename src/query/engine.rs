@@ -14,7 +14,7 @@ use crate::inference::InferenceHandle;
 use crate::ingest::{source_field, valid_topic_key};
 use crate::precedence::{DEFAULT_DEDUP_JACCARD, Layer, PrecedenceOpts};
 use crate::routing::{RouteParams, Tree, TreeNode, route_with_budget};
-use crate::search::{DenseGroup, Precedence, elapsed_ms, search_groups_ef};
+use crate::search::{DenseGroup, Precedence, SearchTimings, elapsed_ms, search_groups_ef};
 use crate::tenant::Tenant;
 
 use super::types::{
@@ -718,30 +718,38 @@ impl Engine {
                 q_vecs: q_vecs.as_slice(),
             })
             .collect();
-        let (hits, st, searches) = search_groups_ef(
-            &self.pool,
-            owners,
-            &inf,
-            &dense_groups,
-            text,
-            req.top_k,
-            // per-request knobs only ever LOWER the deployment's value
-            req.rerank_candidates
-                .map_or(self.cfg.rerank_candidates, |n| {
-                    n.min(self.cfg.rerank_candidates)
-                }),
-            req.max_chunks_per_document,
-            &filter,
-            req.ef_search
-                .map_or(self.cfg.hnsw_ef_search, |n| n.min(self.cfg.hnsw_ef_search)),
-            req.exact_scan_max_chunks
-                .map_or(self.cfg.exact_scan_max_chunks, |n| {
-                    n.min(self.cfg.exact_scan_max_chunks)
-                }),
-            self.cfg.lexical_stem,
-            precedence.as_ref(),
-        )
-        .await?;
+        let (hits, st, searches) = if leaves.is_empty() {
+            // An empty tree or a childless router routes no leaves: a valid empty result. A caller
+            // naming an empty scope is rejected earlier (`validate`), and `search_groups_ef` now
+            // errors on a supplied group set with nothing searchable in it, so answer this
+            // legitimate "nothing to search" case here instead of calling it.
+            (Vec::new(), SearchTimings::default(), Vec::new())
+        } else {
+            search_groups_ef(
+                &self.pool,
+                owners,
+                &inf,
+                &dense_groups,
+                text,
+                req.top_k,
+                // per-request knobs only ever LOWER the deployment's value
+                req.rerank_candidates
+                    .map_or(self.cfg.rerank_candidates, |n| {
+                        n.min(self.cfg.rerank_candidates)
+                    }),
+                req.max_chunks_per_document,
+                &filter,
+                req.ef_search
+                    .map_or(self.cfg.hnsw_ef_search, |n| n.min(self.cfg.hnsw_ef_search)),
+                req.exact_scan_max_chunks
+                    .map_or(self.cfg.exact_scan_max_chunks, |n| {
+                        n.min(self.cfg.exact_scan_max_chunks)
+                    }),
+                self.cfg.lexical_stem,
+                precedence.as_ref(),
+            )
+            .await?
+        };
         // search_groups_ef skips groups with no leaves: its timings follow the non-empty ones
         let mut searches = searches.into_iter();
         let timings_by_model = groups
