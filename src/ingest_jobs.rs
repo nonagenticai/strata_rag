@@ -171,19 +171,25 @@ async fn sweep_stale_jobs_on(conn: &mut sqlx::PgConnection, only: Option<Tenant>
 }
 
 /// Finishes `job` `done` with `chunks`, inside the caller's transaction — the one that writes the
-/// document — so the two commit together or not at all. A job another path already finished (the
+/// document — so the two commit together or not at all. Scoped to the job's own tenant and store,
+/// so a caller cannot finish someone else's job by id. A job another path already finished (the
 /// stale sweep) matches no `running` row and is a **non-retryable conflict**: the document must not
 /// commit under a `failed` job. The caller returns the error and the transaction rolls back.
 pub(crate) async fn finish_job_in_tx(
     conn: &mut sqlx::PgConnection,
     job: Uuid,
+    tenant: Tenant,
+    store_id: Uuid,
     chunks: i32,
 ) -> Result<()> {
     let done = sqlx::query(
-        "UPDATE ingest_jobs SET state = 'done', chunks = $2, finished_at = now(), \
-         heartbeat_at = now() WHERE id = $1 AND state = 'running'",
+        "UPDATE ingest_jobs SET state = 'done', chunks = $4, finished_at = now(), \
+         heartbeat_at = now() \
+         WHERE id = $1 AND tenant = $2 AND store_id = $3 AND state = 'running'",
     )
     .bind(job)
+    .bind(tenant.id())
+    .bind(store_id)
     .bind(chunks)
     .execute(&mut *conn)
     .await?;

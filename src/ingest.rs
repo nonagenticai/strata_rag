@@ -410,8 +410,9 @@ impl Engine {
     /// [`Engine::ingest_document_with`] for an async-ingest job: a **new** document's commit also
     /// finishes `job` `done`, in the same transaction, so no document can commit under a job the
     /// stale sweep already failed (the update matches no `running` row and the transaction rolls
-    /// back). An `Existing` outcome writes no document, so the supervisor's own outcome write
-    /// finishes the job. Public for tests.
+    /// back). An `Existing` outcome creates nothing (it refreshes the provenance of a document that
+    /// already existed); the supervisor's outcome write finishes the job while it is `running`, and
+    /// a swept job simply stays `failed`, which is safe to retry. Public for tests.
     pub async fn ingest_document_for_job(
         &self,
         tenant: Tenant,
@@ -802,6 +803,8 @@ impl Engine {
             crate::ingest_jobs::finish_job_in_tx(
                 &mut tx,
                 job,
+                tenant,
+                store_id,
                 i32::try_from(chunks.len()).unwrap_or(i32::MAX),
             )
             .await?;

@@ -346,6 +346,14 @@ async fn a_swept_job_cannot_commit_its_document() {
         .await
         .unwrap();
     assert_eq!(docs, 0, "a document was committed under a failed job");
+    // the rollup moved with the document: the leaf's token count is untouched
+    let tokens: i64 =
+        sqlx::query_scalar("SELECT coalesce(token_count, 0) FROM stores WHERE id = $1")
+            .bind(leaf)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(tokens, 0, "the token rollup survived a rolled-back ingest");
 
     // a live job writes the document and finishes itself, with no supervisor involved
     let retry = Uuid::now_v7();
