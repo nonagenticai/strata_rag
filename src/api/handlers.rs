@@ -943,7 +943,8 @@ pub async fn ask_stream(
     }
     tokio::spawn(async move {
         // the tenant's query permit: held for the stream's whole life, released when it ends or
-        // the client disconnects (the task is dropped with the body)
+        // the client disconnects (the generation below is raced against `tx.closed()`, so a
+        // dropped body cancels it and drops `_slot` at once)
         let _slot = slot;
         // Deltas carry the same text `done` carries: a citation marker that resolves to a source
         // URL is rewritten as it streams, so a consumer that renders preview text (care-bus's
@@ -964,7 +965,18 @@ pub async fn ask_stream(
                     sink.push(&text)
                 }
             };
-            engine.ask_prepared(prepared, &mut on_delta).await
+            // The body owns `rx`: dropping it closes the channel. Racing the generation against
+            // that means a client that leaves cancels the local generation here and releases
+            // `_slot` now, rather than leaving the local future to run to completion; the provider
+            // stops when it sees the connection reset, and no cost event is recorded for the
+            // abandoned call.
+            tokio::select! {
+                r = engine.ask_prepared(prepared, &mut on_delta) => r,
+                _ = tx.closed() => {
+                    tracing::debug!("ask stream: client disconnected; generation cancelled");
+                    return;
+                }
+            }
         };
         let tail = streamed.finish();
         if !tail.is_empty()

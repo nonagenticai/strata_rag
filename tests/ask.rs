@@ -622,6 +622,75 @@ async fn ask_with_chat_down_is_generation_unavailable_but_query_still_works() {
     );
 }
 
+/// A chat provider that takes far longer than the test's deadline to answer: generation stays in
+/// flight until the stream producer cancels it. (The detached mock handler finishes into a closed
+/// connection; the test runtime ends the process task with the test.)
+async fn chat_never_answers(Json(_body): Json<Value>) -> Json<Value> {
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    Json(json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "too late"}}]}))
+}
+
+/// Dropping the SSE response body (the client leaving) cancels the local generation and releases
+/// the tenant's query permit at once, not when the provider would eventually have finished. The
+/// upstream provider stops only when it observes the connection reset; no cost event is recorded
+/// for the abandoned call. With the tenant capped at one concurrent query, a second query is
+/// admitted only if the first let go.
+#[tokio::test]
+async fn dropping_the_stream_cancels_generation_and_releases_the_query_permit() {
+    let db = common::TestDb::start().await;
+    let mut cfg = common::test_config();
+    cfg.tenant_query_concurrency = 1;
+    let engine = Engine::new(
+        db.pool.clone(),
+        strata_rag::inference::InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        cfg,
+    );
+    physics_corpus(&engine).await;
+    let base = spawn(Router::new().route("/v1/chat/completions", post(chat_never_answers))).await;
+    let engine = engine.with_chat(common::chat_at(&base, 30));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ask/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"query": "quantum photons"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(common::with_tenant(req)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // The permit is held from here on (the handler acquired it before spawning the producer).
+    drop(resp.into_body());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/query")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                json!({"query": "quantum photons"}).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(common::with_tenant(req)).await.unwrap();
+        if resp.status() == StatusCode::OK {
+            break;
+        }
+        assert!(
+            resp.status() == StatusCode::TOO_MANY_REQUESTS,
+            "unexpected status while the permit is held: {}",
+            resp.status()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped stream kept the tenant's only query permit; generation was not cancelled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn ask_rejects_zero_max_tokens() {
     let (engine, _db) = test_engine().await;
