@@ -448,10 +448,9 @@ async fn flag_off_is_the_two_list_fusion_and_flag_on_fuses_the_stemmed_third_lis
     )
     .await
     .expect("stemmed");
+    let (unstemmed_n, stemmed_n) = (unstemmed.len(), stemmed.len());
     assert!(
-        stemmed.len() > unstemmed.len(),
-        "the stemmed list adds the singular-crane chunk (unstemmed {}, stemmed {})",
-        unstemmed.len(),
-        stemmed.len()
+        stemmed_n > unstemmed_n,
+        "the stemmed list adds the singular-crane chunk (unstemmed {unstemmed_n}, stemmed {stemmed_n})"
     );
 }
