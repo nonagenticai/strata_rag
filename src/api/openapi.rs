@@ -72,8 +72,7 @@ pub(crate) fn publish(openapi: &OpenApi) {
     path = "/api/openapi.json",
     tag = "meta",
     responses(
-        (status = 200, description = "The OpenAPI 3 document for this server", body = serde_json::Value, content_type = "application/json"),
-        (status = 503, description = "not_ready: the document is not built yet", body = ApiError)
+        (status = 200, description = "The OpenAPI 3 document for this server", body = serde_json::Value, content_type = "application/json")
     )
 )]
 pub async fn openapi_json() -> Response {

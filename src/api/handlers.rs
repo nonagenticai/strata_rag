@@ -470,7 +470,9 @@ pub async fn ingest_document(
 /// `POST /api/stores/{id}/documents/async`: the same body as `POST .../documents`, answered 202
 /// with the job (`{job, store_id, state: "running", source, chunks: 0, started_at}`); the chunk +
 /// embed + insert runs in the background. `GET .../documents/jobs/{job}` reports the outcome (`done`
-/// with `chunks`, or `failed` with `error`). 429 `too_many_requests` (retryable) when
+/// with `chunks`, or `failed` with `error`). A store of a published pack, or an embed-model
+/// conflict, is rejected inside the background run, not by this request: it surfaces as the job's
+/// `failed` state with that rejection in `error`. 429 `too_many_requests` (retryable) when
 /// `STRATA_INGEST_CONCURRENCY` ingests already run, or the tenant is at `STRATA_TENANT_JOBS`.
 #[utoipa::path(
     post,
@@ -498,12 +500,11 @@ pub async fn ingest_document(
         (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
         (status = 404, description = "store not found", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
-        (status = 409, description = "a published pack store, or an embed-model conflict", body = super::openapi::ApiError),
         (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
-        (status = 422, description = "invalid body, unsupported content type, or a platform document without provenance", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id or query parameter, invalid body, or unsupported content type", body = super::openapi::ApiError),
         (status = 429, description = "the tenant's concurrent-job cap is reached; retry", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
-        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
     ),
     security(("bearer_auth" = []))
 )]
@@ -1223,7 +1224,7 @@ pub struct ReembedCopyBody {
         (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
         (status = 404, description = "source or target store not found", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
-        (status = 409, description = "the target is not empty, or every copy slot / this store's re-embed is busy", body = super::openapi::ApiError),
+        (status = 409, description = "the target is not empty, every copy slot / this store's re-embed is busy, or the target is inside a published platform pack (`pack_published`)", body = super::openapi::ApiError),
         (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
         (status = 422, description = "invalid body", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
