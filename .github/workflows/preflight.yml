@@ -27,6 +27,7 @@ permissions:
 
 jobs:
   preflight:
-    uses: nonagenticai/ci-workflows/.github/workflows/rust-preflight.yml@d2ae87a417b00013838ba18841cdd1642b83fb89
+    # The same commit ci-public.yml pins, so preflight and the PR gate judge the same fmt/clippy.
+    uses: nonagenticai/ci-workflows/.github/workflows/rust-preflight.yml@4814b43721d097eef3c899743c8b78a3beb5a99a
     with:
       cache_shared_key: checks

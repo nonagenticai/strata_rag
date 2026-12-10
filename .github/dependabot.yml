@@ -8,12 +8,12 @@ updates:
       cargo:
         patterns: ["*"]
         update-types: ["minor", "patch"]
-  - package-ecosystem: pip
+  - package-ecosystem: uv
     directory: /eval/hotpotqa
     schedule: { interval: weekly, day: monday }
     open-pull-requests-limit: 5
     groups:
-      pip:
+      uv:
         patterns: ["*"]
         update-types: ["minor", "patch"]
   - package-ecosystem: github-actions
