@@ -1,0 +1,185 @@
+//! Async ingest: `POST /api/stores/{id}/documents/async` answers 202 with a job and the document
+//! is chunked + embedded in the background; `GET .../documents/jobs/{job}` reports the outcome and
+//! is tenant-scoped; a stale running job reads `failed` (`interrupted`).
+
+mod common;
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use strata_rag::db::stores::{NewStore, StoreKind};
+use strata_rag::engine::Engine;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use common::{TENANT, tn};
+
+fn app_of(engine: Engine) -> axum::Router {
+    strata_rag::api::router(Arc::new(engine)).expect("router")
+}
+
+async fn store(engine: &Engine) -> Uuid {
+    let root = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: None,
+                kind: StoreKind::Router,
+                name: "library".to_string(),
+                description: "root".to_string(),
+            },
+        )
+        .await
+        .expect("root")
+        .id;
+    engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "books".to_string(),
+                description: "leaf".to_string(),
+            },
+        )
+        .await
+        .expect("leaf")
+        .id
+}
+
+fn post(uri: &str, text: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "text/plain")
+        .body(Body::from(text.to_string()))
+        .expect("request")
+}
+
+fn get(uri: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request")
+}
+
+async fn body_json(resp: axum::response::Response) -> Value {
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+/// Polls the job until it leaves `running` (the background task is in this process).
+async fn wait_done(app: &axum::Router, store: Uuid, job: &str) -> Value {
+    for _ in 0..200 {
+        let resp = app
+            .clone()
+            .oneshot(common::with_tenant(get(&format!(
+                "/api/stores/{store}/documents/jobs/{job}"
+            ))))
+            .await
+            .expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        if v["state"] != "running" {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("job {job} never left running");
+}
+
+#[tokio::test]
+async fn an_async_ingest_reports_its_outcome() {
+    let (engine, _db) = common::test_engine().await;
+    let leaf = store(&engine).await;
+    let app = app_of(engine);
+
+    let resp = app
+        .clone()
+        .oneshot(common::with_tenant(post(
+            &format!("/api/stores/{leaf}/documents/async"),
+            "the white whale swam past the harpoon boat",
+        )))
+        .await
+        .expect("infallible");
+    let status = resp.status();
+    let v = body_json(resp).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(v["state"], "running");
+    assert_eq!(v["store_id"], json!(leaf));
+    let job = v["job"].as_str().expect("job id").to_string();
+
+    let done = wait_done(&app, leaf, &job).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(done["chunks"].as_i64().is_some_and(|n| n >= 1), "{done}");
+    assert!(done["finished_at"].is_string(), "{done}");
+}
+
+#[tokio::test]
+async fn another_tenant_cannot_read_the_job() {
+    let (engine, _db) = common::test_engine().await;
+    let leaf = store(&engine).await;
+    let app = app_of(engine);
+
+    let resp = app
+        .clone()
+        .oneshot(common::with_tenant(post(
+            &format!("/api/stores/{leaf}/documents/async"),
+            "whales are large",
+        )))
+        .await
+        .expect("infallible");
+    let job = body_json(resp).await["job"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/stores/{leaf}/documents/jobs/{job}"))
+                .header("x-tenant-id", common::OTHER_TENANT)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("infallible");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // and a job id that does not exist is 404 for its own tenant too
+    let resp = app
+        .oneshot(common::with_tenant(get(&format!(
+            "/api/stores/{leaf}/documents/jobs/{}",
+            Uuid::now_v7()
+        ))))
+        .await
+        .expect("infallible");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_stale_running_job_reads_as_interrupted() {
+    let (engine, db) = common::test_engine().await;
+    let leaf = store(&engine).await;
+    let job = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO ingest_jobs (id, tenant, store_id, state, source, heartbeat_at) \
+         VALUES ($1, $2, $3, 'running', 'stale.txt', now() - interval '5 minutes')",
+    )
+    .bind(job)
+    .bind(Uuid::parse_str(TENANT).expect("tenant uuid"))
+    .bind(leaf)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let got = engine.ingest_job(tn(), leaf, job).await.unwrap();
+    assert_eq!(got.state, "failed");
+    assert!(
+        got.error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("interrupted"),
+        "{got:?}"
+    );
+    assert!(got.finished_at.is_some());
+}

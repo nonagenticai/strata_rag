@@ -447,6 +447,17 @@ Every result carries `layer` (`"tenant"` / `"platform"`) and, for platform hits,
 
 CLI: `strata query --tenant <uuid> "q" --source-id a --source-id b --metadata '{"lang":"en"}'`.
 
+### Async ingest
+
+`POST /api/stores/{id}/documents/async` takes exactly the body of `POST .../documents` and answers
+`202` with the job (`{job, store_id, state: "running", source, chunks: 0, started_at}`) instead of
+waiting for the chunk + embed + insert — for a document large enough that a proxy would cut the
+connection at its ~100 s idle timeout. `GET /api/stores/{id}/documents/jobs/{job}` reports it:
+`state` `running` | `done` (`chunks`) | `failed` (`error`); a running job whose process stopped
+beating for 60 s reads `failed` (`interrupted`). One process runs at most
+`STRATA_INGEST_CONCURRENCY` ingests (default 2); past that the request is a retryable `409
+conflict` and no job row is created. Another tenant's job id is `404`.
+
 ### Document sources and re-sync
 
 Each document can carry its caller-side provenance. Send these fields in the JSON ingest body of
@@ -461,6 +472,9 @@ Each document can carry its caller-side provenance. Send these fields in the JSO
 | `topic_keys` | JSON only. Topic keys the document covers (platform documents), at most 32 keys of 128 chars; stored sorted, deduplicated |
 | `supersedes` | JSON only. Topic keys the document overrides (tenant documents shadowing platform ones); same limits |
 | `provenance` | JSON only. `{source_url, license, retrieved_at}` (non-blank, `retrieved_at` RFC 3339), stored as `metadata.provenance`. Required in a platform store, with a licence on `STRATA_PLATFORM_LICENSES` (422 otherwise) |
+
+`text` and the fields above are the whole body: an unknown JSON field is `422 invalid_input`
+rather than silently ignored, so a misspelt `source_id` cannot quietly bypass dedup.
 
 The three source fields come back in the ingest response, in each item of
 `GET /api/stores/{id}/documents` (filter with `?source_id=`, which works with `cursor`), and in

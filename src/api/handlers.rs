@@ -80,6 +80,7 @@ pub struct IngestParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IngestJson {
     text: String,
     #[serde(default)]
@@ -208,27 +209,35 @@ pub async fn delete_store(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `text/plain` (or `text/markdown`, or no content type) body with
-/// `?source=&title=&source_id=&source_run=`, or `application/json`
-/// `{text, source?, title?, source_id?, source_run?, metadata?, topic_keys?, supersedes?,
-/// provenance?: {source_url, license, retrieved_at}}` (JSON fields win over query params;
-/// `metadata` and the platform-knowledge fields are JSON-only). A document already in the store
-/// under the same `source_id` takes the new `source_run` / `metadata` / keys / title and is
-/// answered 200 `existing`, not re-embedded. A platform store requires `provenance` with an
-/// allow-listed licence (422); a store of a published pack is 409.
-pub async fn ingest_document(
-    State(engine): State<AppState>,
-    tenant: Tenant,
-    id: std::result::Result<Path<Uuid>, PathRejection>,
-    params: std::result::Result<Query<IngestParams>, QueryRejection>,
-    headers: HeaderMap,
+/// A parsed ingest body: the text plus its provenance. `POST .../documents` and its `/async` twin
+/// share this parser, so both accept exactly the same request.
+pub(crate) struct IngestBody {
+    pub text: String,
+    pub source: String,
+    pub title: Option<String>,
+    pub tag: SourceTag,
+    pub knowledge: KnowledgeTag,
+}
+
+/// The request body of `POST /api/stores/{id}/documents` (and its `/async` twin): `text/plain` (or
+/// `text/markdown`, or no content type) with `?source=&title=&source_id=&source_run=`, or
+/// `application/json` `{text, source?, title?, source_id?, source_run?, metadata?, topic_keys?,
+/// supersedes?, provenance?: {source_url, license, retrieved_at}}` (JSON fields win over query
+/// params; `metadata` and the platform-knowledge fields are JSON-only).
+pub(crate) fn parse_ingest_body(
+    params: IngestParams,
+    headers: &HeaderMap,
     body: Bytes,
-) -> Result<(StatusCode, Json<IngestOutcome>)> {
-    let store_id = path_id(id)?;
-    let params = query_params(params)?;
-    let media = media_type(&headers);
+) -> Result<IngestBody> {
+    let media = media_type(headers);
     let (text, source, title, tag, knowledge) = match media.as_str() {
         "application/json" => {
+            // The body is bounded by `RequestBodyLimitLayer` (`MAX_BODY_BYTES`, 16 MiB) before any
+            // handler sees it, and the target is a concrete struct with `deny_unknown_fields`.
+            // CodeQL's `rust/unsafe-deserialization` flags every `serde_json::from_*` in this repo
+            // (code-scanning #12, #13, #14-19, tests included) because Rust has no CodeQL
+            // suppression comments and its only barriers are numeric/boolean/fieldless-enum
+            // types. The alert is a false positive here, and "CodeQL" is not a required check.
             let j: IngestJson = serde_json::from_slice(&body)
                 .map_err(|e| StrataError::InvalidInput(format!("invalid JSON body: {e}")))?;
             let tag = SourceTag {
@@ -271,7 +280,36 @@ pub async fn ingest_document(
             )));
         }
     };
-    let source = source.unwrap_or_else(|| DEFAULT_API_SOURCE.to_string());
+    Ok(IngestBody {
+        text,
+        source: source.unwrap_or_else(|| DEFAULT_API_SOURCE.to_string()),
+        title,
+        tag,
+        knowledge,
+    })
+}
+
+/// `POST /api/stores/{id}/documents`: ingest one document. A document already in the store under
+/// the same `source_id` takes the new `source_run` / `metadata` / keys / title and is answered 200
+/// `existing`, not re-embedded. A platform store requires `provenance` with an allow-listed
+/// licence (422); a store of a published pack is 409.
+pub async fn ingest_document(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    params: std::result::Result<Query<IngestParams>, QueryRejection>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<IngestOutcome>)> {
+    let store_id = path_id(id)?;
+    let params = query_params(params)?;
+    let IngestBody {
+        text,
+        source,
+        title,
+        tag,
+        knowledge,
+    } = parse_ingest_body(params, &headers, body)?;
     let outcome = engine
         .ingest_document_with(
             tenant,
@@ -290,6 +328,57 @@ pub async fn ingest_document(
         IngestOutcome::Existing(_) => StatusCode::OK,
     };
     Ok((status, Json(outcome)))
+}
+
+/// `POST /api/stores/{id}/documents/async`: the same body as `POST .../documents`, answered 202
+/// with the job (`{job, store_id, state: "running", source, chunks: 0, started_at}`); the chunk +
+/// embed + insert runs in the background. `GET .../documents/jobs/{job}` reports the outcome (`done`
+/// with `chunks`, or `failed` with `error`). 409 `conflict` (retryable) when
+/// `STRATA_INGEST_CONCURRENCY` ingests already run.
+pub async fn ingest_document_async(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    params: std::result::Result<Query<IngestParams>, QueryRejection>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<crate::ingest_jobs::IngestJob>)> {
+    let store_id = path_id(id)?;
+    let params = query_params(params)?;
+    let IngestBody {
+        text,
+        source,
+        title,
+        tag,
+        knowledge,
+    } = parse_ingest_body(params, &headers, body)?;
+    let job = engine
+        .start_ingest(
+            tenant,
+            crate::ingest_jobs::PendingIngest {
+                store_id,
+                source,
+                title,
+                text,
+                tag,
+                knowledge,
+            },
+        )
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// `GET /api/stores/{id}/documents/jobs/{job}` → the job; 404 for an id that is not the caller's.
+/// A running job whose process stopped beating for 60 s reads `failed` (`interrupted`).
+pub async fn get_ingest_job(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    ids: std::result::Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<crate::ingest_jobs::IngestJob>> {
+    let (store, job) = ids
+        .map(|Path(p)| p)
+        .map_err(|e| StrataError::InvalidInput(format!("invalid id in path: {}", e.body_text())))?;
+    Ok(Json(engine.ingest_job(tenant, store, job).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]

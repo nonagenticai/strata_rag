@@ -15,6 +15,7 @@ pub mod eval;
 pub mod expand;
 pub mod inference;
 pub mod ingest;
+pub mod ingest_jobs;
 pub mod metering;
 pub mod metrics;
 pub mod platform;
