@@ -4,7 +4,68 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-10
+
+Client-visible changes: the concurrency-cap refusal changed from `409` to `429`
+with `Retry-After: 1` (#41); `PUT /api/documents/{id}` is a new route that
+replaces a document in place (#37); and these routes are new since 0.1.0:
+`GET /api/documents/{id}` (#19), `POST /api/ask/stream` (#20), `GET /ready`
+(#31), `DELETE /api/tenant` (#34),
+`POST /api/stores/{id}/documents/async` with
+`GET /api/stores/{id}/documents/jobs/{job}` (#35),
+`POST /api/stores/{id}/reembed` with
+`GET /api/stores/{id}/reembed/{job}` (#36), and `GET /api/openapi.json` (#46).
+`/api/ask` also gains `documents[]` (the document-level numbering map) and an
+optional `instructions` field (#16), and the query contract now reranks every
+returned row (#33).
+
+### Added
+
+- `/api/ask` numbers one source per document (`documents[]`) instead of one per chunk, and accepts an optional 16 KiB-bounded `instructions` persona; `citations` stays chunk ids so existing callers keep working (#16).
+- `GET /api/documents/{id}` returns a document's source and passages; another tenant's document, or a deleted one, is `404` (#19).
+- `POST /api/ask/stream` streams a generation as SSE (`retrieval`, `delta`, `done`); anything that can be a real HTTP status stays a JSON error before the stream starts (#20).
+- `GET /ready` answers `200` when a bare `SELECT 1` answers within 2 s and `503` otherwise, and is public like `/health`; non-streaming routes are bounded by `STRATA_REQUEST_TIMEOUT_MS` (default 60000; `/api/ask`, `/api/ask/stream`, `/health`, `/ready` and `/metrics` exempt) and pooled statements by `STRATA_DB_STATEMENT_TIMEOUT_MS` (default 30000, `0` = off) (#31).
+- Query results: `max_chunks_per_document` (default 3, `0` = off) caps one document's share of `top_k`; every returned row is reranked; migration 0023 adds a GIN (`jsonb_path_ops`) index on `documents.metadata`; and `rerank_candidates` / `ef_search` / `exact_scan_max_chunks` are per-request knobs clamped down to the deployment value (#33).
+- `DELETE /api/tenant` erases a tenant's stores, providers, eval data and copy jobs in one transaction; `confirm` must be the caller's own tenant id (`422`), the platform owner is refused `409`, and billing/outbox rows are never touched (#34).
+- `POST /api/stores/{id}/documents/async` answers `202` with a job and `GET /api/stores/{id}/documents/jobs/{job}` reports `running`/`done`/`failed`; migration 0024 adds `ingest_jobs`, and `STRATA_INGEST_CONCURRENCY` (default 2) refuses with a retryable `409` before inserting a row (#35).
+- `POST /api/stores/{id}/reembed` runs `Engine::reembed_tree` in a supervised background task and `GET .../reembed/{job}` reports state and counts; one running re-embed per store is enforced by a unique partial index (`409`) (#36).
+- `PUT /api/documents/{id}` replaces a document in place, chunking and embedding before one transaction that re-checks the leaf, dedup key and token delta; the id is kept, another document's content in the same store is `409`, another tenant's document `404`, empty text `422` (#37).
+- Per-tenant caps: `STRATA_TENANT_QUERY_CONCURRENCY` (default 8) and `STRATA_TENANT_JOBS` (default 4), counted under a per-tenant advisory lock so the cap holds across replicas; over the cap answers `429 too_many_requests` with `Retry-After: 1`. The existing per-process cap refusals now use the same `429` instead of `409` (#41).
+- Optional English-stemmed lexical retrieval: migrations 0027/0028 add a stored `chunks.tsv_english` tsvector and GIN index, fused as a third RRF list behind `STRATA_LEXICAL_STEM` (default off; with the flag off the fused input is byte-identical to the two-list fusion) (#44).
+- `GET /api/openapi.json` serves a document built from the same handlers the server routes through; a golden test pins 47 operations over 33 path templates (#46).
+
+### Changed
+
+- Project standard: Dependabot for cargo, pip and GitHub Actions, CODEOWNERS and this CHANGELOG (#1).
+- Dependency updates: the cargo group with 6 updates (#2); `lru` 0.18.5 → 0.19.0 (#3); `filelock` 4.2.0 → 4.2.1 in `eval/hotpotqa` (#6); a lockfile refresh across the graph (#11); the cargo group with 4 updates (#17); `filelock` 4.2.1 → 4.3.0 (#23); `sha2` 0.11.1 → 0.11.3 (#26); and the paired `metrics` 0.25.1 + `metrics-exporter-prometheus` 0.19.0 bump (#29, superseding #27/#28).
+- Licensing documented as opt-in: Apache-2.0 needs no licence key, and the real gate switch and its default are named (#4).
+- README rewritten to the project template with badges, a runnable Quick start, a Usage example, Development, Security, Contributing and a top-level Configuration section (#8).
+- `auth.rs` SHA-256 documented as a constant-time bearer-token lookup, not password storage; the code-scanning alert was dismissed as a false positive (#9).
+- Rust toolchain pinned to 1.100.0 in `rust-toolchain.toml` and the image build (#10).
+- CI runs the coding gate on every PR (#12).
+- Debian 13 base for both image stages, a dependency refresh and CI redis 8.10.3 (#13).
+- CI caches the dependency graph with `Swatinem/rust-cache`, drops the duplicate gate and adds `preflight.yml` (#14).
+- Test Postgres moved to 19 (`pgvector 0.8.7-pg19`) in CI, the test harness and docker-compose (#18).
+- `/api/ask` cites a web document by its URL instead of a `[n]` marker (#21).
+- CI consumes the shared `rust-service` archetype from `ci-workflows` (pinned `4814b43`) through `ci-public.yml` instead of a hand-rolled copy; `preflight.yml` remains the compile loop, and the caller keeps its triggers, concurrency and image smoke (#40).
+- A deterministic golden retrieval regression over a fixed five-document corpus asserts top_k, lexical recall, determinism and diversity (#43).
+- The six largest modules (`metering`, `routing`, `cli`, `providers::registry`, `config`, `query`) were split along their seams with unchanged public paths (#45).
+
+### Fixed
+
+- `/api/ask/stream` deltas carry the same citation URLs as the terminal `done` frame, holding back an unclosed marker split across deltas (#22).
+- A citation marker naming several documents links the ones with an http(s) source and leaves a marker with no linkable document verbatim (#24).
+- SSE deltas that do not fit the 64-frame queue are held and coalesced instead of dropped, and the held text is flushed before `done` (#30).
+- Bounded the query beam, scoped tenant eval documents in SQL, capped re-embed copies behind `STRATA_REEMBED_COPY_CONCURRENCY` (default 2), made `api::router` return `Result`, and logged the previously silent failures (#32).
+- A panic in the metering outbox writer no longer ends billing silently: the write runs in its own task, a panic is logged, counted in `strata_metering_writer_panics_total` and retried with the batch kept; provider metrics (`strata_provider_requests_total`, `strata_provider_duration_seconds`) were added (#42).
+
+### Security
+
+- Test-only cryptographic keys are derived at runtime instead of checked in as literals (#5).
+- `certifi` 2026.10.23 clears GHSA-6q48-6c7w-9gw2 (compromised root CAs) (#7).
+- `url` 2.5.9 clears RUSTSEC-2026-0592; `clap` 4.6.9 comes with it (#15).
+- `serde_json` 1.0.157 clears RUSTSEC-2026-0649/-0650 (#25).
+- API hardening: a non-empty non-JSON eval body is `415` instead of silently dropping its fields; every `5xx` logs the detail and answers a generic, actionable message; store bodies use `deny_unknown_fields`; and licence introspection is capped at 8 concurrent per process so an unauthenticated caller cannot amplify requests against the licences service (#38).
 
 ## [0.1.0] - 2026-11-14
 
