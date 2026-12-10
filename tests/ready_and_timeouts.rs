@@ -14,7 +14,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 fn app_of(engine: strata_rag::engine::Engine) -> axum::Router {
-    strata_rag::api::router(Arc::new(engine))
+    strata_rag::api::router(Arc::new(engine)).expect("router")
 }
 
 fn get(uri: &str) -> Request<Body> {
