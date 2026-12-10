@@ -1626,3 +1626,49 @@ async fn shutdown_fails_this_process_running_runs_only() {
         0
     );
 }
+
+/// `POST /api/eval` is one built-in run at a time per tenant, and that must hold across replicas:
+/// the run stores no `eval_runs` row, so the row check cannot see it and `eval_slots` is per
+/// process. The lock is a Postgres session advisory lock, so a second pool on the same database —
+/// what another replica has — is refused; another tenant is not, and releasing on the connection
+/// that holds it frees it.
+#[tokio::test]
+async fn one_builtin_eval_per_tenant_across_replicas() {
+    use strata_rag::db::eval::BuiltinEvalLock;
+    use strata_rag::tenant::Tenant;
+
+    let (_engine, db) = common::test_engine().await;
+    let mine = Tenant::parse(common::TENANT).expect("tenant");
+    let other = Tenant::parse(common::OTHER_TENANT).expect("tenant");
+
+    let first = BuiltinEvalLock::try_acquire(&db.pool, mine)
+        .await
+        .expect("acquire")
+        .expect("the first eval must be admitted");
+
+    // a second pool to the same database is another replica's view
+    let replica = PgPool::connect(&db.url).await.expect("second pool");
+    assert!(
+        BuiltinEvalLock::try_acquire(&replica, mine)
+            .await
+            .expect("acquire")
+            .is_none(),
+        "a second replica must be refused"
+    );
+    assert!(
+        BuiltinEvalLock::try_acquire(&replica, other)
+            .await
+            .expect("acquire")
+            .is_some(),
+        "another tenant must not be blocked"
+    );
+
+    first.release().await;
+    assert!(
+        BuiltinEvalLock::try_acquire(&replica, mine)
+            .await
+            .expect("acquire")
+            .is_some(),
+        "release must free the lock on the connection that held it"
+    );
+}

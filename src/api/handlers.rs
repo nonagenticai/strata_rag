@@ -1774,6 +1774,14 @@ pub async fn eval(
     if crate::db::eval::has_running(&engine.pool, tenant).await? {
         return Err(eval_busy());
     }
+    // The built-in run stores no `eval_runs` row, so the row check above cannot see one — and
+    // `eval_slots` is per process. Across replicas the rule is a session advisory lock, held for
+    // the run and released below (or by a drop guard on any early return).
+    let Some(eval_lock) =
+        crate::db::eval::BuiltinEvalLock::try_acquire(&engine.pool, tenant).await?
+    else {
+        return Err(eval_busy());
+    };
     let questions_path = engine.cfg.eval_questions.clone();
     let tree_path = resolve_tree_path(&questions_path, engine.cfg.eval_tree.as_deref(), None);
     let questions =
@@ -1824,6 +1832,7 @@ pub async fn eval(
             other => other,
         })?;
     let contaminated = !foreign.is_empty();
+    eval_lock.release().await;
     let verdict = if contaminated {
         "CONTAMINATED"
     } else if verdict_passes(&reports) {
