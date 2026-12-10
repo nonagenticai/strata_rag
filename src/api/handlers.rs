@@ -1775,10 +1775,9 @@ pub async fn eval(
         return Err(eval_busy());
     }
     // The built-in run stores no `eval_runs` row, so the row check above cannot see one — and
-    // `eval_slots` is per process. Across replicas the rule is a session advisory lock, held for
-    // the run and released below (or by a drop guard on any early return).
-    let Some(eval_lock) =
-        crate::db::eval::BuiltinEvalLock::try_acquire(&engine.pool, tenant).await?
+    // `eval_slots` is per process. Both kinds of eval take `eval_locks` for the run, so the lock is
+    // what makes one-at-a-time hold across replicas and across the two kinds.
+    let Some(eval_lock) = crate::db::eval::EvalLock::try_acquire(&engine.pool, tenant).await?
     else {
         return Err(eval_busy());
     };

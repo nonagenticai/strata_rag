@@ -4,11 +4,10 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::pool::PoolConnection;
-use sqlx::postgres::{PgConnection, PgRow};
+use sqlx::postgres::PgRow;
 use sqlx::types::Json;
 use sqlx::types::chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Row};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::db::documents::DocumentCursor;
@@ -18,68 +17,81 @@ use crate::tenant_eval::{
     EVAL_MAX_QUESTIONS, Question, QuestionInput, QuestionPatch, ResultRow, RunQuestion,
 };
 
-/// "One built-in eval at a time per tenant", across replicas: a session-level Postgres advisory
-/// lock held on a connection of its own for the run. The per-process `eval_slots` semaphore stays
-/// as the cheap fast path; this is what makes the rule hold when two replicas serve one tenant,
-/// where a semaphore sees nothing and a tenant eval's `eval_runs` row cannot cover the built-in
-/// run (that run stores no row).
+/// How long a [`EvalLock`] row stays valid without being released — the crash safety net only: a
+/// run that finishes deletes its row. Longer than any real eval; if a run passes it, a second one
+/// may start on another replica.
+pub const EVAL_LOCK_TTL: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
+
+/// `eval_locks`: "one eval at a time per tenant", across replicas and across both kinds. A tenant
+/// eval stores a `running` row that also blocks; the built-in run stores none, so this table is the
+/// lock both of them take. The per-process `eval_slots` semaphore stays as the cheap fast path.
 ///
-/// The lock belongs to the connection's session, so it is released on **that** connection:
-/// [`release`](Self::release) unlocks and returns it to the pool ready for the next user. Dropping
-/// the guard without releasing spawns the unlock on the same connection, so an early return (a
-/// `?` on a failed eval) cannot strand the lock. A process that dies releases it with its session.
-pub struct BuiltinEvalLock {
-    conn: Option<PoolConnection<Postgres>>,
-    tenant: String,
+/// A row and not a session advisory lock: connections go through PgBouncer in `pool_mode =
+/// transaction`, where a session lock is not held for the session a client thinks it has. A row is
+/// written by a plain transaction, so it needs no session, and [`EVAL_LOCK_TTL`] reclaims one whose
+/// process died.
+pub struct EvalLock {
+    pool: Option<PgPool>,
+    tenant: Tenant,
 }
 
-impl BuiltinEvalLock {
-    /// `Some(lock)` when this tenant has no built-in eval running anywhere; `None` when one is.
+impl EvalLock {
+    /// `Some(lock)` when the tenant has no eval running anywhere (or its lock expired); `None` when
+    /// one is. Takes over an expired row in the same statement.
     pub async fn try_acquire(pool: &PgPool, tenant: Tenant) -> Result<Option<Self>> {
-        let mut conn = pool.acquire().await?;
-        let got: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_lock(hashtext('strata_builtin_eval'), hashtext($1::text))",
+        let got: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO eval_locks (tenant, expires_at) \
+             VALUES ($1, now() + make_interval(secs => $2)) \
+             ON CONFLICT (tenant) DO UPDATE \
+                SET acquired_at = now(), expires_at = EXCLUDED.expires_at \
+              WHERE eval_locks.expires_at < now() \
+             RETURNING tenant",
         )
-        .bind(tenant.id().to_string())
-        .fetch_one(&mut *conn)
+        .bind(tenant.id())
+        .bind(EVAL_LOCK_TTL.as_secs_f64())
+        .fetch_optional(pool)
         .await?;
-        Ok(got.then(|| Self {
-            conn: Some(conn),
-            tenant: tenant.id().to_string(),
+        if got.is_none() {
+            return Ok(None);
+        }
+        // a dead process's row of another tenant is invisible to the statement above: clean up now
+        if let Err(e) = sqlx::query("DELETE FROM eval_locks WHERE expires_at < now()")
+            .execute(pool)
+            .await
+        {
+            tracing::warn!(error = %e, "cannot clean up expired eval locks");
+        }
+        Ok(Some(Self {
+            pool: Some(pool.clone()),
+            tenant,
         }))
     }
 
-    /// Releases the lock on the connection that holds it and hands that connection back to the
-    /// pool unlocked.
+    /// Releases the tenant's lock. Callers that simply drop the value get the same delete from
+    /// [`Drop`] (spawned), so an early return cannot leave the tenant locked until the TTL.
     pub async fn release(mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            unlock(&mut conn, &self.tenant).await;
+        if let Some(pool) = self.pool.take() {
+            delete(&pool, self.tenant).await;
         }
     }
 }
 
-impl Drop for BuiltinEvalLock {
+impl Drop for EvalLock {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            let tenant = self.tenant.clone();
-            // Drop cannot await; the unlock still runs on the connection that holds the lock.
-            tokio::spawn(async move {
-                let mut conn = conn;
-                unlock(&mut conn, &tenant).await;
-            });
+        if let Some(pool) = self.pool.take() {
+            let tenant = self.tenant;
+            tokio::spawn(async move { delete(&pool, tenant).await });
         }
     }
 }
 
-async fn unlock(conn: &mut PgConnection, tenant: &str) {
-    if let Err(e) = sqlx::query(
-        "SELECT pg_advisory_unlock(hashtext('strata_builtin_eval'), hashtext($1::text))",
-    )
-    .bind(tenant)
-    .execute(&mut *conn)
-    .await
+async fn delete(pool: &PgPool, tenant: Tenant) {
+    if let Err(e) = sqlx::query("DELETE FROM eval_locks WHERE tenant = $1")
+        .bind(tenant.id())
+        .execute(pool)
+        .await
     {
-        tracing::warn!(error = %e, "cannot release the built-in eval lock");
+        tracing::warn!(error = %e, "cannot release the tenant's eval lock");
     }
 }
 
