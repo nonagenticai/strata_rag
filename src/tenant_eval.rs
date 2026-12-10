@@ -779,6 +779,7 @@ impl Prepared {
                     &ChunkFilter::default(),
                     engine.cfg.hnsw_ef_search,
                     engine.cfg.exact_scan_max_chunks,
+                    engine.cfg.lexical_stem,
                 )
                 .await?;
                 let hits: Vec<Hit<'_>> = found

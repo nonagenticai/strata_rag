@@ -1,0 +1,11 @@
+-- GIN index for `chunks.tsv_english` (added in 0027), the optional third lexical list behind
+-- `STRATA_LEXICAL_STEM` (default off). Split out of 0027 on purpose: sqlx runs each migration
+-- file in ONE transaction, so a `CREATE INDEX` in 0027 would have inherited the `ALTER TABLE`'s
+-- ACCESS EXCLUSIVE and blocked reads through the whole index build. In its own transaction the
+-- non-concurrent build takes SHARE: **reads continue, writes block** for the build only.
+--
+-- Measured on scratch data: ~0.016 s GIN per 1000 rows, ~3.2 s at 200k rows (table 488 MB ->
+-- 532 MB), so sub-second at the current 1,949 chunks. The index is the second half of the
+-- one-time cost; enabling the flag later rewrites nothing because the column and index exist.
+-- Forward-only; there is no down migration.
+CREATE INDEX chunks_tsv_english_idx ON chunks USING gin (tsv_english);
