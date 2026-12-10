@@ -240,6 +240,7 @@ async fn a_selective_store_filter_still_fills_the_candidate_list() {
             ChunkFilter {
                 source_ids: None,
                 metadata: Some(json!({})),
+                exclude_chunks: Vec::new(),
             },
         ] {
             let hits = dense_search(&pool, tn(), &[c.small], &q, CANDIDATES as i64, &filter)
@@ -387,6 +388,7 @@ async fn a_small_leaf_set_takes_the_exact_path_and_returns_the_true_top_k() {
             ChunkFilter {
                 source_ids: None,
                 metadata: Some(json!({})),
+                exclude_chunks: Vec::new(),
             },
         ] {
             let hits = dense_search_path(
