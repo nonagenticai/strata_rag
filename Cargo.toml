@@ -58,7 +58,7 @@ metrics-exporter-prometheus = { version = "=0.19.0", default-features = false }
 # GET /api/openapi.json: the document is generated from the same handlers that serve traffic.
 # utoipa-axum 0.2.0 is the axum 0.8 line of utoipa 5 (0.3 is utoipa 6); both pinned exactly.
 utoipa = { version = "=5.5.0", features = ["uuid"] }
-utoipa-axum = "=0.2.0"
+utoipa-axum = "=0.3.0"
 
 [dev-dependencies]
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis"] }
