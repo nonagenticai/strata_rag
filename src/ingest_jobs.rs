@@ -113,10 +113,44 @@ fn heartbeat(pool: sqlx::PgPool, job: Uuid) -> tokio::task::JoinHandle<()> {
 }
 
 impl Engine {
+    /// `tenant`'s running background jobs are below `STRATA_TENANT_JOBS`, or this is a retryable
+    /// 429. Counts every kind (`ingest_jobs` holds ingest and re-embed; `reembed_copy_jobs` holds
+    /// copies) and runs INSIDE the caller's transaction, after taking a per-tenant advisory lock
+    /// that lasts to COMMIT — so two concurrent submits cannot both read `cap - 1` and both
+    /// insert. A `running` row whose process died still counts until it is read and swept to
+    /// `failed`; that errs on the side of refusing, which is the safe direction for a cap.
+    pub(crate) async fn check_tenant_jobs(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        tenant: Tenant,
+    ) -> Result<()> {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('strata_tenant_jobs'), hashtext($1::text))",
+        )
+        .bind(tenant.id().to_string())
+        .execute(&mut *conn)
+        .await?;
+        let running: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM ingest_jobs WHERE tenant = $1 AND state = 'running') \
+                  + (SELECT count(*) FROM reembed_copy_jobs WHERE tenant = $1 AND state = 'running')",
+        )
+        .bind(tenant.id())
+        .fetch_one(&mut *conn)
+        .await?;
+        let cap = i64::try_from(self.cfg.tenant_jobs).unwrap_or(i64::MAX);
+        if running >= cap {
+            return Err(StrataError::TooManyRequests(format!(
+                "{running} background jobs are already running for this tenant (cap {cap}); \
+                 retry when one finishes"
+            )));
+        }
+        Ok(())
+    }
+
     /// Checks the store, stores the job `running` and starts the ingest in a background task.
-    /// 404 when `store_id` is not `tenant`'s; 409 `conflict` (retryable) when
-    /// `STRATA_INGEST_CONCURRENCY` ingests already run. The permit is taken before the INSERT, so
-    /// a refused request leaves no orphan row.
+    /// 404 when `store_id` is not `tenant`'s; a retryable 429 when `STRATA_INGEST_CONCURRENCY`
+    /// ingests already run, or the tenant is at `STRATA_TENANT_JOBS`. The permit is taken before
+    /// the INSERT, so a refused request leaves no orphan row.
     pub async fn start_ingest(
         self: &Arc<Self>,
         tenant: Tenant,
@@ -132,18 +166,17 @@ impl Engine {
         if !owned {
             return Err(StrataError::NotFound(format!("store {}", work.store_id)));
         }
-        let permit =
-            self.ingest_slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| StrataError::Conflict {
-                    message: format!(
-                        "{} async ingests are already running; retry when one finishes",
-                        self.cfg.ingest_concurrency
-                    ),
-                    retryable: true,
-                })?;
+        let permit = self.ingest_slots.clone().try_acquire_owned().map_err(|_| {
+            StrataError::TooManyRequests(format!(
+                "{} async ingests are already running; retry when one finishes",
+                self.cfg.ingest_concurrency
+            ))
+        })?;
         let job = Uuid::now_v7();
+        // The tenant cap and the INSERT are one transaction: the advisory lock taken by
+        // `check_tenant_jobs` is released at COMMIT, so a concurrent submit sees this row.
+        let mut tx = self.pool.begin().await?;
+        self.check_tenant_jobs(&mut *tx, tenant).await?;
         let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO ingest_jobs (id, tenant, store_id, state, source) \
              VALUES ($1, $2, $3, 'running', $4) RETURNING {JOB_COLS}"
@@ -152,8 +185,9 @@ impl Engine {
         .bind(tenant.id())
         .bind(work.store_id)
         .bind(&work.source)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         let (store, source) = (work.store_id, work.source.clone());
         let engine = Arc::clone(self);
         let caller = crate::metering::current_caller();
@@ -325,14 +359,15 @@ impl Engine {
             .reembed_slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| StrataError::Conflict {
-                message: format!(
+            .map_err(|_| {
+                StrataError::TooManyRequests(format!(
                     "{} re-embeds are already running; retry when one finishes",
                     self.cfg.reembed_copy_concurrency
-                ),
-                retryable: true,
+                ))
             })?;
         let job = Uuid::now_v7();
+        let mut tx = self.pool.begin().await?;
+        self.check_tenant_jobs(&mut *tx, tenant).await?;
         let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO ingest_jobs (id, tenant, store_id, state, source, kind, detail) \
              VALUES ($1, $2, $3, 'running', 'reembed', 'reembed', $4) RETURNING {JOB_COLS}"
@@ -341,7 +376,7 @@ impl Engine {
         .bind(tenant.id())
         .bind(store_id)
         .bind(serde_json::json!({ "batch": crate::reembed::DEFAULT_REEMBED_BATCH }))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| match &e {
             sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
@@ -352,6 +387,7 @@ impl Engine {
             }
             _ => StrataError::from(e),
         })?;
+        tx.commit().await?;
         let engine = Arc::clone(self);
         let caller = crate::metering::current_caller();
         tokio::spawn(crate::metering::with_caller(caller, async move {
