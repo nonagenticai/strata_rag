@@ -525,6 +525,189 @@ impl Engine {
         }))
     }
 
+    /// `PUT /api/documents/{id}`: replaces a document's text in place, keeping its id. Chunking and
+    /// embedding happen before the transaction (no row lock during inference); one transaction then
+    /// deletes the old chunks, updates the row and inserts the new chunks, so a failed embed leaves
+    /// the document untouched. 404 for another tenant's document; 409 (not retryable) when the new
+    /// text is already another document's in the same store (the store's dedup key); 422 when the
+    /// text normalises to nothing; the leaf cap applies to the token **delta**.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_document_with(
+        &self,
+        tenant: Tenant,
+        id: Uuid,
+        source: &str,
+        title: Option<&str>,
+        text: &str,
+        tag: SourceTag,
+        knowledge: KnowledgeTag,
+    ) -> Result<DocumentRow> {
+        let mut origin = tag.validate()?;
+        let provenance = knowledge.apply(&mut origin)?;
+
+        // 1. the document's store (another tenant's id is 404), its providers, and every guard the
+        //    ingest path applies before embedding
+        let mut conn = self.pool.acquire().await?;
+        let store_id = documents::document_store_id(&mut conn, tenant, id).await?;
+        let leaf = stores::get_store(&mut conn, tenant, store_id).await?;
+        let inf = self.inference_for(tenant, Some(store_id)).await?;
+        check_platform_license(
+            self.cfg.platform_owner,
+            &self.cfg.platform_licenses,
+            store_id,
+            leaf.tenant,
+            provenance.as_ref(),
+        )?;
+        crate::db::platform::assert_writable(&mut *conn, store_id).await?;
+        self.check_lineage_embed_model(&mut conn, store_id, inf.embed_model_id()?)
+            .await?;
+        drop(conn);
+
+        // 2. normalise + chunk + embed, all before any row lock
+        let normalized = normalize(text);
+        if normalized.is_empty() {
+            return Err(StrataError::InvalidInput(
+                "document is empty after normalisation".to_string(),
+            ));
+        }
+        let hash = Sha256::digest(normalized.as_bytes()).to_vec();
+        let chunks = chunk_text(
+            &normalized,
+            self.tc.as_ref(),
+            self.cfg.chunk_target,
+            self.cfg.chunk_overlap,
+        );
+        if chunks.is_empty() {
+            return Err(StrataError::InvalidInput(
+                "document produced no chunks".to_string(),
+            ));
+        }
+        let doc_tokens = i32::try_from(self.tc.count(&normalized))
+            .map_err(|_| StrataError::InvalidInput("document exceeds 2^31 tokens".to_string()))?;
+        let embeddings = inf
+            .embed(chunks.iter().map(|c| c.text.clone()).collect())
+            .await?;
+
+        // 3. one transaction; retried once on a deadlock, like ingest and delete
+        let row = crate::db::retry_once(|| {
+            self.replace_document_tx(
+                tenant,
+                id,
+                store_id,
+                source,
+                title,
+                &hash,
+                doc_tokens,
+                &chunks,
+                &embeddings,
+                &origin,
+            )
+        })
+        .await?;
+        self.cache.invalidate(tenant).await;
+        Ok(row)
+    }
+
+    /// Step 3's transaction: lock the leaf (ingest's lock order), re-check the document, dedupe and
+    /// cap, then swap the chunks and the row. The migration 0020 triggers keep the leaf's token and
+    /// vector rollups in step; `recompute_upwards` lifts them into the ancestors.
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_document_tx(
+        &self,
+        tenant: Tenant,
+        id: Uuid,
+        store_id: Uuid,
+        source: &str,
+        title: Option<&str>,
+        hash: &[u8],
+        doc_tokens: i32,
+        chunks: &[Chunk],
+        embeddings: &[Vec<f32>],
+        origin: &SourceFields,
+    ) -> Result<DocumentRow> {
+        let mut tx = self.pool.begin().await?;
+        let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
+        crate::db::platform::assert_writable(&mut *tx, store_id).await?;
+        // it may have been deleted while we embedded
+        let old_tokens: i32 = sqlx::query_scalar("SELECT token_count FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| match e {
+                sqlx::Error::RowNotFound => StrataError::NotFound(format!("document {id}")),
+                other => StrataError::from(other),
+            })?;
+        if let Some(other) = documents::find_document_by_hash(&mut tx, store_id, hash).await?
+            && other.id != id
+        {
+            return Err(StrataError::Conflict {
+                message: format!(
+                    "another document in store {store_id} already has this content ({}); \
+                     delete it first or send different text",
+                    other.id
+                ),
+                retryable: false,
+            });
+        }
+        check_cap(
+            store_id,
+            locked.token_count,
+            i64::from(doc_tokens) - i64::from(old_tokens),
+            self.cfg.leaf_max_tokens,
+        )?;
+
+        sqlx::query("DELETE FROM chunks WHERE document_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE documents SET source = $2, title = $3, content_hash = $4, token_count = $5, \
+             source_id = $6, source_run = $7, metadata = $8, topic_keys = $9, supersedes = $10 \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(source)
+        .bind(title)
+        .bind(hash)
+        .bind(doc_tokens)
+        .bind(origin.source_id.as_deref())
+        .bind(origin.source_run.as_deref())
+        .bind(sqlx::types::Json(
+            origin.metadata.clone().unwrap_or_default(),
+        ))
+        .bind(origin.topic_keys.as_deref().unwrap_or_default())
+        .bind(origin.supersedes.as_deref().unwrap_or_default())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+                StrataError::Conflict {
+                    message: format!(
+                        "another document in store {store_id} already has this content"
+                    ),
+                    retryable: false,
+                }
+            }
+            other => StrataError::from(other),
+        })?;
+        documents::insert_chunks(&mut tx, id, store_id, chunks, embeddings).await?;
+        stores::recompute_upwards(&mut tx, tenant, store_id, self.cfg.profile_alpha).await?;
+        tx.commit().await?;
+        Ok(DocumentRow {
+            id,
+            store_id,
+            source: source.to_string(),
+            title: title.map(str::to_string),
+            token_count: doc_tokens,
+            chunk_count: chunks.len() as i64,
+            source_id: origin.source_id.clone(),
+            source_run: origin.source_run.clone(),
+            metadata: origin.metadata.clone().unwrap_or_default(),
+            topic_keys: origin.topic_keys.clone().unwrap_or_default(),
+            supersedes: origin.supersedes.clone().unwrap_or_default(),
+        })
+    }
+
     /// Step 3's refresh: lock the leaf (ingest's order), re-find the document and reconcile it.
     /// `None`: it was deleted since the unlocked lookup.
     async fn refresh_existing(
