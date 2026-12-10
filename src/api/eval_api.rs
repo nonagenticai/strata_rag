@@ -453,6 +453,13 @@ pub async fn start_tenant_eval(
             questions.len()
         )));
     }
+    // One eval at a time per tenant, across replicas and across both kinds: the `running` row
+    // below closes tenant×tenant, but the built-in run stores no row, so only `eval_locks` can
+    // exclude it. Held until the scoring task ends (dropping the guard releases it; the TTL is the
+    // crash fallback).
+    let Some(eval_lock) = db::EvalLock::try_acquire(&engine.pool, tenant).await? else {
+        return Err(db::already_running());
+    };
     let prepared = prepare(engine, tenant, questions, req.root_id, req.opts.clone()).await?;
     let run = db::insert_running(
         &engine.pool,
@@ -470,7 +477,11 @@ pub async fn start_tenant_eval(
     )
     .await?;
     let scoring = execute(std::sync::Arc::clone(engine), tenant, run.id, prepared);
-    spawn_supervised(engine, tenant, run.id, scoring);
+    spawn_supervised(engine, tenant, run.id, async move {
+        // the tenant's lock lives exactly as long as the scoring
+        let _lock = eval_lock;
+        scoring.await
+    });
     Ok(run)
 }
 

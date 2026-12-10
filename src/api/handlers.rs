@@ -943,7 +943,8 @@ pub async fn ask_stream(
     }
     tokio::spawn(async move {
         // the tenant's query permit: held for the stream's whole life, released when it ends or
-        // the client disconnects (the task is dropped with the body)
+        // the client disconnects (the generation below is raced against `tx.closed()`, so a
+        // dropped body cancels it and drops `_slot` at once)
         let _slot = slot;
         // Deltas carry the same text `done` carries: a citation marker that resolves to a source
         // URL is rewritten as it streams, so a consumer that renders preview text (care-bus's
@@ -964,7 +965,18 @@ pub async fn ask_stream(
                     sink.push(&text)
                 }
             };
-            engine.ask_prepared(prepared, &mut on_delta).await
+            // The body owns `rx`: dropping it closes the channel. Racing the generation against
+            // that means a client that leaves cancels the local generation here and releases
+            // `_slot` now, rather than leaving the local future to run to completion; the provider
+            // stops when it sees the connection reset, and no cost event is recorded for the
+            // abandoned call.
+            tokio::select! {
+                r = engine.ask_prepared(prepared, &mut on_delta) => r,
+                _ = tx.closed() => {
+                    tracing::debug!("ask stream: client disconnected; generation cancelled");
+                    return;
+                }
+            }
         };
         let tail = streamed.finish();
         if !tail.is_empty()
@@ -1811,18 +1823,30 @@ pub async fn eval(
             retryable: false,
         });
     }
+    // The built-in run stores no `eval_runs` row, so the row check above cannot see one — and
+    // `eval_slots` is per process. Both kinds of eval take `eval_locks` for the run, so the lock is
+    // what makes one-at-a-time hold across replicas and across the two kinds. Taken here, after the
+    // questions and tree have been read and parsed and the foreign-store check has passed, so a
+    // request refused by any of those never leaves a row that answers `eval_busy` to the caller's
+    // next request.
+    let Some(eval_lock) = crate::db::eval::EvalLock::try_acquire(&engine.pool, tenant).await?
+    else {
+        return Err(eval_busy());
+    };
     // Options were validated above, so an InvalidInput here is evaluate's precondition list: tree
-    // stores missing, files not ingested, or questions naming leaves the tree lacks.
-    let reports = evaluate_with(&engine, tenant, &spec, &questions, &opts)
-        .await
-        .map_err(|e| match e {
-            // `problems` names the tree's stores and files (as in tree.json), never a path
-            StrataError::InvalidInput(problems) => StrataError::EvalNotReady(format!(
-                "the eval tree is not loaded for this tenant (run `strata eval --tenant <uuid> \
-                 --load <tree.json>`):\n{problems}"
-            )),
-            other => other,
-        })?;
+    // stores missing, files not ingested, or questions naming leaves the tree lacks. Those are
+    // reported after the lock, which is released synchronously before the response is built, so
+    // they leave no row behind either; the guard's Drop remains the panic/cancel fallback.
+    let outcome = evaluate_with(&engine, tenant, &spec, &questions, &opts).await;
+    eval_lock.release().await;
+    let reports = outcome.map_err(|e| match e {
+        // `problems` names the tree's stores and files (as in tree.json), never a path
+        StrataError::InvalidInput(problems) => StrataError::EvalNotReady(format!(
+            "the eval tree is not loaded for this tenant (run `strata eval --tenant <uuid> \
+             --load <tree.json>`):\n{problems}"
+        )),
+        other => other,
+    })?;
     let contaminated = !foreign.is_empty();
     let verdict = if contaminated {
         "CONTAMINATED"
