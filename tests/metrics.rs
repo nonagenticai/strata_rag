@@ -237,7 +237,7 @@ async fn metrics_listener_serves_only_metrics() {
         .expect("scrape");
     assert_eq!(ok.status(), 200);
     let body = ok.text().await.unwrap();
-    assert!(body.contains("strata_db_pool_size"), "{body}");
+    assert!(body.contains("\nstrata_db_pool_size "), "{body}");
 
     // no API route is reachable here, with or without tenant/auth headers
     for path in ["/api/stores", "/health", "/"] {
