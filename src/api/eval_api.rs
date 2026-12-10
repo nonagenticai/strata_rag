@@ -42,6 +42,21 @@ pub struct Page<T> {
 }
 
 /// `GET /api/eval/questions`: all the tenant's questions (at most 200), oldest first, as one page.
+#[utoipa::path(
+    get,
+    path = "/api/eval/questions",
+    tag = "eval",
+    responses(
+        (status = 200, description = "The tenant's questions (at most 200), oldest first, as one page", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_questions(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -54,6 +69,25 @@ pub async fn list_questions(
 
 /// `POST /api/eval/questions`: 201 with the stored question. 422 `invalid_input` (no query, no
 /// expectation, a field too long), 409 `question_exists`, 422 `too_many_questions` at 200.
+#[utoipa::path(
+    post,
+    path = "/api/eval/questions",
+    tag = "eval",
+    request_body(content = serde_json::Value, content_type = "application/json", description = "QuestionInput: query plus an expectation (expected_document, expected_document_ids, expected_chunk_ids, expected_text?) and optional expected_leaf."),
+    responses(
+        (status = 201, description = "The stored question", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "question_exists", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid question, or too_many_questions at 200", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn create_question(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -66,6 +100,26 @@ pub async fn create_question(
 }
 
 /// `PATCH /api/eval/questions/{id}`: absent fields kept, `null` clears an optional one.
+#[utoipa::path(
+    patch,
+    path = "/api/eval/questions/{id}",
+    tag = "eval",
+    params(("id" = Uuid, Path, description = "question id")),
+    request_body(content = serde_json::Value, content_type = "application/json", description = "QuestionPatch: absent fields are kept, null clears an optional one."),
+    responses(
+        (status = 200, description = "The updated question", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "question not found for this tenant", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "nothing to update, or an invalid patch", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn update_question(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -85,6 +139,24 @@ pub async fn update_question(
 }
 
 /// `DELETE /api/eval/questions/{id}`: 204. Stored runs keep their snapshot of it.
+#[utoipa::path(
+    delete,
+    path = "/api/eval/questions/{id}",
+    tag = "eval",
+    params(("id" = Uuid, Path, description = "question id")),
+    responses(
+        (status = 204, description = "The question was deleted; stored runs keep their snapshot"),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "question not found for this tenant", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid question id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn delete_question(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -100,7 +172,7 @@ struct ImportJson {
     questions: Vec<QuestionInput>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ImportResult {
     pub added: usize,
     pub total: usize,
@@ -121,6 +193,32 @@ fn refuse_import(problems: Vec<String>) -> StrataError {
 /// spaces) or JSON `{"questions":[...]}`. All or nothing: any bad row, a query already stored
 /// (409 `question_exists`) or passing 200 questions (422 `too_many_questions`) imports none.
 /// 201 `{added, total}`.
+#[utoipa::path(
+    post,
+    path = "/api/eval/questions/import",
+    tag = "eval",
+    request_body(
+        content(
+            (serde_json::Value = "application/json"),
+            (String = "text/csv"),
+            (String = "text/plain")
+        ),
+        description = "CSV (header row with `query` and at least one expectation column; ids separated by `;`, `|` or spaces) or JSON `{\"questions\":[...]}`. All or nothing."
+    ),
+    responses(
+        (status = 201, description = "{added, total}", body = ImportResult),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "question_exists", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "a bad row, or too_many_questions past 200", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn import_questions(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -190,6 +288,26 @@ pub struct ListRunsParams {
 /// (`EvalRunSummary`: reports and `question_count`, no question snapshot and no per-question
 /// `results`; both are on `GET /api/eval/runs/{id}`).
 /// `limit` defaults to 20, capped at 100.
+#[utoipa::path(
+    get,
+    path = "/api/eval/runs",
+    tag = "eval",
+    params(
+        ("limit" = Option<i64>, Query, description = "page size, default 20, capped at 100"),
+        ("cursor" = Option<String>, Query, description = "opaque next-page cursor")
+    ),
+    responses(
+        (status = 200, description = "{items, next}: run summaries, newest first", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "limit below 1, or an invalid cursor", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_runs(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -218,6 +336,24 @@ pub async fn list_runs(
 }
 
 /// `GET /api/eval/runs/{id}`: one run with `results` (per question and mode: `rank`, `leaf_hit`).
+#[utoipa::path(
+    get,
+    path = "/api/eval/runs/{id}",
+    tag = "eval",
+    params(("id" = Uuid, Path, description = "eval run id")),
+    responses(
+        (status = 200, description = "One run with results (per question and mode: rank, leaf_hit)", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "run not found for this tenant", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid run id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_run(
     State(engine): State<AppState>,
     tenant: Tenant,

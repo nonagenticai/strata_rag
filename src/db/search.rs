@@ -42,6 +42,13 @@ const LEXICAL_SQL: &str = "SELECT id, ts_rank_cd(tsv, q) AS r FROM chunks, (SELE
 // (NULL = any). Separate statements, so an unfiltered query keeps its join-free plan.
 pub const DENSE_FILTERED_SQL: &str = "WITH r AS MATERIALIZED (SELECT c.id, c.embedding <=> $1 AS dist FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) ORDER BY c.embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
 const LEXICAL_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) ORDER BY r DESC LIMIT $3";
+// The English-stemmed variant (`STRATA_LEXICAL_STEM`, default off; migration 0027): the same
+// OR-of-terms construction as `LEXICAL_SQL`, but over `chunks.tsv_english` and with the QUERY
+// stemmed by the 'english' config, so "cranes" matches "crane". The 'english' config also drops
+// its own stopwords, so unlike `LEXICAL_SQL` there is no separate stopword filter. The unstemmed
+// `tsv` list still runs and is fused alongside, so a stemmed match only ADDS candidates.
+const LEXICAL_STEM_SQL: &str = "SELECT id, ts_rank_cd(tsv_english, q) AS r FROM chunks, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' | '), '')::tsquery) AS t(q) WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv_english @@ q ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' | '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) ORDER BY r DESC LIMIT $3";
 // The chunk's document-level provenance rides along in the same query (no per-hit lookup), with
 // its store's owner and the document's `topic_keys` for precedence (`crate::precedence`).
 // Owner-scoped like the searches: another tenant's chunk ids return no rows.
@@ -136,7 +143,7 @@ pub const MIN_EF_SEARCH: u32 = 1;
 pub const MAX_EF_SEARCH: u32 = 1000;
 
 /// `STRATA_EXACT_SCAN_MAX_CHUNKS` when unset: leaf sets of at most this many chunks are searched
-/// exactly. The scale harness (`scripts/scale_harness/RESULTS.md`) measured, at ~1M chunks dim 256,
+/// exactly. The scale harness (`scripts/scale_harness/out/tables.md`) measured, at ~1M chunks dim 256,
 /// the HNSW path on a 61-chunk tenant leaf set at recall@10 0.66–0.71 with 75–82% short results (the
 /// planner estimates the `ARRAY(subquery)` leaf filter at ~5,040 rows whatever its real size, so it
 /// always takes the index, and the filtered iterative scan runs out of memory budget first). At the
@@ -320,6 +327,41 @@ pub async fn lexical_search(
         sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_SQL)
     } else {
         sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_FILTERED_SQL)
+    };
+    let mut query = query
+        .bind(text)
+        .bind(leaves)
+        .bind(limit)
+        .bind(owners.into().ids());
+    if !filter.is_empty() {
+        query = query
+            .bind(filter.source_ids.as_deref())
+            .bind(filter.metadata.as_ref().map(Json));
+    }
+    let rows: Vec<(Uuid, f32)> = query.fetch_all(pool).await?;
+    Ok(rows)
+}
+
+/// (chunk_id, ts_rank_cd), best first, among `filter`'s chunks of `owners`' `leaves`, matching on
+/// the English-stemmed `chunks.tsv_english` (migration 0027) with an 'english'-stemmed query, so
+/// "cranes" finds "crane". Same owner scoping, filters and limit as `lexical_search`. Only used
+/// when `STRATA_LEXICAL_STEM` is on (see `search::search_groups_ef`); text without (non-stopword)
+/// lexemes -> [].
+pub async fn lexical_stem_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = if filter.is_empty() {
+        sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_STEM_SQL)
+    } else {
+        sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_STEM_FILTERED_SQL)
     };
     let mut query = query
         .bind(text)

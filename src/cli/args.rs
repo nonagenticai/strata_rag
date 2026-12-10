@@ -1,0 +1,244 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::db::stores::StoreKind;
+use crate::routing::RouteMode;
+use crate::tenant::Tenant;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "strata",
+    version,
+    about = "Small, fast, multi-layer RAG over a tree of stores"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The tenant every engine command acts for (spec §8.6): it sees and changes only that tenant's
+/// stores, documents and chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::Args)]
+pub struct TenantArg {
+    /// Tenant uuid the command acts for.
+    #[arg(long, env = "STRATA_TENANT", value_parser = parse_tenant)]
+    pub tenant: Tenant,
+}
+
+fn parse_tenant(s: &str) -> std::result::Result<Tenant, String> {
+    Tenant::parse(s).map_err(|_| "expected a tenant uuid (not the nil uuid)".to_string())
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the HTTP API on STRATA_BIND (default 127.0.0.1:8092).
+    Serve,
+    /// Create, list and delete stores.
+    #[command(subcommand)]
+    Store(StoreCommand),
+    /// Ingest a file, a directory (.txt/.md, recursive) or stdin (`-`) into a leaf.
+    Ingest {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// Leaf id (uuid) or name path from the root, e.g. `library/fiction/sea-adventure`.
+        leaf: String,
+        /// File, directory, or `-` for stdin.
+        path: String,
+        /// Document source label (single file / stdin only; directories use each file path).
+        #[arg(long)]
+        source: Option<String>,
+        /// Document title (single file / stdin only).
+        #[arg(long)]
+        title: Option<String>,
+        /// Caller-side source the document(s) belong to (every file of a directory).
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Sync run that delivered the document(s); needs --source-id.
+        #[arg(long, requires = "source_id")]
+        source_run: Option<String>,
+        /// Mapped source fields, a JSON object (every file of a directory).
+        #[arg(long, value_parser = parse_json)]
+        metadata: Option<serde_json::Value>,
+    },
+    /// Manage a caller-side source's documents.
+    #[command(subcommand)]
+    Source(SourceCommand),
+    /// Route a query down the tree and print reranked chunks.
+    Query {
+        #[command(flatten)]
+        tenant: TenantArg,
+        query: String,
+        #[arg(long, default_value_t = 8)]
+        top_k: usize,
+        #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
+        mode: ModeArg,
+        #[arg(long, default_value_t = 3)]
+        beam: usize,
+        #[arg(long, default_value_t = 0.35)]
+        min_score: f32,
+        /// Expand the query (HyDE passage + rewrites via the chat provider) for the dense search.
+        #[arg(long)]
+        expand: bool,
+        /// Only chunks of documents from these sources (repeatable).
+        #[arg(long = "source-id")]
+        source_ids: Vec<String>,
+        /// Only chunks of documents whose metadata contains this JSON object.
+        #[arg(long, value_parser = parse_json)]
+        metadata: Option<serde_json::Value>,
+        /// Print the full QueryResponse as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retrieve, then generate an answer with the chat provider (a registration or `[default.chat]`).
+    Ask {
+        #[command(flatten)]
+        tenant: TenantArg,
+        query: String,
+        #[arg(long, default_value_t = 800)]
+        max_tokens: u32,
+    },
+    /// Re-embed the tenant's whole tree with its current embed provider (after a provider
+    /// switch, which leaves the tree refused with 409 embed_model_mismatch), in one transaction.
+    Reembed {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// The tenant's root store: uuid or name.
+        #[arg(long)]
+        store: String,
+        /// Chunk texts per embed call and rows per UPDATE.
+        #[arg(long, default_value_t = crate::reembed::DEFAULT_REEMBED_BATCH)]
+        batch: usize,
+    },
+    /// Query latency p50/p95 per stage and ingest throughput (chunks/s).
+    Bench {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// JSONL file whose `query` fields are cycled through.
+        #[arg(long, default_value = "eval/questions.jsonl")]
+        queries: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        n: usize,
+        #[arg(long, value_enum, default_value_t = ModeArg::Embed)]
+        mode: ModeArg,
+        #[arg(long, default_value = "eval/corpus")]
+        ingest_dir: PathBuf,
+        /// How many corpus files to ingest into the temporary bench leaf.
+        #[arg(long, default_value_t = 2)]
+        ingest_files: usize,
+        #[arg(long)]
+        skip_ingest: bool,
+    },
+    /// Recall@1/5/10 + leaf routing accuracy for embed, hybrid and flat; `--load` builds the tree first.
+    Eval {
+        #[command(flatten)]
+        tenant: TenantArg,
+        questions: Option<PathBuf>,
+        #[arg(long, value_name = "TREE_JSON")]
+        load: Option<PathBuf>,
+        /// Tree the questions are scored against (flat mode searches only its leaves).
+        /// Default: --load, else tree.json next to the questions file.
+        #[arg(long, value_name = "TREE_JSON")]
+        tree: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Report even when the database holds stores outside the evaluated tree (they change
+        /// embed/hybrid routing); the report is then marked CONTAMINATED. Default: refuse.
+        #[arg(long)]
+        allow_foreign_stores: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StoreCommand {
+    /// Create a store. The tenant's first store (no --parent) is its root.
+    Add {
+        #[command(flatten)]
+        tenant: TenantArg,
+        #[arg(long, value_enum)]
+        kind: KindArg,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: String,
+        /// Parent store: uuid or name path from the root.
+        #[arg(long)]
+        parent: Option<String>,
+    },
+    /// Print the tenant's store tree with token and chunk counts.
+    Ls {
+        #[command(flatten)]
+        tenant: TenantArg,
+    },
+    /// Delete a store (uuid or name path).
+    Rm {
+        #[command(flatten)]
+        tenant: TenantArg,
+        id: String,
+        /// Also delete all descendants.
+        #[arg(long)]
+        recursive: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SourceCommand {
+    /// Delete a source's documents, except those of `--except-run` (the re-sync step after
+    /// ingesting every document with that run), or all of them with `--all`. A leaf where no
+    /// document carries the run is left untouched and the command fails.
+    #[command(group(clap::ArgGroup::new("keep").required(true).args(["except_run", "all"])))]
+    Prune {
+        #[command(flatten)]
+        tenant: TenantArg,
+        source_id: String,
+        /// Keep the documents of this run.
+        #[arg(long)]
+        except_run: Option<String>,
+        /// Delete every document of the source.
+        #[arg(long)]
+        all: bool,
+        /// Only this leaf (uuid or name path).
+        #[arg(long)]
+        store: Option<String>,
+        /// Prune even when no document carries --except-run.
+        #[arg(long)]
+        allow_empty: bool,
+    },
+}
+
+/// `--metadata`: any JSON (the object check is the engine's, so the CLI and API agree).
+fn parse_json(s: &str) -> std::result::Result<serde_json::Value, String> {
+    serde_json::from_str(s).map_err(|e| format!("not valid JSON: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModeArg {
+    Embed,
+    Laya,
+    Hybrid,
+}
+
+impl From<ModeArg> for RouteMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Embed => RouteMode::Embed,
+            ModeArg::Laya => RouteMode::Laya,
+            ModeArg::Hybrid => RouteMode::Hybrid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KindArg {
+    Router,
+    Leaf,
+}
+
+impl From<KindArg> for StoreKind {
+    fn from(k: KindArg) -> Self {
+        match k {
+            KindArg::Router => StoreKind::Router,
+            KindArg::Leaf => StoreKind::Leaf,
+        }
+    }
+}
