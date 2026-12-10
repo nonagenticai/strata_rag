@@ -760,7 +760,7 @@ fn tenant_query_slot(
     post,
     path = "/api/query",
     tag = "query",
-    request_body(content = serde_json::Value, content_type = "application/json", description = "QueryRequest: the question text plus optional store, leaf, top_k, rerank and filter knobs."),
+    request_body(content = serde_json::Value, content_type = "application/json", description = "The QueryRequest fields as accepted by `query`."),
     responses(
         (status = 200, description = "QueryResponse: results, providers and timings", body = serde_json::Value),
         (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
@@ -794,7 +794,7 @@ pub async fn query(
     post,
     path = "/api/ask",
     tag = "ask",
-    request_body(content = serde_json::Value, content_type = "application/json", description = "AskRequest: the question plus the same retrieval and generation options as `POST /api/query`."),
+    request_body(content = serde_json::Value, content_type = "application/json", description = "The AskRequest fields as accepted by `ask`."),
     responses(
         (status = 200, description = "AskResponse: the answer, citations, providers and timings", body = serde_json::Value),
         (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),

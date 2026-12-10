@@ -109,11 +109,12 @@ fn operations(document: &Value) -> BTreeMap<String, BTreeSet<String>> {
     out
 }
 
-/// The path+method set the server actually advertises is the one the document describes: the
-/// served document (through the HTTP route) and the builder (through `routes!`) agree, and the
-/// document describes itself.
+/// The served document's path+method set equals the hand-verified golden set, not a second reading
+/// of `openapi_router()`. Both halves of a served-vs-built comparison derive from the same
+/// `routes!`/`#[utoipa::path]` declarations, so a typo in any `path = "..."` moves the public URL
+/// and the document together and stays green; the hardcoded set below cannot move with it.
 #[tokio::test]
-async fn served_document_matches_the_builder() {
+async fn served_document_matches_the_hand_verified_operations() {
     let (app, _db) = app().await;
     let served = served_document(&app).await;
 
@@ -125,19 +126,97 @@ async fn served_document_matches_the_builder() {
         served["openapi"]
     );
     let served_ops = operations(&served);
-    assert!(!served_ops.is_empty(), "the document lists routes");
     assert!(
         served_ops.contains_key("/api/openapi.json"),
         "the document describes its own route"
     );
 
-    let built = strata_rag::api::openapi::document();
-    let built = serde_json::to_value(&built).expect("the builder's document serialises");
-    assert_eq!(
-        served_ops,
-        operations(&built),
-        "the served document and the builder's document describe the same operations"
+    assert_operations_eq(&served_ops, &golden_operations());
+}
+
+/// The public API hand-verified on this branch: every path template and the methods it serves
+/// (47 operations over 33 templates — the 46 pre-existing operations plus `GET /api/openapi.json`).
+/// Hardcoded on purpose (see [`served_document_matches_the_hand_verified_operations`]).
+fn golden_operations() -> BTreeMap<String, BTreeSet<String>> {
+    const GOLDEN: &[(&str, &[&str])] = &[
+        ("/api/stores", &["get", "post"]),
+        ("/api/stores/{id}", &["delete", "get", "patch"]),
+        ("/api/stores/{id}/documents", &["get", "post"]),
+        ("/api/stores/{id}/documents/async", &["post"]),
+        ("/api/stores/{id}/documents/jobs/{job}", &["get"]),
+        ("/api/sources/{source_id}/documents", &["delete"]),
+        ("/api/documents/{id}", &["delete", "get", "put"]),
+        ("/api/query", &["post"]),
+        ("/api/ask", &["post"]),
+        ("/api/ask/stream", &["post"]),
+        ("/api/tenant/providers", &["get", "put"]),
+        ("/api/tenant/providers/test", &["post"]),
+        ("/api/stores/{id}/providers", &["delete", "get", "put"]),
+        ("/api/stores/{id}/reembed-copy", &["post"]),
+        ("/api/stores/{id}/reembed-copy/{job}", &["get"]),
+        ("/api/stores/{id}/reembed", &["post"]),
+        ("/api/stores/{id}/reembed/{job}", &["get"]),
+        ("/health", &["get"]),
+        ("/ready", &["get"]),
+        ("/api/tenant", &["delete"]),
+        ("/api/eval", &["post"]),
+        ("/api/eval/questions", &["get", "post"]),
+        ("/api/eval/questions/{id}", &["delete", "patch"]),
+        ("/api/eval/questions/import", &["post"]),
+        ("/api/eval/runs", &["get"]),
+        ("/api/eval/runs/{id}", &["get"]),
+        ("/api/platform/packs", &["get", "post"]),
+        ("/api/platform/packs/{key}/{version}/stores", &["get"]),
+        ("/api/platform/packs/{key}/{version}/publish", &["post"]),
+        ("/api/platform/packs/{key}/{version}/retire", &["post"]),
+        ("/api/platform/exclusions", &["delete", "get", "put"]),
+        ("/api/openapi.json", &["get"]),
+        ("/metrics", &["get"]),
+    ];
+    GOLDEN
+        .iter()
+        .map(|(path, methods)| {
+            (
+                path.to_string(),
+                methods.iter().map(|m| m.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Fails with the offending path named for a missing path, an extra path, or a per-path method
+/// difference (never one opaque map diff).
+fn assert_operations_eq(
+    actual: &BTreeMap<String, BTreeSet<String>>,
+    expected: &BTreeMap<String, BTreeSet<String>>,
+) {
+    let missing: Vec<&str> = expected
+        .keys()
+        .filter(|p| !actual.contains_key(*p))
+        .map(String::as_str)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the served document is missing path(s) the golden set names: {missing:?}"
     );
+    let extra: Vec<&str> = actual
+        .keys()
+        .filter(|p| !expected.contains_key(*p))
+        .map(String::as_str)
+        .collect();
+    assert!(
+        extra.is_empty(),
+        "the served document has path(s) the golden set does not: {extra:?}"
+    );
+    for (path, expected_methods) in expected {
+        let actual_methods = actual
+            .get(path)
+            .expect("missing paths fail above, before this loop");
+        assert_eq!(
+            actual_methods, expected_methods,
+            "methods documented for {path} differ from the golden set"
+        );
+    }
 }
 
 /// One request per documented operation, with that operation's own method: a 405 means the
@@ -193,17 +272,21 @@ fn assert_not_router_404(template: &str, method: &str, status: StatusCode, body:
 
 /// `routes!` requires `#[utoipa::path]`, so a route registered through it cannot be undocumented.
 /// The only way to add one silently is `OpenApiRouter::route`/`route_service`, which registers an
-/// axum route without a path item; this fails the test if that appears in the API route builders.
+/// axum route without a path item; this scans the whole route composition from `fn router_with`
+/// (the real entry that merges `timed_routes` and `untimed_routes`, plus `openapi_router`, which
+/// composes the same two) so a raw `.route()`/`.nest()` added anywhere in that composition fails,
+/// not only the part of the file the old scan happened to slice. `metrics_router` is the
+/// deliberately separate metrics-only router and is excluded.
 #[test]
 fn routes_are_registered_only_through_the_routes_macro() {
     let source = include_str!("../src/api/mod.rs");
     let api_routes = source
+        .split("fn router_with")
+        .nth(1)
+        .expect("router_with is the real entry that composes both route halves")
         .split("fn metrics_router")
         .next()
-        .expect("metrics_router is the separately-served metrics-only router")
-        .split("fn untimed_routes")
-        .nth(1)
-        .expect("the route-set builders exist");
+        .expect("metrics_router is the separately-served metrics-only router");
     for raw in [".route(", ".route_service(", ".nest(", ".nest_service("] {
         assert!(
             !api_routes.contains(raw),

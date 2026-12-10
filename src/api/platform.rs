@@ -204,7 +204,6 @@ pub async fn register_pack(
         (status = 403, description = "only the platform owner manages packs", body = super::openapi::ApiError),
         (status = 404, description = "platform knowledge is not enabled, or the pack does not exist", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
-        (status = 409, description = "pack_published or another pack conflict", body = super::openapi::ApiError),
         (status = 422, description = "invalid pack key or version in path", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
