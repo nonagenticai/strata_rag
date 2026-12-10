@@ -62,10 +62,12 @@ async fn one_tree(engine: &Engine, tenant: Tenant) -> Uuid {
     leaf
 }
 
-fn delete_tenant(confirm: &str) -> Request<Body> {
+/// `DELETE /api/tenant` acting as `caller` (`X-Tenant-Id`), with `confirm` in the body.
+fn delete_tenant(caller: &str, confirm: &str) -> Request<Body> {
     Request::builder()
         .method("DELETE")
         .uri("/api/tenant")
+        .header("x-tenant-id", caller)
         .header("content-type", "application/json")
         .body(Body::from(json!({"confirm": confirm}).to_string()))
         .expect("request")
@@ -102,7 +104,7 @@ async fn a_purge_erases_the_caller_and_keeps_everyone_else() {
     let app = app_of(engine);
     let resp = app
         .clone()
-        .oneshot(common::with_tenant(delete_tenant(TENANT)))
+        .oneshot(delete_tenant(TENANT, TENANT))
         .await
         .expect("infallible");
     let status = resp.status();
@@ -138,7 +140,7 @@ async fn a_wrong_confirm_is_refused_and_deletes_nothing() {
     one_tree(&engine, tn()).await;
     let app = app_of(engine);
     let resp = app
-        .oneshot(common::with_tenant(delete_tenant(common::OTHER_TENANT)))
+        .oneshot(delete_tenant(TENANT, common::OTHER_TENANT))
         .await
         .expect("infallible");
     let status = resp.status();
@@ -159,7 +161,7 @@ async fn the_platform_owner_is_refused() {
     engine.cfg.platform_owner = Some(platform());
     let app = app_of(engine);
     let resp = app
-        .oneshot(common::with_tenant(delete_tenant(PLATFORM)))
+        .oneshot(delete_tenant(PLATFORM, PLATFORM))
         .await
         .expect("infallible");
     let status = resp.status();
