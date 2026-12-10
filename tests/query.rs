@@ -988,6 +988,7 @@ async fn every_returned_row_is_reranked() {
         10,
         2,
         &ChunkFilter::default(),
+        false,
     )
     .await
     .unwrap();
@@ -1022,6 +1023,7 @@ async fn every_returned_row_is_reranked() {
         3,
         2,
         &ChunkFilter::default(),
+        false,
     )
     .await
     .unwrap();
@@ -1039,6 +1041,7 @@ async fn every_returned_row_is_reranked() {
         1,
         2,
         &ChunkFilter::default(),
+        false,
     )
     .await
     .unwrap();
