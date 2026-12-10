@@ -66,6 +66,13 @@ impl EvalLock {
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(EVAL_LOCK_BEAT);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // `interval`'s first tick completes immediately. The row was just stamped by the
+                // INSERT above, so consuming that tick here keeps the first real beat one
+                // `EVAL_LOCK_BEAT` after acquisition. Without this, the immediate beat can re-stamp
+                // `heartbeat_at = now()` after a holder aged (or a successor tried to reclaim) the
+                // row, hiding a genuinely stale lock and refusing a takeover it should allow —
+                // the race `a_dead_holders_eval_lock_is_reclaimed` catches on a loaded runner.
+                tick.tick().await;
                 loop {
                     tick.tick().await;
                     // scoped by id: a preempted holder only ever stamps nothing
