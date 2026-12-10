@@ -1782,3 +1782,32 @@ async fn a_held_eval_lock_refuses_a_tenant_eval() {
     assert_error(s, &v, StatusCode::CONFLICT, "eval_running");
     holder.release().await;
 }
+
+/// The built-in eval validates before it takes the tenant's eval lock. With another run holding
+/// the lock, a request whose tree validation fails still reports that failure — never `eval_busy`
+/// — so a refused request leaves no row behind for the caller's next request to trip over.
+#[tokio::test]
+async fn built_in_eval_validates_before_taking_the_eval_lock() {
+    use strata_rag::db::eval::EvalLock;
+    use strata_rag::tenant::Tenant;
+
+    let (app, db) = app().await;
+    let holder = EvalLock::try_acquire(&db.pool, Tenant::parse(common::TENANT).expect("tenant"))
+        .await
+        .expect("acquire")
+        .expect("admitted");
+    let (s, v) = send(
+        &app,
+        req("POST", "/api/eval", Some(json!({"modes": ["flat"]}))),
+    )
+    .await;
+    holder.release().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    // `eval_busy` and the validation refusals are both 409 `conflict`; the message distinguishes
+    // them. Under the old order the held lock answered first, masking the validation failure.
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        !msg.contains("already running"),
+        "the held lock must not mask validation: {v}"
+    );
+}

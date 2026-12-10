@@ -1774,13 +1774,6 @@ pub async fn eval(
     if crate::db::eval::has_running(&engine.pool, tenant).await? {
         return Err(eval_busy());
     }
-    // The built-in run stores no `eval_runs` row, so the row check above cannot see one — and
-    // `eval_slots` is per process. Both kinds of eval take `eval_locks` for the run, so the lock is
-    // what makes one-at-a-time hold across replicas and across the two kinds.
-    let Some(eval_lock) = crate::db::eval::EvalLock::try_acquire(&engine.pool, tenant).await?
-    else {
-        return Err(eval_busy());
-    };
     let questions_path = engine.cfg.eval_questions.clone();
     let tree_path = resolve_tree_path(&questions_path, engine.cfg.eval_tree.as_deref(), None);
     let questions =
@@ -1818,20 +1811,30 @@ pub async fn eval(
             retryable: false,
         });
     }
+    // The built-in run stores no `eval_runs` row, so the row check above cannot see one — and
+    // `eval_slots` is per process. Both kinds of eval take `eval_locks` for the run, so the lock is
+    // what makes one-at-a-time hold across replicas and across the two kinds. Taken here, after
+    // validation, so a request refused above never leaves a row that answers `eval_busy` to the
+    // caller's next request.
+    let Some(eval_lock) = crate::db::eval::EvalLock::try_acquire(&engine.pool, tenant).await?
+    else {
+        return Err(eval_busy());
+    };
     // Options were validated above, so an InvalidInput here is evaluate's precondition list: tree
-    // stores missing, files not ingested, or questions naming leaves the tree lacks.
-    let reports = evaluate_with(&engine, tenant, &spec, &questions, &opts)
-        .await
-        .map_err(|e| match e {
-            // `problems` names the tree's stores and files (as in tree.json), never a path
-            StrataError::InvalidInput(problems) => StrataError::EvalNotReady(format!(
-                "the eval tree is not loaded for this tenant (run `strata eval --tenant <uuid> \
-                 --load <tree.json>`):\n{problems}"
-            )),
-            other => other,
-        })?;
-    let contaminated = !foreign.is_empty();
+    // stores missing, files not ingested, or questions naming leaves the tree lacks. The lock is
+    // released synchronously on both outcomes, before any response is built; the guard's Drop
+    // remains the panic/cancel fallback.
+    let outcome = evaluate_with(&engine, tenant, &spec, &questions, &opts).await;
     eval_lock.release().await;
+    let reports = outcome.map_err(|e| match e {
+        // `problems` names the tree's stores and files (as in tree.json), never a path
+        StrataError::InvalidInput(problems) => StrataError::EvalNotReady(format!(
+            "the eval tree is not loaded for this tenant (run `strata eval --tenant <uuid> \
+             --load <tree.json>`):\n{problems}"
+        )),
+        other => other,
+    })?;
+    let contaminated = !foreign.is_empty();
     let verdict = if contaminated {
         "CONTAMINATED"
     } else if verdict_passes(&reports) {
