@@ -1,0 +1,634 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use crate::error::StrataError;
+use crate::tenant::Tenant;
+
+use super::env::{licenses_path, merge_env};
+use super::*;
+
+fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn temp_file(contents: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("strata-cfg-{}.env", uuid::Uuid::now_v7()));
+    std::fs::write(&p, contents).expect("write temp env file");
+    p
+}
+
+#[test]
+fn metrics_bind_is_optional_and_validated() {
+    for unset in [None, Some(""), Some("  ")] {
+        let m = match unset {
+            Some(v) => map(&[("STRATA_METRICS_BIND", v)]),
+            None => HashMap::new(),
+        };
+        assert_eq!(Config::from_map(&m).unwrap().metrics_bind, None);
+    }
+    let c = Config::from_map(&map(&[("STRATA_METRICS_BIND", "0.0.0.0:8093")])).unwrap();
+    assert_eq!(c.metrics_bind, Some("0.0.0.0:8093".parse().unwrap()));
+    assert_eq!(c.bind.port(), 8092, "STRATA_BIND is unaffected");
+    assert!(Config::from_map(&map(&[("STRATA_METRICS_BIND", "nope")])).is_err());
+    assert!(Config::from_map(&map(&[("STRATA_METRICS_BIND", DEFAULT_BIND)])).is_err());
+}
+
+#[test]
+fn defaults_match_contract() {
+    let c = Config::from_map(&HashMap::new()).expect("defaults are valid");
+    assert_eq!(
+        c.database_url,
+        "postgres://strata_rag:strata_rag@127.0.0.1:5440/strata_rag"
+    );
+    assert_eq!(c.bind, "127.0.0.1:8092".parse::<SocketAddr>().unwrap());
+    assert_eq!(c.metrics_bind, None);
+    assert_eq!(c.leaf_max_tokens, 1_000_000);
+    assert!((c.profile_alpha - 0.7).abs() < f32::EPSILON);
+    assert_eq!(c.chunk_target, 384);
+    assert_eq!(c.chunk_overlap, 48);
+    assert_eq!(c.rerank_candidates, 8);
+    assert_eq!(
+        c.providers_file,
+        PathBuf::from("/etc/strata/providers.toml")
+    );
+    assert!(c.deployment.is_none(), "from_map never reads the file");
+    assert!(c.provider_key.is_none());
+    assert_eq!((c.embed_batch, c.provider_bulk_concurrency), (32, 2));
+    assert_eq!(c.laya_url, "https://api.nonagentic.ai/laya");
+    assert!(c.laya_token.is_none());
+    assert_eq!(c.laya_model, "jev-latest");
+    assert_eq!(c.laya_timeout_ms, 800);
+    assert_eq!(c.laya_query_budget_ms, 1200);
+    assert_eq!(
+        c.laya_query_budget_ms,
+        crate::routing::DEFAULT_LAYA_QUERY_BUDGET_MS
+    );
+    assert_eq!(c.pool_settings(), crate::db::PoolSettings::default());
+    assert!(
+        c.platform_owner.is_none(),
+        "platform knowledge is off by default"
+    );
+    assert_eq!(
+        c.platform_licenses,
+        [
+            "CC0-1.0",
+            "PDDL-1.0",
+            "public-domain",
+            "CC-BY-4.0",
+            "CC-BY-SA-4.0",
+            "OGL-UK-3.0",
+            "ODC-BY-1.0"
+        ]
+    );
+    assert!((c.platform_penalty - 0.05).abs() < f32::EPSILON);
+}
+
+#[test]
+fn platform_settings_are_parsed_and_validated() {
+    let owner = "0192f0c8-0000-7000-8000-0000000000ff";
+    let c = Config::from_map(&map(&[
+        ("STRATA_PLATFORM_OWNER", owner),
+        ("STRATA_PLATFORM_LICENSES", " CC0-1.0 , ,CC-BY-4.0"),
+        ("STRATA_PLATFORM_PENALTY", "0.2"),
+    ]))
+    .expect("valid platform settings");
+    assert_eq!(c.platform_owner, Some(Tenant::parse(owner).unwrap()));
+    assert_eq!(c.platform_licenses, ["CC0-1.0", "CC-BY-4.0"]);
+    assert!((c.platform_penalty - 0.2).abs() < f32::EPSILON);
+    for (key, value) in [
+        ("STRATA_PLATFORM_OWNER", "not-a-uuid"),
+        (
+            "STRATA_PLATFORM_OWNER",
+            "00000000-0000-0000-0000-000000000000",
+        ),
+        ("STRATA_PLATFORM_LICENSES", " , "),
+        ("STRATA_PLATFORM_PENALTY", "1.5"),
+        ("STRATA_PLATFORM_PENALTY", "-0.1"),
+        ("STRATA_PLATFORM_PENALTY", "x"),
+    ] {
+        let err = Config::from_map(&map(&[(key, value)])).unwrap_err();
+        assert!(
+            matches!(err, StrataError::Config(_)),
+            "{key}={value}: {err}"
+        );
+    }
+}
+
+#[test]
+fn overrides_are_parsed() {
+    let c = Config::from_map(&map(&[
+        ("STRATA_DATABASE_URL", "postgres://u:p@db:5440/x"),
+        ("STRATA_BIND", "0.0.0.0:9999"),
+        ("STRATA_LEAF_MAX_TOKENS", "5000"),
+        ("STRATA_PROFILE_ALPHA", "0.25"),
+        ("STRATA_CHUNK_TARGET", "128"),
+        ("STRATA_CHUNK_OVERLAP", "16"),
+        ("STRATA_RERANK_CANDIDATES", "16"),
+        ("STRATA_PROVIDERS_FILE", "/srv/providers.toml"),
+        ("STRATA_PROVIDER_KEY", KEY_B64),
+        ("STRATA_BULK_EMBED_BATCH", "8"),
+        ("STRATA_PROVIDER_BULK_CONCURRENCY", "1"),
+        ("STRATA_LAYA_URL", "http://localhost:9000/laya/"),
+        ("STRATA_LAYA_MODEL", "jev-test"),
+        ("STRATA_LAYA_TIMEOUT_MS", "100"),
+        ("STRATA_LAYA_QUERY_BUDGET_MS", "250"),
+        ("STRATA_DB_MAX_CONNECTIONS", "4"),
+        ("STRATA_DB_IDLE_TIMEOUT_S", "30"),
+        ("STRATA_DB_MAX_LIFETIME_S", "600"),
+        ("STRATA_DB_STATEMENT_TIMEOUT_MS", "250"),
+        ("STRATA_REQUEST_TIMEOUT_MS", "1500"),
+        ("STRATA_TENANT_QUERY_CONCURRENCY", "3"),
+        ("STRATA_TENANT_JOBS", "2"),
+        ("LAYA_LICENSE_TOKEN", "laya-secret-value"),
+    ]))
+    .expect("valid overrides");
+    assert_eq!(c.database_url, "postgres://u:p@db:5440/x");
+    assert_eq!(c.bind.port(), 9999);
+    assert_eq!(c.leaf_max_tokens, 5000);
+    assert!((c.profile_alpha - 0.25).abs() < f32::EPSILON);
+    assert_eq!((c.chunk_target, c.chunk_overlap), (128, 16));
+    assert_eq!(c.rerank_candidates, 16);
+    assert_eq!((c.tenant_query_concurrency, c.tenant_jobs), (3, 2));
+    assert_eq!(c.providers_file, PathBuf::from("/srv/providers.toml"));
+    assert_eq!(c.provider_key.as_ref().map(Secret::expose), Some(KEY_B64));
+    assert_eq!((c.embed_batch, c.provider_bulk_concurrency), (8, 1));
+    assert_eq!(c.laya_url, "http://localhost:9000/laya");
+    assert_eq!(c.laya_model, "jev-test");
+    assert_eq!(c.laya_timeout_ms, 100);
+    assert_eq!(c.laya_query_budget_ms, 250);
+    assert_eq!(
+        c.pool_settings(),
+        crate::db::PoolSettings {
+            max_connections: 4,
+            idle_timeout: std::time::Duration::from_secs(30),
+            max_lifetime: std::time::Duration::from_secs(600),
+            statement_timeout: std::time::Duration::from_millis(250),
+        }
+    );
+    assert_eq!(c.request_timeout_ms, 1500);
+    assert_eq!(
+        c.laya_token.as_ref().map(Secret::expose),
+        Some("laya-secret-value")
+    );
+}
+
+#[test]
+fn empty_values_count_as_unset() {
+    let c = Config::from_map(&map(&[
+        ("STRATA_CHUNK_TARGET", ""),
+        ("LAYA_LICENSE_TOKEN", "   "),
+        ("STRATA_LAYA_URL", ""),
+    ]))
+    .unwrap();
+    assert_eq!(c.chunk_target, 384);
+    assert!(c.laya_token.is_none());
+    assert_eq!(c.laya_url, "https://api.nonagentic.ai/laya");
+}
+
+#[test]
+fn invalid_values_are_config_errors() {
+    let bad: &[(&str, &str)] = &[
+        ("STRATA_PROFILE_ALPHA", "1.5"),
+        ("STRATA_PROFILE_ALPHA", "NaN"),
+        ("STRATA_CHUNK_OVERLAP", "384"),
+        ("STRATA_CHUNK_TARGET", "0"),
+        ("STRATA_LEAF_MAX_TOKENS", "0"),
+        ("STRATA_BULK_EMBED_BATCH", "0"),
+        ("STRATA_RERANK_CANDIDATES", "0"),
+        ("STRATA_PROVIDER_BULK_CONCURRENCY", "0"),
+        ("STRATA_PROVIDER_KEY", "c2hvcnQ="),
+        ("STRATA_PROVIDER_KEY", "not base64!"),
+        ("STRATA_BIND", "not-an-addr"),
+        ("STRATA_LEAF_MAX_TOKENS", "lots"),
+        ("STRATA_LAYA_URL", "ftp://x"),
+        ("STRATA_LAYA_TIMEOUT_MS", "0"),
+        ("STRATA_LAYA_QUERY_BUDGET_MS", "0"),
+        ("STRATA_LAYA_QUERY_BUDGET_MS", "-5"),
+        ("STRATA_DB_MAX_CONNECTIONS", "0"),
+        ("STRATA_DB_IDLE_TIMEOUT_S", "0"),
+        ("STRATA_DB_MAX_LIFETIME_S", "60"),
+        ("STRATA_TENANT_QUERY_CONCURRENCY", "0"),
+        ("STRATA_TENANT_JOBS", "0"),
+    ];
+    for (k, v) in bad {
+        let err = match Config::from_map(&map(&[(*k, *v)])) {
+            Ok(_) => panic!("{k}={v} must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, StrataError::Config(_)),
+            "{k}={v} gave {err:?}"
+        );
+        assert_eq!(err.code(), "internal");
+    }
+}
+
+const TENANT_A: &str = "0192f0c8-0000-7000-8000-00000000000a";
+/// base64 of 32 bytes of 0x01.
+const KEY_B64: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+#[test]
+fn api_tokens_are_trimmed_and_empty_entries_dropped() {
+    let raw = format!(" {TENANT_A}:tok-a , ,*: tok-b ,");
+    let c = Config::from_map(&map(&[("STRATA_API_TOKENS", raw.as_str())])).unwrap();
+    let toks: Vec<&str> = c.api_tokens.iter().map(|t| t.token.expose()).collect();
+    assert_eq!(toks, ["tok-a", "tok-b"]);
+    let scopes: Vec<TokenScope> = c.api_tokens.iter().map(|t| t.scope).collect();
+    assert_eq!(
+        scopes,
+        [
+            TokenScope::Tenant(Tenant::parse(TENANT_A).unwrap()),
+            TokenScope::AnyTenant
+        ]
+    );
+    let dbg = format!("{c:?}");
+    assert!(!dbg.contains("tok-a") && !dbg.contains("tok-b"), "{dbg}");
+    for empty in ["", " , ,", ","] {
+        let c = Config::from_map(&map(&[("STRATA_API_TOKENS", empty)])).unwrap();
+        assert!(c.api_tokens.is_empty(), "{empty:?}");
+    }
+}
+
+/// A malformed entry is a startup error naming STRATA_API_TOKENS and the entry's position, and
+/// never echoing the entry: a bare token without a tenant is still a secret.
+#[test]
+fn malformed_api_tokens_are_config_errors_without_the_secret() {
+    for (raw, why) in [
+        ("s3cret-bare-token", "no `:`"),
+        (
+            "00000000-0000-0000-0000-000000000000:s3cret-nil",
+            "tenant uuid",
+        ),
+        ("not-a-uuid:s3cret-garbage", "tenant uuid"),
+        ("Bearer s3cret-bearer:x", "tenant uuid"),
+        ("*:", "empty token"),
+        ("*:s3cret-dup,*:s3cret-dup", "repeats"),
+    ] {
+        let err = Config::from_map(&map(&[("STRATA_API_TOKENS", raw)])).unwrap_err();
+        assert!(matches!(err, StrataError::Config(_)), "{raw}: {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("STRATA_API_TOKENS"), "{msg}");
+        assert!(msg.contains(why), "{raw}: {msg}");
+        assert!(!msg.contains("s3cret"), "secret leaked: {msg}");
+    }
+    // the second entry is the bad one, and is named by position
+    let raw = format!("{TENANT_A}:ok,s3cret-bare");
+    let err = Config::from_map(&map(&[("STRATA_API_TOKENS", raw.as_str())])).unwrap_err();
+    assert!(err.to_string().contains("entry 2"), "{err}");
+    // a token may itself contain `:` (only the first separates the tenant)
+    let raw = format!("{TENANT_A}:a:b");
+    let c = Config::from_map(&map(&[("STRATA_API_TOKENS", raw.as_str())])).unwrap();
+    assert_eq!(c.api_tokens[0].token.expose(), "a:b");
+}
+
+#[test]
+fn licence_auth_settings() {
+    let c = Config::from_map(&map(&[])).unwrap();
+    assert_eq!(c.license_introspect_url, None);
+    assert_eq!(c.license_app_keys, ["strata-rag"]);
+    assert_eq!(c.license_cache_s, 30);
+    assert!(!c.auth_enabled());
+    let c = Config::from_map(&map(&[
+        (
+            "STRATA_LICENSE_INTROSPECT_URL",
+            " http://licenses.example.com/license/introspect/ ",
+        ),
+        ("STRATA_LICENSE_APP_KEYS", " strata-rag , ,care-bus "),
+        ("STRATA_LICENSE_CACHE_S", "0"),
+    ]))
+    .unwrap();
+    assert_eq!(
+        c.license_introspect_url.as_deref(),
+        Some("http://licenses.example.com/license/introspect")
+    );
+    assert_eq!(c.license_app_keys, ["strata-rag", "care-bus"]);
+    assert_eq!(c.license_cache_s, 0);
+    assert!(c.auth_enabled());
+    for (k, v) in [
+        (
+            "STRATA_LICENSE_INTROSPECT_URL",
+            "licenses.example.com/license/introspect",
+        ),
+        ("STRATA_LICENSE_APP_KEYS", " , "),
+        ("STRATA_LICENSE_CACHE_S", "61"),
+        ("STRATA_LICENSE_TIMEOUT_MS", "0"),
+    ] {
+        let err = Config::from_map(&map(&[(k, v)])).unwrap_err();
+        assert!(err.to_string().contains(k), "{k}={v}: {err}");
+    }
+}
+
+#[test]
+fn serve_refuses_an_open_non_loopback_bind() {
+    for bind in ["0.0.0.0:8092", "192.168.1.5:8092", "[::]:8092"] {
+        let c = Config::from_map(&map(&[("STRATA_BIND", bind)])).unwrap();
+        let err = c.check_serve_auth().unwrap_err();
+        assert!(matches!(err, StrataError::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("STRATA_API_TOKENS"), "{err}");
+        let c =
+            Config::from_map(&map(&[("STRATA_BIND", bind), ("STRATA_API_TOKENS", "*:t")])).unwrap();
+        c.check_serve_auth().expect("tokens set");
+        let c = Config::from_map(&map(&[
+            ("STRATA_BIND", bind),
+            (
+                "STRATA_LICENSE_INTROSPECT_URL",
+                "http://licenses.example.com/license/introspect",
+            ),
+        ]))
+        .unwrap();
+        c.check_serve_auth().expect("licence auth set");
+    }
+    for bind in ["127.0.0.1:8092", "[::1]:8092"] {
+        let c = Config::from_map(&map(&[("STRATA_BIND", bind)])).unwrap();
+        c.check_serve_auth().expect("loopback stays open");
+        assert!(c.api_tokens.is_empty());
+    }
+}
+
+#[test]
+fn eval_paths_default_and_override() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.eval_questions, PathBuf::from("eval/questions.jsonl"));
+    assert_eq!(c.eval_tree, None);
+    let c = Config::from_map(&map(&[
+        ("STRATA_EVAL_QUESTIONS", "/srv/q.jsonl"),
+        ("STRATA_EVAL_TREE", "/srv/tree.json"),
+    ]))
+    .unwrap();
+    assert_eq!(c.eval_questions, PathBuf::from("/srv/q.jsonl"));
+    assert_eq!(c.eval_tree, Some(PathBuf::from("/srv/tree.json")));
+}
+
+#[test]
+fn health_cache_defaults_to_10s_and_0_disables() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.health_cache_s, 10);
+    let c = Config::from_map(&map(&[("STRATA_HEALTH_CACHE_S", "0")])).unwrap();
+    assert_eq!(c.health_cache_s, 0);
+    assert!(Config::from_map(&map(&[("STRATA_HEALTH_CACHE_S", "-1")])).is_err());
+}
+
+#[test]
+fn exact_scan_max_chunks_defaults_to_5000_and_0_disables() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(
+        c.exact_scan_max_chunks,
+        crate::db::search::DEFAULT_EXACT_SCAN_MAX_CHUNKS
+    );
+    assert_eq!(c.exact_scan_max_chunks, 5_000);
+    let c = Config::from_map(&map(&[("STRATA_EXACT_SCAN_MAX_CHUNKS", "0")])).unwrap();
+    assert_eq!(c.exact_scan_max_chunks, 0);
+    let c = Config::from_map(&map(&[("STRATA_EXACT_SCAN_MAX_CHUNKS", "1000000")])).unwrap();
+    assert_eq!(c.exact_scan_max_chunks, 1_000_000);
+    for bad in ["1000001", "-1", "lots"] {
+        assert!(
+            Config::from_map(&map(&[("STRATA_EXACT_SCAN_MAX_CHUNKS", bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn hnsw_ef_search_defaults_to_100_within_pgvector_bounds() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.hnsw_ef_search, 100);
+    let c = Config::from_map(&map(&[("STRATA_HNSW_EF_SEARCH", "400")])).unwrap();
+    assert_eq!(c.hnsw_ef_search, 400);
+    for bad in ["0", "1001", "-1", "many"] {
+        assert!(
+            Config::from_map(&map(&[("STRATA_HNSW_EF_SEARCH", bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn query_embed_cache_defaults_to_1024_and_0_disables() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.query_embed_cache, 1024);
+    let c = Config::from_map(&map(&[("STRATA_QUERY_EMBED_CACHE", "0")])).unwrap();
+    assert_eq!(c.query_embed_cache, 0);
+    assert!(Config::from_map(&map(&[("STRATA_QUERY_EMBED_CACHE", "-1")])).is_err());
+}
+
+#[test]
+fn metering_is_off_by_default_and_its_url_is_never_printed() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert!(c.metering_redis_url.is_none());
+    assert_eq!(c.metering_stream, "billing:costs");
+    let c = Config::from_map(&map(&[
+        (
+            "METERING_REDIS_URL",
+            "redis://:hunter2@billing-redis.billing:6379/0",
+        ),
+        ("METERING_STREAM", "billing:costs:test"),
+    ]))
+    .unwrap();
+    assert_eq!(
+        c.metering_redis_url.as_ref().map(|s| s.expose()),
+        Some("redis://:hunter2@billing-redis.billing:6379/0")
+    );
+    assert_eq!(c.metering_stream, "billing:costs:test");
+    assert!(!format!("{c:?}").contains("hunter2"));
+}
+
+/// The pre-providers.toml env vars are gone: setting one changes nothing (forward-only).
+#[test]
+fn the_flat_provider_env_vars_are_not_read() {
+    let c = Config::from_map(&map(&[
+        ("STRATA_EMBED_BASE_URL", "not-a-url"),
+        ("STRATA_EMBED_DIMS", "768"),
+        ("STRATA_RERANK_BASE_URL", "ftp://x"),
+    ]))
+    .expect("ignored");
+    assert!(c.deployment.is_none());
+}
+
+#[test]
+fn a_bad_provider_key_is_refused_without_echoing_it() {
+    let err = Config::from_map(&map(&[("STRATA_PROVIDER_KEY", "s3cret-not-b64!")])).unwrap_err();
+    assert!(err.to_string().contains("STRATA_PROVIDER_KEY"), "{err}");
+    assert!(!err.to_string().contains("s3cret"), "{err}");
+}
+
+#[test]
+fn secrets_never_appear_in_debug_output() {
+    let c = Config::from_map(&map(&[
+        ("LAYA_LICENSE_TOKEN", "tok-laya-123"),
+        ("VLLM_LICENSE_TOKEN", "tok-vllm-456"),
+        ("STRATA_PROVIDER_KEY", KEY_B64),
+    ]))
+    .unwrap();
+    let dbg = format!("{c:?}");
+    assert!(!dbg.contains("tok-laya-123"), "{dbg}");
+    assert!(!dbg.contains("tok-vllm-456"), "{dbg}");
+    assert!(!dbg.contains(KEY_B64), "{dbg}");
+    assert!(dbg.contains("Secret(***)"), "{dbg}");
+    assert_eq!(format!("{:?}", Secret::new("x")), "Secret(***)");
+}
+
+#[test]
+fn parse_env_file_handles_comments_quotes_export_and_equals() {
+    let parsed = parse_env_file(
+        "# a comment\n\
+         \n\
+         LAYA_LICENSE_TOKEN=abc.def\n\
+         export VLLM_LICENSE_TOKEN=\"quoted value\"\r\n\
+         SINGLE='single'\n\
+         WITH_EQ=a=b=c\n\
+           SPACED  =  padded  \n\
+         NO_EQUALS_LINE\n\
+         =no_key\n\
+         LONE_QUOTE=\"\n",
+    );
+    assert_eq!(
+        parsed.get("LAYA_LICENSE_TOKEN").map(String::as_str),
+        Some("abc.def")
+    );
+    assert_eq!(
+        parsed.get("VLLM_LICENSE_TOKEN").map(String::as_str),
+        Some("quoted value")
+    );
+    assert_eq!(parsed.get("SINGLE").map(String::as_str), Some("single"));
+    assert_eq!(parsed.get("WITH_EQ").map(String::as_str), Some("a=b=c"));
+    assert_eq!(parsed.get("SPACED").map(String::as_str), Some("padded"));
+    assert_eq!(parsed.get("LONE_QUOTE").map(String::as_str), Some("\""));
+    assert!(!parsed.contains_key("NO_EQUALS_LINE"));
+    assert!(!parsed.contains_key(""));
+    assert_eq!(parsed.len(), 6);
+}
+
+#[test]
+fn merge_env_process_overrides_file_but_empty_process_value_does_not() {
+    let p = temp_file("LAYA_LICENSE_TOKEN=file-laya\nVLLM_LICENSE_TOKEN='file-vllm'\n");
+    let process = map(&[
+        ("VLLM_LICENSE_TOKEN", "env-vllm"),
+        ("LAYA_LICENSE_TOKEN", ""),
+    ]);
+    let merged = merge_env(process, Some(&p)).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(merged["LAYA_LICENSE_TOKEN"], "file-laya");
+    assert_eq!(merged["VLLM_LICENSE_TOKEN"], "env-vllm");
+}
+
+#[test]
+fn merge_env_missing_file_is_not_an_error() {
+    let merged = merge_env(
+        map(&[("A", "1")]),
+        Some(Path::new("/nonexistent/strata-rag/licenses.env")),
+    )
+    .unwrap();
+    assert_eq!(merged["A"], "1");
+    assert_eq!(merged.len(), 1);
+}
+
+#[test]
+fn merge_env_unreadable_path_is_a_config_error() {
+    // A directory exists but cannot be read as a file.
+    let err = merge_env(HashMap::new(), Some(&std::env::temp_dir())).unwrap_err();
+    assert!(matches!(err, StrataError::Config(_)), "{err:?}");
+}
+
+#[test]
+fn licenses_path_resolution() {
+    assert_eq!(
+        licenses_path(&map(&[
+            ("STRATA_LICENSES_FILE", "/x/l.env"),
+            ("HOME", "/home/u")
+        ])),
+        Some(PathBuf::from("/x/l.env"))
+    );
+    assert_eq!(
+        licenses_path(&map(&[("STRATA_LICENSES_FILE", " "), ("HOME", "/home/u")])),
+        Some(PathBuf::from("/home/u/.config/strata-rag/licenses.env"))
+    );
+    assert_eq!(licenses_path(&HashMap::new()), None);
+}
+
+#[test]
+fn tokens_flow_from_file_into_config() {
+    let p = temp_file("LAYA_LICENSE_TOKEN=from-file\n");
+    let merged = merge_env(HashMap::new(), Some(&p)).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    let c = Config::from_map(&merged).unwrap();
+    assert_eq!(c.laya_token.as_ref().map(Secret::expose), Some("from-file"));
+}
+
+#[test]
+fn redact_url_hides_password() {
+    assert_eq!(
+        redact_url("postgres://strata_rag:s3cret@127.0.0.1:5440/strata_rag"),
+        "postgres://strata_rag:***@127.0.0.1:5440/strata_rag"
+    );
+}
+
+#[test]
+fn redact_url_handles_at_in_password() {
+    assert_eq!(
+        redact_url("postgres://u:p@ss@h:1/db?x=1"),
+        "postgres://u:***@h:1/db?x=1"
+    );
+}
+
+#[test]
+fn redact_url_hides_passwords_with_unencoded_delimiters() {
+    for (raw, want) in [
+        ("postgres://u:p/ss@h:1/db", "postgres://u:***@h:1/db"),
+        ("postgres://u:p?ss@h:1/db", "postgres://u:***@h:1/db"),
+        ("postgres://u:p#ss@h:1/db", "postgres://u:***@h:1/db"),
+        ("postgres://u:a/b?c#d@h/db?x=1", "postgres://u:***@h/db?x=1"),
+        ("postgres://u:123/abc@h/db", "postgres://u:***@h/db"),
+    ] {
+        assert_eq!(redact_url(raw), want, "{raw}");
+    }
+}
+
+#[test]
+fn redact_url_masks_password_query_parameters() {
+    assert_eq!(
+        redact_url("postgres://u@h/db?password=secret"),
+        "postgres://u@h/db?password=***"
+    );
+    assert_eq!(
+        redact_url("postgres://h/db?sslmode=require&sslpassword=k3y&PASSWORD=x&a=b"),
+        "postgres://h/db?sslmode=require&sslpassword=***&PASSWORD=***&a=b"
+    );
+    assert_eq!(
+        redact_url("postgres://u:p@h/db?password=q"),
+        "postgres://u:***@h/db?password=***"
+    );
+    // a key that merely ends in "password" is not a password parameter
+    assert_eq!(
+        redact_url("postgres://h/db?mypassword=v"),
+        "postgres://h/db?mypassword=v"
+    );
+}
+
+#[test]
+fn config_debug_redacts_the_database_password() {
+    let c = Config::from_map(&map(&[(
+        "STRATA_DATABASE_URL",
+        "postgres://u:db-pass-789@h:5440/x?sslpassword=ssl-pass-012",
+    )]))
+    .unwrap();
+    let dbg = format!("{c:?}");
+    assert!(!dbg.contains("db-pass-789"), "{dbg}");
+    assert!(!dbg.contains("ssl-pass-012"), "{dbg}");
+    assert!(dbg.contains("postgres://u:***@h:5440/x"), "{dbg}");
+}
+
+#[test]
+fn redact_url_leaves_passwordless_urls_alone() {
+    assert_eq!(redact_url("postgres://u@h:1/db"), "postgres://u@h:1/db");
+    assert_eq!(redact_url("postgres://h:1/db"), "postgres://h:1/db");
+    assert_eq!(redact_url("not a url"), "not a url");
+    assert_eq!(redact_url("postgres://h/db?u=a@b"), "postgres://h/db?u=a@b");
+    assert_eq!(
+        redact_url("postgres://h:5432/db?u=a@b"),
+        "postgres://h:5432/db?u=a@b"
+    );
+}
