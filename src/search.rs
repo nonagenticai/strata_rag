@@ -22,8 +22,8 @@ use crate::tenant::Tenant;
 pub const RRF_K: f32 = 60.0;
 pub const CANDIDATES: usize = 50;
 /// Total search passes `search_groups_ef` may run when the per-document cap starves `top_k`: the
-/// first pass plus at most three re-queries excluding every chunk already seen. Each extra pass is
-/// bounded by `CANDIDATES` rows per list, like the first.
+/// first pass plus at most three re-queries excluding the chunk ids each completed pass fetched.
+/// Each extra pass is bounded by `CANDIDATES` rows per list, like the first.
 const MAX_FILL_PASSES: usize = 4;
 /// RRF weight of the English-stemmed lexical list when `STRATA_LEXICAL_STEM` is on. Equal to the
 /// unstemmed lexical list's 1.0: it is a different matcher over the same query (stemmed vs exact
@@ -227,9 +227,12 @@ pub struct GroupSearch {
 ///
 /// `max_per_document > 0` caps how many chunks one document contributes. Because the cap runs
 /// after a pass' fetch, one document can fill the candidate pool and starve `top_k`; when that
-/// happens, up to `MAX_FILL_PASSES - 1` more passes re-query excluding every chunk already seen
-/// and their fused order is appended after the previous pass'. With `max_per_document == 0`, or
-/// when the first pass already fills `top_k`, exactly one pass runs.
+/// happens, up to `MAX_FILL_PASSES - 1` more passes re-query excluding the chunk ids each
+/// completed pass fetched, and their fused order is appended after the previous pass'. That bound
+/// is finite: at most `MAX_FILL_PASSES` (4) passes of `CANDIDATES` (50) fetched rows each, so a
+/// single document with more than ~200 high-ranking chunks still floods every pass and can leave
+/// `top_k` unfilled. With `max_per_document == 0`, or when the first pass already fills `top_k`,
+/// exactly one pass runs.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_groups_ef(
     pool: &sqlx::PgPool,
@@ -270,11 +273,14 @@ pub async fn search_groups_ef(
     };
     // The per-document cap is applied AFTER a pass' fetch, so one document's chunks can fill the
     // whole fused pool and leave fewer than `top_k` rows. When that happens (and only then), run
-    // further passes that exclude every chunk already seen — the previous passes' fused lists and
-    // the ids fetched from them — and append each pass' fused order after the previous one. The
-    // cap counts across all passes, so a later pass can never add a second chunk of a document an
-    // earlier pass already filled. At most `MAX_FILL_PASSES` passes; `max_per_document == 0` never
-    // enters a second pass and never sets `exclude_chunks`.
+    // further passes that exclude the chunk ids already fetched — the caller's `exclude_chunks`
+    // plus every completed pass' `ids` — and append each pass' fused order after the previous one.
+    // Only FETCHED ids are excluded: an id fused past the fetch budget was never fetched and must
+    // stay eligible for a later pass. The cap counts across all passes, so a later pass can never
+    // add a second chunk of a document an earlier pass already filled. At most `MAX_FILL_PASSES`
+    // passes (4 x 50 fetched rows), so a document with more than ~200 high-ranking chunks still
+    // floods every pass that remains; `max_per_document == 0` never enters a second pass and never
+    // sets `exclude_chunks`.
     let mut paths: Option<Vec<DensePath>> = None;
     let mut group_searches: Vec<GroupSearch> = Vec::new();
     let mut seen: HashSet<Uuid> = filter.exclude_chunks.iter().copied().collect();
@@ -344,8 +350,11 @@ pub async fn search_groups_ef(
         if !starved || pass.all_short || pass_no >= MAX_FILL_PASSES {
             break;
         }
-        // Every id this pass surfaced: both its fused lists and the ids fetched from them.
-        seen.extend(fused.iter().map(|(id, _)| *id));
+        // Grow the exclusion by exactly the ids this pass FETCHED, never its whole fused list: an
+        // id fused past `fetch_budget` was never fetched, so excluding it would hide a genuinely
+        // eligible chunk from every later pass forever. `seen` began as the caller's
+        // `exclude_chunks`, so after each pass it is the union of those exclusions and the ids
+        // fetched by every completed pass — exactly what a later pass must not fetch again.
         seen.extend(ids.iter().copied());
         pass_filter.exclude_chunks = seen.iter().copied().collect();
     }
