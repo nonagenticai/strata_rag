@@ -1857,6 +1857,11 @@ async fn a_dead_holders_eval_lock_is_reclaimed() {
         .await
         .expect("acquire")
         .expect("admitted");
+    // Let the spawned beat task run its first tick before we age the row. The beat consumes its
+    // immediate first tick and then parks for `EVAL_LOCK_BEAT`, so this changes nothing on a
+    // correct build; if that consume ever regresses, the stray beat re-stamps `heartbeat_at` here,
+    // before the backdate, instead of landing between the backdate and the takeover below.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     // the holder stopped beating long ago
     sqlx::query(
         "UPDATE eval_locks SET heartbeat_at = now() - make_interval(secs => 600) WHERE tenant = $1",
