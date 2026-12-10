@@ -1641,12 +1641,12 @@ async fn tenant_eval_requires_the_document_inside_the_named_leaf() {
         .expect("stars.txt's document");
     create_question(
         &app,
-        json!({"query":"planet orbit","expected_document":"stars.txt","expected_leaf":"sea"}),
+        json!({"query":"planet orbit document inside the named leaf","expected_document":"stars.txt","expected_leaf":"sea"}),
     )
     .await;
     create_question(
         &app,
-        json!({"query":"planet orbit","expected_document_ids":[stars_doc],"expected_leaf":"sea"}),
+        json!({"query":"planet orbit document ids inside the named leaf","expected_document_ids":[stars_doc],"expected_leaf":"sea"}),
     )
     .await;
 
@@ -1693,25 +1693,25 @@ async fn tenant_eval_requires_the_chunk_inside_the_named_leaf() {
     // 1: a chunk of another leaf, named leaf -> refused, naming the chunk and the leaf
     create_question(
         &app,
-        json!({"query":"planet orbit","expected_chunk_ids":[stars_chunk],"expected_leaf":"sea"}),
+        json!({"query":"planet orbit chunk inside the named leaf","expected_chunk_ids":[stars_chunk],"expected_leaf":"sea"}),
     )
     .await;
     // 2: the same chunk with no expected_leaf is in the tree -> accepted (no problem)
     create_question(
         &app,
-        json!({"query":"planet orbit","expected_chunk_ids":[stars_chunk]}),
+        json!({"query":"planet orbit chunk without a leaf","expected_chunk_ids":[stars_chunk]}),
     )
     .await;
     // 3: an unknown chunk id is "not in the evaluated tree", not "not in leaf"
     create_question(
         &app,
-        json!({"query":"planet orbit","expected_chunk_ids":[foreign_chunk],"expected_leaf":"sea"}),
+        json!({"query":"planet orbit unknown chunk inside the named leaf","expected_chunk_ids":[foreign_chunk],"expected_leaf":"sea"}),
     )
     .await;
     // 4: an unknown document id is likewise "not in the evaluated tree"
     create_question(
         &app,
-        json!({"query":"planet orbit","expected_document_ids":[foreign_doc],"expected_leaf":"sea"}),
+        json!({"query":"planet orbit unknown document inside the named leaf","expected_document_ids":[foreign_doc],"expected_leaf":"sea"}),
     )
     .await;
 
