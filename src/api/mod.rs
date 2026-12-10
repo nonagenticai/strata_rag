@@ -1,4 +1,5 @@
-//! HTTP API (axum 0.8). Unversioned `/api/<resource>` routes plus `/health` and `/metrics`.
+//! HTTP API (axum 0.8). Unversioned `/api/<resource>` routes plus `/health` (component report),
+//! `/ready` (readiness: the database answers) and `/metrics`.
 
 pub mod auth;
 mod error;
@@ -16,6 +17,7 @@ use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::engine::Engine;
@@ -34,7 +36,16 @@ pub fn router(engine: Arc<Engine>) -> Router {
 fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
     // install the Prometheus recorder before the first request records into it
     crate::metrics::handle();
-    Router::new()
+    // Routes a slow request may legitimately occupy: SSE and generation (a long answer is not a
+    // hung request), and the probes and metrics the kubelet and Prometheus call constantly.
+    let untimed = Router::new()
+        .route("/api/ask", post(handlers::ask))
+        .route("/api/ask/stream", post(handlers::ask_stream))
+        .route("/health", get(handlers::health))
+        .route("/ready", get(handlers::ready))
+        .route(crate::metrics::METRICS_PATH, get(crate::metrics::render));
+    // Everything else answers 408 in the JSON error body once `STRATA_REQUEST_TIMEOUT_MS` is up.
+    let timed = Router::new()
         .route(
             "/api/stores",
             post(handlers::create_store).get(handlers::list_stores),
@@ -72,8 +83,6 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
             delete(handlers::prune_source),
         )
         .route("/api/query", post(handlers::query))
-        .route("/api/ask", post(handlers::ask))
-        .route("/api/ask/stream", post(handlers::ask_stream))
         .route("/api/eval", post(handlers::eval))
         .route(
             "/api/eval/questions",
@@ -119,12 +128,18 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
                 .put(platform::put_exclusion)
                 .delete(platform::delete_exclusion),
         )
-        .route("/health", get(handlers::health))
-        .route(crate::metrics::METRICS_PATH, get(crate::metrics::render))
+        // Inner: the budget. Outer: tower-http answers 408 with an empty body, so the rewrite has
+        // to sit outside the timeout to see that response.
+        .layer(TimeoutLayer::new(std::time::Duration::from_millis(
+            engine.cfg.request_timeout_ms,
+        )))
+        .layer(map_response(json_408));
+    timed
+        .merge(untimed)
         .with_state(engine)
         // inside the auth layer: the tenant it resolved, for the request's log event
         .layer(axum::middleware::from_fn(crate::metrics::capture_tenant))
-        // Every route (and every unknown path) but `/health` and `/metrics` needs a bearer token when
+        // Every route (and every unknown path) but `/health`, `/ready` and `/metrics` needs a bearer token when
         // STRATA_API_TOKENS is set (unauthenticated requests learn nothing about routes), and a
         // tenant: the token's own, or X-Tenant-Id (see `auth`).
         .layer(axum::middleware::from_fn_with_state(
@@ -174,6 +189,21 @@ async fn json_413(resp: Response) -> Response {
             axum::Json(serde_json::json!({"error": {
                 "code": StrataError::PayloadTooLarge(String::new()).code(),
                 "message": "request body exceeds 16 MiB",
+            }})),
+        )
+            .into_response();
+    }
+    resp
+}
+
+/// Rewrites any 408 (the request-timeout layer) into `{"error":{"code":"request_timeout",...}}`.
+async fn json_408(resp: Response) -> Response {
+    if resp.status() == StatusCode::REQUEST_TIMEOUT {
+        return (
+            StatusCode::REQUEST_TIMEOUT,
+            axum::Json(serde_json::json!({"error": {
+                "code": "request_timeout",
+                "message": "the request exceeded the server's time budget",
             }})),
         )
             .into_response();
