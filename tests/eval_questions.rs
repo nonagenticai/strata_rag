@@ -22,7 +22,10 @@ const ACTOR: &str = "0192f0c8-0000-7000-8000-0000000000ac";
 
 async fn app() -> (Router, common::TestDb) {
     let (engine, db) = common::test_engine().await;
-    (strata_rag::api::router(Arc::new(engine)), db)
+    (
+        strata_rag::api::router(Arc::new(engine)).expect("router"),
+        db,
+    )
 }
 
 async fn send_full(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {

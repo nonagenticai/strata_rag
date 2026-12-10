@@ -293,16 +293,17 @@ pub fn verdict_passes(reports: &[ModeReport]) -> bool {
 /// instead of a bare PASS/FAIL, because a routed score over a contaminated tree is not the measured one.
 pub fn render_report(reports: &[ModeReport], contaminated: bool) -> String {
     let mut out = String::new();
-    let _ = writeln!(
+    writeln!(
         out,
         "{:<8} {:>4} {:>7} {:>7} {:>7} {:>9} {:>15} {:>15}",
         "mode", "n", "R@1", "R@5", "R@10", "leaf_acc", "laya_consulted", "laya_fallbacks"
-    );
+    )
+    .expect("writing to a String cannot fail");
     for r in reports {
         let leaf = r
             .leaf_accuracy
             .map_or_else(|| "-".to_string(), |a| format!("{a:.3}"));
-        let _ = writeln!(
+        writeln!(
             out,
             "{:<8} {:>4} {:>7.3} {:>7.3} {:>7.3} {:>9} {:>15} {:>15}",
             r.mode,
@@ -313,7 +314,8 @@ pub fn render_report(reports: &[ModeReport], contaminated: bool) -> String {
             leaf,
             r.laya_consulted,
             r.laya_fallbacks
-        );
+        )
+        .expect("writing to a String cannot fail");
     }
     if let Some(flat) = reports.iter().find(|r| r.mode == "flat") {
         for r in reports.iter().filter(|r| r.mode != "flat") {
@@ -323,11 +325,12 @@ pub fn render_report(reports: &[ModeReport], contaminated: bool) -> String {
                 (true, true) => "CONTAMINATED (would be PASS; not a verdict)",
                 (false, true) => "CONTAMINATED (would be FAIL; not a verdict)",
             };
-            let _ = writeln!(
+            writeln!(
                 out,
                 "{} recall@5 {:.3} >= flat {:.3}: {verdict}",
                 r.mode, r.recall_at_5, flat.recall_at_5
-            );
+            )
+            .expect("writing to a String cannot fail");
         }
     }
     out
@@ -398,7 +401,7 @@ pub fn render_foreign(foreign: &[ForeignStore], doc_counts: &HashMap<Uuid, i64>)
         } else {
             ""
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "  {} id={} kind={} docs={docs} chunks={}  -> strata store rm {}{recursive}",
             f.path.join("/"),
@@ -406,7 +409,8 @@ pub fn render_foreign(foreign: &[ForeignStore], doc_counts: &HashMap<Uuid, i64>)
             f.kind.as_str(),
             f.chunk_count,
             f.id
-        );
+        )
+        .expect("writing to a String cannot fail");
     }
     out
 }

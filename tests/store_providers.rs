@@ -246,7 +246,7 @@ async fn setup() -> Setup {
         Arc::new(strata_rag::text::WhitespaceCounter),
         test_config(),
     ));
-    let app = strata_rag::api::router(engine.clone());
+    let app = strata_rag::api::router(engine.clone()).expect("router");
     let a = mock(None, false).await;
     let b = mock(None, true).await;
     for tenant in [TENANT, OTHER_TENANT] {
@@ -909,6 +909,44 @@ async fn reembed_copy_is_tenant_scoped() {
         .await
         .unwrap();
     assert_eq!(n, 1);
+}
+
+/// A copy beyond `STRATA_REEMBED_COPY_CONCURRENCY` is refused with a retryable 409 **before** its
+/// job row exists, so a refused request leaves no orphan `running` job; the permit comes back and
+/// the next request starts.
+#[tokio::test]
+async fn a_reembed_copy_beyond_the_concurrency_cap_is_refused_without_a_job_row() {
+    let s = setup().await;
+    let (main, _) = main_tree(&s.engine).await;
+    let gen2 = gen2_root(&s).await;
+    let mut held = Vec::new();
+    while let Ok(permit) = s.engine.reembed_slots.clone().try_acquire_owned() {
+        held.push(permit);
+    }
+    assert!(!held.is_empty(), "the engine has at least one slot");
+
+    let err = s
+        .engine
+        .start_reembed_copy(tn(), main, gen2, false)
+        .await
+        .expect_err("the cap is full");
+    match err {
+        strata_rag::StrataError::Conflict { retryable, .. } => assert!(retryable, "{err}"),
+        other => panic!("expected a retryable conflict, got {other:?}"),
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM reembed_copy_jobs")
+        .fetch_one(&s.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused copy leaves no job row");
+
+    drop(held);
+    let started = s
+        .engine
+        .start_reembed_copy(tn(), main, gen2, false)
+        .await
+        .expect("a freed slot starts the copy");
+    assert_eq!(started.state, "running");
 }
 
 #[tokio::test]

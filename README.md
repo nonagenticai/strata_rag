@@ -285,7 +285,9 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
   documents are copied with their provenance, every chunk text is embedded again, all in one
   transaction at the end. The target must be another store of the same kind, empty, outside the
   source's subtree (`422 invalid_target`) and in its resolved model (`409 embed_model_mismatch`);
-  one copy per target at a time (`409 conflict`). The source is not changed, and keeps taking
+  one copy per target at a time (`409 conflict`), and one process runs at most
+  `STRATA_REEMBED_COPY_CONCURRENCY` copies (default 2): past that the request is a retryable
+  `409 conflict` and no job row is created. The source is not changed, and keeps taking
   writes (D91): after the snapshot pass, delta passes embed what the source gained meanwhile
   (new documents, new or renamed stores) until the final transaction, holding the target and the
   source subtree locked, finds nothing new; it then writes the copy and marks the job `done`.
