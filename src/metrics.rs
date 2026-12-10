@@ -36,6 +36,29 @@ pub const UPKEEP_EVERY: Duration = Duration::from_secs(5);
 /// Bound on the outbox backlog count a scrape runs.
 const OUTBOX_COUNT_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long a scraped outbox count is reused. The count is a `count(*)` over the pending rows;
+/// a Prometheus that scrapes every 15 s would otherwise run it on every scrape, and a slow count
+/// would spend its whole timeout each time. Five seconds is inside one scrape interval, so no
+/// two scrapes ever disagree by more than one interval of events.
+const OUTBOX_COUNT_CACHE: Duration = Duration::from_secs(5);
+
+/// The last successfully counted backlog, with when it was taken.
+static OUTBOX_COUNT: std::sync::Mutex<Option<(std::time::Instant, i64)>> =
+    std::sync::Mutex::new(None);
+
+/// The cached backlog, or `None` when it is stale (or was never taken).
+fn cached_outbox_count() -> Option<i64> {
+    let cached = OUTBOX_COUNT.lock().unwrap_or_else(|p| p.into_inner());
+    cached
+        .filter(|(at, _)| at.elapsed() < OUTBOX_COUNT_CACHE)
+        .map(|(_, count)| count)
+}
+
+fn remember_outbox_count(count: i64) {
+    let mut cached = OUTBOX_COUNT.lock().unwrap_or_else(|p| p.into_inner());
+    *cached = Some((std::time::Instant::now(), count));
+}
+
 /// Latency histogram buckets, seconds: from a cache-hit query to a slow generation.
 const LATENCY_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
@@ -97,6 +120,23 @@ fn describe() {
     ::metrics::describe_gauge!(
         "strata_metering_outbox_pending",
         "metering_outbox rows not yet delivered (all processes)"
+    );
+    ::metrics::describe_gauge!(
+        "strata_metering_writer_alive",
+        "1 while this process's metering batch writer runs, 0 once it stops (shutdown)"
+    );
+    ::metrics::describe_counter!(
+        "strata_metering_writer_panics_total",
+        "Panics caught inside an outbox write (logged, counted and retried; the writer survives)"
+    );
+    ::metrics::describe_counter!(
+        "strata_provider_requests_total",
+        "Provider calls by kind (embed/rerank/generate) and status (ok/error)"
+    );
+    ::metrics::describe_histogram!(
+        "strata_provider_duration_seconds",
+        ::metrics::Unit::Seconds,
+        "Provider call latency by kind (embed/rerank/generate)"
     );
 }
 
@@ -235,6 +275,21 @@ pub fn record_dense_path(path: crate::db::search::DensePath) {
     ::metrics::counter!("strata_dense_search_groups_total", "path" => path.as_str()).increment(1);
 }
 
+/// One provider call, by kind (`embed` / `rerank` / `generate`) and status. The labels are bounded
+/// on purpose: no tenant, model, provider name or URL — those are per-caller, and a metric that
+/// mirrors them is a cardinality bomb. A malformed reply (wrong count or dimension) counts as an
+/// error: it is a provider defect, not a slow call.
+pub(crate) fn record_provider(kind: &'static str, elapsed: std::time::Duration, ok: bool) {
+    ::metrics::counter!(
+        "strata_provider_requests_total",
+        "kind" => kind,
+        "status" => if ok { "ok" } else { "error" },
+    )
+    .increment(1);
+    ::metrics::histogram!("strata_provider_duration_seconds", "kind" => kind)
+        .record(elapsed.as_secs_f64());
+}
+
 /// `GET /metrics`: Prometheus text exposition. Pool and metering gauges are read at scrape time.
 pub async fn render(State(engine): State<Arc<Engine>>) -> Response {
     let handle = handle();
@@ -243,15 +298,31 @@ pub async fn render(State(engine): State<Arc<Engine>>) -> Response {
     if let Some(m) = &engine.metering {
         ::metrics::gauge!("strata_metering_queued").set(m.queued() as f64);
         ::metrics::counter!("strata_metering_dropped_total").absolute(m.dropped());
-        // the partial `metering_outbox_due_idx` covers exactly the pending rows
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM metering_outbox WHERE status = 'pending'",
-        )
-        .fetch_one(&engine.pool);
-        match tokio::time::timeout(OUTBOX_COUNT_TIMEOUT, count).await {
-            Ok(Ok(n)) => ::metrics::gauge!("strata_metering_outbox_pending").set(n as f64),
-            Ok(Err(e)) => tracing::debug!(error = %e, "metering outbox backlog count failed"),
-            Err(_) => tracing::debug!("metering outbox backlog count timed out"),
+        match cached_outbox_count() {
+            Some(n) => ::metrics::gauge!("strata_metering_outbox_pending").set(n as f64),
+            None => {
+                // the partial `metering_outbox_due_idx` covers exactly the pending rows
+                let count = sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM metering_outbox WHERE status = 'pending'",
+                )
+                .fetch_one(&engine.pool);
+                match tokio::time::timeout(OUTBOX_COUNT_TIMEOUT, count).await {
+                    Ok(Ok(n)) => {
+                        remember_outbox_count(n);
+                        ::metrics::gauge!("strata_metering_outbox_pending").set(n as f64);
+                    }
+                    // A scrape that cannot read the backlog reports the last known value rather
+                    // than nothing: a silent gap looks like an idle outbox. Both failures are
+                    // WARN, not DEBUG — an operator reading logs needs to see them.
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "metering outbox backlog count failed")
+                    }
+                    Err(_) => tracing::warn!(
+                        timeout_ms = OUTBOX_COUNT_TIMEOUT.as_millis(),
+                        "metering outbox backlog count timed out"
+                    ),
+                }
+            }
         }
     }
     // histogram samples reach the exposition only through upkeep

@@ -649,6 +649,11 @@ Events go through an outbox, the `metering_outbox` table (migration 0011, the co
   recorded every call it paid for. A transient INSERT failure (Postgres down) keeps the batch and
   retries (100 ms doubling to 5 s); a batch Postgres refuses is retried row by row, and a row refused
   on its own is logged with its payload and dropped (counted), so it never blocks later events.
+  Each INSERT runs in its own task: a panic inside one is logged at ERROR with the panic message,
+  counted in `strata_metering_writer_panics_total`, and the batch is kept and retried. The writer
+  used to be spawned with its `JoinHandle` dropped, so a single panic ended billing writes for the
+  life of the process with nothing logged; `strata_metering_writer_alive` is now 1 for as long as
+  it runs and 0 only at shutdown.
 - **Every process flushes the queue before it exits**: a CLI command when it ends; `strata serve`
   after a graceful shutdown flushes FIRST, then stops the drainer after one last pass (10 s + 10 s,
   inside the pod's 30 s `terminationGracePeriodSeconds`).

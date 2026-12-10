@@ -647,16 +647,17 @@ impl InferenceHandle {
             None
         };
         let t = Instant::now();
-        let reply = lane
+        let result = lane
             .provider
             .complete_stream(messages, max_tokens, routed.as_ref(), on_delta)
-            .await
-            .map_err(|e| match e {
-                StrataError::Upstream { message, .. } => {
-                    StrataError::GenerationUnavailable(format!("chat: {message}"))
-                }
-                other => other,
-            })?;
+            .await;
+        crate::metrics::record_provider("generate", t.elapsed(), result.is_ok());
+        let reply = result.map_err(|e| match e {
+            StrataError::Upstream { message, .. } => {
+                StrataError::GenerationUnavailable(format!("chat: {message}"))
+            }
+            other => other,
+        })?;
         if !lane.routed
             && let Some(m) = self.meter.as_deref()
         {
@@ -727,7 +728,13 @@ impl InferenceHandle {
             .await
             .map_err(|_| StrataError::Model("inference handle closed".to_string()))?;
         let t = Instant::now();
-        let vectors = check_vectors(lane.provider.embed(texts, input_type).await?, texts.len())?;
+        let result = lane
+            .provider
+            .embed(texts, input_type)
+            .await
+            .and_then(|vectors| check_vectors(vectors, texts.len()));
+        crate::metrics::record_provider("embed", t.elapsed(), result.is_ok());
+        let vectors = result?;
         if let Some(m) = meter {
             m.metering.emit(
                 &m.attr,
@@ -844,14 +851,23 @@ impl InferenceHandle {
             .await
             .map_err(|_| StrataError::Model("inference handle closed".to_string()))?;
         let t = Instant::now();
-        let scores = lane.provider.rerank(&query, &passages).await?;
-        if scores.len() != passages.len() {
-            return Err(StrataError::Model(format!(
-                "reranker returned {} scores for {} passages",
-                scores.len(),
-                passages.len()
-            )));
-        }
+        let result = lane
+            .provider
+            .rerank(&query, &passages)
+            .await
+            .and_then(|scores| {
+                if scores.len() == passages.len() {
+                    Ok(scores)
+                } else {
+                    Err(StrataError::Model(format!(
+                        "reranker returned {} scores for {} passages",
+                        scores.len(),
+                        passages.len()
+                    )))
+                }
+            });
+        crate::metrics::record_provider("rerank", t.elapsed(), result.is_ok());
+        let scores = result?;
         if let Some(m) = self.meter.as_deref() {
             let tokens = m
                 .metering
