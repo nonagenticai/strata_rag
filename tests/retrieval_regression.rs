@@ -356,9 +356,19 @@ async fn the_stemmed_lexical_list_finds_a_document_the_unstemmed_list_misses() {
 }
 
 /// (a) With the flag off the engine returns exactly the pre-existing two-list (dense + unstemmed
-/// lexical) RRF #1; with it on, exactly the three-list RRF #1 that also fuses the stemmed list.
-/// `rerank_candidates = 1` and `top_k = 1` fetch and "rerank" one candidate, so the returned row
-/// is the fused #1 and the assertion isolates the flag's effect on FUSION, not on reranking.
+/// lexical) RRF #1; with it on, the three-list RRF #1.
+///
+/// On this two-document corpus both fusions return the same #1 — the plural-crane chunk, because
+/// the fake dense list returns every chunk regardless of topic and the unstemmed list also favours
+/// the plural — so comparing off #1 to on #1 cannot prove the stemmed list was *fused*: a mutant
+/// that computes the stemmed list but drops the `if let Some(stem)` block in `search_groups_ef`
+/// still yields the same #1. The non-vacuous proof is therefore the STEM-ONLY match below: the
+/// singular "crane" document has no `cranes` lexeme under the `simple` tsv, so the unstemmed list
+/// cannot return it, and only the fused English-stemmed list can give it `scores.lexical`. We
+/// assert that score is `Some` with the flag on and `None` with it off.
+///
+/// `rerank_candidates = 1` and `top_k = 1` isolate the flag's effect on the #1 itself; the
+/// lexical-score check issues its own `top_k = 2` query so the stem-only chunk is inspectable.
 #[tokio::test]
 async fn flag_off_is_the_two_list_fusion_and_flag_on_fuses_the_stemmed_third_list() {
     let db = common::TestDb::start().await;
@@ -370,7 +380,7 @@ async fn flag_off_is_the_two_list_fusion_and_flag_on_fuses_the_stemmed_third_lis
         Arc::new(strata_rag::text::WhitespaceCounter),
         cfg.clone(),
     );
-    let (leaf, _singular, _plural) = stem_corpus(&off).await;
+    let (leaf, singular, _plural) = stem_corpus(&off).await;
     let query = "cranes";
     let q_vec = off
         .inference(tn())
@@ -426,8 +436,9 @@ async fn flag_off_is_the_two_list_fusion_and_flag_on_fuses_the_stemmed_third_lis
         "flag on: the English-stemmed list is a third RRF list at LEXICAL_STEM_WEIGHT"
     );
 
-    // Non-vacuous: the stemmed list really carries a chunk the unstemmed list does not, so the two
-    // fusions above are not trivially identical.
+    // The stemmed list carries a chunk the unstemmed list does not: this proves the stem SQL runs
+    // and yields a different list. It does NOT prove that list was fused — the lexical-score check
+    // below does.
     let unstemmed = lexical_search(
         &db.pool,
         tn(),
@@ -452,5 +463,37 @@ async fn flag_off_is_the_two_list_fusion_and_flag_on_fuses_the_stemmed_third_lis
     assert!(
         stemmed_n > unstemmed_n,
         "the stemmed list adds the singular-crane chunk (unstemmed {unstemmed_n}, stemmed {stemmed_n})"
+    );
+
+    // Non-vacuous FUSION criterion: a stem-only match. `singular` contains "crane" but not
+    // "cranes", so the unstemmed `simple` tsv never returns it; the English-stemmed list does, and
+    // `search_groups_ef` copies that list's score into `scores.lexical` when — and only when — it
+    // fuses the list. The fake dense list returns every chunk, so the singular chunk can appear
+    // without the stemmed list; it is the *lexical score* that proves the fusion ran. `top_k = 2`
+    // fetches both single-chunk documents so the singular one is inspectable.
+    let off_all = off
+        .query(tn(), &request(query, leaf, 2))
+        .await
+        .expect("off query, both documents");
+    let off_singular = off_all.results.iter().find(|r| r.document_id == singular);
+    assert!(
+        off_singular.and_then(|r| r.scores.lexical).is_none(),
+        "flag off: 'cranes' is absent from the singular 'crane' chunk under the 'simple' tsv, so \
+         the chunk must carry no lexical score (absent, or dense-only): {off_singular:?}"
+    );
+
+    let on_all = on
+        .query(tn(), &request(query, leaf, 2))
+        .await
+        .expect("on query, both documents");
+    let on_singular = on_all
+        .results
+        .iter()
+        .find(|r| r.document_id == singular)
+        .expect("flag on: the singular-crane document must be in the fused result");
+    assert!(
+        on_singular.scores.lexical.is_some(),
+        "flag on: the singular 'crane' chunk's lexical score can only come from the fused English \
+         stemmed list; a `None` here means the stemmed list was computed but not fused: {on_singular:?}"
     );
 }
