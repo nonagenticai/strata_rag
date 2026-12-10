@@ -48,7 +48,7 @@ pub struct PackList {
     pub packs: Vec<PlatformPack>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterPackBody {
     pub key: String,
@@ -61,7 +61,7 @@ pub struct ExclusionList {
     pub exclusions: Vec<PlatformExclusion>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PutExclusionBody {
     pub key_prefix: String,
@@ -76,6 +76,22 @@ pub struct DeleteExclusionParams {
 /// `GET /api/platform/packs`: the packs the caller may read, retired ones left out
 /// (`db::platform::listed_packs`); the platform owner sees every pack, drafts and retired ones
 /// included.
+#[utoipa::path(
+    get,
+    path = "/api/platform/packs",
+    tag = "platform",
+    responses(
+        (status = 200, description = "The packs the caller may read; retired ones are left out", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_packs(State(engine): State<AppState>, tenant: Tenant) -> Result<Json<PackList>> {
     let owner = owner(&engine)?;
     Ok(Json(PackList {
@@ -95,6 +111,27 @@ pub struct PackStores {
 /// name its leaves in a query's `leaf_ids`. Allowed iff the pack is readable by the caller
 /// (`db::platform::readable_packs`, the same rule as a query: a retired pack included, an
 /// excluded one not; the owner sees drafts); otherwise 404, never revealing that it exists.
+#[utoipa::path(
+    get,
+    path = "/api/platform/packs/{key}/{version}/stores",
+    tag = "platform",
+    params(
+        ("key" = String, Path, description = "pack key, URL-encoded"),
+        ("version" = i32, Path, description = "pack version")
+    ),
+    responses(
+        (status = 200, description = "The pack root's subtree {pack, root_id, stores}", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled, or the pack is not readable by the caller", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid pack key or version in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_pack_stores(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -117,6 +154,26 @@ pub async fn list_pack_stores(
 /// `POST /api/platform/packs {key, version, root_id}` → 201 draft. The root must be a root store
 /// of the platform owner (404 otherwise, 422 `invalid_target` with a parent); 409
 /// `duplicate_name` when `key@version` exists or the store already roots a pack.
+#[utoipa::path(
+    post,
+    path = "/api/platform/packs",
+    tag = "platform",
+    request_body = RegisterPackBody,
+    responses(
+        (status = 201, description = "The draft pack", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "only the platform owner manages packs", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled, or root_id is not the owner's root store", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "duplicate_name: key@version exists, or the store already roots a pack", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid_target: root_id is not a root store", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn register_pack(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -132,6 +189,28 @@ pub async fn register_pack(
 }
 
 /// `POST /api/platform/packs/{key}/{version}/publish`: freezes the pack (idempotent).
+#[utoipa::path(
+    post,
+    path = "/api/platform/packs/{key}/{version}/publish",
+    tag = "platform",
+    params(
+        ("key" = String, Path, description = "pack key, URL-encoded"),
+        ("version" = i32, Path, description = "pack version")
+    ),
+    responses(
+        (status = 200, description = "The published pack (idempotent)", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "only the platform owner manages packs", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled, or the pack does not exist", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "pack_published or another pack conflict", body = super::openapi::ApiError),
+        (status = 422, description = "invalid pack key or version in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn publish_pack(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -146,6 +225,27 @@ pub async fn publish_pack(
 
 /// `POST /api/platform/packs/{key}/{version}/retire`: hides a published pack from listings
 /// (idempotent; a draft is 422 `invalid_target`).
+#[utoipa::path(
+    post,
+    path = "/api/platform/packs/{key}/{version}/retire",
+    tag = "platform",
+    params(
+        ("key" = String, Path, description = "pack key, URL-encoded"),
+        ("version" = i32, Path, description = "pack version")
+    ),
+    responses(
+        (status = 200, description = "The retired pack (idempotent)", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "only the platform owner manages packs", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled, or the pack does not exist", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid_target: a draft cannot be retired", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn retire_pack(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -161,6 +261,22 @@ pub async fn retire_pack(
 }
 
 /// `GET /api/platform/exclusions`: the caller's own exclusions.
+#[utoipa::path(
+    get,
+    path = "/api/platform/exclusions",
+    tag = "platform",
+    responses(
+        (status = 200, description = "The caller's own platform exclusions", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_exclusions(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -173,6 +289,25 @@ pub async fn list_exclusions(
 
 /// `PUT /api/platform/exclusions {key_prefix, reason}`: excludes the caller from `key_prefix`
 /// and every key below it (upsert).
+#[utoipa::path(
+    put,
+    path = "/api/platform/exclusions",
+    tag = "platform",
+    request_body = PutExclusionBody,
+    responses(
+        (status = 200, description = "The stored exclusion (upsert)", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid exclusion body", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn put_exclusion(
     State(engine): State<AppState>,
     tenant: Tenant,
@@ -187,6 +322,24 @@ pub async fn put_exclusion(
 
 /// `DELETE /api/platform/exclusions?key_prefix=`: 204, or 404 when the caller has no exclusion
 /// with exactly that prefix.
+#[utoipa::path(
+    delete,
+    path = "/api/platform/exclusions",
+    tag = "platform",
+    params(("key_prefix" = String, Query, description = "the exclusion's exact key prefix")),
+    responses(
+        (status = 204, description = "The exclusion was deleted"),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "platform knowledge is not enabled, or no exclusion has that prefix", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "key_prefix is missing or invalid", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn delete_exclusion(
     State(engine): State<AppState>,
     tenant: Tenant,
