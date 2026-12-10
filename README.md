@@ -488,7 +488,7 @@ connection at its ~100 s idle timeout. `GET /api/stores/{id}/documents/jobs/{job
 `state` `running` | `done` (`chunks`) | `failed` (`error`); a running job whose process stopped
 beating for 60 s is marked `failed` (`interrupted`) by the server itself — at startup, every 30 s,
 and on every submit — so a crashed process never keeps a tenant at its job cap. A job swept
-`failed` while its document was still being embedded commits nothing: the document and the job's
+`failed` while a new document was still being embedded creates nothing: the document and the job's
 `done` row are one transaction, so sending the ingest again is the retry. One process runs
 at most
 `STRATA_INGEST_CONCURRENCY` ingests (default 2) and one tenant at most `STRATA_TENANT_JOBS`
