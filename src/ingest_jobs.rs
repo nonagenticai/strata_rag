@@ -20,6 +20,10 @@ use crate::tenant::Tenant;
 
 /// A running job whose `heartbeat_at` is older than this reads `failed` (`interrupted`).
 pub const INGEST_STALE_AFTER: Duration = Duration::from_secs(60);
+/// How often [`Engine::sweep_stale_jobs`] runs while the server serves. The sweep does not depend
+/// on this interval for correctness — it also runs at startup and on every submit — it only
+/// bounds how long a dead process's job can pin a tenant's cap when nothing else happens.
+pub const JOB_SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// How often a running job beats.
 const BEAT_EVERY: Duration = Duration::from_secs(10);
 /// What a `failed` job says when its task panicked or the error is a 500 (never internals).
@@ -91,11 +95,11 @@ pub struct PendingIngest {
     pub knowledge: KnowledgeTag,
 }
 
-/// A task beating `job`'s `heartbeat_at` every [`BEAT_EVERY`] until it is aborted. Abort it on
-/// every exit path, or the beat outlives the job.
-fn heartbeat(pool: sqlx::PgPool, job: Uuid) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(BEAT_EVERY);
+/// A task beating `job`'s `heartbeat_at` every `every` until the returned [`AbortOnDrop`] guard
+/// is dropped.
+fn heartbeat(pool: sqlx::PgPool, job: Uuid, every: Duration) -> AbortOnDrop<()> {
+    AbortOnDrop(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -109,7 +113,61 @@ fn heartbeat(pool: sqlx::PgPool, job: Uuid) -> tokio::task::JoinHandle<()> {
                 tracing::warn!(%job, error = %e, "background job heartbeat not stored");
             }
         }
-    })
+    }))
+}
+
+/// Aborts the task it holds when dropped, so a supervisor that is cancelled — an abort, a
+/// shutdown, a dropped `select!` arm — stops both the beat and the work instead of leaving either
+/// detached: the beat would otherwise keep a dead job's row `running` forever, and the work would
+/// run on with neither the beat nor the caller's permit alive.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// [`Engine::sweep_stale_jobs`] on a caller's connection, so it runs inside the transaction that
+/// already holds the tenant's job advisory lock. Both job tables carry the same lifecycle and the
+/// same `running` ⇒ (`finished_at`, `error`) check; the thresholds differ by table, and each is the
+/// one its read path uses.
+async fn sweep_stale_jobs_on(conn: &mut sqlx::PgConnection, only: Option<Tenant>) -> Result<u64> {
+    let tenant = only.map(|t| t.id());
+    // Both UPDATEs select their rows with `FOR UPDATE SKIP LOCKED`: the sweep runs inside a
+    // submit's transaction (holding the tenant's advisory lock) and as the global 30 s task, and
+    // two plain UPDATEs over an overlapping row set would deadlock against each other. A row a
+    // submit's transaction holds is skipped here and swept on the next tick, which is safe because
+    // the sweep is idempotent and runs again every `JOB_SWEEP_EVERY`.
+    // There is no `finished_at`/`error` conflict: a `running` row has both NULL by the table's
+    // check constraint, so the update cannot violate it.
+    let ingest = sqlx::query(
+        "UPDATE ingest_jobs SET state = 'failed', error = $2, finished_at = now() \
+         WHERE id IN (SELECT id FROM ingest_jobs \
+                      WHERE state = 'running' AND ($1::uuid IS NULL OR tenant = $1) \
+                        AND heartbeat_at < now() - make_interval(secs => $3) \
+                      FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(tenant)
+    .bind(INTERRUPTED)
+    .bind(INGEST_STALE_AFTER.as_secs_f64())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let copies = sqlx::query(
+        "UPDATE reembed_copy_jobs SET state = 'failed', error = $2, finished_at = now() \
+         WHERE id IN (SELECT id FROM reembed_copy_jobs \
+                      WHERE state = 'running' AND ($1::uuid IS NULL OR tenant = $1) \
+                        AND heartbeat_at < now() - make_interval(secs => $3) \
+                      FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(tenant)
+    .bind(crate::reembed_copy::INTERRUPTED)
+    .bind(crate::reembed_copy::REEMBED_COPY_STALE_AFTER.as_secs_f64())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(ingest + copies)
 }
 
 impl Engine {
@@ -117,8 +175,8 @@ impl Engine {
     /// 429. Counts every kind (`ingest_jobs` holds ingest and re-embed; `reembed_copy_jobs` holds
     /// copies) and runs INSIDE the caller's transaction, after taking a per-tenant advisory lock
     /// that lasts to COMMIT — so two concurrent submits cannot both read `cap - 1` and both
-    /// insert. A `running` row whose process died still counts until it is read and swept to
-    /// `failed`; that errs on the side of refusing, which is the safe direction for a cap.
+    /// insert. A `running` row whose process died is swept to `failed` here, under the same lock,
+    /// before the count: a crashed process must not refuse the tenant's next submit.
     pub(crate) async fn check_tenant_jobs(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -130,6 +188,10 @@ impl Engine {
         .bind(tenant.id().to_string())
         .execute(&mut *conn)
         .await?;
+        // A job whose process died still counts until it is swept. Sweep this tenant's stale rows
+        // here, under the same lock, or a crash would refuse every later submit with 429 for as
+        // long as its row exists.
+        sweep_stale_jobs_on(&mut *conn, Some(tenant)).await?;
         let running: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM ingest_jobs WHERE tenant = $1 AND state = 'running') \
                   + (SELECT count(*) FROM reembed_copy_jobs WHERE tenant = $1 AND state = 'running')",
@@ -145,6 +207,49 @@ impl Engine {
             )));
         }
         Ok(())
+    }
+
+    /// Fails with `interrupted` every `running` job of `only` (or of every tenant with `None`)
+    /// whose heartbeat is older than its table's stale threshold — the one that decides what the
+    /// read paths call stale. The read paths sweep the job a client asks for; this is what makes a
+    /// dead process's job fail when no client asks, so its tenant's cap (`STRATA_TENANT_JOBS`),
+    /// the one-running-per-store indexes and the streaming job counts cannot stay pinned forever.
+    /// Ages are measured on the database clock only, so replicas' clock skew does not matter.
+    /// Answers how many rows it failed.
+    pub async fn sweep_stale_jobs(&self, only: Option<Tenant>) -> Result<u64> {
+        let mut conn = self.pool.acquire().await?;
+        sweep_stale_jobs_on(&mut conn, only).await
+    }
+
+    /// Runs `work` in a task of its own, attributed to the current metering caller, while a
+    /// heartbeat keeps `job` alive every `beat_every`. Both tasks abort when this future is
+    /// dropped — an early return, a panic in `work`, or a cancelled supervisor (abort, shutdown, a
+    /// dropped `select!` arm) — so neither the beat nor the work outlives it. A panicking `work`
+    /// comes back as `Err` carrying [`INTERNAL_MESSAGE`] (the payload is logged), never as an
+    /// unwind here and never as an orphaned beat. Public for tests, which pass a short interval.
+    pub async fn supervised<T, F>(
+        &self,
+        job: Uuid,
+        beat_every: Duration,
+        work: F,
+    ) -> std::result::Result<T, String>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let _beat = heartbeat(self.pool.clone(), job, beat_every);
+        let caller = crate::metering::current_caller();
+        // Both guards abort on drop: if this future is cancelled, neither the beat nor the work
+        // task is left detached. The work handle is awaited through a mutable borrow so the guard
+        // lives for the whole await and fires only if the await never completes.
+        let mut work = AbortOnDrop(tokio::spawn(crate::metering::with_caller(caller, work)));
+        match (&mut work.0).await {
+            Ok(value) => Ok(value),
+            Err(join) => {
+                tracing::error!(%job, error = %join, "background job task panicked");
+                Err(INTERNAL_MESSAGE.to_string())
+            }
+        }
     }
 
     /// Checks the store, stores the job `running` and starts the ingest in a background task.
@@ -248,37 +353,45 @@ impl Engine {
         work: PendingIngest,
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) {
-        let beat = heartbeat(self.pool.clone(), job);
+        // The work runs in a task of its own: a panic then comes back as a `JoinError` instead of
+        // unwinding this supervisor past its beat (which would leave the heartbeat running and the
+        // row `running` for the life of the process). `supervised` owns the beat either way.
+        let engine = Arc::clone(&self);
         let outcome = self
-            .ingest_document_with(
-                tenant,
-                IngestRequest {
-                    store_id: work.store_id,
-                    source: work.source.clone(),
-                    title: work.title.clone(),
-                    text: &work.text,
-                    tag: work.tag.clone(),
-                },
-                work.knowledge.clone(),
-            )
+            .supervised(job, BEAT_EVERY, async move {
+                engine
+                    .ingest_document_with(
+                        tenant,
+                        IngestRequest {
+                            store_id: work.store_id,
+                            source: work.source.clone(),
+                            title: work.title.clone(),
+                            text: &work.text,
+                            tag: work.tag.clone(),
+                        },
+                        work.knowledge.clone(),
+                    )
+                    .await
+            })
             .await;
-        beat.abort();
         let (chunks, failed) = match outcome {
-            Ok(ingested) => {
+            Ok(Ok(ingested)) => {
                 let doc = match &ingested {
                     IngestOutcome::Created(d) | IngestOutcome::Existing(d) => d,
                 };
                 tracing::info!(%tenant, %job, chunks = doc.chunk_count, "async ingest done");
                 (doc.chunk_count, None)
             }
-            Err(e) if e.status() == 500 => {
+            Ok(Err(e)) if e.status() == 500 => {
                 tracing::error!(%job, error = %e, detail = ?e, "async ingest failed");
                 (0, Some(INTERNAL_MESSAGE.to_string()))
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(%job, error = %e, "async ingest failed");
                 (0, Some(format!("{}: {e}", e.code())))
             }
+            // a panic: logged and reduced to the generic message by `supervised`
+            Err(_) => (0, Some(INTERNAL_MESSAGE.to_string())),
         };
         if let Err(e) = self
             .store_outcome(job, i32::try_from(chunks).unwrap_or(i32::MAX), failed, None)
@@ -414,13 +527,18 @@ impl Engine {
         store: Uuid,
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) {
-        let beat = heartbeat(self.pool.clone(), job);
+        // As in `supervise_ingest`: in its own task, so a panic becomes a value, and the beat is
+        // owned by `supervised` so it stops on every path.
+        let engine = Arc::clone(&self);
         let outcome = self
-            .reembed_tree(tenant, store, crate::reembed::DEFAULT_REEMBED_BATCH)
+            .supervised(job, BEAT_EVERY, async move {
+                engine
+                    .reembed_tree(tenant, store, crate::reembed::DEFAULT_REEMBED_BATCH)
+                    .await
+            })
             .await;
-        beat.abort();
         let (chunks, detail, failed) = match outcome {
-            Ok(report) => {
+            Ok(Ok(report)) => {
                 tracing::info!(
                     %tenant, %job, stores = report.stores, chunks = report.chunks,
                     "re-embed done"
@@ -436,14 +554,16 @@ impl Engine {
                     None,
                 )
             }
-            Err(e) if e.status() == 500 => {
+            Ok(Err(e)) if e.status() == 500 => {
                 tracing::error!(%job, error = %e, detail = ?e, "re-embed failed");
                 (0, None, Some(INTERNAL_MESSAGE.to_string()))
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(%job, error = %e, "re-embed failed");
                 (0, None, Some(format!("{}: {e}", e.code())))
             }
+            // a panic: logged and reduced to the generic message by `supervised`
+            Err(_) => (0, None, Some(INTERNAL_MESSAGE.to_string())),
         };
         if let Err(e) = self.store_outcome(job, chunks, failed, detail).await {
             tracing::error!(

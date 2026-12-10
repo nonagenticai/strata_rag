@@ -249,6 +249,31 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
         }
     });
     let bind = engine.cfg.bind;
+    // The same property for the two job tables: a `running` row whose process died pins its
+    // tenant's `STRATA_TENANT_JOBS` cap and (for a re-embed) the one-running-per-store index until
+    // it is swept. The read paths sweep the job a client asks for; a client that never asks must
+    // not be able to keep it alive, so it is swept here and every JOB_SWEEP_EVERY.
+    let interrupted_jobs = engine.sweep_stale_jobs(None).await?;
+    if interrupted_jobs > 0 {
+        tracing::warn!(
+            interrupted = interrupted_jobs,
+            "stale background jobs marked failed"
+        );
+    }
+    let job_sweeper = Arc::clone(&engine);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(crate::ingest_jobs::JOB_SWEEP_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // the first tick is immediate; the start sweep above covered it
+        loop {
+            tick.tick().await;
+            match job_sweeper.sweep_stale_jobs(None).await {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(interrupted = n, "stale background jobs marked failed"),
+                Err(e) => tracing::warn!(error = %e, "stale background job sweep failed"),
+            }
+        }
+    });
     if let Some(url) = &engine.cfg.license_introspect_url {
         tracing::info!(
             introspect_url = %url,
