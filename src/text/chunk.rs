@@ -1010,4 +1010,65 @@ mod tests {
         let chunks = chunk_text(text, &WhitespaceCounter, 100, 0);
         assert_eq!(pages(&chunks), vec![(None, None)]);
     }
+
+    // ---------- fallback branches ----------
+
+    /// A counter whose `split_by_tokens` drops trailing characters, breaking the "preserve all
+    /// text" contract. The chunker must notice (`pieces.concat() != slice`) and fall back to
+    /// character units rather than silently lose text.
+    struct LossyCounter;
+
+    impl TokenCounter for LossyCounter {
+        fn count(&self, text: &str) -> usize {
+            text.chars().count()
+        }
+        fn split_by_tokens(&self, text: &str, max: usize) -> Vec<String> {
+            let chars: Vec<char> = text.chars().collect();
+            chars
+                .chunks(max.max(1))
+                .map(|c| c.iter().take(c.len().saturating_sub(1)).collect())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_splitter_that_drops_text_falls_back_to_character_units() {
+        let text = "abcdef";
+        let chunks = chunk_text(text, &LossyCounter, 3, 0);
+        assert_invariants(&chunks, &LossyCounter, 3);
+        let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(joined, text, "the broken splitter must not lose text");
+        assert_eq!(texts(&chunks), vec!["abc", "def"]);
+    }
+
+    #[test]
+    fn a_piece_over_target_at_max_one_falls_back_to_characters() {
+        // `PrefixCounter` costs one extra token per separately-encoded piece, so with target 1 no
+        // token split can fit: `fit_by_tokens` reaches `max == 1` and emits character units
+        // (`split_into_char_units`) instead of looping or dropping text.
+        let text = "w0 x1";
+        let chunks = chunk_text(text, &PrefixCounter, 1, 0);
+        let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            joined, "w0x1",
+            "every character is emitted (whitespace aside)"
+        );
+        assert_eq!(chunks.len(), 4);
+    }
+
+    #[test]
+    fn headings_need_at_most_three_spaces_of_indent() {
+        assert_eq!(heading_level("# one"), Some(1));
+        assert_eq!(heading_level("   ### three"), Some(3));
+        assert_eq!(
+            heading_level("    # four"),
+            None,
+            "four spaces is not a heading"
+        );
+        assert_eq!(
+            heading_level("####### seven"),
+            None,
+            "seven hashes is not a heading"
+        );
+    }
 }
