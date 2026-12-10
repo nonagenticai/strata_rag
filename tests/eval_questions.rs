@@ -1626,3 +1626,55 @@ async fn shutdown_fails_this_process_running_runs_only() {
         0
     );
 }
+
+/// A question whose document exists only in another leaf of the evaluated tree is refused at
+/// prepare, not scored 0: `expected_document` / `expected_document_ids` are checked inside the
+/// question's own `expected_leaf`, and the problem names the question, the document and the leaf.
+#[tokio::test]
+async fn tenant_eval_requires_the_document_inside_the_named_leaf() {
+    let (app, db) = app().await;
+    loaded_tree(&app).await;
+    // stars.txt is ingested in `stars`, never in `sea`
+    let stars_doc: Uuid = sqlx::query_scalar("SELECT id FROM documents WHERE source = 'stars.txt'")
+        .fetch_one(&db.pool)
+        .await
+        .expect("stars.txt's document");
+    create_question(
+        &app,
+        json!({"query":"planet orbit","expected_document":"stars.txt","expected_leaf":"sea"}),
+    )
+    .await;
+    create_question(
+        &app,
+        json!({"query":"planet orbit","expected_document_ids":[stars_doc],"expected_leaf":"sea"}),
+    )
+    .await;
+
+    let (s, v) = send(
+        &app,
+        req("POST", "/api/eval", Some(json!({"source":"tenant"}))),
+    )
+    .await;
+    assert_error(s, &v, StatusCode::CONFLICT, "eval_not_ready");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("question 1: no document `stars.txt` in leaf `sea`"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&format!(
+            "question 2: document {stars_doc} is not in leaf `sea`"
+        )),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("in the evaluated tree"),
+        "the document is in the tree; the leaf is what is wrong: {msg}"
+    );
+    let (s, v) = send(&app, req("GET", "/api/eval/runs", None)).await;
+    assert_eq!(
+        (s, v["items"].clone()),
+        (StatusCode::OK, json!([])),
+        "nothing was scored"
+    );
+}

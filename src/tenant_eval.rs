@@ -586,21 +586,18 @@ pub async fn prepare(
         .collect();
     let all_leaves: Vec<Uuid> = leaves.iter().map(|(id, _)| *id).collect();
 
-    // (document id) -> (source, title), the evaluated tree's documents. Scoped in SQL by the leaf
-    // set: a tenant whose other trees are large must not have every document it owns loaded and
-    // then filtered in Rust (the pod's memory limit is 1 GiB). Documents only ever belong to
-    // leaves (the schema trigger), so the leaf set is the whole scope. No `LIMIT`: dropping rows
-    // here would turn a valid `expected_document` into "not in tree".
-    let docs: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT d.id, d.source, d.title FROM documents d WHERE d.store_id = ANY($1)",
+    // The evaluated tree's documents, with the leaf each belongs to, so an `expected_leaf`
+    // question can be checked against that leaf alone. Scoped in SQL by the leaf set: a tenant
+    // whose other trees are large must not have every document it owns loaded and then filtered
+    // in Rust (the pod's memory limit is 1 GiB). Documents only ever belong to leaves (the schema
+    // trigger), so the leaf set is the whole scope. No `LIMIT`: dropping rows here would turn a
+    // valid `expected_document` into "not in tree".
+    let docs: Vec<(Uuid, Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT d.id, d.store_id, d.source, d.title FROM documents d WHERE d.store_id = ANY($1)",
     )
     .bind(&all_leaves)
     .fetch_all(&engine.pool)
     .await?;
-    let docs: HashMap<Uuid, (String, Option<String>)> = docs
-        .into_iter()
-        .map(|(id, source, title)| (id, (source, title)))
-        .collect();
     let wanted_chunks: Vec<Uuid> = questions
         .iter()
         .flat_map(|q| q.expected_chunk_ids.iter().copied())
@@ -629,7 +626,7 @@ pub async fn prepare(
     let mut expected_leaves: Vec<Option<Uuid>> = Vec::with_capacity(questions.len());
     for (i, q) in questions.iter().enumerate() {
         let n = i + 1;
-        expected_leaves.push(match q.expected_leaf.as_deref() {
+        let leaf = match q.expected_leaf.as_deref() {
             None => None,
             Some(spec) => match resolve_leaf(spec, &leaves) {
                 Ok(id) => Some(id),
@@ -638,21 +635,42 @@ pub async fn prepare(
                     None
                 }
             },
-        });
+        };
+        expected_leaves.push(leaf);
+        // A named leaf narrows the document check to that leaf (as `eval.rs` does). Checking the
+        // whole tree would let a document that lives in another leaf pass preparation, and the
+        // question could never hit inside the leaf it names: it would only lower recall silently.
+        let in_leaf = |store: Uuid| match leaf {
+            Some(leaf) => store == leaf,
+            None => true,
+        };
         if let Some(d) = q.expected_document.as_deref()
-            && !docs
-                .values()
-                .any(|(source, title)| document_matches(d, source, title.as_deref()))
+            && !docs.iter().any(|(_, store, source, title)| {
+                in_leaf(*store) && document_matches(d, source, title.as_deref())
+            })
         {
-            problems.push(format!(
-                "question {n}: no document `{d}` in the evaluated tree"
-            ));
+            match (q.expected_leaf.as_deref(), leaf) {
+                (Some(spec), Some(_)) => {
+                    problems.push(format!("question {n}: no document `{d}` in leaf `{spec}`"))
+                }
+                _ => problems.push(format!(
+                    "question {n}: no document `{d}` in the evaluated tree"
+                )),
+            }
         }
         for id in &q.expected_document_ids {
-            if !docs.contains_key(id) {
-                problems.push(format!(
-                    "question {n}: document {id} is not in the evaluated tree"
-                ));
+            if !docs
+                .iter()
+                .any(|(doc, store, _, _)| doc == id && in_leaf(*store))
+            {
+                match (q.expected_leaf.as_deref(), leaf) {
+                    (Some(spec), Some(_)) => problems.push(format!(
+                        "question {n}: document {id} is not in leaf `{spec}`"
+                    )),
+                    _ => problems.push(format!(
+                        "question {n}: document {id} is not in the evaluated tree"
+                    )),
+                }
             }
         }
         for id in &q.expected_chunk_ids {
