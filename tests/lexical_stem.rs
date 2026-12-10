@@ -9,7 +9,10 @@
 //!
 //! The corpus is LARGER than `CANDIDATES` (50): 70 one-chunk documents, so a `top_k` of 50 returns
 //! a STRICT SUBSET and the fused pool is genuinely cut. On the earlier 5-chunk corpus every chunk
-//! was returned and any containment test was vacuous — that was the defect.
+//! was returned and any containment test was vacuous — that was the defect. Every filler carries a
+//! unique token, because ingestion dedupes on `sha256(normalised text)` per store: a filler set
+//! whose texts repeat (the earlier modulo-12 filler was periodic with period 12) collapses to the
+//! distinct texts and the corpus silently shrinks.
 //!
 //! (a) Full-set containment does NOT hold at a cut pool and is not claimed: the stemmed list adds
 //!     the plural, and because the pool is fixed at `CANDIDATES` that addition displaces a border
@@ -76,10 +79,12 @@ const CRANE_DOCS: [(&str, &str); 5] = [
 /// one, and is ingested LAST so its late uuid v7 id puts it outside the dense top `CANDIDATES`.
 const PLURAL_DOC: (&str, &str) = ("plural", "the cranes lift containers at the quay");
 
-/// `FILLER_WORDS` selected by `i`: five distinct words per filler, all free of the query lexeme.
+/// `FILLER_WORDS` selected by `i`: four distinct words per filler, all free of the query lexeme,
+/// plus `unit{i}` — a token unique to `i`, so no two fillers normalise to the same text and the
+/// store-scoped content-hash dedupe (`src/ingest.rs`) cannot collapse them.
 fn filler_text(i: usize) -> String {
     format!(
-        "{} {} {} {} notes",
+        "{} {} {} {} notes unit{i}",
         FILLER_WORDS[i % FILLER_WORDS.len()],
         FILLER_WORDS[(i + 3) % FILLER_WORDS.len()],
         FILLER_WORDS[(i + 7) % FILLER_WORDS.len()],
@@ -117,15 +122,22 @@ async fn tree(engine: &Engine, tenant: Tenant) -> Uuid {
         .id
 }
 
-/// Ingest one short document (one chunk) and return its label and document id.
+/// Ingest one short document (one chunk) and return its label and document id. The document MUST
+/// be newly created: `Existing` means the store's content-hash dedupe matched an earlier text, so
+/// the corpus is smaller than the fixture intended. Fail here, at the ingest that collapsed, not
+/// later at the pool-size assertion.
 async fn ingest_one(engine: &Engine, leaf: Uuid, label: String, text: String) -> (String, Uuid) {
     let outcome = engine
         .ingest(tn(), leaf, format!("{label}.txt"), None, text.as_str())
         .await
         .expect("ingest");
     let row = match outcome {
-        strata_rag::ingest::IngestOutcome::Created(row)
-        | strata_rag::ingest::IngestOutcome::Existing(row) => row,
+        strata_rag::ingest::IngestOutcome::Created(row) => row,
+        strata_rag::ingest::IngestOutcome::Existing(row) => panic!(
+            "document {label:?} deduped onto an existing document {} (text {text:?}); the corpus \
+             needs one distinct document per label",
+            row.id
+        ),
     };
     (label, row.id)
 }
@@ -150,14 +162,13 @@ async fn ingest_corpus(engine: &Engine) -> (Uuid, Vec<(String, Uuid)>) {
 
 /// `test_config()` with `STRATA_LEXICAL_STEM=true`, built through `Config::from_map` so the real
 /// env key and its parser are exercised. The chunk knobs are copied from `test_config` so both
-/// engines describe the same corpus layout.
+/// engines describe the same corpus layout; the leaf cap is set explicitly in `setup`.
 fn stemmed_config() -> Config {
     let mut env = HashMap::new();
     env.insert("STRATA_LEXICAL_STEM".to_string(), "true".to_string());
     let mut cfg = Config::from_map(&env).expect("stemmed config");
     cfg.chunk_target = 32;
     cfg.chunk_overlap = 4;
-    cfg.leaf_max_tokens = 10_000;
     cfg
 }
 
@@ -184,8 +195,13 @@ fn request(query: &str, leaf: Uuid, top_k: usize, rerank: usize) -> QueryRequest
 
 async fn setup() -> (common::TestDb, Engine, Engine, Uuid, Vec<(String, Uuid)>) {
     let db = common::TestDb::start().await;
-    let off_cfg = test_config();
-    let on_cfg = stemmed_config();
+    let mut off_cfg = test_config();
+    let mut on_cfg = stemmed_config();
+    // The fixture needs 70 documents in one leaf. Set the cap here explicitly (the harness default
+    // is 10_000) so the test states its own requirement instead of depending on a shared default,
+    // and an over-cap ingest fails at the ingest that refused, not at the pool assertion.
+    off_cfg.leaf_max_tokens = 100_000;
+    on_cfg.leaf_max_tokens = 100_000;
     assert!(!off_cfg.lexical_stem, "the shipped default is OFF");
     assert!(on_cfg.lexical_stem, "STRATA_LEXICAL_STEM=true parses on");
     let off = engine(db.pool.clone(), off_cfg);
