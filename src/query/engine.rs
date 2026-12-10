@@ -1,18 +1,3 @@
-//! `POST /api/query` (spec §6): embed → route → leaf search → rerank.
-//!
-//! A query names what it searches in one of three ways: `root_id` (one tree, routed), `root_ids`
-//! (several trees, each routed, the selected leaves unioned) or `leaf_ids` (exactly those leaves,
-//! no routing, no pruning). Leaves may sit in different embedding models (D83): the question is
-//! embedded once per model, each model's leaves are searched with its own vector, and RRF fuses
-//! the lists (`search::search_groups_ef`).
-//!
-//! Platform knowledge (spec 2026-10-20-platform-knowledge-design.md §5-§7): `root_ids` /
-//! `leaf_ids` / `root_id` may also name stores of the platform packs granted to the caller
-//! (`Readable`); a default query searches the caller's own tree only. Platform leaves embed the
-//! question with the platform owner's providers (one group per owner and model), and their hits
-//! rank under the caller's own by `crate::precedence` (shadowing, margin, dedup), labelled with
-//! `layer` and `pack`.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,265 +9,23 @@ use crate::db::search::{ChunkFilter, Owners};
 use crate::db::stores::StoreKind;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
-use crate::expand::{EXPAND_TIMEOUT, ExpansionInfo, expand};
-use crate::inference::InferenceHandle;
+use crate::expand::{EXPAND_TIMEOUT, expand};
 use crate::ingest::{source_field, valid_topic_key};
-use crate::metering::ProviderMeta;
 use crate::precedence::{DEFAULT_DEDUP_JACCARD, Layer, PrecedenceOpts};
-use crate::routing::{RouteMode, RouteParams, Tree, TreeNode, route_with_budget};
-use crate::search::{CANDIDATES, DenseGroup, Precedence, Scores, elapsed_ms, search_groups_ef};
+use crate::routing::{RouteParams, Tree, TreeNode, route_with_budget};
+use crate::search::{DenseGroup, Precedence, elapsed_ms, search_groups_ef};
 use crate::tenant::Tenant;
 
-/// Targets whose providers are resolved concurrently (each resolution may query the database).
-const RESOLVE_CONCURRENCY: usize = 8;
+use super::types::{
+    ModelTimings, QueryRequest, QueryResponse, QueryResult, RoutingInfo, StageProvider,
+    StageProviders, Timings,
+};
+use super::{
+    MAX_BEAM, MAX_FILTER_SOURCE_IDS, MAX_QUERY_CHARS, MAX_QUERY_STORES, MAX_QUERY_SUPERSEDES,
+    MAX_TOP_K, RESOLVE_CONCURRENCY,
+};
 
-/// Search never returns more than `CANDIDATES` rows, so a larger `top_k` is rejected, not silently capped.
-pub const MAX_TOP_K: usize = CANDIDATES;
-
-/// Widest beam one query may ask for. Routing expands the beam into provider calls
-/// (`embed_select` takes `2 * beam`), so an unbounded beam would let one request fan out across the
-/// whole tree; the cap is the same bound [`MAX_QUERY_STORES`] puts on how many stores a query names.
-pub const MAX_BEAM: usize = MAX_QUERY_STORES;
-
-/// Longest accepted query, in chars (a question, not a document; bounds tokenizer + laya work).
-pub const MAX_QUERY_CHARS: usize = 4096;
-
-// The query defaults (spec §6), defined here once: serde, `QueryRequest::new` and callers use these.
-pub fn d_top_k() -> usize {
-    8
-}
-pub fn d_beam() -> usize {
-    3
-}
-pub fn d_min_score() -> f32 {
-    0.35
-}
-/// Most chunks of one document a result set carries (diversity control; `0` = no cap).
-pub fn d_max_chunks_per_document() -> usize {
-    3
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct QueryRequest {
-    pub query: String,
-    #[serde(default = "d_top_k")]
-    pub top_k: usize,
-    /// Defaults to `RouteMode::Hybrid` (`RouteMode`'s `#[default]`).
-    #[serde(default)]
-    pub route_mode: RouteMode,
-    #[serde(default = "d_beam")]
-    pub beam: usize,
-    #[serde(default = "d_min_score")]
-    pub min_score: f32,
-    /// Route from this store (one tree). At most one of `root_id` / `root_ids` / `leaf_ids`; none
-    /// of them = the tenant's only root (several roots: 409 `ambiguous_root`, D90).
-    #[serde(default)]
-    pub root_id: Option<Uuid>,
-    /// Route from each of these stores and search the union of the selected leaves.
-    #[serde(default)]
-    pub root_ids: Option<Vec<Uuid>>,
-    /// Search exactly these leaves: no routing (`route_mode`, `beam` and `min_score` do not apply).
-    /// Each must be a leaf the caller may read (`readable_leaves`).
-    #[serde(default)]
-    pub leaf_ids: Option<Vec<Uuid>>,
-    /// Query expansion (HyDE passage + rewrites, one chat-provider call) for the dense search; see
-    /// `expand`.
-    #[serde(default)]
-    pub expand: bool,
-    /// Only chunks of documents whose `source_id` is one of these (non-empty list).
-    #[serde(default)]
-    pub source_ids: Option<Vec<String>>,
-    /// Only chunks of documents whose `metadata` contains this JSON object (`@>`).
-    #[serde(default)]
-    pub metadata: Option<serde_json::Value>,
-    /// Topic keys the caller's knowledge supersedes for this query, on top of the stored
-    /// `supersedes` of its documents in the searched leaves: a platform hit whose document
-    /// `topic_keys` meet them is dropped (spec platform-knowledge §6).
-    #[serde(default)]
-    pub supersedes: Option<Vec<String>>,
-    /// Subtracted from each platform hit's rerank score, within [0, 1] (default
-    /// `STRATA_PLATFORM_PENALTY`).
-    #[serde(default)]
-    pub platform_penalty: Option<f32>,
-    /// Platform hits scoring below this after the penalty are dropped (default: none).
-    #[serde(default)]
-    pub platform_min_score: Option<f32>,
-    /// Most chunks of any one document in the result (default 3, `0` = no cap). Diversity control,
-    /// so `top_k` results are not several passages of the same document.
-    #[serde(default = "d_max_chunks_per_document")]
-    pub max_chunks_per_document: usize,
-    /// Optional overrides of the deployment's retrieval knobs, each clamped DOWN to the deployment
-    /// value (`min`): a request can make a search cheaper, never wider than the deployment allows.
-    /// `rerank_candidates` is additionally floored at `top_k` (every returned row is reranked).
-    #[serde(default)]
-    pub rerank_candidates: Option<usize>,
-    #[serde(default)]
-    pub ef_search: Option<u32>,
-    #[serde(default)]
-    pub exact_scan_max_chunks: Option<u64>,
-}
-
-impl QueryRequest {
-    /// A request with every parameter at its default.
-    pub fn new(query: impl Into<String>) -> Self {
-        Self {
-            query: query.into(),
-            top_k: d_top_k(),
-            route_mode: RouteMode::default(),
-            beam: d_beam(),
-            min_score: d_min_score(),
-            root_id: None,
-            root_ids: None,
-            leaf_ids: None,
-            expand: false,
-            source_ids: None,
-            metadata: None,
-            supersedes: None,
-            platform_penalty: None,
-            platform_min_score: None,
-            max_chunks_per_document: d_max_chunks_per_document(),
-            rerank_candidates: None,
-            ef_search: None,
-            exact_scan_max_chunks: None,
-        }
-    }
-}
-
-/// Most `source_ids` one query may filter on.
-pub const MAX_FILTER_SOURCE_IDS: usize = 1000;
-
-/// Most stores one query may name in `root_ids` or `leaf_ids`.
-pub const MAX_QUERY_STORES: usize = 256;
-
-/// Most topic keys one query may name in `supersedes`.
-pub const MAX_QUERY_SUPERSEDES: usize = 256;
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct QueryResult {
-    pub chunk_id: Uuid,
-    pub document_id: Uuid,
-    /// Store names from the root down to the chunk's leaf. For a platform hit: the pack key, then
-    /// the path within the platform owner's tree from the pack's root (`Readable::store_path`).
-    pub store_path: Vec<String>,
-    /// `tenant` (the caller's own knowledge) or `platform` (a platform pack).
-    pub layer: Layer,
-    /// The platform hit's pack, `"<key>@<version>"`; absent for a tenant hit.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pack: Option<String>,
-    /// The chunk's position in its document.
-    pub ord: i32,
-    pub text: String,
-    /// First / last page the chunk spans; `null` when the document has no pages.
-    pub page_start: Option<i32>,
-    pub page_end: Option<i32>,
-    /// The document's `source` label and `title`, for citations.
-    pub source: String,
-    pub title: Option<String>,
-    pub scores: Scores,
-    /// The hit's document provenance (see `db::documents::SourceFields`).
-    pub source_id: Option<String>,
-    pub source_run: Option<String>,
-    pub metadata: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RoutingInfo {
-    /// `null` when nothing was routed (`leaf_ids`).
-    pub mode_used: Option<RouteMode>,
-    pub leaves: Vec<Uuid>,
-    pub laya_consulted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub laya_fallback: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
-pub struct Timings {
-    /// The question's embedding; with `expand` this stage also covers the overlapped chat call and
-    /// the variant embeddings (`expansion.ms` isolates the chat part).
-    pub embed: u64,
-    pub route: u64,
-    pub search: u64,
-    pub rerank: u64,
-    pub total: u64,
-}
-
-/// One embedding model's share of a query: the leaves in that model, how long embedding the
-/// question in it and searching its leaves took.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ModelTimings {
-    /// `stores.embed_model` of these leaves (`"{model}@{dims}"`).
-    pub embed_model: String,
-    pub leaves: usize,
-    /// The question's embedding in this model (expansion variants not included).
-    pub embed: u64,
-    /// This model's dense searches (they run concurrently with the other models').
-    pub search: u64,
-    /// How this model's leaves were searched: `"exact"` (a leaf set of at most
-    /// `STRATA_EXACT_SCAN_MAX_CHUNKS` chunks) or `"hnsw"`. Absent when the model had no leaves.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<crate::db::search::DensePath>,
-}
-
-/// The provider and model behind one stage of a query or ask.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct StageProvider {
-    pub provider: String,
-    pub model: String,
-    /// The stage was answered from the query-embedding cache: no provider call (embed only;
-    /// omitted when false).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub cached: bool,
-}
-
-impl From<&ProviderMeta> for StageProvider {
-    fn from(m: &ProviderMeta) -> Self {
-        StageProvider {
-            provider: m.provider.clone(),
-            model: m.model.clone(),
-            cached: false,
-        }
-    }
-}
-
-/// Per stage, the provider configured for it in this request (absent: not configured, or the
-/// stage did not run: `chat` only with `expand` or on `/api/ask`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct StageProviders {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embed: Option<StageProvider>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rerank: Option<StageProvider>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chat: Option<StageProvider>,
-}
-
-impl StageProviders {
-    /// The embed and rerank providers of `inf`.
-    pub fn of(inf: &InferenceHandle) -> Self {
-        StageProviders {
-            embed: inf.embed_provider().map(StageProvider::from),
-            rerank: inf.rerank_provider().map(StageProvider::from),
-            chat: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct QueryResponse {
-    pub results: Vec<QueryResult>,
-    pub routing: RoutingInfo,
-    pub timings_ms: Timings,
-    /// Which provider served each stage (`timings_ms` says how long it took). With leaves in
-    /// several embedding models, `embed` names the first target store's (see `timings_by_model`).
-    pub providers: StageProviders,
-    /// Per embedding model searched, in target order (one entry for a single-model query).
-    pub timings_by_model: Vec<ModelTimings>,
-    /// Present only when the request asked for `expand`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expansion: Option<ExpansionInfo>,
-}
-
-fn validate(req: &QueryRequest) -> Result<()> {
+pub(super) fn validate(req: &QueryRequest) -> Result<()> {
     if req.query.trim().is_empty() {
         return Err(StrataError::InvalidInput(
             "query must not be empty".to_string(),
@@ -403,7 +146,7 @@ fn dedup(ids: &[Uuid]) -> Vec<Uuid> {
 
 /// The request's document filters, validated: `source_ids` a non-empty list (at most
 /// `MAX_FILTER_SOURCE_IDS`) of valid source ids, `metadata` a JSON object.
-fn chunk_filter(req: &QueryRequest) -> Result<ChunkFilter> {
+pub(super) fn chunk_filter(req: &QueryRequest) -> Result<ChunkFilter> {
     let source_ids = match &req.source_ids {
         None => None,
         Some(ids) if ids.is_empty() => {
@@ -474,12 +217,12 @@ pub(crate) fn ambiguous_root(roots: usize) -> StrataError {
 /// authorised set. Own and platform stores never overlap (a store has one tenant). The platform
 /// owner reads its packs as its own tree (`tenant` layer): it curates them, nothing outranks them.
 pub(crate) struct Readable {
-    own: Arc<Tree>,
-    platform: Option<PlatformStores>,
+    pub(super) own: Arc<Tree>,
+    pub(super) platform: Option<PlatformStores>,
 }
 
 /// The platform stores granted to one query.
-struct PlatformStores {
+pub(super) struct PlatformStores {
     owner: Tenant,
     /// The platform owner's whole tree (routing within a pack never leaves the pack's subtree).
     tree: Arc<Tree>,
@@ -489,7 +232,7 @@ struct PlatformStores {
 }
 
 impl PlatformStores {
-    fn new(owner: Tenant, tree: Arc<Tree>, packs: Vec<PlatformPack>) -> Self {
+    pub(super) fn new(owner: Tenant, tree: Arc<Tree>, packs: Vec<PlatformPack>) -> Self {
         let mut pack_of = HashMap::new();
         for (i, pack) in packs.iter().enumerate() {
             let mut stack = vec![pack.root_id];
@@ -516,7 +259,7 @@ impl PlatformStores {
 impl Readable {
     /// The caller's own tree only (platform knowledge off, or nothing outside it named).
     #[cfg(test)]
-    fn own(tree: Arc<Tree>) -> Self {
+    pub(super) fn own(tree: Arc<Tree>) -> Self {
         Readable {
             own: tree,
             platform: None,
@@ -524,7 +267,7 @@ impl Readable {
     }
 
     /// The layer of `id` when the caller may read it; `None` = not readable (404).
-    fn layer(&self, id: Uuid) -> Option<Layer> {
+    pub(super) fn layer(&self, id: Uuid) -> Option<Layer> {
         if self.own.nodes.contains_key(&id) {
             return Some(Layer::Tenant);
         }
@@ -560,7 +303,7 @@ impl Readable {
     }
 
     /// Whose providers embed for `id`: the platform owner for a platform store, else the caller.
-    fn provider_owner(&self, id: Uuid, caller: Tenant) -> Tenant {
+    pub(super) fn provider_owner(&self, id: Uuid, caller: Tenant) -> Tenant {
         match (self.layer(id), &self.platform) {
             (Some(Layer::Platform), Some(p)) => p.owner,
             _ => caller,
@@ -568,7 +311,7 @@ impl Readable {
     }
 
     /// The pack a platform store belongs to.
-    fn pack(&self, id: Uuid) -> Option<&PlatformPack> {
+    pub(super) fn pack(&self, id: Uuid) -> Option<&PlatformPack> {
         let p = self.platform.as_ref()?;
         p.pack_of.get(&id).map(|i| &p.packs[*i])
     }
@@ -576,7 +319,7 @@ impl Readable {
     /// `QueryResult::store_path`: the caller's tree path for its own store; for a platform store,
     /// the pack key, then the path within the platform tree from the pack's root (the key names
     /// the pack in a citation, the root's own name is the curator's).
-    fn store_path(&self, id: Uuid) -> Vec<String> {
+    pub(super) fn store_path(&self, id: Uuid) -> Vec<String> {
         match self.pack(id) {
             Some(pack) => {
                 let mut path = vec![pack.key.clone()];
@@ -610,7 +353,7 @@ pub(crate) fn readable_leaves(r: &Readable, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 
 /// What one query searches, resolved against the caller's tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Targets {
+pub(super) enum Targets {
     /// Route from each store (`root_id` / `root_ids` / the only root).
     Roots(Vec<Uuid>),
     /// Search exactly these leaves (`leaf_ids`).
@@ -628,7 +371,7 @@ impl Targets {
 /// The request's targets among the readable stores (`req` validated). `None`: no store named and
 /// the tenant has none (an empty tree answers 200 with no results). Without a named store only
 /// the caller's own tree is searched.
-fn targets(r: &Readable, req: &QueryRequest) -> Result<Option<Targets>> {
+pub(super) fn targets(r: &Readable, req: &QueryRequest) -> Result<Option<Targets>> {
     if let Some(ids) = &req.leaf_ids {
         return Ok(Some(Targets::Leaves(readable_leaves(r, ids)?)));
     }
@@ -1054,309 +797,5 @@ impl Engine {
             timings_by_model,
             expansion,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::routing::RouteMode;
-
-    #[test]
-    fn request_knob_overrides_are_validated() {
-        let ok = QueryRequest {
-            rerank_candidates: Some(4),
-            ef_search: Some(crate::db::search::MAX_EF_SEARCH),
-            exact_scan_max_chunks: Some(0),
-            ..QueryRequest::new("x")
-        };
-        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
-        for (bad, needle) in [
-            (
-                QueryRequest {
-                    rerank_candidates: Some(0),
-                    ..QueryRequest::new("x")
-                },
-                "rerank_candidates",
-            ),
-            (
-                QueryRequest {
-                    ef_search: Some(0),
-                    ..QueryRequest::new("x")
-                },
-                "ef_search",
-            ),
-            (
-                QueryRequest {
-                    ef_search: Some(crate::db::search::MAX_EF_SEARCH + 1),
-                    ..QueryRequest::new("x")
-                },
-                "ef_search",
-            ),
-            (
-                QueryRequest {
-                    exact_scan_max_chunks: Some(crate::config::MAX_EXACT_SCAN_MAX_CHUNKS + 1),
-                    ..QueryRequest::new("x")
-                },
-                "exact_scan_max_chunks",
-            ),
-        ] {
-            match validate(&bad) {
-                Err(StrataError::InvalidInput(m)) => assert!(m.contains(needle), "{m}"),
-                other => panic!("must be rejected, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn query_request_defaults() {
-        let r: QueryRequest = serde_json::from_str(r#"{"query":"x"}"#).unwrap();
-        assert_eq!(r.top_k, 8);
-        assert_eq!(r.beam, 3);
-        assert!((r.min_score - 0.35).abs() < 1e-6);
-        assert_eq!(r.route_mode, RouteMode::Hybrid);
-        assert_eq!(r.root_id, None);
-        assert!(!r.expand);
-        assert!(!QueryRequest::new("x").expand);
-        let n = QueryRequest::new("x");
-        assert_eq!((n.top_k, n.beam, n.route_mode), (8, 3, RouteMode::Hybrid));
-        assert!((n.min_score - 0.35).abs() < 1e-6);
-    }
-
-    #[test]
-    fn beam_is_bounded_like_every_other_knob() {
-        let ok = QueryRequest {
-            beam: MAX_BEAM,
-            ..QueryRequest::new("x")
-        };
-        assert!(validate(&ok).is_ok(), "the cap itself is accepted");
-        for beam in [0, MAX_BEAM + 1] {
-            let bad = QueryRequest {
-                beam,
-                ..QueryRequest::new("x")
-            };
-            match validate(&bad) {
-                Err(StrataError::InvalidInput(m)) => {
-                    assert!(
-                        m.contains(&MAX_BEAM.to_string()),
-                        "message names the cap: {m}"
-                    );
-                }
-                other => panic!("beam {beam} must be rejected, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn filters_parse_and_validate() {
-        let r: QueryRequest = serde_json::from_str(
-            r#"{"query":"x","source_ids":["a","b"],"metadata":{"lang":"en"}}"#,
-        )
-        .unwrap();
-        let f = chunk_filter(&r).unwrap();
-        assert_eq!(f.source_ids, Some(vec!["a".to_string(), "b".to_string()]));
-        assert_eq!(f.metadata, Some(serde_json::json!({"lang": "en"})));
-        assert!(chunk_filter(&QueryRequest::new("x")).unwrap().is_empty());
-        for bad in [
-            r#"{"query":"x","source_ids":[]}"#,
-            r#"{"query":"x","source_ids":[" "]}"#,
-            r#"{"query":"x","metadata":[1]}"#,
-            r#"{"query":"x","metadata":"a"}"#,
-        ] {
-            let r: QueryRequest = serde_json::from_str(bad).unwrap();
-            assert!(
-                matches!(chunk_filter(&r), Err(StrataError::InvalidInput(_))),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn query_length_is_capped_in_chars() {
-        let at_cap = QueryRequest::new("é".repeat(MAX_QUERY_CHARS));
-        assert!(
-            validate(&at_cap).is_ok(),
-            "4096 chars (8192 bytes) is allowed"
-        );
-        let over = QueryRequest::new("é".repeat(MAX_QUERY_CHARS + 1));
-        assert!(matches!(validate(&over), Err(StrataError::InvalidInput(_))));
-    }
-
-    #[test]
-    fn at_most_one_target_kind_and_no_empty_lists() {
-        let id = Uuid::now_v7();
-        let ok: QueryRequest =
-            serde_json::from_value(serde_json::json!({"query": "x", "leaf_ids": [id, id]}))
-                .unwrap();
-        assert!(validate(&ok).is_ok());
-        for bad in [
-            serde_json::json!({"query": "x", "root_id": id, "leaf_ids": [id]}),
-            serde_json::json!({"query": "x", "root_id": id, "root_ids": [id]}),
-            serde_json::json!({"query": "x", "root_ids": [id], "leaf_ids": [id]}),
-            serde_json::json!({"query": "x", "leaf_ids": []}),
-            serde_json::json!({"query": "x", "root_ids": []}),
-            serde_json::json!({"query": "x", "leaf_ids": vec![id; MAX_QUERY_STORES + 1]}),
-        ] {
-            let r: QueryRequest = serde_json::from_value(bad.clone()).unwrap();
-            assert!(
-                matches!(validate(&r), Err(StrataError::InvalidInput(_))),
-                "{bad}"
-            );
-        }
-    }
-
-    fn node(id: Uuid, parent_id: Option<Uuid>, kind: StoreKind) -> crate::routing::TreeNode {
-        crate::routing::TreeNode {
-            id,
-            parent_id,
-            kind,
-            name: id.to_string(),
-            description: String::new(),
-            profile_vec: Vec::new(),
-            embed_model: "m@4".to_string(),
-        }
-    }
-
-    /// A router `root` with one leaf `leaf`.
-    fn small_tree(root: Uuid, leaf: Uuid) -> Tree {
-        let mut tree = Tree::default();
-        tree.nodes.insert(root, node(root, None, StoreKind::Router));
-        tree.nodes
-            .insert(leaf, node(leaf, Some(root), StoreKind::Leaf));
-        tree.children.insert(root, vec![leaf]);
-        tree.root = Some(root);
-        tree.root_count = 1;
-        tree
-    }
-
-    #[test]
-    fn readable_leaves_admits_own_leaves_only() {
-        let (root, leaf, other) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
-        let r = Readable::own(Arc::new(small_tree(root, leaf)));
-        assert_eq!(readable_leaves(&r, &[leaf, leaf]).unwrap(), vec![leaf]);
-        assert!(matches!(
-            readable_leaves(&r, &[leaf, other]),
-            Err(StrataError::NotFound(_))
-        ));
-        assert!(matches!(
-            readable_leaves(&r, &[root]),
-            Err(StrataError::InvalidInput(_))
-        ));
-    }
-
-    fn pack(key: &str, version: i32, root_id: Uuid) -> PlatformPack {
-        PlatformPack {
-            key: key.to_string(),
-            version,
-            root_id,
-            published_at: None,
-            retired_at: None,
-        }
-    }
-
-    #[test]
-    fn readable_admits_granted_pack_subtrees_only() {
-        let id = Uuid::from_u128;
-        let (own_root, own_leaf) = (id(1), id(2));
-        // the platform owner's tree: a granted pack (10 → 11) and a store outside every granted
-        // pack (20 → 21: a draft or excluded pack's root, not in `packs`)
-        let mut platform = small_tree(id(10), id(11));
-        platform
-            .nodes
-            .insert(id(20), node(id(20), None, StoreKind::Router));
-        platform
-            .nodes
-            .insert(id(21), node(id(21), Some(id(20)), StoreKind::Leaf));
-        platform.children.insert(id(20), vec![id(21)]);
-        let owner = Tenant::new(id(99)).unwrap();
-        let r = Readable {
-            own: Arc::new(small_tree(own_root, own_leaf)),
-            platform: Some(PlatformStores::new(
-                owner,
-                Arc::new(platform),
-                vec![pack("industry/retail", 2, id(10))],
-            )),
-        };
-        assert_eq!(
-            readable_leaves(&r, &[own_leaf, id(11)]).unwrap(),
-            vec![own_leaf, id(11)]
-        );
-        assert!(matches!(
-            readable_leaves(&r, &[id(21)]),
-            Err(StrataError::NotFound(_))
-        ));
-        assert_eq!(r.layer(own_leaf), Some(Layer::Tenant));
-        assert_eq!(r.layer(id(10)), Some(Layer::Platform));
-        assert_eq!(r.layer(id(20)), None);
-        assert_eq!(r.provider_owner(id(11), Tenant::new(id(5)).unwrap()), owner);
-        assert_eq!(r.pack(id(11)).map(|p| p.version), Some(2));
-        assert_eq!(r.pack(own_leaf), None);
-        assert_eq!(
-            r.store_path(id(11)),
-            [
-                "industry/retail".to_string(),
-                id(10).to_string(),
-                id(11).to_string()
-            ]
-        );
-        assert_eq!(
-            r.store_path(own_leaf),
-            [own_root.to_string(), own_leaf.to_string()]
-        );
-        // a platform root names a target; an ungranted one is 404
-        let req = |root_id: Uuid| QueryRequest {
-            root_id: Some(root_id),
-            ..QueryRequest::new("x")
-        };
-        assert_eq!(
-            targets(&r, &req(id(10))).unwrap(),
-            Some(Targets::Roots(vec![id(10)]))
-        );
-        assert!(matches!(
-            targets(&r, &req(id(20))),
-            Err(StrataError::NotFound(_))
-        ));
-        // no store named: the caller's own tree only
-        assert_eq!(
-            targets(&r, &QueryRequest::new("x")).unwrap(),
-            Some(Targets::Roots(vec![own_root]))
-        );
-    }
-
-    #[test]
-    fn platform_query_fields_validate() {
-        let ok: QueryRequest = serde_json::from_value(serde_json::json!({
-            "query": "x", "supersedes": ["hr/leave"], "platform_penalty": 0.0,
-            "platform_min_score": -2.5
-        }))
-        .unwrap();
-        assert!(validate(&ok).is_ok());
-        for bad in [
-            serde_json::json!({"query": "x", "platform_penalty": 1.5}),
-            serde_json::json!({"query": "x", "platform_penalty": -0.1}),
-            serde_json::json!({"query": "x", "supersedes": ["Not A Key"]}),
-            serde_json::json!({"query": "x", "supersedes": vec!["k"; MAX_QUERY_SUPERSEDES + 1]}),
-        ] {
-            let r: QueryRequest = serde_json::from_value(bad.clone()).unwrap();
-            assert!(
-                matches!(validate(&r), Err(StrataError::InvalidInput(_))),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn routing_info_omits_absent_fallback() {
-        let info = RoutingInfo {
-            mode_used: Some(RouteMode::Embed),
-            leaves: vec![],
-            laya_consulted: false,
-            laya_fallback: None,
-        };
-        let v = serde_json::to_value(&info).unwrap();
-        assert_eq!(
-            v,
-            serde_json::json!({"mode_used": "embed", "leaves": [], "laya_consulted": false})
-        );
     }
 }
