@@ -31,7 +31,17 @@ const MAX_FILL_PASSES: usize = 4;
 /// into an unbounded scan.
 const MAX_FILL_FETCH: usize = CANDIDATES * 32;
 /// Ceiling on the fill passes, independent of `top_k`: bounds the retries on pathological input.
+/// The `MAX_FILL_TOTAL` row budget normally stops the loop first.
 const MAX_FILL_PASS_CEILING: usize = 12;
+/// Ceiling on the cumulative per-list SQL `LIMIT` one search may request across all its fill
+/// passes (`SUM(fill_limit)`). Each retry doubles its window, so with `CANDIDATES = 50` the ladder
+/// is 50 + 100 + 200 + 400 + 800 = 1,550 over at most five passes. Without this bound a tenant
+/// could ingest one huge repetitive document and force `MAX_FILL_PASS_CEILING` passes at
+/// `MAX_FILL_FETCH` rows each — up to 12 × 1,600 = 19,200 rows scanned per list on a capped query.
+/// The budget is what stops the loop when the cap keeps starving `top_k`: a document larger than
+/// 1,550 fetched ids still starves it. The search then returns the rows it did find within the
+/// budget (never an error); exclusion lists grow only by ids a completed pass actually fetched.
+pub const MAX_FILL_TOTAL: usize = 1_550;
 /// RRF weight of the English-stemmed lexical list when `STRATA_LEXICAL_STEM` is on. Equal to the
 /// unstemmed lexical list's 1.0: it is a different matcher over the same query (stemmed vs exact
 /// lexeme), not a supplement of the same one, and a document matching both legitimately earns both
@@ -143,9 +153,11 @@ pub fn rrf_weighted(lists: &[Vec<Uuid>], weights: &[f32], k: f32) -> Result<Vec<
 /// At least `max(rerank_candidates, top_k)` fused rows are reranked (capped at `CANDIDATES`), so
 /// every returned row carries a rerank score (rerank desc, ties in RRF order), then truncated to
 /// `top_k`. No diversity cap on this path (an eval measures the raw ranking). An empty leaf slice
-/// is a caller-selected empty scope: it is rejected (`InvalidInput`), never a silent empty result,
-/// and no SQL runs before the error. Only `tenant`'s leaves and chunks are read. `filter` restricts
-/// both candidate searches in SQL (see `ChunkFilter`).
+/// (or no query vectors) is a no-op: `Ok(empty)`, no SQL — this is the eval contract, where a tree
+/// with no leaves measures as zero hits before the engine's router guard could reject it. (A
+/// caller that passes the same empty scope to `search_groups_ef` directly still gets
+/// `InvalidInput`; see there.) Only `tenant`'s leaves and chunks are read. `filter` restricts both
+/// candidate searches in SQL (see `ChunkFilter`).
 #[allow(clippy::too_many_arguments)]
 pub async fn search_leaves(
     pool: &sqlx::PgPool,
@@ -193,6 +205,14 @@ pub async fn search_leaves_ef(
     exact_max_chunks: u64,
     lexical_stem: bool,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings)> {
+    // Restore the eval contract for this entry point: an empty scope is a no-op, not an error.
+    // The eval paths (`eval::flat`, `tenant_eval::flat`) pass their tree's leaves here, and a tree
+    // with none must measure as zero hits rather than turn a previously Ok-empty eval into an
+    // error. `search_groups_ef` keeps the explicit signal for a caller that supplies the empty
+    // group itself; the HTTP route guards before either.
+    if leaves.is_empty() || q_vecs.is_empty() {
+        return Ok((Vec::new(), SearchTimings::default()));
+    }
     // No diversity control on the eval path: an eval measures the raw ranking.
     let (hits, timings, _) = search_groups_ef(
         pool,
@@ -251,15 +271,18 @@ fn fill_pass_budget(top_k: usize, max_per_document: usize) -> usize {
 /// `max_per_document > 0` caps how many chunks one document contributes. Because the cap runs
 /// after a pass' fetch, one document can fill the candidate pool and starve `top_k`; when that
 /// happens, further passes re-query excluding the chunk ids each completed pass fetched and append
-/// their fused order after the previous pass'. The pass budget grows with the rows the cap can
-/// starve (`fill_pass_budget`) and each retry doubles its fetch window up to `MAX_FILL_FETCH`, so a
-/// document larger than the whole `CANDIDATES` pool is walked in a few passes instead of
-/// exhausting a fixed 4 x 50 budget. With `max_per_document == 0`, or when the first pass already
-/// fills `top_k`, exactly one pass runs.
+/// their fused order after the previous pass'. Each retry doubles its fetch window up to
+/// `MAX_FILL_FETCH`, but the per-list `LIMIT` summed across every pass is capped at
+/// `MAX_FILL_TOTAL` (1,550 rows: 50 + 100 + 200 + 400 + 800 over at most five passes), so the
+/// pass-count ceiling can never turn a tenant's one huge repetitive document into ~19,200 rows of
+/// dense/lexical scan per list. A document larger than that budget still starves `top_k`; the
+/// search returns the rows it found within the budget and never errors. With
+/// `max_per_document == 0`, or when the first pass already fills `top_k`, exactly one pass runs.
 ///
 /// A non-empty `groups` whose every group has empty leaves or no query vectors is a
 /// caller-selected empty scope and returns `InvalidInput`; passing no groups at all is a no-op
-/// (`Ok` empty). The engine answers a childless router with an empty result before this call.
+/// (`Ok` empty). The engine answers a childless router with an empty result before this call, and
+/// `search_leaves_ef` (the eval entry point) guards an empty leaf slice to `Ok(empty)` itself.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_groups_ef(
     pool: &sqlx::PgPool,
@@ -312,16 +335,21 @@ pub async fn search_groups_ef(
     // Only FETCHED ids are excluded: an id fused past the fetch budget was never fetched and must
     // stay eligible for a later pass. The cap counts across all passes, so a later pass can never
     // add a second chunk of a document an earlier pass already filled. Each retry doubles its
-    // fetch window (up to `MAX_FILL_FETCH`) and the pass budget grows with the rows the cap can
-    // starve, so a document larger than the whole pool is walked in a few passes rather than
-    // exhausting a fixed 4 x 50 budget. `max_per_document == 0` never enters a second pass and
-    // never sets `exclude_chunks`.
+    // fetch window (up to `MAX_FILL_FETCH`) and the per-list `LIMIT` summed across passes is capped
+    // at `MAX_FILL_TOTAL`, so a document larger than the old 4 x 50 budget is walked within a small
+    // total budget rather than an unbounded scan. `max_per_document == 0` never enters a second
+    // pass and never sets `exclude_chunks`.
     let max_passes = if max_per_document == 0 {
         1
     } else {
         fill_pass_budget(top_k, max_per_document)
     };
     let mut fill_limit = CANDIDATES;
+    // Cumulative per-list rows this search has asked for, summed across passes. `MAX_FILL_TOTAL`
+    // bounds the TOTAL work, not just the pass count: a tenant who ingests one huge repetitive
+    // document can keep the cap starving `top_k`, and without this the doubling window would
+    // rescan up to `MAX_FILL_PASS_CEILING` times at `MAX_FILL_FETCH` rows each (~19,200 per list).
+    let mut fill_total: usize = 0;
     let mut paths: Option<Vec<DensePath>> = None;
     let mut group_searches: Vec<GroupSearch> = Vec::new();
     let mut seen: HashSet<Uuid> = filter.exclude_chunks.iter().copied().collect();
@@ -330,6 +358,15 @@ pub async fn search_groups_ef(
     let mut per_doc: HashMap<Uuid, usize> = HashMap::new();
     let mut pass_no: usize = 0;
     loop {
+        // Stop before a pass would exceed the cumulative row budget and clamp the last pass to
+        // what remains, so the ladder always lands on 50/100/200/400/800 (1,550 total). The first
+        // pass always runs (`CANDIDATES < MAX_FILL_TOTAL`). A document larger than the budget
+        // still starves `top_k`: the search returns what it did find, never an error.
+        let remaining = MAX_FILL_TOTAL.saturating_sub(fill_total);
+        if remaining == 0 {
+            break;
+        }
+        let pass_limit = fill_limit.min(remaining);
         pass_no += 1;
         let pass = search_pass(
             pool,
@@ -337,13 +374,14 @@ pub async fn search_groups_ef(
             &groups,
             paths.as_deref(),
             q_text,
-            fill_limit as i64,
+            pass_limit as i64,
             &pass_filter,
             ef_search,
             exact_max_chunks,
             lexical_stem,
         )
         .await?;
+        fill_total += pass_limit;
         if pass_no == 1 {
             group_searches = pass.group_searches;
             paths = Some(pass.paths);
@@ -352,7 +390,7 @@ pub async fn search_groups_ef(
         let take = if max_per_document == 0 {
             fetch_budget
         } else {
-            fill_limit
+            pass_limit
         };
         let ids: Vec<Uuid> = fused.iter().take(take).map(|(id, _)| *id).collect();
         let mut by_id: HashMap<Uuid, ChunkText> = fetch_chunks(pool, owners, &ids)
@@ -390,10 +428,10 @@ pub async fn search_groups_ef(
             });
         }
         // Stop once the cap has not starved top_k (the common case, and every pass with
-        // `max_per_document == 0`), once no list filled — nothing more exists — or once the
-        // extra-pass budget is spent.
+        // `max_per_document == 0`), once no list filled — nothing more exists — or once either
+        // the extra-pass budget or the cumulative row budget is spent.
         let starved = max_per_document > 0 && candidates.len() < top_k;
-        if !starved || pass.all_short || pass_no >= max_passes {
+        if !starved || pass.all_short || pass_no >= max_passes || fill_total >= MAX_FILL_TOTAL {
             break;
         }
         // Grow the exclusion by exactly the ids this pass FETCHED, never its whole fused list: an
@@ -685,16 +723,19 @@ mod tests {
         assert!(rrf(&[vec![], vec![]], 60.0).is_empty());
     }
 
-    /// A caller-selected empty scope (leaves supplied but empty) is a visible error, not a silent
-    /// zero-result success. The error is raised before any SQL, so the lazy pool is never used.
+    /// The eval entry point keeps its previous contract: an empty leaf scope is an `Ok` empty
+    /// result, not an error. `src/eval.rs` and `src/tenant_eval.rs` pass their tree's `all_leaves`
+    /// here, and a tree with no leaves must measure as zero hits. No SQL runs, so the lazy pool is
+    /// never used. (`search_groups_ef`, which the engine guards, still errors for a supplied empty
+    /// group — see `search_groups_with_no_groups_is_still_a_no_op`.)
     #[tokio::test]
-    async fn search_leaves_with_no_leaves_is_an_explicit_error() {
+    async fn search_leaves_with_no_leaves_is_ok_empty() {
         // a lazy pool to a port nobody listens on: any query would error
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
             .unwrap();
         let inf = InferenceHandle::fake();
-        let err = search_leaves(
+        let (hits, timings) = search_leaves(
             &pool,
             Tenant::new(Uuid::from_u128(1)).unwrap(),
             &inf,
@@ -707,15 +748,9 @@ mod tests {
             false,
         )
         .await
-        .expect_err("an empty leaf scope must not answer Ok(empty)");
-        assert!(
-            matches!(&err, StrataError::InvalidInput(_)),
-            "the empty scope must be InvalidInput: {err:?}"
-        );
-        assert!(
-            err.to_string().contains("no searchable groups"),
-            "the error names why: {err:?}"
-        );
+        .expect("an empty leaf scope is Ok(empty), the eval contract");
+        assert!(hits.is_empty(), "nothing to search is nothing found");
+        assert_eq!(timings.passes, 0, "no pass ran, and no SQL was issued");
     }
 
     /// Nothing requested at all stays a no-op: only a *supplied* group set that is entirely

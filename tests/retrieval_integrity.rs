@@ -20,7 +20,7 @@ use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::inference::InferenceHandle;
 use strata_rag::query::QueryRequest;
-use strata_rag::search::{CANDIDATES, DenseGroup, search_groups_ef};
+use strata_rag::search::{CANDIDATES, DenseGroup, MAX_FILL_TOTAL, search_groups_ef};
 use uuid::Uuid;
 
 use common::{test_config, tn};
@@ -115,12 +115,12 @@ async fn the_diversity_cap_does_not_starve_top_k_when_other_documents_exist() {
     );
 }
 
-/// The residual the 4 x `CANDIDATES` fill budget admitted: one document owns more than the whole
-/// budget (here `CANDIDATES * 5` chunks), so a fixed four-pass loop can never walk past it.
-/// The fill window now doubles and the pass budget grows with the cap's starvation, so `top_k` is
-/// still honoured.
+/// Within the total fill budget, the doubling windows walk past a document larger than the OLD
+/// fixed 4 x `CANDIDATES` (200-row) budget: this flood owns ~250 chunks. `MAX_FILL_TOTAL` (1,550)
+/// still covers it, so `top_k` is honoured here. The guarantee is bounded, not universal: the next
+/// test shows a document larger than `MAX_FILL_TOTAL` still starves `top_k`.
 #[tokio::test]
-async fn the_diversity_cap_fills_top_k_past_a_document_larger_than_the_fill_budget() {
+async fn the_diversity_cap_fills_top_k_past_a_document_larger_than_the_old_fixed_fill_budget() {
     let db = common::TestDb::start().await;
     let engine = Engine::new(
         db.pool.clone(),
@@ -174,6 +174,82 @@ async fn the_diversity_cap_fills_top_k_past_a_document_larger_than_the_fill_budg
         documents.len(),
         10,
         "max_chunks_per_document=1 means ten rows are ten documents"
+    );
+}
+
+/// The fill budget is TOTAL rows per list (`MAX_FILL_TOTAL`), not a pass count. A document with
+/// more chunks than that budget still starves `top_k`: every window is filled by the flood, so the
+/// cap admits one chunk in the first pass and no later pass can add a second (the cap counts
+/// across passes). The loop spends exactly the five-pass ladder — 50 + 100 + 200 + 400 + 800 =
+/// 1,550 — and returns the one row it found: never an error, and never the ~19,200-row scan a
+/// pass-count-only bound allowed.
+#[tokio::test]
+async fn the_diversity_cap_starves_top_k_for_a_document_larger_than_the_total_fill_budget() {
+    let db = common::TestDb::start().await;
+    // The flood is ~43,000 tokens: above the harness's 10,000-token leaf cap, so raise it here or
+    // the ingest truncates below the fill budget and the test stops proving the bound.
+    let mut cfg = test_config();
+    cfg.leaf_max_tokens = 100_000;
+    let engine = Engine::new(
+        db.pool.clone(),
+        InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        cfg,
+    );
+    let leaf = leaf(&engine).await;
+
+    // More sections than the whole total budget; a section is ~24 tokens against a 32-token chunk
+    // target, so each is its own chunk and no pair merges.
+    let mut flood = String::new();
+    for n in 0..(MAX_FILL_TOTAL + CANDIDATES * 5) {
+        flood.push_str(&format!(
+            "section {n} quasar beacon quasar beacon quasar beacon quasar beacon \
+             quasar beacon quasar beacon calibration tidewater breakwater lighthouse \
+             harbour pilot vessel crane dock quay\n"
+        ));
+    }
+    engine
+        .ingest(tn(), leaf, "flood.txt".to_string(), None, &flood)
+        .await
+        .expect("flood ingest");
+
+    let inf = InferenceHandle::fake();
+    let qv = inf
+        .embed_one("quasar beacon".to_string())
+        .await
+        .expect("embed");
+    let leaves = [leaf];
+    let groups = [DenseGroup {
+        leaves: &leaves,
+        q_vecs: std::slice::from_ref(&qv),
+    }];
+    let (hits, timings, _) = search_groups_ef(
+        &db.pool,
+        tn().into(),
+        &inf,
+        &groups,
+        "quasar beacon",
+        10,
+        CANDIDATES,
+        1,
+        &ChunkFilter::default(),
+        DEFAULT_EF_SEARCH,
+        DEFAULT_EXACT_SCAN_MAX_CHUNKS,
+        false,
+        None,
+    )
+    .await
+    .expect("a starved search returns what it found, not an error");
+    assert_eq!(
+        timings.passes, 5,
+        "the total-row budget stops the ladder after 50+100+200+400+800 = MAX_FILL_TOTAL \
+         ({MAX_FILL_TOTAL})"
+    );
+    assert_eq!(
+        hits.len(),
+        1,
+        "cap 1 admits one flood chunk and later passes cannot add a second; top_k 10 is honestly \
+         unreachable here, and the search returns the one row it found"
     );
 }
 
