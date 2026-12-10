@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ask::{AskRequest, AskResponse, StreamedAnswer};
-use crate::db::documents::{self, DocumentListItem, decode_cursor, encode_cursor};
+use crate::db::documents::{self, DocumentListItem, DocumentRow, decode_cursor, encode_cursor};
 use crate::db::stores::{self, NewStore, StoreKind};
 use crate::engine::{Engine, HealthReport, StoreView, TenantPurge};
 use crate::error::{Result, StrataError};
@@ -433,6 +433,42 @@ pub async fn delete_document(
 ) -> Result<StatusCode> {
     engine.delete_document(tenant, path_id(id)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/documents/{id}`: replaces the document's text in place, keeping its id, with the same
+/// body as `POST .../documents` (`text/plain` + query params, or `application/json`). Chunking and
+/// embedding run before the transaction, so a failed embed leaves the document untouched. 409
+/// (not retryable) when the new text already belongs to another document in the store.
+pub async fn replace_document(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    params: std::result::Result<Query<IngestParams>, QueryRejection>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<DocumentRow>> {
+    let doc_id = path_id(id)?;
+    let params = query_params(params)?;
+    let IngestBody {
+        text,
+        source,
+        title,
+        tag,
+        knowledge,
+    } = parse_ingest_body(params, &headers, body)?;
+    Ok(Json(
+        engine
+            .replace_document_with(
+                tenant,
+                doc_id,
+                &source,
+                title.as_deref(),
+                &text,
+                tag,
+                knowledge,
+            )
+            .await?,
+    ))
 }
 
 pub async fn query(

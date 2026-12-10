@@ -87,7 +87,9 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
         )
         .route(
             "/api/documents/{id}",
-            get(handlers::get_document).delete(handlers::delete_document),
+            get(handlers::get_document)
+                .put(handlers::replace_document)
+                .delete(handlers::delete_document),
         )
         .route(
             "/api/sources/{source_id}/documents",
