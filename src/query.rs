@@ -52,6 +52,10 @@ pub fn d_beam() -> usize {
 pub fn d_min_score() -> f32 {
     0.35
 }
+/// Most chunks of one document a result set carries (diversity control; `0` = no cap).
+pub fn d_max_chunks_per_document() -> usize {
+    3
+}
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct QueryRequest {
@@ -98,6 +102,19 @@ pub struct QueryRequest {
     /// Platform hits scoring below this after the penalty are dropped (default: none).
     #[serde(default)]
     pub platform_min_score: Option<f32>,
+    /// Most chunks of any one document in the result (default 3, `0` = no cap). Diversity control,
+    /// so `top_k` results are not several passages of the same document.
+    #[serde(default = "d_max_chunks_per_document")]
+    pub max_chunks_per_document: usize,
+    /// Optional overrides of the deployment's retrieval knobs, each clamped DOWN to the deployment
+    /// value (`min`): a request can make a search cheaper, never wider than the deployment allows.
+    /// `rerank_candidates` is additionally floored at `top_k` (every returned row is reranked).
+    #[serde(default)]
+    pub rerank_candidates: Option<usize>,
+    #[serde(default)]
+    pub ef_search: Option<u32>,
+    #[serde(default)]
+    pub exact_scan_max_chunks: Option<u64>,
 }
 
 impl QueryRequest {
@@ -118,6 +135,10 @@ impl QueryRequest {
             supersedes: None,
             platform_penalty: None,
             platform_min_score: None,
+            max_chunks_per_document: d_max_chunks_per_document(),
+            rerank_candidates: None,
+            ef_search: None,
+            exact_scan_max_chunks: None,
         }
     }
 }
@@ -283,6 +304,30 @@ fn validate(req: &QueryRequest) -> Result<()> {
         return Err(StrataError::InvalidInput(
             "min_score must be a finite number".to_string(),
         ));
+    }
+    if let Some(n) = req.rerank_candidates
+        && n == 0
+    {
+        return Err(StrataError::InvalidInput(
+            "rerank_candidates must be at least 1".to_string(),
+        ));
+    }
+    if let Some(ef) = req.ef_search
+        && !(crate::db::search::MIN_EF_SEARCH..=crate::db::search::MAX_EF_SEARCH).contains(&ef)
+    {
+        return Err(StrataError::InvalidInput(format!(
+            "ef_search must be within [{}, {}], got {ef}",
+            crate::db::search::MIN_EF_SEARCH,
+            crate::db::search::MAX_EF_SEARCH
+        )));
+    }
+    if let Some(n) = req.exact_scan_max_chunks
+        && n > crate::config::MAX_EXACT_SCAN_MAX_CHUNKS
+    {
+        return Err(StrataError::InvalidInput(format!(
+            "exact_scan_max_chunks must be at most {}, got {n}",
+            crate::config::MAX_EXACT_SCAN_MAX_CHUNKS
+        )));
     }
     if let Some(p) = req.platform_penalty
         && !(0.0..=1.0).contains(&p)
@@ -928,10 +973,19 @@ impl Engine {
             &dense_groups,
             text,
             req.top_k,
-            self.cfg.rerank_candidates,
+            // per-request knobs only ever LOWER the deployment's value
+            req.rerank_candidates
+                .map_or(self.cfg.rerank_candidates, |n| {
+                    n.min(self.cfg.rerank_candidates)
+                }),
+            req.max_chunks_per_document,
             &filter,
-            self.cfg.hnsw_ef_search,
-            self.cfg.exact_scan_max_chunks,
+            req.ef_search
+                .map_or(self.cfg.hnsw_ef_search, |n| n.min(self.cfg.hnsw_ef_search)),
+            req.exact_scan_max_chunks
+                .map_or(self.cfg.exact_scan_max_chunks, |n| {
+                    n.min(self.cfg.exact_scan_max_chunks)
+                }),
             precedence.as_ref(),
         )
         .await?;
@@ -1001,6 +1055,52 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::routing::RouteMode;
+
+    #[test]
+    fn request_knob_overrides_are_validated() {
+        let ok = QueryRequest {
+            rerank_candidates: Some(4),
+            ef_search: Some(crate::db::search::MAX_EF_SEARCH),
+            exact_scan_max_chunks: Some(0),
+            ..QueryRequest::new("x")
+        };
+        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+        for (bad, needle) in [
+            (
+                QueryRequest {
+                    rerank_candidates: Some(0),
+                    ..QueryRequest::new("x")
+                },
+                "rerank_candidates",
+            ),
+            (
+                QueryRequest {
+                    ef_search: Some(0),
+                    ..QueryRequest::new("x")
+                },
+                "ef_search",
+            ),
+            (
+                QueryRequest {
+                    ef_search: Some(crate::db::search::MAX_EF_SEARCH + 1),
+                    ..QueryRequest::new("x")
+                },
+                "ef_search",
+            ),
+            (
+                QueryRequest {
+                    exact_scan_max_chunks: Some(crate::config::MAX_EXACT_SCAN_MAX_CHUNKS + 1),
+                    ..QueryRequest::new("x")
+                },
+                "exact_scan_max_chunks",
+            ),
+        ] {
+            match validate(&bad) {
+                Err(StrataError::InvalidInput(m)) => assert!(m.contains(needle), "{m}"),
+                other => panic!("must be rejected, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn query_request_defaults() {

@@ -1,8 +1,8 @@
 //! Leaf search: dense (HNSW, or exact for a leaf set of at most `STRATA_EXACT_SCAN_MAX_CHUNKS`
-//! chunks) + Postgres full-text, fused by RRF, then cross-encoder rerank of the
-//! first `rerank_candidates` fused rows (spec §6.3–6.4, stitching note 9). With platform packs
-//! among the leaves, tenant-over-platform precedence (`crate::precedence`) is applied around the
-//! rerank (`Precedence`).
+//! chunks) + Postgres full-text, fused by RRF, an optional per-document diversity cap, then
+//! cross-encoder rerank of at least `top_k` fused rows — every returned row carries a rerank score
+//! (spec §6.3–6.4, stitching note 9). With platform packs among the leaves, tenant-over-platform
+//! precedence (`crate::precedence`) is applied around the rerank (`Precedence`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -109,11 +109,12 @@ pub fn rrf_weighted(lists: &[Vec<Uuid>], weights: &[f32], k: f32) -> Vec<(Uuid, 
 /// Dense top `CANDIDATES` per query vector + lexical top `CANDIDATES` over `leaves`
 /// (concurrently), fused by RRF and cut to `CANDIDATES`. `q_vecs[0]` is the question itself; any
 /// further vectors are expansion variants (see `expand`), and then the question's dense list
-/// carries `expand::ORIGINAL_QUERY_WEIGHT`. `scores.dense` is the best similarity over all vectors. The first `min(rerank_candidates, fused)` are reranked and come first
-/// (rerank score desc, ties in RRF order); the remaining fused rows follow in RRF order with
-/// `scores.rerank = None`. Truncated to `top_k`. No leaves → no SQL, empty result. Only
-/// `tenant`'s leaves and chunks are read. `filter`
-/// restricts both candidate searches in SQL (see `ChunkFilter`).
+/// carries `expand::ORIGINAL_QUERY_WEIGHT`. `scores.dense` is the best similarity over all vectors.
+/// At least `max(rerank_candidates, top_k)` fused rows are reranked (capped at `CANDIDATES`), so
+/// every returned row carries a rerank score (rerank desc, ties in RRF order), then truncated to
+/// `top_k`. No diversity cap on this path (an eval measures the raw ranking). No leaves → no SQL,
+/// empty result. Only `tenant`'s leaves and chunks are read. `filter` restricts both candidate
+/// searches in SQL (see `ChunkFilter`).
 #[allow(clippy::too_many_arguments)]
 pub async fn search_leaves(
     pool: &sqlx::PgPool,
@@ -158,6 +159,7 @@ pub async fn search_leaves_ef(
     ef_search: u32,
     exact_max_chunks: u64,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings)> {
+    // No diversity control on the eval path: an eval measures the raw ranking.
     let (hits, timings, _) = search_groups_ef(
         pool,
         tenant.into(),
@@ -166,6 +168,7 @@ pub async fn search_leaves_ef(
         q_text,
         top_k,
         rerank_candidates,
+        0,
         filter,
         ef_search,
         exact_max_chunks,
@@ -208,6 +211,7 @@ pub async fn search_groups_ef(
     q_text: &str,
     top_k: usize,
     rerank_candidates: usize,
+    max_per_document: usize,
     filter: &ChunkFilter,
     ef_search: u32,
     exact_max_chunks: u64,
@@ -278,12 +282,18 @@ pub async fn search_groups_ef(
     lists.push(lexical.iter().map(|(id, _)| *id).collect());
     weights.push(1.0);
     let fused = rrf_weighted(&lists, &weights, RRF_K);
-    // Only rows that can reach the output need their text: the rerank budget or top_k, whichever is larger.
-    let ids: Vec<Uuid> = fused
-        .iter()
-        .take(CANDIDATES.min(top_k.max(rerank_candidates)))
-        .map(|(id, _)| *id)
-        .collect();
+    // Every returned row must carry a rerank score (an unreranked row ranks below every reranked
+    // one), so the budget is at least `top_k`. A per-document cap can drop rows, so the FETCH
+    // budget grows with it (cheap SQL) while the rerank budget stays bounded by CANDIDATES.
+    let rerank_budget = rerank_candidates.max(top_k).min(CANDIDATES);
+    // With a diversity cap the fetch spans the whole candidate budget: a document that floods the
+    // fused list must not starve top_k of the other documents.
+    let fetch_budget = if max_per_document == 0 {
+        rerank_budget
+    } else {
+        CANDIDATES
+    };
+    let ids: Vec<Uuid> = fused.iter().take(fetch_budget).map(|(id, _)| *id).collect();
     let mut by_id: HashMap<Uuid, ChunkText> = fetch_chunks(pool, owners, &ids)
         .await?
         .into_iter()
@@ -311,7 +321,10 @@ pub async fn search_groups_ef(
         });
     }
     let search = elapsed_ms(t_search);
-    let n_rerank = rerank_candidates.min(candidates.len());
+    // Diversity before the rerank slot is spent: without this, top_k can be N chunks of one
+    // document even when the tree holds N better answers.
+    let mut candidates = cap_per_document(candidates, max_per_document);
+    let n_rerank = rerank_budget.min(candidates.len());
     if n_rerank == 0 {
         let candidates = apply_precedence(candidates, prec, top_k);
         return Ok((
@@ -354,6 +367,23 @@ pub async fn search_groups_ef(
         },
         group_searches,
     ))
+}
+
+/// Keeps at most `max` chunks of any one document, preserving order (`0` = no cap). Diversity
+/// control, applied before the rerank budget is spent: without it `top_k` can be several chunks of
+/// one document while the tree holds better answers elsewhere.
+fn cap_per_document(hits: Vec<ScoredChunk>, max: usize) -> Vec<ScoredChunk> {
+    if max == 0 {
+        return hits;
+    }
+    let mut per_doc: HashMap<Uuid, usize> = HashMap::new();
+    hits.into_iter()
+        .filter(|h| {
+            let n = per_doc.entry(h.chunk.document_id).or_insert(0);
+            *n += 1;
+            *n <= max
+        })
+        .collect()
 }
 
 /// `precedence::apply` (which cuts to `top_k` itself, so the near-duplicate dedup only counts
