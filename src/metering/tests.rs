@@ -381,6 +381,45 @@ fn the_throttle_logs_once_per_interval_with_the_dropped_count() {
     assert_eq!(t.hit(t0 + Duration::from_secs(32)), None);
 }
 
+/// The metering writer's liveness is the task's own flag, read at scrape time — not the gauge the
+/// task sets when it starts. That `set(1.0)` happens before the process installs its metrics
+/// recorder (`metrics::handle()` is installed lazily by the router), and a gauge written against
+/// the default no-op recorder never reaches the exposition: measured 2026-12-10, the alert read
+/// `absent(strata_metering_writer_alive)` on a writer that was draining normally.
+#[tokio::test]
+async fn the_writer_flag_reads_the_task_and_clears_when_it_stops() {
+    let tc: Arc<dyn TokenCounter> = Arc::new(crate::text::WhitespaceCounter);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://u:p@127.0.0.1:1/db")
+        .unwrap();
+    let m = Metering::start(pool, tc);
+    let flag = Arc::clone(&m.alive);
+    let mut alive = false;
+    for _ in 0..200 {
+        if m.writer_alive() {
+            alive = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(alive, "the writer task did not report itself alive");
+    // The only sender lives in `m`: dropping it closes the channel, the loop breaks, and the flag
+    // clears — a stopped writer is a different reading from a dead one.
+    drop(m);
+    let mut stopped = false;
+    for _ in 0..200 {
+        if !flag.load(Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        stopped,
+        "the writer did not clear its flag when the queue closed"
+    );
+}
+
 /// Postgres down: `emit` still never waits (the request path does not touch the database),
 /// and `flush` gives up at its timeout and reports what was not written.
 #[tokio::test]
