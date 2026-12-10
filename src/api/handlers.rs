@@ -502,7 +502,7 @@ pub async fn ingest_document(
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
         (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
         (status = 422, description = "invalid id or query parameter, invalid body, or unsupported content type", body = super::openapi::ApiError),
-        (status = 429, description = "the tenant's concurrent-job cap is reached; retry", body = super::openapi::ApiError),
+        (status = 429, description = "the per-process ingest concurrency cap (`STRATA_INGEST_CONCURRENCY`) or the tenant's concurrent-job cap (`STRATA_TENANT_JOBS`) is reached; retry", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
     ),
