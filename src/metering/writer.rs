@@ -359,6 +359,57 @@ pub(super) async fn guarded_write(pool: PgPool, events: Vec<CostEvent>) -> Guard
     }
 }
 
+/// One caught write panic: counted and logged at ERROR, because this is the class of failure that
+/// used to stop billing writes with no signal at all.
+fn record_writer_panic(message: &str, held: usize, queued: usize) {
+    ::metrics::counter!("strata_metering_writer_panics_total").increment(1);
+    tracing::error!(
+        held,
+        queued,
+        panic = %message,
+        "metering: outbox write panicked; the writer stays up and retries"
+    );
+}
+
+/// Inserts a batch Postgres refused one event at a time. Returns how many events were settled
+/// (written or dropped) and the transient error that stopped the pass, if any. A panicked event is
+/// kept (`done` does not advance past it), counted and logged with the batch path's counter.
+pub(super) async fn insert_one_by_one(
+    pool: &PgPool,
+    batch: &[CostEvent],
+    pending: &AtomicUsize,
+    dropped: &AtomicU64,
+) -> (usize, Option<String>) {
+    let mut transient = None;
+    let mut done = 0;
+    for e in batch {
+        match guarded_write(pool.clone(), vec![e.clone()]).await {
+            GuardedWrite::Wrote(Ok(())) => {}
+            GuardedWrite::Wrote(Err(WriteFailure::Poison(error))) => {
+                dropped.fetch_add(1, Ordering::SeqCst);
+                tracing::error!(
+                    event_key = e.get("event_key").unwrap_or_default(),
+                    payload = %e.payload(),
+                    %error,
+                    "metering: outbox refused a cost event; dropped"
+                );
+            }
+            GuardedWrite::Wrote(Err(WriteFailure::Transient(error))) => {
+                transient = Some(error);
+                break;
+            }
+            GuardedWrite::Panicked(message) => {
+                // the event is kept (`done` is not advanced past it) and retried
+                record_writer_panic(&message, batch.len(), pending.load(Ordering::SeqCst));
+                transient = Some(format!("write panicked: {message}"));
+                break;
+            }
+        }
+        done += 1;
+    }
+    (done, transient)
+}
+
 /// The batch writer: collects queued events (up to `batch_max`, for at most `linger`, or until a
 /// flush) and INSERTs them in one statement. A transient failure keeps the batch and retries
 /// (`WRITE_RETRY_MIN` doubling to `WRITE_RETRY_MAX`). A batch Postgres REFUSES is not retried as a
@@ -424,32 +475,7 @@ async fn write_batches(
                     %error,
                     "metering: outbox refused a batch; inserting its events one by one"
                 );
-                let mut transient = None;
-                let mut done = 0;
-                for e in &batch {
-                    match guarded_write(pool.clone(), vec![e.clone()]).await {
-                        GuardedWrite::Wrote(Ok(())) => {}
-                        GuardedWrite::Wrote(Err(WriteFailure::Poison(error))) => {
-                            dropped.fetch_add(1, Ordering::SeqCst);
-                            tracing::error!(
-                                event_key = e.get("event_key").unwrap_or_default(),
-                                payload = %e.payload(),
-                                %error,
-                                "metering: outbox refused a cost event; dropped"
-                            );
-                        }
-                        GuardedWrite::Wrote(Err(WriteFailure::Transient(error))) => {
-                            transient = Some(error);
-                            break;
-                        }
-                        GuardedWrite::Panicked(message) => {
-                            // the event is kept (`done` is not advanced past it) and retried
-                            transient = Some(format!("write panicked: {message}"));
-                            break;
-                        }
-                    }
-                    done += 1;
-                }
+                let (done, transient) = insert_one_by_one(&pool, &batch, &pending, &dropped).await;
                 pending.fetch_sub(done, Ordering::SeqCst);
                 batch.drain(..done);
                 transient
@@ -457,15 +483,7 @@ async fn write_batches(
             GuardedWrite::Wrote(Err(WriteFailure::Transient(error))) => Some(error),
             GuardedWrite::Panicked(message) => {
                 // The batch is kept: a panic is not evidence that the events are unwritable.
-                // Counted and logged at ERROR because this is the class of failure that used to
-                // stop billing writes with no signal at all.
-                ::metrics::counter!("strata_metering_writer_panics_total").increment(1);
-                tracing::error!(
-                    held = batch.len(),
-                    queued = pending.load(Ordering::SeqCst),
-                    panic = %message,
-                    "metering: outbox write panicked; the writer stays up and retries"
-                );
+                record_writer_panic(&message, batch.len(), pending.load(Ordering::SeqCst));
                 Some(format!("write panicked: {message}"))
             }
         };

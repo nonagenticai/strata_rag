@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderValue};
@@ -8,7 +8,9 @@ use sqlx::types::chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::drainer::{Pace, xadd_fields};
-use super::writer::{GuardedWrite, PANIC_ON_NEXT_WRITE, guarded_write, is_poison_code};
+use super::writer::{
+    GuardedWrite, PANIC_ON_NEXT_WRITE, guarded_write, insert_one_by_one, is_poison_code,
+};
 use super::*;
 
 use crate::error::StrataError;
@@ -19,6 +21,10 @@ fn tenant() -> Tenant {
     Tenant::parse("0195f48b-d000-7000-8000-000000000100").unwrap()
 }
 
+/// The injected panic is a process-wide flag: the two tests that use it take this lock, so one
+/// cannot consume the other's injection.
+static PANIC_SEAM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The writer must never be the thing a panic in the write path kills. `guarded_write` is the
 /// mechanism: the write runs in its own task and its panic comes back as a value the loop can
 /// log, count and retry. Before this, `write_batches` awaited the write directly and its
@@ -26,6 +32,7 @@ fn tenant() -> Tenant {
 /// with nothing logged.
 #[tokio::test]
 async fn a_panic_in_the_write_is_caught_and_does_not_unwind_the_writer() {
+    let _seam = PANIC_SEAM.lock().await;
     PANIC_ON_NEXT_WRITE.store(true, Ordering::SeqCst);
     // Never reached: the injected panic fires before the first pool use.
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -41,6 +48,54 @@ async fn a_panic_in_the_write_is_caught_and_does_not_unwind_the_writer() {
         !PANIC_ON_NEXT_WRITE.load(Ordering::SeqCst),
         "the injection fires once, so a retry writes for real"
     );
+}
+
+/// A panic while a refused batch is being retried row by row is still a panic the writer survives:
+/// it increments the same counter as the batch-level arm, and the event is kept for retry. Before
+/// the fix only the batch-level arm counted it, so this path retried silently.
+#[tokio::test]
+async fn a_panic_in_a_row_by_row_write_is_counted_and_keeps_the_batch() {
+    let _seam = PANIC_SEAM.lock().await;
+    let handle = crate::metrics::handle();
+    let before = panic_count(&handle.render());
+    PANIC_ON_NEXT_WRITE.store(true, Ordering::SeqCst);
+    // Never reached: the injected panic fires before the first pool use.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://u@127.0.0.1:1/db")
+        .expect("lazy pool");
+    let batch = vec![
+        CostEvent(vec![("event_key", "k1".to_string())]),
+        CostEvent(vec![("event_key", "k2".to_string())]),
+    ];
+    let pending = AtomicUsize::new(batch.len());
+    let dropped = AtomicU64::new(0);
+    let (done, transient) = insert_one_by_one(&pool, &batch, &pending, &dropped).await;
+    assert_eq!(done, 0, "the panicking event is kept, not settled");
+    assert!(
+        transient.unwrap_or_default().contains("write panicked"),
+        "the writer must retry the batch"
+    );
+    assert_eq!(
+        pending.load(Ordering::SeqCst),
+        batch.len(),
+        "the batch is kept"
+    );
+    assert_eq!(dropped.load(Ordering::SeqCst), 0, "nothing was dropped");
+    assert_eq!(
+        panic_count(&handle.render()),
+        before + 1.0,
+        "the row-by-row panic must increment the panic counter"
+    );
+    assert!(!PANIC_ON_NEXT_WRITE.load(Ordering::SeqCst));
+}
+
+/// The counter's sample value in a Prometheus exposition, or 0 while it has no sample yet.
+fn panic_count(exposition: &str) -> f64 {
+    exposition
+        .lines()
+        .find_map(|line| line.strip_prefix("strata_metering_writer_panics_total "))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0.0)
 }
 
 #[test]
