@@ -470,6 +470,10 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 supersedes: None,
                 platform_penalty: None,
                 platform_min_score: None,
+                max_chunks_per_document: crate::query::d_max_chunks_per_document(),
+                rerank_candidates: None,
+                ef_search: None,
+                exact_scan_max_chunks: None,
             };
             let resp = engine.query(tenant, &req).await?;
             if json {

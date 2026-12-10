@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use strata_rag::clients::laya::LayaClient;
 use strata_rag::config::Secret;
-use strata_rag::db::search::{ChunkFilter, dense_search, fetch_chunks, lexical_search};
+use strata_rag::db::search::{ChunkFilter, DensePath, dense_search, fetch_chunks, lexical_search};
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::error::{Result, StrataError};
@@ -961,7 +961,7 @@ async fn fused_order(engine: &Engine, leaf: Uuid, q: &[f32]) -> Vec<Uuid> {
 }
 
 #[tokio::test]
-async fn reranked_rows_come_first_then_the_rest_in_rrf_order() {
+async fn every_returned_row_is_reranked() {
     let (engine, _db) = test_engine().await;
     let leaf = birds(&engine).await;
     let q = engine
@@ -994,27 +994,21 @@ async fn reranked_rows_come_first_then_the_rest_in_rrf_order() {
     assert_eq!(hits.len(), BIRDS.len());
     let ids: Vec<Uuid> = hits.iter().map(|h| h.chunk.chunk_id).collect();
 
-    // head: exactly the first 2 fused candidates, reranked, rerank score desc
-    let mut head = ids[..2].to_vec();
-    let mut want = fused[..2].to_vec();
-    head.sort();
-    want.sort();
-    assert_eq!(head, want, "the rerank budget takes the RRF top 2");
-    let r: Vec<f32> = hits[..2]
+    // A configured budget of 2 with top_k 10: the budget grows to top_k, so the caller never
+    // receives a row the cross-encoder did not score (an unreranked row ranks below every
+    // reranked one).
+    let r: Vec<f32> = hits
         .iter()
-        .map(|h| h.scores.rerank.expect("reranked"))
+        .map(|h| h.scores.rerank.expect("every returned row is reranked"))
         .collect();
-    assert!(r[0] >= r[1], "{r:?}");
-    // the fixture must make the reranker disagree with RRF, or the head sort is untested
-    assert_ne!(
-        ids[..2],
-        fused[..2],
-        "fixture: rerank reorders the RRF head"
-    );
-
-    // tail: the remaining fused candidates, in RRF order, not reranked
-    assert_eq!(ids[2..], fused[2..]);
-    assert!(hits[2..].iter().all(|h| h.scores.rerank.is_none()));
+    assert!(r.windows(2).all(|w| w[0] >= w[1]), "rerank desc: {r:?}");
+    let mut got = ids.clone();
+    let mut want = fused.clone();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "the same candidates, reordered by the rerank");
+    // the fixture must make the reranker disagree with RRF, or the order assertion is untested
+    assert_ne!(ids, fused, "fixture: rerank reorders the RRF order");
     assert!(hits.iter().all(|h| h.scores.dense.is_some()));
 
     // top_k cuts across the boundary: 3 = 2 reranked + 1 from the tail
@@ -1053,7 +1047,7 @@ async fn reranked_rows_come_first_then_the_rest_in_rrf_order() {
 }
 
 #[tokio::test]
-async fn query_reranks_only_the_configured_budget() {
+async fn query_reranks_every_returned_row() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.rerank_candidates = 2;
     let leaf = birds(&engine).await;
@@ -1069,17 +1063,101 @@ async fn query_reranks_only_the_configured_budget() {
         .unwrap();
     assert_eq!(resp.routing.leaves, vec![leaf]);
     assert_eq!(resp.results.len(), BIRDS.len());
-    let reranked: Vec<bool> = resp
+    // top_k 10 with a configured budget of 2: the budget grows to top_k, so no returned row
+    // reaches the caller without a rerank score, and the order is the rerank score desc.
+    let scores: Vec<f32> = resp
         .results
         .iter()
-        .map(|r| r.scores.rerank.is_some())
+        .map(|r| r.scores.rerank.expect("every returned row is reranked"))
         .collect();
-    assert_eq!(reranked, [true, true, false, false, false, false]);
-    let v = serde_json::to_value(&resp.results[5].scores).unwrap();
+    assert!(
+        scores.windows(2).all(|w| w[0] >= w[1]),
+        "rerank desc: {scores:?}"
+    );
+}
+
+/// B3: the metadata filter's GIN index exists (migration 0023), so `metadata @>` can be resolved
+/// to document ids before the chunk scan instead of being tested per joined row.
+#[tokio::test]
+async fn the_metadata_filter_has_its_index() {
+    let (engine, _db) = test_engine().await;
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_indexes \
+         WHERE tablename = 'documents' AND indexname = 'documents_metadata_gin'",
+    )
+    .fetch_one(&engine.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// B5: a request knob may only make a search cheaper than the deployment's. The default config
+/// searches this small leaf set exactly; asking for `exact_scan_max_chunks: 0` takes the HNSW
+/// path instead, which the response's timings name.
+#[tokio::test]
+async fn a_request_knob_lowers_the_dense_path() {
+    let (engine, _db) = test_engine().await;
+    let _leaf = birds(&engine).await;
+    let exact = engine
+        .query(tn(), &QueryRequest::new(BIRD_QUERY))
+        .await
+        .unwrap();
     assert_eq!(
-        v["rerank"],
-        serde_json::Value::Null,
-        "un-reranked rows serialise rerank: null"
+        exact.timings_by_model[0].path,
+        Some(DensePath::Exact),
+        "the default config searches a small leaf set exactly"
+    );
+    let hnsw = engine
+        .query(
+            tn(),
+            &QueryRequest {
+                exact_scan_max_chunks: Some(0),
+                ..QueryRequest::new(BIRD_QUERY)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hnsw.timings_by_model[0].path, Some(DensePath::Hnsw));
+}
+
+/// B1: top_k is not five passages of one document. Each document contributes at most
+/// `max_chunks_per_document` chunks; `0` turns the cap off.
+#[tokio::test]
+async fn max_chunks_per_document_diversifies_the_result() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "library", "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "whales", "whales").await;
+    // one long document (many chunks) and four short ones that all match the question
+    let long = "the white whale swam past the harpoon boat in the cold sea. ".repeat(40);
+    ingest(&engine, leaf, "moby.txt", &long).await;
+    for i in 0..4 {
+        // distinct texts: the same text is the same content_hash and would be ONE document
+        ingest(
+            &engine,
+            leaf,
+            &format!("short{i}.txt"),
+            &format!("a white whale harpoon in the sea, note {i}"),
+        )
+        .await;
+    }
+    let resp = engine
+        .query(
+            tn(),
+            &QueryRequest {
+                top_k: 5,
+                max_chunks_per_document: 1,
+                ..QueryRequest::new("white whale harpoon")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.results.len(), 5, "five documents, five results");
+    let docs: std::collections::HashSet<Uuid> =
+        resp.results.iter().map(|r| r.document_id).collect();
+    assert_eq!(
+        docs.len(),
+        5,
+        "cap 1: one chunk per document, five distinct documents"
     );
 }
 
