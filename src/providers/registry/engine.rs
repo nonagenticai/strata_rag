@@ -679,6 +679,7 @@ impl Registry {
 
     async fn test(&self, tenant: Tenant, body: TestProvider) -> Result<ProviderTestResult> {
         let cap = parse_capability(&body.capability)?;
+        let model = body.model.clone();
         let region = self.deployment.region;
         let input = ProviderInput {
             base_url: body.base_url,
@@ -699,11 +700,29 @@ impl Registry {
             thinking: body.thinking,
             temperature: body.temperature,
         };
-        let mut spec = self.checked_spec(cap, input).await?;
+        let mut spec = match self.checked_spec(cap, input).await {
+            Ok(spec) => spec,
+            Err(e) if Self::probe_internal(&e) => {
+                return Ok(Self::probe_unavailable(cap, &model, &e));
+            }
+            Err(e) => return Err(e),
+        };
         if spec.api_key.is_none() {
-            let stored = rows::list(&self.pool, tenant).await?;
+            let stored = match rows::list(&self.pool, tenant).await {
+                Ok(stored) => stored,
+                Err(e) if Self::probe_internal(&e) => {
+                    return Ok(Self::probe_unavailable(cap, &model, &e));
+                }
+                Err(e) => return Err(e),
+            };
             spec.api_key = match kept_sealed(cap, &spec, &stored) {
-                Ok(Some(sealed)) => self.open_key(tenant, cap, Some(sealed))?,
+                Ok(Some(sealed)) => match self.open_key(tenant, cap, Some(sealed)) {
+                    Ok(key) => key,
+                    Err(e) if Self::probe_internal(&e) => {
+                        return Ok(Self::probe_unavailable(cap, &model, &e));
+                    }
+                    Err(e) => return Err(e),
+                },
                 Ok(None) => None,
                 Err(StrataError::ProviderRejected { .. }) => {
                     return Err(StrataError::ProviderRejected {
@@ -718,7 +737,13 @@ impl Registry {
             };
         }
         let started = std::time::Instant::now();
-        let outcome = probe_outcome(cap, &spec, self.guarded()).await?;
+        let outcome = match probe_outcome(cap, &spec, self.guarded()).await {
+            Ok(outcome) => outcome,
+            Err(e) if Self::probe_internal(&e) => {
+                return Ok(Self::probe_unavailable(cap, &model, &e));
+            }
+            Err(e) => return Err(e),
+        };
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
             %tenant,
@@ -747,6 +772,76 @@ impl Registry {
                 detail: probe_failed_message(cap, class),
             },
         })
+    }
+
+    /// A probe is a diagnostic: an error the service itself hit (a database, the key store, an
+    /// upstream it cannot reach) is reported as `ok: false`, not as the 5xx the same failure
+    /// means for a save. The answer never carries the error's own text, which can name a
+    /// database or a provider URL.
+    fn probe_internal(e: &StrataError) -> bool {
+        e.status() >= 500
+    }
+
+    /// An error no retry can fix: the deployment has no provider key store
+    /// (`STRATA_PROVIDER_KEY` unset) or an unusable configuration. Reported as `misconfigured`,
+    /// with advice that does not tell the caller to retry.
+    fn probe_permanent(e: &StrataError) -> bool {
+        matches!(
+            e,
+            StrataError::ProviderKeyUnavailable(_) | StrataError::Config(_)
+        )
+    }
+
+    /// `ok: false` for an error the service itself hit. The real error is logged server-side —
+    /// WARN for a permanent misconfiguration, ERROR for a transient fault — with the capability
+    /// and provider model, never the URL or key. The answer carries only the class and a safe
+    /// detail; the error's own text can name a database or a provider URL, so it stays in the log.
+    fn probe_unavailable(cap: Capability, model: &str, e: &StrataError) -> ProviderTestResult {
+        let permanent = Self::probe_permanent(e);
+        if permanent {
+            tracing::warn!(
+                capability = %cap,
+                model = %model,
+                code = e.code(),
+                error = %e,
+                "provider test probe cannot run: deployment misconfigured"
+            );
+        } else {
+            tracing::error!(
+                capability = %cap,
+                model = %model,
+                code = e.code(),
+                error = %e,
+                "provider test probe could not run"
+            );
+        }
+        let (error_class, detail) = if permanent {
+            (
+                "misconfigured",
+                format!(
+                    "{cap}: the probe could not run because this deployment's provider \
+                     configuration is incomplete; an operator must fix it before the probe can \
+                     succeed"
+                ),
+            )
+        } else {
+            (
+                "internal",
+                format!(
+                    "{cap}: the probe could not run because the service is temporarily \
+                     unavailable; retry"
+                ),
+            )
+        };
+        ProviderTestResult {
+            ok: false,
+            capability: cap.as_str(),
+            model: model.to_string(),
+            latency_ms: 0,
+            dims: None,
+            error_class: Some(error_class),
+            detail,
+        }
     }
 
     async fn store_view(
