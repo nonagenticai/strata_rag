@@ -259,6 +259,39 @@ async fn chat_sse(
     ([(header::CONTENT_TYPE, "text/event-stream")], frames)
 }
 
+const SLOW_DELTAS: usize = 200;
+
+/// The answer [`chat_many_deltas_sse`] streams, one word per delta.
+fn many_deltas_answer() -> String {
+    (0..SLOW_DELTAS)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A provider whose answer arrives as 200 content deltas in one SSE body — more than the stream
+/// route's 64-frame queue, so a client that has not started reading makes it fill.
+async fn chat_many_deltas_sse(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    seen.0.lock().unwrap().push((auth, body));
+    let mut frames = String::new();
+    for i in 0..SLOW_DELTAS {
+        let sep = if i + 1 == SLOW_DELTAS { "" } else { " " };
+        frames.push_str(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"w{i}{sep}\"}}}}]}}\n\n"
+        ));
+    }
+    frames.push_str("data: [DONE]\n\n");
+    ([(header::CONTENT_TYPE, "text/event-stream")], frames)
+}
+
 #[tokio::test]
 async fn ask_prepared_streams_content_deltas_and_returns_the_same_answer() {
     let (engine, _db) = test_engine().await;
@@ -454,6 +487,73 @@ async fn the_stream_route_rewrites_a_marker_split_across_deltas() {
         "the visitor reads the article's real URL while the answer streams"
     );
     let done = done.expect("the stream ends with done");
+    assert_eq!(
+        joined,
+        done["answer"].as_str().unwrap(),
+        "the deltas concatenate to the answer `done` carries"
+    );
+}
+
+/// Through the real router, with the consumer slow: the provider streams 200 deltas into a
+/// 64-frame queue and nothing polls the body until the producer is done. Deltas that do not fit
+/// are held and coalesced, never dropped, so the concatenated deltas still equal `done`'s answer.
+#[tokio::test]
+async fn the_stream_route_loses_no_delta_when_the_consumer_is_slow() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_many_deltas_sse))
+            .with_state(Seen::default()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let app = strata_rag::api::router(Arc::new(engine));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ask/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"query": "quantum photons"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(common::with_tenant(req)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Nothing polls the body yet, so the spawned producer runs to completion against the queue.
+    // A second is far more than the mock provider and one local query need; the point is that the
+    // producer has finished (and filled the queue) before the first poll.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut deltas: Vec<String> = Vec::new();
+    let mut done: Option<Value> = None;
+    let mut event = String::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("event: ") {
+            event = name.to_string();
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            match event.as_str() {
+                "delta" => deltas.push(
+                    serde_json::from_str::<Value>(data).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                ),
+                "done" => done = Some(serde_json::from_str(data).unwrap()),
+                _ => {}
+            }
+        }
+    }
+    let done = done.expect("the stream ends with done");
+    let joined = deltas.concat();
+    assert_eq!(
+        joined,
+        many_deltas_answer(),
+        "every delta reaches the client"
+    );
     assert_eq!(
         joined,
         done["answer"].as_str().unwrap(),
