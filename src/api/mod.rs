@@ -366,7 +366,9 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
     tokio::pin!(server);
     tokio::select! {
         r = &mut server => r?,
-        _ = sig_rx.wait_for(|s| *s) => {
+        // the guard `wait_for` returns is not `Send`; consume it inside the block so it is
+        // dropped before the arm body, and `serve`'s future stays `Send`
+        _ = async { let _ = sig_rx.wait_for(|s| *s).await; } => {
             match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, &mut server).await {
                 Ok(r) => r?,
                 Err(_) => tracing::warn!(
