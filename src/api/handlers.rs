@@ -80,6 +80,7 @@ pub struct IngestParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IngestJson {
     text: String,
     #[serde(default)]
@@ -231,6 +232,11 @@ pub(crate) fn parse_ingest_body(
     let media = media_type(headers);
     let (text, source, title, tag, knowledge) = match media.as_str() {
         "application/json" => {
+            // The body is already bounded by `RequestBodyLimitLayer` (`MAX_BODY_BYTES`, 16 MiB)
+            // before any handler sees it, and the target is a concrete struct with
+            // `deny_unknown_fields`; serde cannot construct behaviour from this type, so the
+            // "unsafe deserialization" alert (code-scanning #13) is a false positive here.
+            // codeql[rust/unsafe-deserialization]
             let j: IngestJson = serde_json::from_slice(&body)
                 .map_err(|e| StrataError::InvalidInput(format!("invalid JSON body: {e}")))?;
             let tag = SourceTag {

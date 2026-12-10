@@ -443,6 +443,9 @@ Each document can carry its caller-side provenance. Send these fields in the JSO
 | `supersedes` | JSON only. Topic keys the document overrides (tenant documents shadowing platform ones); same limits |
 | `provenance` | JSON only. `{source_url, license, retrieved_at}` (non-blank, `retrieved_at` RFC 3339), stored as `metadata.provenance`. Required in a platform store, with a licence on `STRATA_PLATFORM_LICENSES` (422 otherwise) |
 
+`text` and the fields above are the whole body: an unknown JSON field is `422 invalid_input`
+rather than silently ignored, so a misspelt `source_id` cannot quietly bypass dedup.
+
 The three source fields come back in the ingest response, in each item of
 `GET /api/stores/{id}/documents` (filter with `?source_id=`, which works with `cursor`), and in
 each `results[]` hit of `/api/query` and `/api/ask`. `topic_keys` and `supersedes` come back in

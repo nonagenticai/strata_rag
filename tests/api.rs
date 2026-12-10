@@ -235,6 +235,24 @@ async fn ingest_text_plain_201_then_200_then_delete_204() {
     assert_error(s, &v, StatusCode::NOT_FOUND, "not_found");
 }
 
+/// A misspelt JSON field is rejected, not silently dropped: `source_id` drives dedup, so an
+/// ignored typo would create a duplicate document under a different key.
+#[tokio::test]
+async fn ingest_json_unknown_field_is_422_invalid_input() {
+    let (app, _db) = app().await;
+    let (_root, leaf) = make_tree(&app).await;
+    let (s, v) = send(
+        &app,
+        json_req(
+            "POST",
+            &format!("/api/stores/{leaf}/documents"),
+            json!({"text": "A whale.", "source_Id": "typo"}),
+        ),
+    )
+    .await;
+    assert_error(s, &v, StatusCode::UNPROCESSABLE_ENTITY, "invalid_input");
+}
+
 #[tokio::test]
 async fn get_document_returns_provenance_and_ordered_passages() {
     let (app, _db) = app().await;
