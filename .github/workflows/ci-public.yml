@@ -13,6 +13,11 @@
 #
 # Nothing here needs a repository secret. The only token is the automatic one, used to publish
 # the image from main.
+#
+# ⛔ THE JOB BELOW MUST STAY NAMED `ci`. With a reusable workflow, GitHub prefixes every check run
+# with the CALLING job's name, so the ruleset's required checks are `ci / checks`,
+# `ci / no-private-refs` and `ci / secret-scan` (it required the bare names while the job bodies
+# lived here). Renaming the job silently makes every pull request unmergeable.
 name: ci
 
 on:
