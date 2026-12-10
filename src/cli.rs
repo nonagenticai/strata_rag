@@ -262,10 +262,15 @@ impl From<KindArg> for StoreKind {
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("strata_rag=info"));
-    let _ = tracing_subscriber::fmt()
+    // `init_tracing` is public and an embedder may have installed a subscriber already; say so
+    // instead of leaving the process silently without logs.
+    if let Err(e) = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
-        .try_init();
+        .try_init()
+    {
+        eprintln!("strata: a tracing subscriber is already installed: {e}");
+    }
 }
 
 pub async fn run(cli: Cli) -> Result<ExitCode> {

@@ -196,6 +196,9 @@ pub struct Config {
     /// Concurrent async ingests one process runs (`STRATA_INGEST_CONCURRENCY`, default 2): a
     /// further request is a retryable 409 (`crate::ingest_jobs`).
     pub ingest_concurrency: usize,
+    /// Concurrent re-embed copies one process runs (`STRATA_REEMBED_COPY_CONCURRENCY`, default
+    /// 2): each one holds a permit for its whole life, and a further request is a retryable 409.
+    pub reembed_copy_concurrency: usize,
     /// Most pooled Postgres connections per process (`STRATA_DB_MAX_CONNECTIONS`, default 16).
     /// The deployment's pgbouncer `pool_size` must cover this x (replicas + surge).
     pub db_max_connections: u32,
@@ -341,6 +344,7 @@ impl Config {
                 .to_string(),
             query_embed_cache: parse(env, "STRATA_QUERY_EMBED_CACHE", "1024")?,
             ingest_concurrency: parse(env, "STRATA_INGEST_CONCURRENCY", "2")?,
+            reembed_copy_concurrency: parse(env, "STRATA_REEMBED_COPY_CONCURRENCY", "2")?,
             db_max_connections: parse(env, "STRATA_DB_MAX_CONNECTIONS", "16")?,
             db_idle_timeout_s: parse(env, "STRATA_DB_IDLE_TIMEOUT_S", "120")?,
             db_max_lifetime_s: parse(env, "STRATA_DB_MAX_LIFETIME_S", "1800")?,
@@ -434,6 +438,11 @@ impl Config {
         if self.ingest_concurrency == 0 {
             return Err(config_err(
                 "STRATA_INGEST_CONCURRENCY must be >= 1".to_string(),
+            ));
+        }
+        if self.reembed_copy_concurrency == 0 {
+            return Err(config_err(
+                "STRATA_REEMBED_COPY_CONCURRENCY must be >= 1".to_string(),
             ));
         }
         if self.db_max_connections == 0 {

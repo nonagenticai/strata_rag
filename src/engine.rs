@@ -65,6 +65,10 @@ pub struct Engine {
     /// Concurrent async ingests this process runs (`STRATA_INGEST_CONCURRENCY`); a job holds one
     /// permit for its whole life (`crate::ingest_jobs`).
     pub ingest_slots: Arc<tokio::sync::Semaphore>,
+    /// Concurrent re-embed copies this process runs (`STRATA_REEMBED_COPY_CONCURRENCY`). Each
+    /// copy holds one permit for its whole life; a request beyond the cap is refused with a
+    /// retryable 409 instead of piling another job onto the pool and the CPU.
+    pub reembed_slots: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -484,6 +488,7 @@ impl Engine {
             metering: None,
             query_cache: crate::query_cache::QueryEmbedCache::new(cfg.query_embed_cache),
             ingest_slots: Arc::new(tokio::sync::Semaphore::new(cfg.ingest_concurrency)),
+            reembed_slots: Arc::new(tokio::sync::Semaphore::new(cfg.reembed_copy_concurrency)),
             cfg,
             eval_slots: EvalSlots::default(),
             eval_tasks: Arc::default(),

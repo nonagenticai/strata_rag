@@ -235,6 +235,20 @@ impl Engine {
             .bind(ids.as_slice())
             .fetch_one(&self.pool)
             .await?;
+        // One permit per running copy, taken BEFORE the job row: a refused request leaves no
+        // orphan `running` job behind, and the cap bounds how many copies compete for the pool
+        // and the CPU.
+        let permit = self
+            .reembed_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StrataError::Conflict {
+                message: format!(
+                    "{} re-embed copies are already running; retry when one finishes",
+                    self.cfg.reembed_copy_concurrency
+                ),
+                retryable: true,
+            })?;
         let job = Uuid::now_v7();
         let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO reembed_copy_jobs (id, tenant, source_store, target_store, embed_model, \
@@ -262,6 +276,8 @@ impl Engine {
         let engine = Arc::clone(self);
         let caller = crate::metering::current_caller();
         tokio::spawn(crate::metering::with_caller(caller, async move {
+            // Held for the copy's whole life; released when this task ends, panics included.
+            let _permit = permit;
             engine
                 .supervise_reembed_copy(tenant, job, source, target, copy_vectors)
                 .await;

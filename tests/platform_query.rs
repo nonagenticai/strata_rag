@@ -41,7 +41,11 @@ async fn app(metered: bool) -> (Router, common::TestDb, Option<Receiver<CostEven
     } else {
         (engine, None)
     };
-    (strata_rag::api::router(Arc::new(engine)), db, rx)
+    (
+        strata_rag::api::router(Arc::new(engine)).expect("router"),
+        db,
+        rx,
+    )
 }
 
 /// Sends `method uri` as `tenant`, with a JSON `body` when given.

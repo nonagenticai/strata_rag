@@ -326,7 +326,7 @@ async fn mixed() -> (Arc<Engine>, common::TestDb, [Uuid; 4]) {
         Arc::new(strata_rag::text::WhitespaceCounter),
         test_config(),
     ));
-    let app = strata_rag::api::router(engine.clone());
+    let app = strata_rag::api::router(engine.clone()).expect("router");
     let (a, b) = (mock(false).await, mock(true).await);
     put(
         &app,
