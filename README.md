@@ -300,10 +300,23 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
   job carries `copy_vectors` (migration 0018).
 - `GET /api/stores/{id}/reembed-copy/{job}` → the job; `state` `running` | `done` | `failed`
   (`error`). A running job whose process stopped beating for 60 s reads `failed` (`interrupted`).
+- `POST /api/stores/{id}/reembed` → `202` with the job
+  `{job, store_id, kind: "reembed", state: "running", source: "reembed", chunks, started_at,
+  detail}`. A background task re-embeds the whole tree **in place** with the tenant's current
+  embed provider — every chunk and every store's description, the rollups recomputed and the tree
+  re-tagged, all in one transaction at the end, so queries answer in the old model until it
+  finishes. `{id}` must be the tree's root (`422 invalid_input` otherwise); one re-embed per
+  store at a time (`409 conflict`, not retryable) and one process runs at most
+  `STRATA_REEMBED_COPY_CONCURRENCY` re-embeds (`409 conflict`, retryable). The job row carries no
+  work: a job that reads `interrupted` is retried by sending the request again.
+- `GET /api/stores/{id}/reembed/{job}` → the job; `done` adds
+  `detail: {stores, chunks, embed_model}`, `failed` carries `error`. Tenant- and store-scoped, and
+  it does not answer an ingest job's id (nor the ingest route a re-embed's).
 
 The agent's flow to move a store to another model: create an empty root, `PUT` its providers with
 the new embed (re-tag), `POST .../reembed-copy` from the old root into it, poll the job, then query
-with `root_id` = the new root.
+with `root_id` = the new root. To switch a tree to a new provider **in place** instead, `PUT` the
+tree's providers and `POST .../reembed` on its root.
 
 Keys at rest: AES-256-GCM under `STRATA_PROVIDER_KEY` (base64 of 32 random bytes:
 `openssl rand -base64 32`), a random 96-bit nonce per write, `tenant || capability` (a store
