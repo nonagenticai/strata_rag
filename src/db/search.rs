@@ -143,7 +143,7 @@ pub const MIN_EF_SEARCH: u32 = 1;
 pub const MAX_EF_SEARCH: u32 = 1000;
 
 /// `STRATA_EXACT_SCAN_MAX_CHUNKS` when unset: leaf sets of at most this many chunks are searched
-/// exactly. The scale harness (`scripts/scale_harness/RESULTS.md`) measured, at ~1M chunks dim 256,
+/// exactly. The scale harness (`scripts/scale_harness/out/tables.md`) measured, at ~1M chunks dim 256,
 /// the HNSW path on a 61-chunk tenant leaf set at recall@10 0.66–0.71 with 75–82% short results (the
 /// planner estimates the `ARRAY(subquery)` leaf filter at ~5,040 rows whatever its real size, so it
 /// always takes the index, and the filtered iterative scan runs out of memory budget first). At the
