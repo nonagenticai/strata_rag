@@ -610,9 +610,10 @@ pub struct PruneParams {
         (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
         (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
         (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store_id names an unknown store or another tenant's", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
         (status = 409, description = "empty_sync_run: a leaf was left untouched (also carries the four report fields)", body = super::openapi::ApiError),
-        (status = 422, description = "neither except_run nor all=true was given", body = super::openapi::ApiError),
+        (status = 422, description = "except_run and all=true are both absent or both given, or store_id names a router store (documents live in leaves)", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
     ),
