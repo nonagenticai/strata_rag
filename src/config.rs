@@ -207,6 +207,15 @@ pub struct Config {
     /// Seconds before a pooled connection is recycled regardless of use
     /// (`STRATA_DB_MAX_LIFETIME_S`, default 1800).
     pub db_max_lifetime_s: u64,
+    /// Milliseconds one SQL statement may run before Postgres cancels it
+    /// (`STRATA_DB_STATEMENT_TIMEOUT_MS`, default 30000; 0 = off). Set on every pooled
+    /// connection, never on the migration connection (a rewrite migration may legitimately run
+    /// past it).
+    pub db_statement_timeout_ms: u64,
+    /// Milliseconds a non-streaming HTTP request may take before the API answers 408
+    /// (`STRATA_REQUEST_TIMEOUT_MS`, default 60000). `/api/ask`, `/api/ask/stream`, `/health`,
+    /// `/ready` and `/metrics` are deliberately exempt (generation and probes may run long).
+    pub request_timeout_ms: u64,
     /// `STRATA_PLATFORM_OWNER` (non-nil uuid): the tenant owning platform knowledge packs
     /// (`crate::platform`). Unset = platform knowledge off; every `/api/platform` route is 404.
     pub platform_owner: Option<Tenant>,
@@ -255,6 +264,8 @@ impl fmt::Debug for Config {
             .field("db_max_connections", &self.db_max_connections)
             .field("db_idle_timeout_s", &self.db_idle_timeout_s)
             .field("db_max_lifetime_s", &self.db_max_lifetime_s)
+            .field("db_statement_timeout_ms", &self.db_statement_timeout_ms)
+            .field("request_timeout_ms", &self.request_timeout_ms)
             .field("platform_owner", &self.platform_owner)
             .field("platform_licenses", &self.platform_licenses)
             .field("platform_penalty", &self.platform_penalty)
@@ -343,6 +354,8 @@ impl Config {
             db_max_connections: parse(env, "STRATA_DB_MAX_CONNECTIONS", "16")?,
             db_idle_timeout_s: parse(env, "STRATA_DB_IDLE_TIMEOUT_S", "120")?,
             db_max_lifetime_s: parse(env, "STRATA_DB_MAX_LIFETIME_S", "1800")?,
+            db_statement_timeout_ms: parse(env, "STRATA_DB_STATEMENT_TIMEOUT_MS", "30000")?,
+            request_timeout_ms: parse(env, "STRATA_REQUEST_TIMEOUT_MS", "60000")?,
             platform_owner: get(env, "STRATA_PLATFORM_OWNER")
                 .map(|raw| {
                     Tenant::parse(raw).map_err(|_| {
@@ -445,6 +458,11 @@ impl Config {
                 "STRATA_DB_IDLE_TIMEOUT_S must be >= 1".to_string(),
             ));
         }
+        if self.request_timeout_ms == 0 {
+            return Err(config_err(
+                "STRATA_REQUEST_TIMEOUT_MS must be >= 1".to_string(),
+            ));
+        }
         if self.license_app_keys.is_empty() {
             return Err(config_err(
                 "STRATA_LICENSE_APP_KEYS must name at least one app key".to_string(),
@@ -493,6 +511,8 @@ impl Config {
             max_connections: self.db_max_connections,
             idle_timeout: std::time::Duration::from_secs(self.db_idle_timeout_s),
             max_lifetime: std::time::Duration::from_secs(self.db_max_lifetime_s),
+            // 0 disables the server-side limit.
+            statement_timeout: std::time::Duration::from_millis(self.db_statement_timeout_ms),
         }
     }
 }
@@ -841,6 +861,8 @@ mod tests {
             ("STRATA_DB_MAX_CONNECTIONS", "4"),
             ("STRATA_DB_IDLE_TIMEOUT_S", "30"),
             ("STRATA_DB_MAX_LIFETIME_S", "600"),
+            ("STRATA_DB_STATEMENT_TIMEOUT_MS", "250"),
+            ("STRATA_REQUEST_TIMEOUT_MS", "1500"),
             ("LAYA_LICENSE_TOKEN", "laya-secret-value"),
         ]))
         .expect("valid overrides");
@@ -863,8 +885,10 @@ mod tests {
                 max_connections: 4,
                 idle_timeout: std::time::Duration::from_secs(30),
                 max_lifetime: std::time::Duration::from_secs(600),
+                statement_timeout: std::time::Duration::from_millis(250),
             }
         );
+        assert_eq!(c.request_timeout_ms, 1500);
         assert_eq!(
             c.laya_token.as_ref().map(Secret::expose),
             Some("laya-secret-value")

@@ -351,6 +351,18 @@ without that default — `chat` replaced the old `vllm` component and checks `GE
 a down provider adds `embed_error` / `rerank_error` / `chat_error` with its error class), so the healthcheck shows the
 server is up, not that its dependencies are.
 
+`/ready` is the readiness probe: `200 {"ready":true,"db":"ok"}` when the database answers a bare
+`SELECT 1` within 2 s, `503 {"ready":false,"db":"down"}` otherwise. It deliberately does not run the
+provider probes — a probe firing every 10 s must not become recurring embed/rerank traffic — so a
+pod whose database is gone leaves the Ready endpoints instead of staying in.
+
+`STRATA_REQUEST_TIMEOUT_MS` (default `60000`) bounds every non-streaming route; past it the API
+answers `408 {"error":{"code":"request_timeout",...}}`. `/api/ask`, `/api/ask/stream`, `/health`,
+`/ready` and `/metrics` are exempt (a long answer or a probe is not a hung request).
+`STRATA_DB_STATEMENT_TIMEOUT_MS` (default `30000`, `0` = off) sets `statement_timeout` on every
+pooled connection; the migration connection runs without it, so a rewrite migration is not cut
+short.
+
 ```sh
 docker build -t strata-rag .
 docker run -d --name strata-rag -p 127.0.0.1:8092:8092 --read-only \

@@ -36,9 +36,9 @@ use crate::config::{ApiToken, Config, TokenScope};
 use crate::error::StrataError;
 use crate::tenant::{Tenant, resolve_tenant};
 
-/// The only paths served without a token (and without a tenant): the probe and the Prometheus
+/// The only paths served without a token (and without a tenant): the probes and the Prometheus
 /// scrape. Matched exactly.
-pub const PUBLIC_PATHS: [&str; 2] = ["/health", crate::metrics::METRICS_PATH];
+pub const PUBLIC_PATHS: [&str; 3] = ["/health", "/ready", crate::metrics::METRICS_PATH];
 
 /// The request header naming the tenant: a bare uuid.
 pub const TENANT_HEADER: HeaderName = HeaderName::from_static("x-tenant-id");
