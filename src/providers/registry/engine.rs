@@ -1,51 +1,33 @@
-//! Per-request provider resolution and the tenant / store provider-config API (spec §4.1, D83).
-//!
-//! Resolution for a request, per capability: when the request acts on a store, the registration
-//! nearest to it (`store_providers`: the store's own row, else its nearest ancestor's; embed,
-//! rerank and chat, D92) → the tenant's registration → else (dev deployment only) the `providers.toml`
-//! default → else the capability is unconfigured, and the first call that needs it fails with
-//! `409 provider_not_configured`.
-//!
-//! Built clients are cached per `(tenant or store, capability)`, keyed by the row's `updated_at`.
-//! Every resolution reads the tenant's `(capability, updated_at)` pairs and, for a store, its
-//! lineage's (one indexed query each), so a PUT on any replica switches every replica on its next
-//! request; the replica that took the PUT also drops its entries at once. A cached client keeps
-//! its own query / bulk slots across requests.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use sqlx::types::chrono::{DateTime, Utc};
 
-use super::crypto::{KeyCipher, Sealed};
-use super::deployment::{Deployment, Mode};
-use super::{Capability, DEFAULT_CONCURRENCY, ProviderSpec, Rejection, validate};
 use crate::clients::chat::{ChatClient, ChatOptions};
 use crate::clients::embed::EmbedClient;
-use crate::clients::provider::error_class;
 use crate::clients::rerank::RerankClient;
-use crate::config::{Secret, redact_url};
+use crate::config::Secret;
 use crate::db::providers::{self as rows, ProviderRow};
 use crate::error::{Result, StrataError};
 use crate::inference::{ChatLane, EmbedLane, InferenceHandle, LaneFault, Limits, RerankLane};
 use crate::metering::ProviderMeta;
+use crate::providers::crypto::{KeyCipher, Sealed};
+use crate::providers::deployment::{Deployment, Mode};
+use crate::providers::{Capability, ProviderSpec, Rejection, validate};
 use crate::tenant::Tenant;
 use crate::vecmath::DIM;
 
-/// Longest `timeout_ms` a tenant may register (a slow tenant provider holds query slots).
-pub const MAX_TENANT_EMBED_TIMEOUT_MS: u64 = 30_000;
-pub const MAX_TENANT_RERANK_TIMEOUT_MS: u64 = 15_000;
-/// Chat generates (an answer of up to 8192 tokens), so it may be slower: 300 s covers the full
-/// token cap at about 7.5 tok/s with headroom. Applies to tenant registrations only; the
-/// deployment `[default.chat]` is bounded by `MAX_TIMEOUT_MS` (600 s) alone.
-pub const MAX_TENANT_CHAT_TIMEOUT_MS: u64 = 300_000;
-
-/// Upper bound for one registration probe (connect + call + retries).
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound for a chat registration probe: the provider's `timeout_ms`, at most this.
-pub const CHAT_PROBE_TIMEOUT_MAX: Duration = Duration::from_secs(30);
+use super::probe::{kept_sealed, probe, probe_failed_message, probe_outcome};
+use super::types::{
+    CapabilityView, DefaultView, PreparedStoreProviders, ProviderInput, ProviderTestResult,
+    ProviderView, ProvidersView, PutProviders, PutStoreProviders, STORE_CAPABILITIES,
+    STORE_UNCONFIGURED, StoreCapabilityView, StoreProvidersView, TestProvider, UNCONFIGURED,
+    parse_capability,
+};
+use super::{
+    MAX_TENANT_CHAT_TIMEOUT_MS, MAX_TENANT_EMBED_TIMEOUT_MS, MAX_TENANT_RERANK_TIMEOUT_MS,
+};
 
 /// Deployment-wide lane settings applied to every resolved embed provider.
 #[derive(Debug, Clone, Copy)]
@@ -67,7 +49,7 @@ impl Default for LaneLimits {
 }
 
 #[derive(Clone)]
-enum Lane {
+pub(super) enum Lane {
     Embed(Arc<EmbedLane>),
     Rerank(Arc<RerankLane>),
     Chat(Arc<ChatLane>),
@@ -163,7 +145,7 @@ fn build_rerank(spec: &ProviderSpec, guarded: bool, owner: Owner) -> Result<Arc<
     ))
 }
 
-fn chat_client(spec: &ProviderSpec, guarded: bool) -> Result<ChatClient> {
+pub(super) fn chat_client(spec: &ProviderSpec, guarded: bool) -> Result<ChatClient> {
     ChatClient::with_guard(
         &spec.base_url,
         spec.api_key.clone(),
@@ -192,7 +174,12 @@ fn build_chat(
 }
 
 /// A tenant registration's lane.
-fn build(cap: Capability, spec: &ProviderSpec, limits: LaneLimits, guarded: bool) -> Result<Lane> {
+pub(super) fn build(
+    cap: Capability,
+    spec: &ProviderSpec,
+    limits: LaneLimits,
+    guarded: bool,
+) -> Result<Lane> {
     Ok(match cap {
         Capability::Embed => Lane::Embed(build_embed(spec, limits, guarded, Owner::Tenant)?),
         Capability::Rerank => Lane::Rerank(build_rerank(spec, guarded, Owner::Tenant)?),
@@ -229,304 +216,14 @@ fn rejected(r: Rejection) -> StrataError {
         message: r.message,
     }
 }
-
-/// `PUT /api/tenant/providers` body: the tenant's whole provider set. A capability left out or
-/// `null` is removed.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PutProviders {
-    #[serde(default)]
-    pub embed: Option<ProviderInput>,
-    #[serde(default)]
-    pub rerank: Option<ProviderInput>,
-    #[serde(default)]
-    pub chat: Option<ProviderInput>,
-}
-
-/// One capability in a PUT. `api_key` is write-only: omitted = keep the stored key (same
-/// `base_url` only). `Debug` redacts it.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderInput {
-    pub base_url: String,
-    pub dialect: String,
-    pub model: String,
-    #[serde(default)]
-    pub model_id: Option<String>,
-    #[serde(default)]
-    pub dims: Option<i32>,
-    pub regions: Vec<String>,
-    pub zdr: bool,
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-    #[serde(default)]
-    pub concurrency: Option<usize>,
-    #[serde(default)]
-    pub api_key: Option<Secret>,
-    /// Chat only: `chat_template_kwargs.enable_thinking` (a vLLM extension); omitted = not sent.
-    #[serde(default)]
-    pub thinking: Option<bool>,
-    /// Chat only; omitted = not sent (the server's default).
-    #[serde(default)]
-    pub temperature: Option<f64>,
-}
-
-impl ProviderInput {
-    fn into_spec(self, cap: Capability) -> ProviderSpec {
-        ProviderSpec {
-            // not trimmed: whitespace is refused by the URL check, never silently fixed
-            base_url: self.base_url.trim_end_matches('/').to_string(),
-            dialect: self.dialect.trim().to_string(),
-            model: self.model.trim().to_string(),
-            model_id: self.model_id.map(|m| m.trim().to_string()),
-            dims: self.dims,
-            regions: self.regions.iter().map(|r| r.trim().to_string()).collect(),
-            zdr: self.zdr,
-            timeout_ms: self.timeout_ms.unwrap_or(cap.default_timeout_ms()),
-            concurrency: self.concurrency.unwrap_or(DEFAULT_CONCURRENCY),
-            api_key: self.api_key,
-            thinking: self.thinking,
-            temperature: self.temperature,
-        }
-    }
-}
-
-/// `PUT /api/stores/{id}/providers` body: the store's own provider set. A capability left out or
-/// `null` is removed (the store then inherits it). Any other field is refused (422).
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PutStoreProviders {
-    #[serde(default)]
-    pub embed: Option<ProviderInput>,
-    #[serde(default)]
-    pub rerank: Option<ProviderInput>,
-    /// Chat per store (D92, migration 0017): `/api/ask` and query expansion from this store.
-    #[serde(default)]
-    pub chat: Option<ProviderInput>,
-}
-
-/// `POST /api/tenant/providers/test` body: one provider to try without saving it (06 §3 A3).
-/// The same fields as a registration plus `capability`; `regions`, `zdr` and (embed) `dims` are
-/// save-time declarations a probe cannot check, so omitted they take the values this deployment
-/// accepts (the deployment region, `zdr = true`, 1024) and the save still enforces them. `api_key`
-/// omitted = the tenant's stored key of that capability when `base_url` is unchanged. `Debug`
-/// redacts the key.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TestProvider {
-    pub capability: String,
-    pub base_url: String,
-    pub dialect: String,
-    pub model: String,
-    #[serde(default)]
-    pub model_id: Option<String>,
-    #[serde(default)]
-    pub dims: Option<i32>,
-    #[serde(default)]
-    pub regions: Option<Vec<String>>,
-    #[serde(default)]
-    pub zdr: Option<bool>,
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-    /// Accepted so a registration body can be tried as is; validated, unused by the one call.
-    #[serde(default)]
-    pub concurrency: Option<usize>,
-    #[serde(default)]
-    pub api_key: Option<Secret>,
-    #[serde(default)]
-    pub thinking: Option<bool>,
-    #[serde(default)]
-    pub temperature: Option<f64>,
-}
-
-/// `POST /api/tenant/providers/test` answer. A provider that answers badly is `ok: false` with
-/// its error class (never a 5xx); `detail` never carries the key or the URL.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ProviderTestResult {
-    pub ok: bool,
-    pub capability: &'static str,
-    pub model: String,
-    /// Wall time of the probe call.
-    pub latency_ms: u64,
-    /// Embed only, on success: the vector size the provider returned (the probe refuses any
-    /// other than the schema's).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dims: Option<usize>,
-    /// On failure: `auth`, `retryable`, `invalid_request`, `invalid_response`, `timeout` or
-    /// `internal`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error_class: Option<&'static str>,
-    pub detail: String,
-}
-
-fn parse_capability(s: &str) -> Result<Capability> {
-    Capability::ALL
-        .into_iter()
-        .find(|c| c.as_str() == s.trim())
-        .ok_or_else(|| StrataError::ProviderRejected {
-            code: "unknown_capability",
-            message: format!(
-                "capability {s:?} is not one strata_rag serves (embed, rerank or chat)"
-            ),
-        })
-}
-
-/// The capabilities a store can bind (`store_providers`, migrations 0016 and 0017).
-pub const STORE_CAPABILITIES: [Capability; 3] =
-    [Capability::Embed, Capability::Rerank, Capability::Chat];
-
-/// A store PUT that passed validation and its live probes, keys sealed for the store: what the
-/// engine writes in its store transaction ([`crate::db::providers::store_upsert`]).
-pub struct PreparedStoreProviders {
-    pub set: Vec<(Capability, ProviderSpec, Option<Sealed>)>,
-    /// A lane of the new embed registration (for the store's own `desc_vec` when its model
-    /// changes); `None` without an embed registration or on fixed providers.
-    embed_lane: Option<Arc<EmbedLane>>,
-}
-
-impl std::fmt::Debug for PreparedStoreProviders {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedStoreProviders")
-            .field(
-                "set",
-                &self.set.iter().map(|(c, s, _)| (c, s)).collect::<Vec<_>>(),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-impl PreparedStoreProviders {
-    /// The embed registration's model identity (`stores.embed_model` format), if one is set.
-    pub fn embed_model_id(&self) -> Option<String> {
-        self.set
-            .iter()
-            .find(|(c, _, _)| *c == Capability::Embed)
-            .map(|(_, spec, _)| spec.embed_model_id())
-    }
-
-    /// The new embed registration as an inference handle (embed only).
-    pub fn embed_handle(&self) -> Option<InferenceHandle> {
-        self.embed_lane
-            .clone()
-            .map(|l| InferenceHandle::from_lanes(Some(l), None, None))
-    }
-}
-
-/// `GET /api/stores/{id}/providers` (and the PUT / DELETE answer): per capability the store
-/// binds, which registration a request on this store uses and its settings. Never a key.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct StoreProvidersView {
-    pub store_id: uuid::Uuid,
-    /// The model that made the store's vectors (`stores.embed_model`).
-    pub embed_model: String,
-    pub embed: StoreCapabilityView,
-    pub rerank: StoreCapabilityView,
-    pub chat: StoreCapabilityView,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct StoreCapabilityView {
-    /// `store` (this store's own row), `ancestor` (inherited from `from_store`), `tenant`,
-    /// `default` (the dev deployment default) or `unconfigured`.
-    pub source: &'static str,
-    /// The ancestor whose row is inherited (`source = "ancestor"` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from_store: Option<uuid::Uuid>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderView>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub default: Option<DefaultView>,
-}
-
-/// `GET /api/tenant/providers` (and the PUT answer): per capability, where the provider comes
-/// from and its settings. Never a key.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ProvidersView {
-    pub embed: CapabilityView,
-    pub rerank: CapabilityView,
-    pub chat: CapabilityView,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct CapabilityView {
-    /// `tenant` (a registration), `default` (the dev deployment default) or `unconfigured`.
-    pub source: &'static str,
-    /// A tenant registration's settings.
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderView>,
-    /// A dev default: what it is, never where (no `base_url`, no regions).
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub default: Option<DefaultView>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct DefaultView {
-    pub dialect: String,
-    pub model: String,
-    pub dims: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ProviderView {
-    pub base_url: String,
-    pub dialect: String,
-    pub model: String,
-    pub model_id: Option<String>,
-    pub dims: Option<i32>,
-    pub regions: Vec<String>,
-    pub zdr: bool,
-    pub timeout_ms: u64,
-    pub concurrency: usize,
-    pub has_api_key: bool,
-    /// Chat only; omitted when not set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<bool>,
-    /// Chat only; omitted when not set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    /// RFC 3339 (UTC, microseconds); `null` for a default.
-    pub updated_at: Option<String>,
-}
-
-impl ProviderView {
-    fn of(
-        cap: Capability,
-        spec: &ProviderSpec,
-        has_api_key: bool,
-        updated_at: Option<DateTime<Utc>>,
-    ) -> Self {
-        ProviderView {
-            base_url: redact_url(&spec.base_url),
-            dialect: spec.dialect.clone(),
-            model: spec.model.clone(),
-            model_id: spec.model_id.clone(),
-            dims: spec.dims,
-            regions: spec.regions.clone(),
-            zdr: spec.zdr,
-            timeout_ms: spec.timeout_ms,
-            concurrency: spec.concurrency,
-            has_api_key,
-            thinking: spec.thinking.filter(|_| cap == Capability::Chat),
-            temperature: spec.temperature.filter(|_| cap == Capability::Chat),
-            updated_at: updated_at.map(|t| t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()),
-        }
-    }
-}
-
-const UNCONFIGURED: CapabilityView = CapabilityView {
-    source: "unconfigured",
-    provider: None,
-    default: None,
-};
-
-type DefaultLanes = (
+pub(super) type DefaultLanes = (
     Option<Arc<EmbedLane>>,
     Option<Arc<RerankLane>>,
     Option<Arc<ChatLane>>,
 );
 
 /// The dev defaults' lanes (`None` each in production or when not configured).
-fn default_lanes(deployment: &Deployment, limits: LaneLimits) -> Result<DefaultLanes> {
+pub(super) fn default_lanes(deployment: &Deployment, limits: LaneLimits) -> Result<DefaultLanes> {
     if deployment.mode != Mode::Dev {
         return Ok((None, None, None));
     }
@@ -695,7 +392,6 @@ impl Providers {
 fn fixed_has_no_registry() -> StrataError {
     StrataError::Config("this engine has fixed providers and no tenant registry".to_string())
 }
-
 impl Registry {
     async fn resolve(&self, tenant: Tenant, store: Option<uuid::Uuid>) -> Result<InferenceHandle> {
         let versions = rows::versions(&self.pool, tenant).await?;
@@ -1157,335 +853,5 @@ impl Registry {
             })
             .collect::<Result<_>>()?;
         Ok(PreparedStoreProviders { set, embed_lane })
-    }
-}
-
-const STORE_UNCONFIGURED: StoreCapabilityView = StoreCapabilityView {
-    source: "unconfigured",
-    from_store: None,
-    provider: None,
-    default: None,
-};
-
-/// The stored sealed key a PUT without `api_key` keeps (see `Registry::kept_key`).
-fn kept_sealed<'a>(
-    cap: Capability,
-    spec: &ProviderSpec,
-    stored: &'a [ProviderRow],
-) -> Result<Option<&'a Sealed>> {
-    let Some(row) = stored.iter().find(|r| r.capability == cap.as_str()) else {
-        return Ok(None);
-    };
-    let Some(sealed) = row.sealed_key.as_ref() else {
-        return Ok(None);
-    };
-    if row.base_url != spec.base_url {
-        return Err(StrataError::ProviderRejected {
-            code: "api_key_required",
-            message: format!(
-                "{cap}: base_url changed, so the stored key is not reused; send api_key"
-            ),
-        });
-    }
-    Ok(Some(sealed))
-}
-
-/// The registration probe: a fresh client (never the cache), one minimal call through the same
-/// client code requests use. Failure → 422 `probe_failed` naming the provider error class
-/// (`auth`, `retryable`, `invalid_request`, `invalid_response`, `timeout`), never the key or URL.
-async fn probe(cap: Capability, spec: &ProviderSpec, guarded: bool) -> Result<()> {
-    match probe_outcome(cap, spec, guarded).await? {
-        Ok(()) => Ok(()),
-        Err(class) => Err(StrataError::ProviderRejected {
-            code: "probe_failed",
-            message: probe_failed_message(cap, class),
-        }),
-    }
-}
-
-fn probe_failed_message(cap: Capability, class: &str) -> String {
-    format!("{cap}: the provider probe failed with error class {class}")
-}
-
-/// The probe call itself. `Ok(Err(class))` = the provider answered badly (or not in time);
-/// `Err` = the input itself is refused (a client that cannot be built, a host the connect-time
-/// SSRF guard refuses): the caller's error, 422.
-async fn probe_outcome(
-    cap: Capability,
-    spec: &ProviderSpec,
-    guarded: bool,
-) -> Result<std::result::Result<(), &'static str>> {
-    let call = async {
-        match cap {
-            Capability::Embed => {
-                EmbedClient::with_guard(
-                    &spec.base_url,
-                    spec.api_key.clone(),
-                    &spec.model,
-                    spec.timeout_ms,
-                    guarded,
-                )
-                .map_err(invalid_client)?
-                .probe()
-                .await
-            }
-            Capability::Rerank => {
-                RerankClient::with_guard(
-                    &spec.base_url,
-                    spec.api_key.clone(),
-                    &spec.model,
-                    spec.timeout_ms,
-                    guarded,
-                )
-                .map_err(invalid_client)?
-                .probe()
-                .await
-            }
-            Capability::Chat => {
-                chat_client(spec, guarded)
-                    .map_err(invalid_client)?
-                    .probe()
-                    .await
-            }
-        }
-    };
-    // a chat probe generates (slower); embed / rerank keep the 10 s bound
-    let limit = match cap {
-        Capability::Chat => Duration::from_millis(spec.timeout_ms).min(CHAT_PROBE_TIMEOUT_MAX),
-        _ => PROBE_TIMEOUT,
-    };
-    match tokio::time::timeout(limit, call).await {
-        Ok(Ok(())) => Ok(Ok(())),
-        Ok(Err(e @ StrataError::ProviderRejected { .. })) => Err(e),
-        Ok(Err(e)) => {
-            tracing::info!(capability = %cap, class = error_class(&e), "provider probe failed");
-            Ok(Err(error_class(&e)))
-        }
-        Err(_) => Ok(Err("timeout")),
-    }
-}
-
-/// A client that cannot be built from the input (e.g. a key with a newline) is the caller's error.
-fn invalid_client(e: StrataError) -> StrataError {
-    match e {
-        StrataError::Config(m) => StrataError::ProviderRejected {
-            code: "invalid_provider",
-            message: m,
-        },
-        other => other,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The slow-model budgets nest: expansion fits the slot wait, the slot wait outlasts the
-    /// deployment chat timeout (240 s in the deployment's `providers.toml`), and a tenant may register at
-    /// least that timeout.
-    #[test]
-    fn slow_llm_budgets_nest_outer_over_inner() {
-        const DEPLOYMENT_CHAT_TIMEOUT: Duration = Duration::from_secs(240);
-        assert_eq!(crate::expand::EXPAND_TIMEOUT, Duration::from_secs(180));
-        assert_eq!(crate::inference::CHAT_SLOT_WAIT, Duration::from_secs(300));
-        assert_eq!(MAX_TENANT_CHAT_TIMEOUT_MS, 300_000);
-        assert!(crate::inference::CHAT_SLOT_WAIT >= DEPLOYMENT_CHAT_TIMEOUT);
-        assert!(crate::inference::CHAT_SLOT_WAIT >= crate::expand::EXPAND_TIMEOUT);
-        assert!(Duration::from_millis(MAX_TENANT_CHAT_TIMEOUT_MS) >= DEPLOYMENT_CHAT_TIMEOUT);
-        // the shared validation (the only one a deployment default sees) admits 240 s
-        const { assert!(crate::providers::MAX_TIMEOUT_MS >= 240_000) };
-        // the registration probe stays a short 1-token call
-        assert_eq!(CHAT_PROBE_TIMEOUT_MAX, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn put_input_debug_redacts_the_key() {
-        let body: PutProviders = serde_json::from_value(serde_json::json!({
-            "embed": {
-                "base_url": "https://e.test/v1/", "dialect": "openai", "model": "m", "dims": 1024,
-                "regions": ["eu"], "zdr": true, "api_key": "sk-debug-777"
-            }
-        }))
-        .unwrap();
-        let dbg = format!("{body:?}");
-        assert!(!dbg.contains("sk-debug-777"), "{dbg}");
-        let spec = body.embed.unwrap().into_spec(Capability::Embed);
-        assert_eq!(spec.base_url, "https://e.test/v1");
-        assert_eq!(
-            (spec.timeout_ms, spec.concurrency),
-            (30_000, DEFAULT_CONCURRENCY)
-        );
-    }
-
-    #[test]
-    fn unknown_fields_are_refused() {
-        // `chat` is a capability since §8.2; a capability strata does not serve is still refused.
-        assert!(
-            serde_json::from_value::<PutProviders>(serde_json::json!({"transcribe": null}))
-                .is_err()
-        );
-        assert!(
-            serde_json::from_value::<PutProviders>(serde_json::json!({
-                "rerank": {"base_url": "x", "dialect": "cohere", "model": "m", "regions": [],
-                           "zdr": true, "secret": "y"}
-            }))
-            .is_err()
-        );
-        let empty: PutProviders = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(empty.embed.is_none() && empty.rerank.is_none() && empty.chat.is_none());
-    }
-
-    #[test]
-    fn a_store_put_takes_chat_and_refuses_unknown_capabilities() {
-        // chat is a store capability since D92
-        let body: PutStoreProviders =
-            serde_json::from_value(serde_json::json!({"chat": null})).expect("chat is accepted");
-        assert!(body.chat.is_none());
-        assert!(
-            serde_json::from_value::<PutStoreProviders>(serde_json::json!({"summarize": null}))
-                .is_err()
-        );
-        let empty: PutStoreProviders = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(empty.embed.is_none() && empty.rerank.is_none() && empty.chat.is_none());
-        assert_eq!(
-            STORE_CAPABILITIES,
-            [Capability::Embed, Capability::Rerank, Capability::Chat]
-        );
-    }
-
-    #[test]
-    fn a_test_body_redacts_the_key_and_refuses_unknown_fields() {
-        let body: TestProvider = serde_json::from_value(serde_json::json!({
-            "capability": "rerank", "base_url": "https://r.test/v1", "dialect": "cohere",
-            "model": "m", "api_key": "sk-test-body-555"
-        }))
-        .unwrap();
-        assert!(!format!("{body:?}").contains("sk-test-body-555"));
-        assert_eq!(
-            parse_capability(&body.capability).unwrap(),
-            Capability::Rerank
-        );
-        assert_eq!(
-            parse_capability("transcribe").unwrap_err().code(),
-            "unknown_capability"
-        );
-        assert!(
-            serde_json::from_value::<TestProvider>(serde_json::json!({
-                "capability": "embed", "base_url": "x", "dialect": "openai", "model": "m",
-                "secret": "y"
-            }))
-            .is_err()
-        );
-    }
-
-    /// `routed` is deployment-only: no tenant or store registration body (nor a test body) takes it.
-    #[test]
-    fn a_registration_cannot_set_routed() {
-        let chat = serde_json::json!({
-            "base_url": "https://llm.test/v1", "dialect": "openai", "model": "m",
-            "regions": ["eu"], "zdr": true, "routed": true
-        });
-        let err = serde_json::from_value::<PutProviders>(serde_json::json!({"chat": chat}))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("routed"), "{err}");
-        assert!(
-            serde_json::from_value::<PutStoreProviders>(serde_json::json!({"chat": chat})).is_err()
-        );
-        let mut test = chat.clone();
-        test["capability"] = serde_json::json!("chat");
-        assert!(serde_json::from_value::<TestProvider>(test).is_err());
-        // the same body without it is accepted: the refusal is about `routed`
-        let mut ok = chat.clone();
-        ok.as_object_mut().unwrap().remove("routed");
-        serde_json::from_value::<PutProviders>(serde_json::json!({"chat": ok})).unwrap();
-    }
-
-    fn dev_with_chat(base: &str, routed: &str) -> Deployment {
-        Deployment::parse(
-            &format!(
-                "region = \"eu\"\nmode = \"dev\"\n[policy]\nallowed_dialects = [\"openai\"]\n\
-                 [default.chat]\nbase_url = \"{base}\"\ndialect = \"openai\"\n\
-                 model = \"local-llm\"\nregions = [\"eu\"]\nzdr = true\n{routed}"
-            ),
-            &HashMap::new(),
-        )
-        .unwrap()
-    }
-
-    /// Only the deployment default chat lane carries `routed`; a tenant registration of the very
-    /// same spec is a plain lane that never sends the router's identity headers
-    /// (`X-Effective-Tenant-Id`, project, app, actor), even metered for a fully attributed caller.
-    #[tokio::test]
-    async fn only_the_default_chat_lane_is_routed_and_a_tenant_lane_never_names_the_tenant() {
-        let (base, seen) = crate::inference::tests::tenant_header_mock().await;
-        let routed = dev_with_chat(&base, "routed = true\n");
-        let (_, _, chat) = default_lanes(&routed, LaneLimits::default()).unwrap();
-        assert!(chat.unwrap().is_routed(), "routed = true reaches the lane");
-        let direct = dev_with_chat(&base, "");
-        let (_, _, chat) = default_lanes(&direct, LaneLimits::default()).unwrap();
-        assert!(!chat.unwrap().is_routed(), "routed defaults to false");
-
-        let spec = routed.default_chat.as_ref().unwrap();
-        let Lane::Chat(tenant_lane) =
-            build(Capability::Chat, spec, LaneLimits::default(), false).unwrap()
-        else {
-            panic!("a chat registration builds a chat lane");
-        };
-        assert!(!tenant_lane.is_routed());
-        let tenant = Tenant::parse("0195f48b-d000-7000-8000-000000000188").unwrap();
-        let (m, _rx) = crate::metering::Metering::capture(Arc::new(crate::text::WhitespaceCounter));
-        let h = InferenceHandle::from_lanes(None, None, Some(tenant_lane)).metered(
-            m,
-            crate::metering::Attribution {
-                tenant,
-                caller: crate::metering::Caller {
-                    project_id: Some(uuid::Uuid::now_v7()),
-                    app_id: Some("agent".to_string()),
-                    actor_id: Some(uuid::Uuid::now_v7()),
-                    license_id: None,
-                },
-            },
-        );
-        h.chat(&[crate::clients::chat::ChatMessage::new("user", "hi")], 8)
-            .await
-            .unwrap();
-        assert_eq!(
-            seen.lock().unwrap().clone(),
-            vec![crate::inference::tests::SeenIdentity::default()]
-        );
-    }
-
-    #[test]
-    fn a_view_serialises_without_a_key_field() {
-        let spec = ProviderSpec {
-            base_url: "https://e.test/v1".into(),
-            dialect: "openai".into(),
-            model: "m".into(),
-            model_id: None,
-            dims: Some(1024),
-            regions: vec!["eu".into()],
-            zdr: true,
-            timeout_ms: 1,
-            concurrency: 1,
-            api_key: Some(Secret::new("sk-view-888")),
-            thinking: None,
-            temperature: None,
-        };
-        let v = ProvidersView {
-            embed: CapabilityView {
-                source: "tenant",
-                provider: Some(ProviderView::of(Capability::Embed, &spec, true, None)),
-                default: None,
-            },
-            rerank: UNCONFIGURED,
-            chat: UNCONFIGURED,
-        };
-        let j = serde_json::to_value(&v).unwrap();
-        assert!(!j.to_string().contains("sk-view-888"), "{j}");
-        assert_eq!(j["embed"]["source"], "tenant");
-        assert_eq!(j["embed"]["has_api_key"], true);
-        assert!(j["embed"].get("api_key").is_none());
-        assert_eq!(j["rerank"], serde_json::json!({"source": "unconfigured"}));
     }
 }
