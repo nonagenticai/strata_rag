@@ -193,7 +193,8 @@ impl LicenceIntrospector {
             return Err(rejected);
         }
         let app = b.app.as_ref().ok_or(rejected)?;
-        if app.revoked.unwrap_or(false) {
+        // fail closed: an omitted `revoked` is not an explicit "not revoked"
+        if app.revoked != Some(false) {
             return Err(rejected);
         }
         let key = app.key.as_deref().ok_or(rejected)?;
@@ -379,6 +380,26 @@ pub(crate) mod tests {
         assert!(lock(c).is_empty());
         lock(c).put(key, (tenant(), Instant::now() + Duration::from_secs(10)));
         assert_eq!(l.cached(&key), Some(tenant()));
+    }
+
+    #[test]
+    fn revoked_must_be_explicitly_false() {
+        let l = introspector("http://127.0.0.1:1/license/introspect", 0);
+        let body = |revoked: Option<bool>| IntrospectBody {
+            active: true,
+            tenant_id: Some(TENANT.to_string()),
+            app: Some(IntrospectApp {
+                key: Some("strata-rag".to_string()),
+                revoked,
+            }),
+        };
+        assert_eq!(l.accept(&body(Some(false))), Ok(tenant()));
+        assert_eq!(l.accept(&body(Some(true))), Err(LicenceCheck::Rejected));
+        assert_eq!(
+            l.accept(&body(None)),
+            Err(LicenceCheck::Rejected),
+            "a missing `revoked` must not fail open"
+        );
     }
 
     #[test]

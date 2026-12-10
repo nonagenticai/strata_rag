@@ -246,9 +246,13 @@ api_key?}` (`regions`, `zdr`, embed `dims` default to what the deployment accept
 enforces them). Same validation, SSRF guard and live probe as the PUT; nothing is stored, cached or
 metered (no cost event: a probe is not a tenant's use). `api_key` omitted = the tenant's stored key
 of that capability when `base_url` is unchanged, else `422 secret_required_for_new_host`. Answers
-200 `{ok, capability, model, latency_ms, dims?, error_class?, detail}` for any provider answer (a
-failing provider is `ok: false` with its error class, never a 5xx); 422 for an invalid body or a
-refused host. No answer carries the key or the URL.
+200 `{ok, capability, model, latency_ms, dims?, error_class?, detail}` for every probe outcome
+that is not the caller's fault. A failing provider is `ok: false` with its error class (`auth`,
+`retryable`, `invalid_request`, `invalid_response`, `timeout`). A failure inside the service —
+a database or key-store error, or an unset `STRATA_PROVIDER_KEY` — is also `ok: false`, with
+class `internal` for a transient fault (retry) or `misconfigured` for a permanent deployment
+fault an operator must fix (do not retry); neither is a 5xx. 422 for an invalid body or a
+refused host. No answer carries the key, the URL, or the service's error text.
 
 A tenant's `timeout_ms` is at most 30000 (embed) / 15000 (rerank). Provider responses are read up
 to a cap (embed: texts × 1024 × 24 bytes + 64 KiB; rerank: 1 MiB); a longer body is an
