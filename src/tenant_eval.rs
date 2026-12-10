@@ -725,6 +725,8 @@ impl Prepared {
                     beam: opts.beam,
                     min_score: opts.min_score,
                     root_id,
+                    // an eval measures the raw ranking: no diversity cap
+                    max_chunks_per_document: 0,
                     ..QueryRequest::new(q.query.clone())
                 };
                 let resp = engine.query(tenant, &req).await?;
