@@ -404,14 +404,17 @@ async fn delete_document_recomputes_to_empty() {
     assert!(matches!(err, StrataError::NotFound(_)), "{err:?}");
 }
 
-/// The true centroid of `leaf` from its chunk rows: (normalised mean, raw f64 sum, chunk count).
-async fn true_centroid(pool: &PgPool, leaf: Uuid) -> (Vec<f32>, Vec<f64>, i64) {
+/// The true centroid of `leaf` from its chunk rows: (normalised mean, chunk count).
+async fn true_centroid(pool: &PgPool, leaf: Uuid) -> (Vec<f32>, i64) {
     let vecs: Vec<pgvector::Vector> =
         sqlx::query_scalar("SELECT embedding FROM chunks WHERE store_id = $1")
             .bind(leaf)
             .fetch_all(pool)
             .await
             .unwrap();
+    if vecs.is_empty() {
+        return (Vec::new(), 0);
+    }
     let mut sum = vec![0.0_f64; strata_rag::vecmath::DIM];
     for v in &vecs {
         for (s, x) in sum.iter_mut().zip(v.to_vec()) {
@@ -421,22 +424,24 @@ async fn true_centroid(pool: &PgPool, leaf: Uuid) -> (Vec<f32>, Vec<f64>, i64) {
     let n = vecs.len() as f64;
     let mut mean: Vec<f32> = sum.iter().map(|s| (s / n) as f32).collect();
     strata_rag::vecmath::l2_normalize(&mut mean);
-    (mean, sum, vecs.len() as i64)
+    (mean, vecs.len() as i64)
 }
 
-/// The leaf's running sums (migration 0020): (content_sum, content_chunks, content_tokens).
-async fn running_sums(pool: &PgPool, leaf: Uuid) -> (Option<Vec<f64>>, i64, i64) {
-    sqlx::query_as("SELECT content_sum, content_chunks, content_tokens FROM stores WHERE id = $1")
+/// The leaf's maintained counts: (content_chunks, content_tokens). Migration 0026 dropped
+/// `content_sum`; the mean is derived from the chunks instead, so only the counts remain.
+async fn counts(pool: &PgPool, leaf: Uuid) -> (i64, i64) {
+    sqlx::query_as("SELECT content_chunks, content_tokens FROM stores WHERE id = $1")
         .bind(leaf)
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
-/// The leaf's running sums, counts and centroid equal the true ones computed from its rows.
+/// The leaf's counts and centroid equal the true ones computed from its rows, and
+/// `content_vec` equals the normalised mean the database computes from the chunks in SQL.
 async fn check_centroid(engine: &Engine, leaf: Uuid, label: &str) {
     let pool = &engine.pool;
-    let (mean, sum, n) = true_centroid(pool, leaf).await;
+    let (mean, n) = true_centroid(pool, leaf).await;
     let tokens: i64 = sqlx::query_scalar(
         "SELECT coalesce(sum(token_count), 0)::bigint FROM documents WHERE store_id = $1",
     )
@@ -444,26 +449,37 @@ async fn check_centroid(engine: &Engine, leaf: Uuid, label: &str) {
     .fetch_one(pool)
     .await
     .unwrap();
-    let (stored_sum, stored_n, stored_tokens) = running_sums(pool, leaf).await;
+    let (stored_n, stored_tokens) = counts(pool, leaf).await;
     assert_eq!((stored_n, stored_tokens), (n, tokens), "{label}");
-    let stored_sum = stored_sum.expect("content_sum set");
-    assert_eq!(stored_sum.len(), sum.len(), "{label}");
-    for (i, (a, b)) in stored_sum.iter().zip(&sum).enumerate() {
-        assert!((a - b).abs() < 1e-4, "{label}: sum[{i}] {a} != {b}");
-    }
     let r = row(engine, leaf).await;
     assert_eq!((r.token_count, r.chunk_count), (tokens, n), "{label}");
     let content = r.content_vec.expect("content_vec set");
     for (i, (a, b)) in content.iter().zip(&mean).enumerate() {
         assert!((a - b).abs() < 1e-5, "{label}: mean[{i}] {a} != {b}");
     }
+    // The proof for migration 0026: recompute_node's content_vec is the normalised mean the
+    // database computes directly from the chunks, the value the dropped running sum held.
+    let sql_mean: Option<pgvector::Vector> =
+        sqlx::query_scalar("SELECT avg(embedding) FROM chunks WHERE store_id = $1")
+            .bind(leaf)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut want_sql = sql_mean.map(|v| v.to_vec()).unwrap_or_default();
+    if want_sql.is_empty() {
+        panic!("{label}: chunks exist but SQL avg(embedding) is NULL");
+    }
+    strata_rag::vecmath::l2_normalize(&mut want_sql);
+    for (i, (a, b)) in content.iter().zip(&want_sql).enumerate() {
+        assert!((a - b).abs() < 1e-5, "{label}: sql_mean[{i}] {a} != {b}");
+    }
 }
 
-/// Ingest no longer rescans the leaf: its centroid comes from a running sum the chunk / document
-/// triggers keep. After N ingests and a delete it must still equal the true
-/// mean of the chunks left, and the counts their true totals; an emptied leaf drops the sum.
+/// The leaf centroid is derived from its chunks at recompute time (migration 0026). After N
+/// ingests and a delete it must still equal the true mean of the chunks left, and the counts
+/// their true totals; an emptied leaf has no content_vec.
 #[tokio::test]
-async fn running_centroid_equals_the_true_mean_after_ingests_and_deletes() {
+async fn derived_centroid_equals_the_true_mean_after_ingests_and_deletes() {
     let (engine, _db) = test_engine().await;
     let t = build_tree(&engine).await;
     let mut docs = Vec::new();
@@ -496,12 +512,8 @@ async fn running_centroid_equals_the_true_mean_after_ingests_and_deletes() {
     check_centroid(&engine, t.leaf, "one document left").await;
 
     engine.delete_document(tn(), docs[0].id).await.unwrap();
-    let (sum, n, tokens) = running_sums(&engine.pool, t.leaf).await;
-    assert_eq!(
-        (sum, n, tokens),
-        (None, 0, 0),
-        "an emptied leaf drops its sum"
-    );
+    let (n, tokens) = counts(&engine.pool, t.leaf).await;
+    assert_eq!((n, tokens), (0, 0), "an emptied leaf has no chunks left");
     let r = row(&engine, t.leaf).await;
-    assert_eq!(r.content_vec, None);
+    assert_eq!(r.content_vec, None, "an emptied leaf has no content_vec");
 }

@@ -34,5 +34,7 @@ Order matters: `ALTER` first, then the write, is fine as-is. Proven in
 `tests/db_triggers.rs::a_store_write_then_alter_needs_the_generation_trigger_set_immediate`.
 
 Since `0020_store_content_sums.sql`, statement triggers on `chunks` and `documents` keep each
-leaf's running content sums on its `stores` row: a migration that writes `chunks` or `documents`
-writes `stores` too, and the same rule applies before an `ALTER TABLE stores`.
+leaf's counts on its `stores` row (`content_chunks`, and `content_tokens` for documents): a
+migration that writes `chunks` or `documents` writes `stores` too, and the same rule applies
+before an `ALTER TABLE stores`. `0026_leaf_content_on_demand.sql` dropped the dense
+`content_sum` (the leaf mean is now derived from `chunks`) but kept these count triggers.

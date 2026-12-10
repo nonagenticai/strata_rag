@@ -399,43 +399,32 @@ pub(crate) async fn delete_store(
     Ok(parent_id)
 }
 
-/// (content_vec, token_count, chunk_count) of a leaf from its running sums (migration 0020): the
-/// mean of its chunk vectors (`content_sum / content_chunks`), normalised, and its document token
-/// total. The `chunks` / `documents` triggers keep the sums, so this reads one row whatever the
-/// leaf holds (it used to rescan every chunk, making a bulk load quadratic).
+/// (content_vec, token_count, chunk_count) of a leaf, computed from its chunks: the mean of its
+/// chunk vectors (`avg(embedding)`), normalised, and its document token total. Migration 0026
+/// dropped the per-statement `content_sum` running aggregate (an 8 KB TOAST rewrite + WAL per
+/// chunks statement); the mean is derived here instead. `avg(embedding)` uses pgvector's float8
+/// accumulator, so this is the same value the old running sum produced. `content_tokens` is kept
+/// exact by the `documents` triggers (a bigint update, not a TOAST rewrite).
 async fn leaf_aggregate(conn: &mut PgConnection, id: Uuid) -> Result<(Option<Vec<f32>>, i64, i64)> {
-    let row =
-        sqlx::query("SELECT content_sum, content_chunks, content_tokens FROM stores WHERE id = $1")
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
-    let sum: Option<Vec<f64>> = row.try_get("content_sum")?;
-    let chunk_count: i64 = row.try_get("content_chunks")?;
+    let row = sqlx::query(
+        "SELECT a.mean, a.n, s.content_tokens \
+           FROM stores s CROSS JOIN LATERAL ( \
+                SELECT avg(embedding) AS mean, count(*) AS n \
+                  FROM chunks WHERE store_id = s.id) a \
+          WHERE s.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mean: Option<Vector> = row.try_get("mean")?;
+    let chunk_count: i64 = row.try_get("n")?;
     let token_count: i64 = row.try_get("content_tokens")?;
-    let content = sum.filter(|_| chunk_count > 0).map(|s| {
-        let n = chunk_count as f64;
-        let mut v: Vec<f32> = s.iter().map(|x| (x / n) as f32).collect();
+    let content = mean.map(|v| {
+        let mut v = v.to_vec();
         vecmath::l2_normalize(&mut v);
         v
     });
     Ok((content, token_count, chunk_count))
-}
-
-/// Rebuilds the running chunk-vector sums (migration 0020) of the leaves among `ids` from their
-/// chunks, exactly. The triggers keep them incrementally; a re-embed that rewrites every vector
-/// of a tree calls this so no float residue of the old vectors survives in the new sums.
-pub(crate) async fn rebuild_content_sums(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
-    sqlx::query(
-        "UPDATE stores s SET content_sum = a.total::real[]::float8[], content_chunks = a.n \
-         FROM unnest($1::uuid[]) AS t(id) \
-         CROSS JOIN LATERAL (SELECT sum(c.embedding) AS total, count(*) AS n \
-                             FROM chunks c WHERE c.store_id = t.id) a \
-         WHERE s.id = t.id AND s.kind = 'leaf'",
-    )
-    .bind(ids)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
 }
 
 /// (content_vec, token_count, chunk_count) of a router from its children:

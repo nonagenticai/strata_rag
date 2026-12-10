@@ -272,9 +272,9 @@ impl Engine {
             .execute(&mut *tx)
             .await?;
         }
-        // every vector changed: rebuild the leaves' running sums exactly, then the rollups
-        // deepest first (a router aggregates its children's fresh content_vecs)
-        stores::rebuild_content_sums(&mut tx, &member_ids).await?;
+        // every vector changed: recompute the rollups deepest first (a leaf's mean is computed
+        // from its chunks, so no stale running sum can survive; a router aggregates its
+        // children's fresh content_vecs)
         for (id, _, _) in &locked {
             stores::recompute_node(&mut tx, tenant, *id, self.cfg.profile_alpha).await?;
         }

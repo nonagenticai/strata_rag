@@ -374,13 +374,13 @@ async fn a_reembed_larger_than_one_batch_rewrites_every_chunk() {
         .unwrap();
     assert_eq!(staged, 0, "the run's staged vectors are removed");
 
-    // the leaf's running sum is the sum of its new vectors, and its centroid their mean
-    let (sum, n): (Option<Vec<f64>>, i64) =
-        sqlx::query_as("SELECT content_sum, content_chunks FROM stores WHERE id = $1")
-            .bind(t.sea)
-            .fetch_one(&engine.pool)
-            .await
-            .unwrap();
+    // the leaf's centroid is the mean of its new vectors (computed from the chunks at
+    // recompute time since 0026), and its maintained chunk count matches
+    let n: i64 = sqlx::query_scalar("SELECT content_chunks FROM stores WHERE id = $1")
+        .bind(t.sea)
+        .fetch_one(&engine.pool)
+        .await
+        .unwrap();
     let sea: Vec<Vector> = sqlx::query_scalar("SELECT embedding FROM chunks WHERE store_id = $1")
         .bind(t.sea)
         .fetch_all(&engine.pool)
@@ -393,11 +393,6 @@ async fn a_reembed_larger_than_one_batch_rewrites_every_chunk() {
             *w += f64::from(x);
         }
     }
-    let sum = sum.expect("content_sum set");
-    assert!(
-        sum.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4),
-        "content_sum rebuilt from model B's vectors"
-    );
     let content: Vector = sqlx::query_scalar("SELECT content_vec FROM stores WHERE id = $1")
         .bind(t.sea)
         .fetch_one(&engine.pool)
