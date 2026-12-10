@@ -1310,6 +1310,61 @@ async fn test_probe_401_is_ok_false() {
 }
 
 #[tokio::test]
+async fn test_probe_unreachable_provider_is_ok_false() {
+    let (_engine, app, _db) = setup(LOCAL_EU).await;
+    // a loopback port with nothing listening: the probe's connect fails (a provider answer,
+    // not the service's own failure)
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let body = json!({
+        "capability": "embed",
+        "base_url": format!("http://127.0.0.1:{port}"),
+        "dialect": "openai",
+        "model": "acme/embed",
+        "api_key": "sk-unreachable",
+    });
+    let (s, v) = api(&app, TEST_PATH, body).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "an unreachable provider is not a 5xx: {v}"
+    );
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["error_class"], "retryable", "{v}");
+    assert!(
+        !v.to_string().contains(&format!("127.0.0.1:{port}")),
+        "the error text must stay safe: {v}"
+    );
+}
+
+#[tokio::test]
+async fn test_probe_infrastructure_error_is_ok_false() {
+    let (_engine, app, db) = setup(LOCAL_EU).await;
+    // close the pool: the probe's own registration lookup now fails (a service error, not a
+    // provider answer), and the endpoint must still answer 200
+    db.pool.close().await;
+    let body = json!({
+        "capability": "embed",
+        "base_url": "http://127.0.0.1:1",
+        "dialect": "openai",
+        "model": "acme/embed",
+    });
+    let (s, v) = api(&app, TEST_PATH, body).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "an infrastructure failure of the probe is not a 5xx: {v}"
+    );
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["error_class"], "internal", "{v}");
+    assert!(
+        !v.to_string().contains("127.0.0.1"),
+        "the error text must stay safe: {v}"
+    );
+}
+
+#[tokio::test]
 async fn test_probe_uses_stored_key_same_host() {
     const SECRET: &str = "sk-stored-for-probe";
     let a = mock(Some(SECRET)).await;
