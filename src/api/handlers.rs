@@ -766,6 +766,35 @@ pub async fn get_reembed_copy(
     Ok(Json(engine.reembed_copy_job(tenant, id, job).await?))
 }
 
+/// `POST /api/stores/{id}/reembed`: re-embed the store's whole tree with the tenant's **current**
+/// embed provider, in the background — 202 with the job. `{id}` must be a root. Nothing changes
+/// until the run's single transaction, so queries keep answering in the old model until then.
+/// 409 while a re-embed of this store (not retryable) or every re-embed slot (retryable) is busy.
+pub async fn start_reembed(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<(StatusCode, Json<crate::ingest_jobs::IngestJob>)> {
+    let store_id = path_id(id)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(engine.start_reembed(tenant, store_id).await?),
+    ))
+}
+
+/// `GET /api/stores/{id}/reembed/{job}`: the re-embed job, tenant- and store-scoped; `done`
+/// carries `{stores, chunks, embed_model}` in `detail`.
+pub async fn get_reembed(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    ids: std::result::Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<crate::ingest_jobs::IngestJob>> {
+    let (store, job) = ids
+        .map(|Path(p)| p)
+        .map_err(|e| StrataError::InvalidInput(format!("invalid id in path: {}", e.body_text())))?;
+    Ok(Json(engine.reembed_job(tenant, store, job).await?))
+}
+
 /// Always 200; each component reports ok / down / unconfigured.
 pub async fn health(State(engine): State<AppState>) -> Json<HealthReport> {
     Json(engine.health().await)
