@@ -237,6 +237,7 @@ async fn a_stale_job_is_swept_without_a_client_read() {
     // stale rows still counted.
     let app = app_of(engine);
     let resp = app
+        .clone()
         .oneshot(common::with_tenant(post(
             &format!("/api/stores/{leaf}/documents/async"),
             "the white whale swam past the harpoon boat",
@@ -244,6 +245,11 @@ async fn a_stale_job_is_swept_without_a_client_read() {
         .await
         .expect("infallible");
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    // Let the real background ingest finish before the per-test database goes away: otherwise it
+    // can outlive teardown and log errors against a dropped database.
+    let v = body_json(resp).await;
+    let job = v["job"].as_str().expect("job id").to_string();
+    wait_done(&app, leaf, &job).await;
 }
 
 /// A panic in the work comes back as an error and takes the heartbeat with it: an orphaned beat

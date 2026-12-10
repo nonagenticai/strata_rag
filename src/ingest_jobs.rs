@@ -95,9 +95,10 @@ pub struct PendingIngest {
     pub knowledge: KnowledgeTag,
 }
 
-/// A task beating `job`'s `heartbeat_at` every `every` until [`BeatGuard`] aborts it.
-fn heartbeat(pool: sqlx::PgPool, job: Uuid, every: Duration) -> BeatGuard {
-    BeatGuard(tokio::spawn(async move {
+/// A task beating `job`'s `heartbeat_at` every `every` until the returned [`AbortOnDrop`] guard
+/// is dropped.
+fn heartbeat(pool: sqlx::PgPool, job: Uuid, every: Duration) -> AbortOnDrop<()> {
+    AbortOnDrop(tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -115,12 +116,13 @@ fn heartbeat(pool: sqlx::PgPool, job: Uuid, every: Duration) -> BeatGuard {
     }))
 }
 
-/// Aborts the heartbeat when dropped, so the beat stops on every exit path from the work — an
-/// early return, an error, or a panic — instead of outliving its job and keeping a dead job's row
-/// `running` forever.
-struct BeatGuard(tokio::task::JoinHandle<()>);
+/// Aborts the task it holds when dropped, so a supervisor that is cancelled — an abort, a
+/// shutdown, a dropped `select!` arm — stops both the beat and the work instead of leaving either
+/// detached: the beat would otherwise keep a dead job's row `running` forever, and the work would
+/// run on with neither the beat nor the caller's permit alive.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
-impl Drop for BeatGuard {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -132,12 +134,19 @@ impl Drop for BeatGuard {
 /// one its read path uses.
 async fn sweep_stale_jobs_on(conn: &mut sqlx::PgConnection, only: Option<Tenant>) -> Result<u64> {
     let tenant = only.map(|t| t.id());
+    // Both UPDATEs select their rows with `FOR UPDATE SKIP LOCKED`: the sweep runs inside a
+    // submit's transaction (holding the tenant's advisory lock) and as the global 30 s task, and
+    // two plain UPDATEs over an overlapping row set would deadlock against each other. A row a
+    // submit's transaction holds is skipped here and swept on the next tick, which is safe because
+    // the sweep is idempotent and runs again every `JOB_SWEEP_EVERY`.
     // There is no `finished_at`/`error` conflict: a `running` row has both NULL by the table's
     // check constraint, so the update cannot violate it.
     let ingest = sqlx::query(
         "UPDATE ingest_jobs SET state = 'failed', error = $2, finished_at = now() \
-         WHERE state = 'running' AND ($1::uuid IS NULL OR tenant = $1) \
-           AND heartbeat_at < now() - make_interval(secs => $3)",
+         WHERE id IN (SELECT id FROM ingest_jobs \
+                      WHERE state = 'running' AND ($1::uuid IS NULL OR tenant = $1) \
+                        AND heartbeat_at < now() - make_interval(secs => $3) \
+                      FOR UPDATE SKIP LOCKED)",
     )
     .bind(tenant)
     .bind(INTERRUPTED)
@@ -147,11 +156,13 @@ async fn sweep_stale_jobs_on(conn: &mut sqlx::PgConnection, only: Option<Tenant>
     .rows_affected();
     let copies = sqlx::query(
         "UPDATE reembed_copy_jobs SET state = 'failed', error = $2, finished_at = now() \
-         WHERE state = 'running' AND ($1::uuid IS NULL OR tenant = $1) \
-           AND heartbeat_at < now() - make_interval(secs => $3)",
+         WHERE id IN (SELECT id FROM reembed_copy_jobs \
+                      WHERE state = 'running' AND ($1::uuid IS NULL OR tenant = $1) \
+                        AND heartbeat_at < now() - make_interval(secs => $3) \
+                      FOR UPDATE SKIP LOCKED)",
     )
     .bind(tenant)
-    .bind(INTERRUPTED)
+    .bind(crate::reembed_copy::INTERRUPTED)
     .bind(crate::reembed_copy::REEMBED_COPY_STALE_AFTER.as_secs_f64())
     .execute(&mut *conn)
     .await?
@@ -210,10 +221,12 @@ impl Engine {
         sweep_stale_jobs_on(&mut conn, only).await
     }
 
-    /// Runs `work` in a task of its own while a heartbeat keeps `job` alive every `beat_every`, and
-    /// stops the beat on every exit path, including a panic in `work`. A panicking `work` comes
-    /// back as `Err` carrying [`INTERNAL_MESSAGE`] (the payload is logged), never as an unwind here
-    /// and never as an orphaned beat. Public for tests, which pass a short interval.
+    /// Runs `work` in a task of its own, attributed to the current metering caller, while a
+    /// heartbeat keeps `job` alive every `beat_every`. Both tasks abort when this future is
+    /// dropped — an early return, a panic in `work`, or a cancelled supervisor (abort, shutdown, a
+    /// dropped `select!` arm) — so neither the beat nor the work outlives it. A panicking `work`
+    /// comes back as `Err` carrying [`INTERNAL_MESSAGE`] (the payload is logged), never as an
+    /// unwind here and never as an orphaned beat. Public for tests, which pass a short interval.
     pub async fn supervised<T, F>(
         &self,
         job: Uuid,
@@ -225,7 +238,12 @@ impl Engine {
         T: Send + 'static,
     {
         let _beat = heartbeat(self.pool.clone(), job, beat_every);
-        match tokio::spawn(work).await {
+        let caller = crate::metering::current_caller();
+        // Both guards abort on drop: if this future is cancelled, neither the beat nor the work
+        // task is left detached. The work handle is awaited through a mutable borrow so the guard
+        // lives for the whole await and fires only if the await never completes.
+        let mut work = AbortOnDrop(tokio::spawn(crate::metering::with_caller(caller, work)));
+        match (&mut work.0).await {
             Ok(value) => Ok(value),
             Err(join) => {
                 tracing::error!(%job, error = %join, "background job task panicked");
