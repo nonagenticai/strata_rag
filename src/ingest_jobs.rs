@@ -122,12 +122,13 @@ impl Engine {
         .bind(&work.source)
         .fetch_one(&self.pool)
         .await?;
+        let (store, source) = (work.store_id, work.source.clone());
         let engine = Arc::clone(self);
         let caller = crate::metering::current_caller();
         tokio::spawn(crate::metering::with_caller(caller, async move {
             engine.supervise_ingest(tenant, job, work, permit).await;
         }));
-        tracing::info!(%tenant, %job, store = %work.store_id, source = %work.source, "async ingest started");
+        tracing::info!(%tenant, %job, store = %store, source = %source, "async ingest started");
         Ok(job_of(row))
     }
 
