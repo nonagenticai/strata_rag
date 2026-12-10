@@ -966,8 +966,10 @@ pub async fn ask_stream(
                 }
             };
             // The body owns `rx`: dropping it closes the channel. Racing the generation against
-            // that means a client that leaves cancels the paid provider call here and releases
-            // `_slot` now, rather than leaving the generation to run to completion.
+            // that means a client that leaves cancels the local generation here and releases
+            // `_slot` now, rather than leaving the local future to run to completion; the provider
+            // stops when it sees the connection reset, and no cost event is recorded for the
+            // abandoned call.
             tokio::select! {
                 r = engine.ask_prepared(prepared, &mut on_delta) => r,
                 _ = tx.closed() => {

@@ -631,9 +631,11 @@ async fn chat_never_answers(Json(_body): Json<Value>) -> Json<Value> {
         "message": {"role": "assistant", "content": "too late"}}]}))
 }
 
-/// Dropping the SSE response body (the client leaving) cancels the provider call and releases the
-/// tenant's query permit at once, not when the provider would eventually have finished. With the
-/// tenant capped at one concurrent query, a second query is admitted only if the first let go.
+/// Dropping the SSE response body (the client leaving) cancels the local generation and releases
+/// the tenant's query permit at once, not when the provider would eventually have finished. The
+/// upstream provider stops only when it observes the connection reset; no cost event is recorded
+/// for the abandoned call. With the tenant capped at one concurrent query, a second query is
+/// admitted only if the first let go.
 #[tokio::test]
 async fn dropping_the_stream_cancels_generation_and_releases_the_query_permit() {
     let db = common::TestDb::start().await;

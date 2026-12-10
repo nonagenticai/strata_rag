@@ -29,13 +29,19 @@ use crate::error::{Result, StrataError};
 /// Largest accepted request body (ingest of a whole book fits comfortably).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// Longest the HTTP server's drain may run after a shutdown signal. Strictly below the pod's 30 s
-/// `terminationGracePeriodSeconds`, so a stalled SSE reader cannot hold the process past the grace
-/// and take the caller's metering flush (`stop_metering`, run after [`serve`] returns) with it.
-/// Same idiom as [`crate::engine::EVAL_SHUTDOWN_TIMEOUT`]: a bound, logged when it elapses, after
-/// which shutdown continues; metering's own bounds run outside this deadline, and whatever the
-/// last outbox pass does not send stays for the next replica.
-pub const HTTP_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Longest the HTTP server's drain may run after a shutdown signal. The deadline starts when the
+/// signal fires (see [`serve`]), not at startup: the server future is pending for the server's
+/// whole life, so a timer wrapped around it would exit a healthy process after the budget with no
+/// signal at all.
+///
+/// Budget: 8 s drain + `cli::run::METERING_FLUSH_TIMEOUT` (10 s) + `metering::DRAINER_STOP_TIMEOUT`
+/// (10 s) = 28 s, strictly below the pod's 30 s `terminationGracePeriodSeconds`, so a stalled SSE
+/// reader cannot hold the process past the grace and take the caller's metering flush
+/// (`stop_metering`, run after [`serve`] returns) with it. The two eval-marking calls on the same
+/// path are bounded at `EVAL_SHUTDOWN_TIMEOUT` (5 s) each and are normally single UPDATEs; a marker
+/// that never ran is swept at the next startup, and whatever the last outbox pass does not send
+/// stays for the next replica.
+pub const HTTP_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// The API router with auth from `engine.cfg`. Fails only if the licence HTTP client cannot be
 /// built (TLS backend init) — an embedder gets that as an error, not a panic ([`serve`] reports
@@ -332,10 +338,14 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
     // Graceful shutdown drains HTTP connections only; the eval tasks die with the process. Their
     // runs are failed `shutdown` at once on the signal, and again after the drain for any run a
     // draining request started.
+    // The signal also publishes into `sig_tx`, so the drain deadline below starts when shutdown
+    // begins rather than when the process starts.
+    let (sig_tx, mut sig_rx) = tokio::sync::watch::channel(false);
     let on_signal = {
         let (tasks, pool) = (Arc::clone(&tasks), pool.clone());
         async move {
             shutdown_signal().await;
+            let _ = sig_tx.send(true);
             let _ = stop_tx.send(true);
             tasks
                 .fail_on_shutdown(&pool, crate::engine::EVAL_SHUTDOWN_TIMEOUT)
@@ -343,16 +353,24 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
         }
     };
     // The drain is bounded: a client that stops reading an SSE stream would otherwise hold the
-    // server open until the pod is killed, and the caller's metering flush would never run. On
-    // the deadline the listener is abandoned, the timeout is logged, and shutdown continues.
-    let served =
+    // server open until the pod is killed, and the caller's metering flush would never run. The
+    // server future is pending for the process's whole life, so the timer is armed only once
+    // `on_signal` reports the signal: on the deadline the listener is abandoned, the timeout is
+    // logged, and shutdown continues.
+    let server =
         axum::serve(listener, router_with(engine, tokens)).with_graceful_shutdown(on_signal);
-    match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, served).await {
-        Ok(served) => served?,
-        Err(_) => tracing::warn!(
-            timeout_s = HTTP_DRAIN_TIMEOUT.as_secs(),
-            "HTTP drain exceeded its deadline; abandoned stalled connections so metering can flush"
-        ),
+    tokio::pin!(server);
+    tokio::select! {
+        r = &mut server => r?,
+        _ = sig_rx.wait_for(|s| *s) => {
+            match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, &mut server).await {
+                Ok(r) => r?,
+                Err(_) => tracing::warn!(
+                    budget = ?HTTP_DRAIN_TIMEOUT,
+                    "HTTP drain exceeded its budget; exiting so the metering flush runs"
+                ),
+            }
+        }
     }
     if let Some(t) = metrics_task {
         match t.await {
