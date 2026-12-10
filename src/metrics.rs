@@ -298,6 +298,15 @@ pub async fn render(State(engine): State<Arc<Engine>>) -> Response {
     if let Some(m) = &engine.metering {
         ::metrics::gauge!("strata_metering_queued").set(m.queued() as f64);
         ::metrics::counter!("strata_metering_dropped_total").absolute(m.dropped());
+        // Set here, not only inside the writer task: the writer's own `gauge!(...).set(1.0)` runs
+        // at task start, which is before this process installs its recorder (`handle()` is
+        // installed lazily, by the router), and a gauge set against the no-op recorder never
+        // reaches the exposition. The flag is what makes the reading true regardless of ordering.
+        ::metrics::gauge!("strata_metering_writer_alive").set(if m.writer_alive() {
+            1.0
+        } else {
+            0.0
+        });
         match cached_outbox_count() {
             Some(n) => ::metrics::gauge!("strata_metering_outbox_pending").set(n as f64),
             None => {

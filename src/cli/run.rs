@@ -35,6 +35,12 @@ pub fn init_tracing() {
 }
 
 pub async fn run(cli: Cli) -> Result<ExitCode> {
+    // Install the metrics recorder before anything can record. `handle()` is otherwise installed
+    // lazily by the router, i.e. AFTER the engine — and a gauge set against the default no-op
+    // recorder is dropped forever. Measured 2026-12-10: the metering writer's own
+    // `strata_metering_writer_alive` never appeared on a healthy writer, so its alert read
+    // `absent(...)` and fired forever.
+    crate::metrics::handle();
     let cfg = Config::from_env()?;
     if matches!(cli.command, Command::Serve) {
         // Fail before connecting to the database or loading the tokenizer.

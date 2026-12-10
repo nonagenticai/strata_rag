@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,15 @@ pub struct Metering {
     pending: Arc<AtomicUsize>,
     /// Events lost: queue full, or a row Postgres refused (logged with its payload).
     dropped: Arc<AtomicU64>,
+    /// True while the batch writer task is running, false before it starts and after it returns.
+    ///
+    /// The writer sets `strata_metering_writer_alive` itself, but that write happens at task
+    /// start, which is BEFORE the process installs its metrics recorder (`metrics::handle()` is
+    /// installed lazily, by the router). A gauge set against the default no-op recorder is
+    /// dropped, so the alert read `absent(...)` forever on a healthy writer (measured
+    /// 2026-12-10). The flag is the honest source: `metrics::snapshot` reads it at scrape time,
+    /// after the recorder exists.
+    pub(crate) alive: Arc<AtomicBool>,
     queue_full: Mutex<Throttle>,
 }
 
@@ -147,12 +156,14 @@ impl Metering {
         let pending = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let wake = Arc::new(Notify::new());
+        let alive = Arc::new(AtomicBool::new(false));
         tokio::spawn(write_batches(
             pool,
             rx,
             Arc::clone(&pending),
             Arc::clone(&dropped),
             Arc::clone(&wake),
+            Arc::clone(&alive),
             cfg,
         ));
         Arc::new(Metering {
@@ -161,6 +172,7 @@ impl Metering {
             sink: Sink::Outbox { wake },
             pending,
             dropped,
+            alive,
             queue_full: Mutex::new(Throttle::new(LOG_EVERY)),
         })
     }
@@ -175,6 +187,7 @@ impl Metering {
                 sink: Sink::Capture,
                 pending: Arc::new(AtomicUsize::new(0)),
                 dropped: Arc::new(AtomicU64::new(0)),
+                alive: Arc::new(AtomicBool::new(false)),
                 queue_full: Mutex::new(Throttle::new(LOG_EVERY)),
             }),
             rx,
@@ -199,6 +212,12 @@ impl Metering {
     /// Events lost since start (queue full, or refused by Postgres).
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// True while the batch writer task is running. Read at scrape time by
+    /// `metrics::snapshot`, which is the only place the gauge can be set reliably.
+    pub fn writer_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     /// Queues `event` for the batch writer; a full queue drops it (counted, throttled warning).
@@ -356,6 +375,7 @@ async fn write_batches(
     pending: Arc<AtomicUsize>,
     dropped: Arc<AtomicU64>,
     wake: Arc<Notify>,
+    alive: Arc<AtomicBool>,
     cfg: WriterConfig,
 ) {
     let batch_max = cfg.batch_max.max(1);
@@ -363,6 +383,7 @@ async fn write_batches(
     let mut open = true;
     let mut retry = WRITE_RETRY_MIN;
     let mut failed = Throttle::new(LOG_EVERY);
+    alive.store(true, Ordering::SeqCst);
     ::metrics::gauge!("strata_metering_writer_alive").set(1.0);
     'writer: loop {
         if batch.is_empty() {
@@ -465,5 +486,6 @@ async fn write_batches(
             }
         }
     }
+    alive.store(false, Ordering::SeqCst);
     ::metrics::gauge!("strata_metering_writer_alive").set(0.0);
 }
