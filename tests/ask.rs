@@ -332,6 +332,10 @@ async fn ask_prepared_streams_content_deltas_and_returns_the_same_answer() {
         vec![resp.results[1].chunk_id, resp.results[0].chunk_id]
     );
     assert_eq!(resp.results.len(), 2);
+    assert!(
+        !resp.routing.leaves.is_empty(),
+        "the ask reports the leaves it routed to"
+    );
     let calls = seen.0.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1["stream"], json!(true));
@@ -419,6 +423,13 @@ async fn the_stream_route_emits_retrieval_deltas_then_done() {
         done["answer"],
         "Photons are emitted on transitions [2] and carry energy [1]."
     );
+    assert!(
+        done["routing"]["leaves"]
+            .as_array()
+            .is_some_and(|l| !l.is_empty()),
+        "the done frame carries the routing block: {done}"
+    );
+    assert_eq!(done["routing"]["laya_consulted"], serde_json::json!(false));
 }
 
 /// Through the real router: a marker split across deltas never reaches the client as a marker —

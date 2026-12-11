@@ -1079,6 +1079,13 @@ async fn chat_resolves_store_then_ancestor_then_tenant() {
     let (st, v) = api(&s.app, "POST", "/api/ask", TENANT, Some(ask_body(main))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["answer"], "from-b", "the store's chat answered: {v}");
+    assert!(
+        v["routing"]["leaves"]
+            .as_array()
+            .is_some_and(|l| !l.is_empty()),
+        "the ask body carries the routing block: {v}"
+    );
+    assert_eq!(v["routing"]["laya_consulted"], json!(false), "{v}");
     assert_eq!(keyed.chats(), before + 1);
     // from a leaf below: the ancestor's chat (the sealed key opened for main, not for sea)
     let (st, v) = api(&s.app, "POST", "/api/ask", TENANT, Some(ask_body(sea))).await;

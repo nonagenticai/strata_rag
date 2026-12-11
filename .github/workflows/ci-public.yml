@@ -66,3 +66,26 @@ jobs:
           echo "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08  $STRATA_TOKENIZER_PATH" | sha256sum -c -'
       # Publishing stays owner-controlled by the repository variable, exactly as before.
       publish_image: ${{ vars.PUBLISH_IMAGE == 'true' }}
+
+  # The HotpotQA benchmark harness is what the published benchmark numbers rest on, and it had no
+  # CI: a green Rust build said nothing about it. Its tests are offline (respx mocks), so this job
+  # is cheap and cannot flake on a provider. NOT a required check - the ruleset names only
+  # `ci / checks`, `ci / no-private-refs` and `ci / secret-scan`, so adding a job here cannot
+  # change what blocks a merge.
+  eval-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pinned to the uv that generated eval/hotpotqa/uv.lock (revision 5).
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.10"
+      - name: pytest, ruff, basedpyright
+        working-directory: eval/hotpotqa
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          uv run pytest -q
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run basedpyright

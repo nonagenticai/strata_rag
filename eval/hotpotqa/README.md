@@ -50,6 +50,25 @@ uv run python run.py --scope tree --route-mode hybrid --out runs/tree-hybrid
 uv run python report.py runs/leaf-hybrid runs/tree-hybrid --out runs/report.md
 ```
 
+### Auth and the tree
+
+Every route except `/health`, `/ready`, `/metrics` and `/api/openapi.json` takes `X-Tenant-Id`
+(a uuid), and a server with `STRATA_API_TOKENS` also takes a bearer. Pass them as `--token`
+(default `$STRATA_API_TOKEN`) and `--tenant` (default `$STRATA_TENANT_ID`); both are sent on every
+request, including the cleanup delete. `meta.json` records the tenant and whether a bearer was
+used, never the token.
+
+Tree scope needs something to route BETWEEN. On an empty server the benchmark leaf becomes the
+root, so there is no routing decision. Seed a root router plus one leaf per Gutenberg book first:
+
+```bash
+uv run python seed_books.py --base-url http://127.0.0.1:8092 --tenant <uuid>
+```
+
+It prints `{"root_id": ..., "leaves": 16, "documents": ...}`; the benchmark then adds
+`hotpotqa-n50` under that root. The seed subtree is not deleted by the runner - delete the root
+(`DELETE /api/stores/<root_id>?recursive=true`) when the benchmark host goes away.
+
 `--expand` sends `expand: true` (HyDE passage + 3 rewrites, see `src/expand.rs`). Rows that ran
 unexpanded carry `expansion_fallback`, and `meta.json` counts them in `n_expansion_fallbacks`.
 `--limit N` asks only the first N questions, but the full 492-passage corpus is always ingested.
@@ -104,9 +123,11 @@ Re-posting into a reused store is cheap, because strata dedups by content hash a
 - `answers.jsonl`: the question, gold and answer text.
 - `meta.json`: config, ingest stats, and judge provenance (`served_models`, `failures`).
 
-`leaves_used` and `laya_consulted` are always `null` today. `/api/ask` returns no `routing` block
-(see `AskResponse` in `src/ask.rs`). `leaves_in_results` (the number of distinct `store_path`s
-among the results) is the closest observable value.
+`leaves_used` and `laya_consulted` come from `/api/ask`'s `routing` block (`AskResponse` in
+`src/ask.rs`), the same block `/api/query` returns: the leaves the query was routed to and whether
+Laya was consulted. A server built before that block existed answers without `routing`, and then
+both fields are `null`. `leaves_in_results` (the number of distinct `store_path`s among the
+results) remains the observable value that does not depend on the block.
 
 ## What each scope measures
 
