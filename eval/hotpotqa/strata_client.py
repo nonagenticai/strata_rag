@@ -19,6 +19,11 @@ src/engine.rs, src/ingest.rs at 42002ec):
   mode_used, laya_fallback?}, timings_ms{embed, route, search, rerank, total, generate}}``
   (``timings_ms`` is flattened too). ``routing`` is the same block ``/api/query`` returns; a
   server older than that block answers without it, and the client treats it as "not observable".
+* ``POST /api/query`` is the SAME retrieval without generation: it takes the query fields
+  (``leaf_ids`` instead of ``root_id`` to search exact leaves) and answers
+  ``{results, routing, timings_ms{embed, route, search, rerank, total}, providers}``. Ask calls
+  the same engine, so the ranked ``results`` are what the benchmark's recall measures, at ~1 s
+  instead of generation + judge.
 * Auth: every route but ``/health``, ``/ready``, ``/metrics`` and ``/api/openapi.json`` takes
   ``Authorization: Bearer <token>`` when the server has ``STRATA_API_TOKENS`` set, and always
   takes ``X-Tenant-Id: <uuid>`` (a ``<tenant>:<token>`` token must match it; a ``*:<token>``
@@ -151,6 +156,8 @@ class StrataClient:
         beam: int | None = None,
         min_score: float | None = None,
         expand: bool = False,
+        max_chunks_per_document: int | None = None,
+        rerank_candidates: int | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "query": question,
@@ -159,13 +166,34 @@ class StrataClient:
             "root_id": root_id,
             "max_tokens": max_tokens,
         }
-        if beam is not None:
-            body["beam"] = beam
-        if min_score is not None:
-            body["min_score"] = min_score
-        if expand:
-            body["expand"] = True
+        _retrieval_knobs(body, beam, min_score, expand, max_chunks_per_document, rerank_candidates)
         return (await self._req("POST", "/api/ask", json=body)).json()
+
+    async def query(
+        self,
+        question: str,
+        *,
+        top_k: int,
+        route_mode: str,
+        root_id: str | None,
+        leaf_ids: Sequence[str] | None = None,
+        beam: int | None = None,
+        min_score: float | None = None,
+        expand: bool = False,
+        max_chunks_per_document: int | None = None,
+        rerank_candidates: int | None = None,
+    ) -> dict[str, Any]:
+        """Retrieval only: the ranked results ``ask`` builds its prompt from, no generation.
+
+        ``leaf_ids`` searches exactly those leaves; the API accepts at most one of
+        ``root_id`` / ``leaf_ids``, so only the target that was given is sent."""
+        body: dict[str, Any] = {"query": question, "top_k": top_k, "route_mode": route_mode}
+        if leaf_ids is not None:
+            body["leaf_ids"] = list(leaf_ids)
+        else:
+            body["root_id"] = root_id
+        _retrieval_knobs(body, beam, min_score, expand, max_chunks_per_document, rerank_candidates)
+        return (await self._req("POST", "/api/query", json=body)).json()
 
     async def delete_store(self, store_id: str) -> bool:
         """True if deleted, False if it was already gone."""
@@ -176,6 +204,28 @@ class StrataClient:
                 return False
             raise
         return True
+
+
+def _retrieval_knobs(
+    body: dict[str, Any],
+    beam: int | None,
+    min_score: float | None,
+    expand: bool,
+    max_chunks_per_document: int | None,
+    rerank_candidates: int | None,
+) -> None:
+    """Add the optional ask/query knobs. Omitted means the server's deployment default; the
+    server clamps ``rerank_candidates`` and friends downwards, so these can only tighten."""
+    if beam is not None:
+        body["beam"] = beam
+    if min_score is not None:
+        body["min_score"] = min_score
+    if expand:
+        body["expand"] = True
+    if max_chunks_per_document is not None:
+        body["max_chunks_per_document"] = max_chunks_per_document
+    if rerank_candidates is not None:
+        body["rerank_candidates"] = rerank_candidates
 
 
 def _auth_headers(token: str | None, tenant: str | None) -> dict[str, str]:

@@ -78,6 +78,21 @@ unexpanded carry `expansion_fallback`, and `meta.json` counts them in `n_expansi
 `--no-judge` skips the judge. `--concurrency` defaults to 1, so latency is not inflated by
 queueing. `--keep-store` and `--reuse-store` are covered below.
 
+### Retrieval-only measurement
+
+`--retrieval-only` posts `POST /api/query` instead of `/api/ask`: the same ranked `results` that
+ask builds its prompt from, without generation or the judge, so recall is measured at about
+1 s/question. `--leaf-ids a,b,c` searches exactly those leaves and `--all-leaves` searches every
+leaf in the tree (the routing ceiling); both require `--retrieval-only`. `--max-chunks-per-document`
+and `--rerank-candidates` are sent in the body; the server clamps `rerank_candidates` DOWN to the
+deployment's `STRATA_RERANK_CANDIDATES`, so a deeper sweep needs the deployment env changed, not a
+request knob. Every row carries `routing_leaves` and `gold_leaf_selected` (whether the benchmark
+leaf was among the routed leaves; `null` when the server has no `routing` block).
+
+```bash
+uv run python run.py --retrieval-only --all-leaves --out runs/tree-ceiling
+```
+
 ### Judge transport
 
 `STRATA_BENCH_JUDGE_PROTOCOL=router` (default) calls inference-router's `/api/chat/completions`,
@@ -121,8 +136,10 @@ Re-posting into a reused store is cheap, because strata dedups by content hash a
 - `results.jsonl`: one text-free row per question. Fields: `recall_at_5/10`, `ndcg_at_10`,
   `mrr`, `em`, `f1`, `cover_em`, `judge_correct`, `judge_reason`, `abstained`, `abstain_reason`,
   `latency_ms_query` (= `timings_ms.total`), `latency_ms_generate`, `latency_ms_e2e` (wall clock),
-  `n_citations`, `leaves_used`, `laya_consulted`, `leaves_in_results`, and the dedup counters.
-  A failed ask becomes a row with `error`; it is never dropped.
+  `n_citations`, `leaves_used`, `laya_consulted`, `routing_leaves`, `gold_leaf_selected`,
+  `leaves_in_results`, and the dedup counters. A failed ask becomes a row with `error`; it is
+  never dropped. A `--retrieval-only` row has no answer metrics (`em`/`f1`/`judge_correct` are
+  absent) and `abstained` is `null`.
 - `answers.jsonl`: the question, gold and answer text.
 - `meta.json`: config, ingest stats, and judge provenance (`served_models`, `failures`).
 
