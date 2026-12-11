@@ -190,7 +190,7 @@ async def score_one(
             "abstained": abstained,
             "abstain_reason": reason,
             "n_citations": len(citations),
-            # /api/ask returns no routing block (src/ask.rs AskResponse); null = not observable.
+            # The ask reply's routing block; a server without it yields None.
             "leaves_used": len(routing.get("leaves") or []) if routing else None,
             "laya_consulted": routing.get("laya_consulted") if routing else None,
             "leaves_in_results": len({tuple(r.get("store_path") or []) for r in results}),
