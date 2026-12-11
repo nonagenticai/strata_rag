@@ -146,7 +146,6 @@ struct Library {
     phys: Uuid,
     chem: Uuid,
     music: Uuid,
-    paint: Uuid,
 }
 
 fn library() -> Library {
@@ -193,7 +192,7 @@ fn library() -> Library {
         "music",
         axis(&[(1, 1.0), (4, 1.0)]),
     );
-    let paint = add(
+    add(
         &mut t,
         Some(arts),
         StoreKind::Leaf,
@@ -208,7 +207,6 @@ fn library() -> Library {
         phys,
         chem,
         music,
-        paint,
     }
 }
 
@@ -574,7 +572,7 @@ async fn unknown_start_returns_no_leaves() {
 // ---------- route: laya ----------
 
 #[tokio::test]
-async fn laya_follows_oracle_picks_over_embed_scores() {
+async fn laya_searches_the_embed_floor_plus_its_picks() {
     let l = library();
     let oracle = FixedOracle::new(&[
         ("sci", 0.1),
@@ -593,11 +591,14 @@ async fn laya_follows_oracle_picks_over_embed_scores() {
         some(&oracle),
     )
     .await;
-    assert_eq!(out.leaves, vec![l.music]);
+    // The embed floor at the root is sci (0.707) even though Laya prefers arts (0.9): the query
+    // reaches phys (the embed-correct leaf) and chem (Laya's pick) instead of only arts' music.
+    assert_eq!(out.leaves, vec![l.phys, l.chem]);
     assert_eq!(out.mode_used, RouteMode::Laya);
     assert!(out.laya_consulted);
     assert_eq!(out.laya_fallback, None);
-    assert_eq!(oracle.calls(), 2);
+    // root + sci + arts: the floor made the sci branch searchable, so Laya is consulted there too
+    assert_eq!(oracle.calls(), 3);
 }
 
 #[tokio::test]
@@ -623,13 +624,15 @@ async fn laya_caps_picks_at_twice_beam() {
 }
 
 #[tokio::test]
-async fn laya_takes_argmax_when_nothing_clears_the_threshold() {
+async fn laya_argmax_cannot_crowd_the_embed_floor_out() {
     let l = library();
     let oracle = FixedOracle::new(&[
         ("sci", 0.10),
         ("arts", 0.12),
         ("music", 0.05),
         ("paint", 0.11),
+        ("phys", 0.05),
+        ("chem", 0.05),
     ]);
     let out = route(
         &l.tree,
@@ -640,8 +643,49 @@ async fn laya_takes_argmax_when_nothing_clears_the_threshold() {
         some(&oracle),
     )
     .await;
-    assert_eq!(out.leaves, vec![l.paint]);
+    // Nothing clears 0.15, so Laya falls back to an argmax at each router; the query still
+    // reaches phys, which the wrong-only pick would have hidden, and the floor at arts is kept.
+    assert!(out.leaves.contains(&l.phys), "{:?}", out.leaves);
+    assert!(out.leaves.contains(&l.music), "{:?}", out.leaves);
+    assert_eq!(out.leaves.len(), 2);
     assert_eq!(out.laya_fallback, None);
+}
+
+#[tokio::test]
+async fn laya_cannot_crowd_the_embed_argmax_out() {
+    let mut t = Tree::default();
+    let root = add(&mut t, None, StoreKind::Router, "root", axis(&[(9, 1.0)]));
+    let right = add(&mut t, Some(root), StoreKind::Leaf, "right", e0());
+    let wrong1 = add(
+        &mut t,
+        Some(root),
+        StoreKind::Leaf,
+        "wrong1",
+        axis(&[(1, 1.0)]),
+    );
+    let wrong2 = add(
+        &mut t,
+        Some(root),
+        StoreKind::Leaf,
+        "wrong2",
+        axis(&[(2, 1.0)]),
+    );
+    // Both of Laya's picks are wrong; the embed argmax must still be searched.
+    let oracle = FixedOracle::new(&[("right", 0.01), ("wrong1", 0.9), ("wrong2", 0.8)]);
+    let out = route(
+        &t,
+        root,
+        &e0(),
+        "q",
+        &params(RouteMode::Laya, 1, 0.35),
+        some(&oracle),
+    )
+    .await;
+    assert_eq!(out.leaves, vec![right, wrong1]);
+    assert!(
+        !out.leaves.contains(&wrong2),
+        "cap 2·beam kept the floor, not both wrong picks"
+    );
 }
 
 #[tokio::test]
@@ -770,15 +814,33 @@ async fn hybrid_unambiguous_never_consults() {
 }
 
 #[tokio::test]
-async fn hybrid_ambiguous_unions_laya_picks_with_embed_top1() {
+async fn hybrid_ambiguous_keeps_the_embed_shortlist() {
     let c = close_siblings();
-    let p = params(RouteMode::Hybrid, 1, 0.35);
     let oracle = FixedOracle::new(&[("x", 0.01), ("y", 0.01), ("z", 0.9)]);
+    let p = params(RouteMode::Hybrid, 1, 0.35);
     let out = route(&c.tree, c.root, &e0(), "q", &p, some(&oracle)).await;
-    assert_eq!(out.leaves, vec![c.x, c.z]);
+    // floor x,y + Laya's z = three candidates but the cap is 2*beam = 2: the embed shortlist
+    // survives and z is crowded out, exactly as embed alone would answer.
+    assert_eq!(out.leaves, vec![c.x, c.y]);
     assert!(out.laya_consulted);
     assert_eq!(out.laya_fallback, None);
-    // contrast: embed alone takes top-1 + y (≥ min) under the cap of 2
+
+    // with room under the cap, the same Laya pick joins the floor.
+    let roomy = route(
+        &c.tree,
+        c.root,
+        &e0(),
+        "q",
+        &params(RouteMode::Hybrid, 2, 0.35),
+        some(&oracle),
+    )
+    .await;
+    assert_eq!(roomy.leaves, vec![c.x, c.y, c.z]);
+}
+
+#[tokio::test]
+async fn hybrid_ambiguous_embed_floor_is_the_embed_result() {
+    let c = close_siblings();
     let embed = route(
         &c.tree,
         c.root,
@@ -827,7 +889,7 @@ async fn hybrid_ambiguous_without_oracle_is_unconfigured() {
 }
 
 #[tokio::test]
-async fn hybrid_union_does_not_duplicate_top1() {
+async fn hybrid_union_does_not_duplicate_an_embed_pick() {
     let c = close_siblings();
     let oracle = FixedOracle::new(&[("x", 0.9), ("y", 0.01), ("z", 0.01)]);
     let out = route(
@@ -839,7 +901,8 @@ async fn hybrid_union_does_not_duplicate_top1() {
         some(&oracle),
     )
     .await;
-    assert_eq!(out.leaves, vec![c.x]);
+    // Laya picks x, which the embed floor already holds: the union keeps one x and the floor's y.
+    assert_eq!(out.leaves, vec![c.x, c.y]);
 }
 
 #[tokio::test]
@@ -1005,7 +1068,8 @@ async fn routers_on_one_level_consult_laya_concurrently() {
     )
     .await
     .expect("level 2's two laya calls run at the same time");
-    assert_eq!(out.leaves, vec![l.phys, l.music]);
+    assert_eq!(out.leaves.len(), 4);
+    assert!(out.leaves.contains(&l.phys) && out.leaves.contains(&l.music));
     assert!(out.laya_consulted);
     assert_eq!(out.laya_fallback, None);
     assert_eq!(oracle.calls.load(Ordering::SeqCst), 3);

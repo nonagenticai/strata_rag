@@ -192,17 +192,17 @@ fn wants_laya(scored: &[(Uuid, f32)], p: &RouteParams) -> bool {
     }
 }
 
-/// One router's picks, and whether laya chose them (laya-chosen children count as clearing `min_score`
-/// in `level_select`). `laya`: the router's laya picks, `None` when laya was not consulted or failed.
+/// One router's picks, and whether laya chose any of them. The embed router's selection is a
+/// FLOOR in every mode: an LLM router may add leaves, but it can never remove a leaf the cheap
+/// router would have searched. Without the floor a wrong Laya answer (or one that abstains to a
+/// single option) deletes the only correct leaf and the query is answered from the wrong store;
+/// with it, Laya can only influence the query when the embed shortlist leaves room under the
+/// `2·beam` cap. `laya`: the router's laya picks, `None` when laya was not consulted or failed.
 fn pick(scored: &[(Uuid, f32)], p: &RouteParams, laya: Option<Vec<Uuid>>) -> (Vec<Uuid>, bool) {
     let Some(picks) = laya else {
         return (embed_select(scored, p.beam, p.min_score), false);
     };
-    if p.mode != RouteMode::Hybrid {
-        return (picks, true);
-    }
-    // hybrid: laya's picks join the embed top-1
-    let mut out = vec![scored[0].0];
+    let mut out = embed_select(scored, p.beam, p.min_score);
     for id in picks {
         if !out.contains(&id) {
             out.push(id);

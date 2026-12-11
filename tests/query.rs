@@ -325,7 +325,7 @@ async fn root_id_restricts_routing_to_that_subtree() {
 }
 
 #[tokio::test]
-async fn laya_mode_follows_the_oracle() {
+async fn laya_mode_keeps_the_embed_floor_and_adds_the_oracle_pick() {
     let (engine, _db) = test_engine().await;
     let lib = library(&engine).await;
     let oracle = PickOracle(HashMap::from([
@@ -333,6 +333,8 @@ async fn laya_mode_follows_the_oracle() {
         ("arts".to_string(), 0.9),
         ("music".to_string(), 0.9),
         ("painting".to_string(), 0.05),
+        ("physics".to_string(), 0.1),
+        ("chemistry".to_string(), 0.1),
     ]));
     let engine = engine.with_laya(Arc::new(oracle));
     let resp = engine
@@ -340,15 +342,27 @@ async fn laya_mode_follows_the_oracle() {
             tn(),
             &QueryRequest {
                 route_mode: RouteMode::Laya,
+                beam: 2,
+                min_score: 0.99,
                 ..strict("quantum electrons photons")
             },
         )
         .await
         .unwrap();
-    assert_eq!(resp.routing.leaves, vec![lib.music]);
+    // Laya alone would route to arts and answer from music; the embed floor keeps the science
+    // branch, so the correct leaf is searched as well.
+    assert!(
+        resp.routing.leaves.contains(&lib.physics),
+        "embed floor survives: {:?}",
+        resp.routing.leaves
+    );
+    assert!(
+        resp.routing.leaves.contains(&lib.music),
+        "Laya's pick is still searched: {:?}",
+        resp.routing.leaves
+    );
     assert!(resp.routing.laya_consulted);
     assert_eq!(resp.routing.laya_fallback, None);
-    assert!(resp.results.iter().all(|r| r.text == MUSIC));
 }
 
 // ---------- Review Focus #3 ----------
