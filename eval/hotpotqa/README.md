@@ -50,6 +50,25 @@ uv run python run.py --scope tree --route-mode hybrid --out runs/tree-hybrid
 uv run python report.py runs/leaf-hybrid runs/tree-hybrid --out runs/report.md
 ```
 
+### Auth and the tree
+
+Every route except `/health`, `/ready`, `/metrics` and `/api/openapi.json` takes `X-Tenant-Id`
+(a uuid), and a server with `STRATA_API_TOKENS` also takes a bearer. Pass them as `--token`
+(default `$STRATA_API_TOKEN`) and `--tenant` (default `$STRATA_TENANT_ID`); both are sent on every
+request, including the cleanup delete. `meta.json` records the tenant and whether a bearer was
+used, never the token.
+
+Tree scope needs something to route BETWEEN. On an empty server the benchmark leaf becomes the
+root, so there is no routing decision. Seed a root router plus one leaf per Gutenberg book first:
+
+```bash
+uv run python seed_books.py --base-url http://127.0.0.1:8092 --tenant <uuid>
+```
+
+It prints `{"root_id": ..., "leaves": 16, "documents": ...}`; the benchmark then adds
+`hotpotqa-n50` under that root. The seed subtree is not deleted by the runner - delete the root
+(`DELETE /api/stores/<root_id>?recursive=true`) when the benchmark host goes away.
+
 `--expand` sends `expand: true` (HyDE passage + 3 rewrites, see `src/expand.rs`). Rows that ran
 unexpanded carry `expansion_fallback`, and `meta.json` counts them in `n_expansion_fallbacks`.
 `--limit N` asks only the first N questions, but the full 492-passage corpus is always ingested.
