@@ -90,7 +90,7 @@ pub(super) fn merge_env(
     if let Some(path) = file {
         match std::fs::read_to_string(path) {
             Ok(contents) => {
-                warn_if_permissive(path);
+                check_permissive(path)?;
                 merged.extend(parse_env_file(&contents));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -110,20 +110,28 @@ pub(super) fn merge_env(
     Ok(merged)
 }
 
+/// A licences file holds bearer tokens, so group/other readability is a token leak to every local
+/// account — a config error, not a warning. The cluster mounts no such file (tokens arrive in
+/// env); the default path is per-user developer config. A file that cannot be stat'ed here was
+/// already read successfully, so there is nothing to enforce about it.
 #[cfg(unix)]
-fn warn_if_permissive(path: &Path) {
+fn check_permissive(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            tracing::warn!(
-                path = %path.display(),
-                mode = %format!("{mode:o}"),
-                "licences file is readable by group/others; run chmod 600"
-            );
-        }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(config_err(format!(
+            "licences file {} is mode {mode:o}, readable by group/others; run `chmod 600 {}`",
+            path.display(),
+            path.display()
+        )));
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn warn_if_permissive(_path: &Path) {}
+fn check_permissive(_path: &Path) -> Result<()> {
+    Ok(())
+}
