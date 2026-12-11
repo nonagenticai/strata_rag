@@ -78,12 +78,17 @@ async def seed(args: argparse.Namespace) -> dict[str, object]:
             print(f"created root router {root['id']}", file=sys.stderr)
         root_id = str(root["id"])
 
+        # A re-run after a failed seed finds the root and some leaves; names are unique (409
+        # duplicate_name), so reuse each existing leaf instead of re-creating it.
+        existing = {s.get("name"): s for s in stores if s.get("parent_id") == root_id}
         leaves = 0
         documents = 0
         for book in books:
-            leaf = await client.create_store(
-                book.stem, kind="leaf", parent_id=root_id, description=f"Gutenberg {book.stem}"
-            )
+            leaf = existing.get(book.stem)
+            if leaf is None:
+                leaf = await client.create_store(
+                    book.stem, kind="leaf", parent_id=root_id, description=f"Gutenberg {book.stem}"
+                )
             leaves += 1
             for i, text in enumerate(book_pieces(book, args.doc_chars, args.per_book)):
                 await client.ingest(

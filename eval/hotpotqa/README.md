@@ -52,10 +52,11 @@ uv run python report.py runs/leaf-hybrid runs/tree-hybrid --out runs/report.md
 
 ### Auth and the tree
 
-Every route but `/health` takes `X-Tenant-Id` (a uuid), and a server with `STRATA_API_TOKENS`
-also takes a bearer. Pass them as `--token` (default `$STRATA_API_TOKEN`) and `--tenant` (default
-`$STRATA_TENANT_ID`); both are sent on every request, including the cleanup delete. `meta.json`
-records the tenant and whether a bearer was used, never the token.
+Every route except `/health`, `/ready`, `/metrics` and `/api/openapi.json` takes `X-Tenant-Id`
+(a uuid), and a server with `STRATA_API_TOKENS` also takes a bearer. Pass them as `--token`
+(default `$STRATA_API_TOKEN`) and `--tenant` (default `$STRATA_TENANT_ID`); both are sent on every
+request, including the cleanup delete. `meta.json` records the tenant and whether a bearer was
+used, never the token.
 
 Tree scope needs something to route BETWEEN. On an empty server the benchmark leaf becomes the
 root, so there is no routing decision. Seed a root router plus one leaf per Gutenberg book first:
