@@ -146,7 +146,6 @@ struct Library {
     phys: Uuid,
     chem: Uuid,
     music: Uuid,
-    paint: Uuid,
 }
 
 fn library() -> Library {
@@ -193,7 +192,7 @@ fn library() -> Library {
         "music",
         axis(&[(1, 1.0), (4, 1.0)]),
     );
-    let paint = add(
+    add(
         &mut t,
         Some(arts),
         StoreKind::Leaf,
@@ -208,7 +207,6 @@ fn library() -> Library {
         phys,
         chem,
         music,
-        paint,
     }
 }
 
