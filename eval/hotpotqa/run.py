@@ -229,7 +229,7 @@ PREFLIGHT_SYSTEM = (
 
 async def preflight_judge(judge: Judge) -> None:
     """One cheap call before any ingest: a 401/403, a dead router, or a model that cannot return
-    the JSON verdict the scorer needs aborts the run up front."""
+    the JSON object the scorer parses (`{"ok": true}`) aborts the run up front."""
     await judge.judge_json_strict(PREFLIGHT_SYSTEM, "ping", require=("ok",))
 
 

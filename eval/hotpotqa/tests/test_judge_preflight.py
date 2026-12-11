@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -22,6 +24,10 @@ from judge import JudgeUnavailable
 from judge_vllm import make_judge
 
 ROUTER = "https://router.test/inference-router"
+# A literal copy on purpose: the mock answers JSON ONLY for this exact system prompt, so a
+# change to PREFLIGHT_SYSTEM makes the first test fail (pong -> JudgeUnavailable) instead of
+# comparing the constant with itself.
+GRADING_PROMPT = 'You are a grading API. Reply with one JSON object and nothing else: {"ok": true}'
 
 
 @pytest.fixture
@@ -35,36 +41,41 @@ def cfg(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> BenchConfig:
     return BenchConfig()
 
 
-def _reply(seen: list[dict[str, object]]) -> object:
+def _in_one_loop(coro: Coroutine[Any, Any, None]) -> None:
+    """Judge + its AsyncClient live in one event loop (an httpx client is loop-affine)."""
+    asyncio.run(coro)
+
+
+def test_preflight_asks_in_the_grading_role(cfg: BenchConfig) -> None:
+    seen: list[dict[str, Any]] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         seen.append(body)
         system = body["messages"][0]["content"]
-        content = '{"ok": true}' if "grading" in system.lower() else "pong"
+        content = '{"ok": true}' if system == GRADING_PROMPT else "pong"
         return httpx.Response(
             200, json={"model": "local-llm", "choices": [{"message": {"content": content}}]}
         )
 
-    return handler
-
-
-def test_preflight_asks_in_the_grading_role(cfg: BenchConfig) -> None:
-    seen: list[dict[str, object]] = []
-    with respx.mock(base_url=ROUTER) as mock:
-        mock.post("/api/chat/completions").mock(side_effect=_reply(seen))
+    async def go() -> None:
         judge, http = make_judge(cfg)
-        asyncio.run(run.preflight_judge(judge))
-        asyncio.run(http.aclose())
+        try:
+            await run.preflight_judge(judge)
+        finally:
+            await http.aclose()
+
+    with respx.mock(base_url=ROUTER) as mock:
+        mock.post("/api/chat/completions").mock(side_effect=handler)
+        _in_one_loop(go())
 
     assert seen, "the preflight made no call"
-    system = seen[0]["messages"][0]["content"]  # type: ignore[index]
-    assert system == run.PREFLIGHT_SYSTEM
-    assert "grading" in system.lower() and "json" in system.lower()
+    assert seen[0]["messages"][0]["content"] == run.PREFLIGHT_SYSTEM
 
 
 def test_preflight_still_rejects_a_non_json_reply(cfg: BenchConfig) -> None:
     """A word association is not a verdict: the pass above must not come from a laxer gate."""
-    seen: list[dict[str, object]] = []
+    seen: list[dict[str, Any]] = []
 
     def pong_only(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
@@ -72,9 +83,20 @@ def test_preflight_still_rejects_a_non_json_reply(cfg: BenchConfig) -> None:
             200, json={"model": "local-llm", "choices": [{"message": {"content": "pong"}}]}
         )
 
+    last_error: list[str | None] = []
+
+    async def go() -> None:
+        judge, http = make_judge(cfg)
+        try:
+            with pytest.raises(JudgeUnavailable):
+                await run.preflight_judge(judge)
+            last_error.append(judge.last_error)
+        finally:
+            await http.aclose()
+
     with respx.mock(base_url=ROUTER) as mock:
         mock.post("/api/chat/completions").mock(side_effect=pong_only)
-        judge, http = make_judge(cfg)
-        with pytest.raises(JudgeUnavailable):
-            asyncio.run(run.preflight_judge(judge))
-        asyncio.run(http.aclose())
+        _in_one_loop(go())
+
+    assert seen, "the call never reached the judge transport"
+    assert last_error and "unparseable" in (last_error[0] or "")
