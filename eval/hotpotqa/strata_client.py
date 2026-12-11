@@ -16,9 +16,9 @@ src/engine.rs, src/ingest.rs at 42002ec):
 * ``POST /api/ask`` is FLAT (the query fields are ``#[serde(flatten)]``): ``{query, top_k,
   route_mode, beam, min_score, root_id, max_tokens}`` -> ``{answer, citations[chunk uuid],
   results[{chunk_id, document_id, store_path, text, scores}], routing{leaves, laya_consulted,
-  mode_used}, timings_ms{embed, route, search, rerank, total, generate}}`` (``timings_ms`` is
-  flattened too). ``routing`` is the same block ``/api/query`` returns; a server older than that
-  block answers without it, and the client treats it as "not observable".
+  mode_used, laya_fallback?}, timings_ms{embed, route, search, rerank, total, generate}}``
+  (``timings_ms`` is flattened too). ``routing`` is the same block ``/api/query`` returns; a
+  server older than that block answers without it, and the client treats it as "not observable".
 * ``route_mode`` is one of ``embed | laya | hybrid``; ``top_k`` is 1..=50.
 * ``DELETE /api/stores/{id}`` -> 204. Documents and chunks go with it (FK ``ON DELETE CASCADE``);
   a leaf has no children so ``?recursive`` is not needed. 404 when already gone.
