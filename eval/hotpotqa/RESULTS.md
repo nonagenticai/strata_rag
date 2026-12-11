@@ -1,3 +1,96 @@
+# HotpotQA n=50 — 2026-12-12 (retrieval improvements)
+
+The same 50 questions, scorers and judge as the 2026-12-11 record, run against the image built
+from `5203eb7` (#74 routing floor, #75 rerank depth 20, #73 harness knobs). The main matrix runs
+the **live deployment config** (`STRATA_LEXICAL_STEM=true`, no rerank override); the
+`leaf-hybrid-stemoff` cell is the same image with the stem list off, because that flag is what the
+2026-12-11 record effectively used (it was enabled after that run).
+
+## Provenance
+
+| fact | value |
+|---|---|
+| repository | `nonagenticai/strata_rag` at `5203eb7` |
+| service image | `ghcr.io/nonagenticai/strata-rag:sha-5203eb7` (pod imageID `sha256:19b9d7bd…`) |
+| instance | ephemeral `strata-bench` Deployment, ns `strata-rag`, node `mf1`, limits 1 CPU / 1 GiB (the production limits), bound to 127.0.0.1, auth off, tenant `…00b1` |
+| database | ephemeral `pgvector/pgvector:0.8.7-pg19`, emptyDir; no production data touched |
+| providers | live `providers.toml` (dev mode): bge-m3 embed, bge-reranker-v2-m3 rerank, chat via inference-router |
+| env | `STRATA_LEXICAL_STEM=true`; rerank budget = the new code default 20 (no override) |
+| judge | inference-router → `local-llm`, temperature 0, max_tokens 900, protocol `router`; controls in `results/2026-12-12/judge-controls.json` |
+| corpus | HotpotQA distractor n=50: 492 passages, 491 documents (one dedup collision) |
+| tree | seeded root + 16 Gutenberg leaves; the benchmark leaf `hotpotqa-n50` |
+| raw rows | `results/2026-12-12/` (text-free; `answers.jsonl` is never committed) |
+
+## Matrix (live config, stem on)
+
+| cell | n | err | recall@5 | recall@10 | judge_correct | cover_em | abstain | leaves | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| leaf/hybrid | 50 | 0 | 0.960 | 0.970 | 0.780 | 0.720 | 0.00 | 1.0 | 4,473 ms | 14,417 ms |
+| tree/embed | 50 | 0 | 0.930 | 0.940 | 0.820 | 0.700 | 0.02 | 3.08 | 4,597 ms | 13,225 ms |
+| tree/laya | 50 | 0 | 0.930 | 0.940 | 0.820 | 0.760 | 0.02 | 4.14 | 4,695 ms | 11,750 ms |
+| tree/hybrid | 50 | 0 | 0.930 | 0.940 | 0.780 | 0.760 | 0.02 | 3.68 | 4,583 ms | 11,107 ms |
+| tree/hybrid+expand | 50 | 0 | 0.940 | 0.950 | 0.820 | 0.700 | 0.02 | 3.68 | 20,779 ms | 34,329 ms |
+
+Zero error rows in every cell (the 2026-12-11 record kept one 503 and one unparseable judge
+reply). The full comparison against KAG is in `results/2026-12-12/report.md`.
+
+## Before → after against the 2026-12-11 record (paired on questions both scored)
+
+| cell | recall@5 (paired) | judge wins/losses/ties | sign-test p |
+|---|---|---|---|
+| leaf/hybrid, stem off | 0.949 → **0.980** | 2 / 1 / 46 | 1.000 |
+| leaf/hybrid, stem on (live) | 0.949 → 0.959 | 1 / 3 / 45 | 0.625 |
+| tree/embed | 0.888 → 0.939 | 5 / 1 / 43 | 0.219 |
+| tree/laya | 0.180 → **0.930** | **32 / 0** / 18 | <0.001 |
+| tree/hybrid | 0.790 → **0.930** | **10 / 1** / 39 | 0.012 |
+| tree/hybrid+expand | 0.796 → 0.939 | 8 / 3 / 38 | 0.227 |
+
+The tree scope was routing-bound, not retrieval-bound: with the embed shortlist as a floor,
+Laya can add leaves but can no longer delete the correct one, and all three modes now land on the
+same 0.93 retrieval. The 2/50 questions still missed are the two where the benchmark leaf ranks
+4th-5th by cosine under the default beam 3 (see the lever below).
+
+## The stem list is a measurable loss on this corpus (config finding)
+
+Same image, same corpus, rerank 20, only `STRATA_LEXICAL_STEM` differs:
+
+| arm | recall@5 | judge_correct | cover_em | p50 |
+|---|---|---|---|---|
+| stem off | **0.980** | **0.840** | 0.800 | 4,277 ms |
+| stem on (live) | 0.960 | 0.780 | 0.720 | 4,473 ms |
+
+Per-question, the stemmed list loses one gold document on 2 questions at rerank 20 (6 questions
+at the old rerank 10) and gains on none; the judge follows. The flag was enabled on candidate-
+coverage evidence (`+37%` lexical hits); this measures ranking quality, where it dilutes the
+fused pool. Recommendation: turn it off, or weight the stemmed list below the unstemmed one.
+It is a live config decision (all tenants), so this change is flagged, not made here.
+
+## Other measured levers (not all landed)
+
+- **Rerank depth** (landed as default 20): recall@5 0.96 at 10, **0.98** at 20, 0.97 at 50;
+  query p50 0.88 s / 1.82 s / 4.74 s. 20 is the knee.
+- **Beam 6** (not landed): tree/embed recall@5 0.98 with 50/50 gold-leaf hits, vs 0.94 and 48/50
+  at the default beam 3. It doubles the routed leaf set; left as a documented lever.
+- **top_k 20 and max_chunks_per_document 0/2**: no change (0.98 at every setting) — not levers.
+- **All-leaves ceiling**: 0.95, i.e. searching every leaf is no better than the correct leaf
+  alone. Fusion over many leaves is not the loss; leaf selection was.
+
+## Judge controls
+
+Same instrument as 2026-12-11: positive 50/50 (bound ≥48) **pass**, negative 0/50 (bound ≤2)
+**pass**, citation-only 7/50 (bound ≤0) **fail**. `judge_correct` remains optimistic by roughly
+that 14%, so the paired differences above are read with the ±4-row noise band and the sign tests.
+
+## Caveats
+
+n=50; self-grading by `local-llm`; a deliberately synthetic 17-leaf book tree; latency includes
+generation and is not like-for-like with KAG; the dedup collision is reported per row;
+`answers.jsonl` is not committed.
+
+---
+
+# Baseline record (2026-12-11) — unchanged below
+
 # HotpotQA n=50 — full benchmark (2026-12-11)
 
 The same 50 questions KAG's promoted `n50-20260902` baseline was scored on, run against a

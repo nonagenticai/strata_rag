@@ -1,0 +1,103 @@
+{
+  "repository": "nonagenticai/strata_rag",
+  "commit": "5203eb7",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-5203eb7",
+  "pod_image_id": "sha256:19b9d7bd2963694cf9c1eccbf46a91a370fc1bfcf186830e2f1ea704724c5a57",
+  "instance": {
+    "deployment": "strata-bench (ephemeral, deleted after the run)",
+    "namespace": "strata-rag",
+    "node": "mf1",
+    "limits": {
+      "cpu": "1",
+      "memory": "1Gi"
+    },
+    "requests": {
+      "cpu": "10m",
+      "memory": "400Mi"
+    },
+    "bind": "127.0.0.1:8092",
+    "auth": "no STRATA_API_TOKENS; X-Tenant-Id per request",
+    "tenant": "00000000-0000-7000-8000-0000000000b1",
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir"
+  },
+  "env": {
+    "STRATA_LEXICAL_STEM": "true (live config) for the main matrix; the leaf-hybrid-stemoff cell runs the same image with false",
+    "STRATA_RERANK_CANDIDATES": "code default 20 (no override)"
+  },
+  "providers": "live deployment providers.toml (dev mode): BAAI/bge-m3 embed, BAAI/bge-reranker-v2-m3 rerank on mlx-api-text:9131; chat via inference-router (model default, routed)",
+  "judge": {
+    "protocol": "router",
+    "url": "https://api.nonagentic.ai/inference-router",
+    "model_requested": "local-llm",
+    "temperature": 0.0,
+    "max_tokens": 900
+  },
+  "seed": {
+    "root": "bench-books (router)",
+    "leaves": 16,
+    "documents": 192,
+    "doc_chars": 6000
+  },
+  "corpus": {
+    "dataset": "HotpotQA distractor n=50",
+    "passages": 492,
+    "documents": 491,
+    "collision_docs": 1
+  },
+  "cells": {
+    "leaf-hybrid": {
+      "start": "2026-12-11T22:54:25.854248+00:00",
+      "end": "2026-12-11T23:01:47.212488+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "leaf-hybrid-stemoff": {
+      "start": "2026-12-11T23:42:16.265704+00:00",
+      "end": "2026-12-11T23:49:01.768291+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "ro-leaf": {
+      "start": "2026-12-11T22:47:23.356793+00:00",
+      "end": "2026-12-11T22:49:33.200767+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "ro-tree-hybrid": {
+      "start": "2026-12-11T22:52:00.628696+00:00",
+      "end": "2026-12-11T22:54:20.671682+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "ro-tree-laya": {
+      "start": "2026-12-11T22:49:33.878965+00:00",
+      "end": "2026-12-11T22:52:00.036644+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-embed": {
+      "start": "2026-12-11T23:01:47.804566+00:00",
+      "end": "2026-12-11T23:08:44.868213+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-hybrid": {
+      "start": "2026-12-11T23:15:34.016149+00:00",
+      "end": "2026-12-11T23:22:18.897218+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-hybrid-expand": {
+      "start": "2026-12-11T23:22:19.747802+00:00",
+      "end": "2026-12-11T23:42:00.187024+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-laya": {
+      "start": "2026-12-11T23:08:45.464909+00:00",
+      "end": "2026-12-11T23:15:33.439996+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    }
+  }
+}
