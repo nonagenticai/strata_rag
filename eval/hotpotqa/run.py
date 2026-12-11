@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0, help="ask only the first N questions")
     ap.add_argument("--no-judge", action="store_true", help="skip the LLM judge")
+    ap.add_argument(
+        "--token",
+        default=os.environ.get("STRATA_API_TOKEN") or None,
+        help="service bearer for a server with STRATA_API_TOKENS set (default: $STRATA_API_TOKEN)",
+    )
+    ap.add_argument(
+        "--tenant",
+        default=os.environ.get("STRATA_TENANT_ID") or None,
+        help="tenant uuid sent as X-Tenant-Id (default: $STRATA_TENANT_ID); required by an "
+        "auth-off server and by a *:<token> token",
+    )
     ap.add_argument("--data", type=Path, default=DATA_FILE)
     args = ap.parse_args(argv)
     if not 1 <= args.top_k <= 50:
@@ -235,9 +247,11 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
         "n_examples_corpus": len(examples),
         "n_examples_asked": len(asked),
         "judge": cfg.describe() if judge else None,
+        # Provenance, never the token: whose tree the benchmark wrote to, and whether auth was on.
+        "auth": {"bearer": args.token is not None, "tenant": args.tenant},
     }
     try:
-        async with StrataClient(args.base_url) as client:
+        async with StrataClient(args.base_url, token=args.token, tenant=args.tenant) as client:
             meta["health"] = await client.health()
             if judge is not None:
                 await preflight_judge(judge)
@@ -333,7 +347,12 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if state.store_id and not args.keep_store:
             try:
-                gone = delete_store_sync(args.base_url, state.store_id)
+                gone = delete_store_sync(
+                    args.base_url,
+                    state.store_id,
+                    token=args.token,
+                    tenant=args.tenant,
+                )
                 log(f"deleted store {state.store_id}" if gone else "store already gone")
             except Exception as e:
                 log(f"FAILED to delete store {state.store_id}: {e} - delete it by hand")

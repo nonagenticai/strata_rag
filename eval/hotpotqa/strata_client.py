@@ -19,6 +19,10 @@ src/engine.rs, src/ingest.rs at 42002ec):
   mode_used, laya_fallback?}, timings_ms{embed, route, search, rerank, total, generate}}``
   (``timings_ms`` is flattened too). ``routing`` is the same block ``/api/query`` returns; a
   server older than that block answers without it, and the client treats it as "not observable".
+* Auth: every route but ``/health``, ``/ready``, ``/metrics`` and ``/api/openapi.json`` takes
+  ``Authorization: Bearer <token>`` when the server has ``STRATA_API_TOKENS`` set, and always
+  takes ``X-Tenant-Id: <uuid>`` (a ``<tenant>:<token>`` token must match it; a ``*:<token>``
+  token and an auth-off server require it).
 * ``route_mode`` is one of ``embed | laya | hybrid``; ``top_k`` is 1..=50.
 * ``DELETE /api/stores/{id}`` -> 204. Documents and chunks go with it (FK ``ON DELETE CASCADE``);
   a leaf has no children so ``?recursive`` is not needed. 404 when already gone.
@@ -49,9 +53,22 @@ class StrataApiError(RuntimeError):
 
 
 class StrataClient:
-    def __init__(self, base_url: str, *, timeout_s: float = 300.0) -> None:
+    """HTTP client. ``token`` is a service bearer (``STRATA_API_TOKENS`` entry or licence token);
+    ``tenant`` is the bare tenant uuid sent as ``X-Tenant-Id``. An instance with auth off still
+    requires ``tenant``; a ``<tenant>:<token>`` token must match it."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_s: float = 300.0,
+        token: str | None = None,
+        tenant: str | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._http = httpx.AsyncClient(base_url=self.base_url, timeout=timeout_s)
+        self._http = httpx.AsyncClient(
+            base_url=self.base_url, timeout=timeout_s, headers=_auth_headers(token, tenant)
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -85,6 +102,22 @@ class StrataClient:
                 return s
         return None
 
+    async def create_store(
+        self,
+        name: str,
+        *,
+        kind: str,
+        parent_id: str | None = None,
+        description: str = "",
+    ) -> dict[str, Any]:
+        body = {
+            "parent_id": parent_id,
+            "kind": kind,
+            "name": name,
+            "description": description,
+        }
+        return (await self._req("POST", "/api/stores", json=body)).json()
+
     async def create_leaf(self, name: str, description: str) -> dict[str, Any]:
         """Create the benchmark leaf under the root router, or as the root on an empty server."""
         stores = await self.list_stores()
@@ -94,13 +127,12 @@ class StrataClient:
                 f"the strata root store {root.get('name')!r} is a leaf; a second top-level store "
                 "cannot be created. Use an empty server or one whose root is a router."
             )
-        body = {
-            "parent_id": root["id"] if root else None,
-            "kind": "leaf",
-            "name": name,
-            "description": description,
-        }
-        return (await self._req("POST", "/api/stores", json=body)).json()
+        return await self.create_store(
+            name,
+            kind="leaf",
+            parent_id=root["id"] if root else None,
+            description=description,
+        )
 
     async def ingest(
         self, store_id: str, *, text: str, source: str, title: str | None
@@ -146,9 +178,28 @@ class StrataClient:
         return True
 
 
-def delete_store_sync(base_url: str, store_id: str, *, timeout_s: float = 60.0) -> bool:
+def _auth_headers(token: str | None, tenant: str | None) -> dict[str, str]:
+    """The two headers a strata instance scopes a request by; empty when neither is given."""
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if tenant:
+        headers["X-Tenant-Id"] = tenant
+    return headers
+
+
+def delete_store_sync(
+    base_url: str,
+    store_id: str,
+    *,
+    timeout_s: float = 60.0,
+    token: str | None = None,
+    tenant: str | None = None,
+) -> bool:
     """Blocking delete for ``finally`` / KeyboardInterrupt paths, where the event loop is gone."""
-    with httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout_s) as http:
+    with httpx.Client(
+        base_url=base_url.rstrip("/"), timeout=timeout_s, headers=_auth_headers(token, tenant)
+    ) as http:
         resp = http.delete(f"/api/stores/{store_id}")
     if resp.status_code == 404:
         return False
