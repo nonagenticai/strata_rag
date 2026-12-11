@@ -1,0 +1,36 @@
+{
+  "repository": "nonagenticai/strata_rag",
+  "commit": "ef68909",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-ef68909",
+  "pod_image_id": "sha256:e5c872f1b5498adf430cd61a6829755717eb07756625533598096dbabd694b37",
+  "amd64_manifest_digest": "sha256:e25ecb20648f14ff5cacbd6a6e51845b5889fd30d732cf9be888f635fc6611d7",
+  "instance": {
+    "deployment": "strata-bench (ephemeral, deleted after the run)",
+    "namespace": "strata-rag",
+    "node": "mf1",
+    "limits": { "cpu": "1", "memory": "1Gi" },
+    "bind": "127.0.0.1:8092",
+    "auth": "no STRATA_API_TOKENS; X-Tenant-Id per request",
+    "tenant": "00000000-0000-7000-8000-0000000000b1",
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir"
+  },
+  "providers": "live deployment providers.toml (dev mode): BAAI/bge-m3 embed, BAAI/bge-reranker-v2-m3 rerank on mlx-api-text:9131; chat via inference-router (model default, routed)",
+  "judge": {
+    "protocol": "router",
+    "url": "https://api.nonagentic.ai/inference-router",
+    "model_requested": "local-llm",
+    "served_models": ["local-llm"],
+    "served_providers": ["pgx-local"],
+    "temperature": 0.0,
+    "max_tokens": 900
+  },
+  "seed": { "root": "bench-books (router)", "leaves": 16, "documents": 192, "doc_chars": 6000 },
+  "corpus": { "dataset": "HotpotQA distractor n=50", "passages": 492, "documents": 491, "collision_docs": 1 },
+  "cells": {
+    "leaf-hybrid": { "start": "2026-12-11T17:58:53Z", "end": "2026-12-11T18:07:13Z" },
+    "tree-embed": { "start": "2026-12-11T18:07:13Z", "end": "2026-12-11T18:14:18Z" },
+    "tree-laya": { "start": "2026-12-11T18:14:18Z", "end": "2026-12-11T18:19:25Z" },
+    "tree-hybrid": { "start": "2026-12-11T18:19:25Z", "end": "2026-12-11T18:26:46Z" },
+    "tree-hybrid-expand": { "start": "2026-12-11T18:26:46Z", "end": "2026-12-11T18:47:05Z" }
+  }
+}

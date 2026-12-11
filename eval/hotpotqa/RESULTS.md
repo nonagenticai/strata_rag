@@ -2,14 +2,16 @@
 
 The same 50 questions KAG's promoted `n50-20260902` baseline was scored on, run against a
 released strata build that carries every post-0.2.0 unit, with KAG's scorers, KAG's judge and the
-same corpus. Raw rows are text-free under `results/2026-12-11/`.
+same corpus. Raw rows are under `results/2026-12-11/`: they carry metrics and a one-line judge
+reason, never an answer (`answers.jsonl` is not committed), and `provenance.json` holds the image,
+node, limits and per-cell timestamps this report cites.
 
 ## Provenance
 
 | fact | value |
 |---|---|
 | repository | `nonagenticai/strata_rag` at `ef68909` (#66, #67, #68, #69, #70 merged on top of `e21a571`) |
-| service image | `ghcr.io/nonagenticai/strata-rag:sha-ef68909` (`latest` resolves to the same amd64 manifest `sha256:e25ecb2…`; pod imageID `sha256:e5c872f1…`) |
+| service image | `ghcr.io/nonagenticai/strata-rag:sha-ef68909` (`latest` resolves to the same amd64 manifest `sha256:e25ecb2…`; pod imageID `sha256:e5c872f1…`, both in `results/2026-12-11/provenance.json`) |
 | instance | ephemeral `strata-bench` Deployment in ns `strata-rag`, node `mf1`, limits 1 CPU / 1 GiB — the production Deployment's limits — bound to `127.0.0.1` (no `STRATA_API_TOKENS`), tenant `00000000-0000-7000-8000-0000000000b1` |
 | database | ephemeral `pgvector/pgvector:0.8.7-pg19` (the CI image), emptyDir; no production data touched |
 | providers | the live Deployment's `providers.toml` (dev mode): `BAAI/bge-m3` embed + `BAAI/bge-reranker-v2-m3` rerank on `mlx-api-text:9131`; chat via `inference-router` (`model = default`, routed + delegated billing) |
@@ -32,11 +34,14 @@ book leaves plus `hotpotqa-n50`, which is what makes `embed`, `laya` and `hybrid
 
 | cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | F1 | cover_em | judge_correct | abstain | leaves | laya | p50 | p95 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| leaf-hybrid | 50 | 1 | 0.949 | 0.959 | 0.932 | 0.980 | 0.139 | 0.735 | 0.816 (n=49) | 0 | 1.0 | 0 | 4852 ms | 12100 ms |
-| tree-embed | 50 | 0 | 0.880 | 0.890 | 0.874 | 0.930 | 0.117 | 0.580 | 0.755 (n=49) | 2 | 3.1 | 0 | 4330 ms | 12109 ms |
-| tree-laya | 50 | 0 | 0.180 | 0.180 | 0.175 | 0.180 | 0.047 | 0.280 | 0.180 (n=50) | 39 | 1.6 | 50 | 4476 ms | 7759 ms |
-| tree-hybrid | 50 | 0 | 0.790 | 0.790 | 0.786 | 0.840 | 0.115 | 0.620 | 0.600 (n=50) | 9 | 2.8 | 26 | 4015 ms | 11549 ms |
-| tree-hybrid-expand | 50 | 1 | 0.796 | 0.816 | 0.797 | 0.837 | 0.123 | 0.633 | 0.735 (n=49) | 8 | 2.8 | 26 | 19230 ms | 36115 ms |
+| leaf-hybrid | 50 | 1 | 0.949 | 0.959 | 0.932 | 0.980 | 0.139 | 0.735 | 0.816 (n=49) | 0 | 1.0 | 0 | 4853 ms | 11916 ms |
+| tree-embed | 50 | 0 | 0.880 | 0.890 | 0.874 | 0.930 | 0.117 | 0.580 | 0.755 (n=49) | 2 | 3.1 | 0 | 4465 ms | 11937 ms |
+| tree-laya | 50 | 0 | 0.180 | 0.180 | 0.175 | 0.180 | 0.047 | 0.280 | 0.180 (n=50) | 39 | 1.6 | 50 | 4493 ms | 6861 ms |
+| tree-hybrid | 50 | 0 | 0.790 | 0.790 | 0.786 | 0.840 | 0.115 | 0.620 | 0.600 (n=50) | 9 | 2.8 | 26 | 4046 ms | 11498 ms |
+| tree-hybrid-expand | 50 | 1 | 0.796 | 0.816 | 0.797 | 0.837 | 0.123 | 0.633 | 0.735 (n=49) | 8 | 2.8 | 26 | 19231 ms | 35863 ms |
+
+p50/p95 are end-to-end wall clock per question over non-error rows, computed with `report.py`'s
+linear-interpolation percentile (the same function the comparison table below uses).
 
 `leaves` is the mean of `routing.leaves` per answered question (the block `/api/ask` now
 returns, #66); `laya` is how many of the 50 questions consulted Laya.
