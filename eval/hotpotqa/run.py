@@ -217,11 +217,20 @@ async def score_one(
     return row, answer_row
 
 
+# The preflight asks for the JSON shape the scorer needs, as a grading task — not a word
+# association. Measured 2026-12-11 against `local-llm` via the router: the old prompt
+# ('Reply with ONLY this JSON: {"ok": true}' / 'ping') was answered 'pong', which aborted a run
+# against a judge that grades the REAL prompts correctly. This one parks the model in the
+# grading role the scorer uses.
+PREFLIGHT_SYSTEM = (
+    'You are a grading API. Reply with one JSON object and nothing else: {"ok": true}'
+)
+
+
 async def preflight_judge(judge: Judge) -> None:
-    """One cheap call before any ingest: a 401/403 or dead router aborts the run up front."""
-    await judge.judge_json_strict(
-        'Reply with ONLY this JSON: {"ok": true}', "ping", require=("ok",)
-    )
+    """One cheap call before any ingest: a 401/403, a dead router, or a model that cannot return
+    the JSON object the scorer parses (`{"ok": true}`) aborts the run up front."""
+    await judge.judge_json_strict(PREFLIGHT_SYSTEM, "ping", require=("ok",))
 
 
 async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]:
