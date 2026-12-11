@@ -5,6 +5,16 @@ transaction. sqlx records a checksum of every applied file in `_sqlx_migrations`
 migration that has shipped** — add a new one. Only `<version>_<description>.sql` files are
 migrations; this README is ignored by the migrator.
 
+## Numbering
+
+The version number is an identity, not a density: sqlx applies the versions it has not seen, in
+order, and never requires them to be contiguous. A gap on `main` is therefore harmless.
+
+`0026` is absent on purpose. It belongs to the unlanded chunk-storage branch (`lane/chunk-storage`,
+C5), which was measured and dropped — its record is that branch, not a migration here. Do not
+reuse `0026`; a C5 revival renumbers from `0031` and lands as its own migration. That is also why
+`main` goes `0025` → `0027`.
+
 ## Trap: `stores` writes and `ALTER TABLE stores` in one migration
 
 `0010_store_generations.sql` adds `stores_bump_generation`, a `DEFERRABLE INITIALLY DEFERRED`

@@ -11,7 +11,7 @@ leaves, and a store may bind its own embed, rerank and chat providers.
 
 | | |
 |---|---|
-| **Runtime** | Rust — edition 2024, toolchain 1.100.0 (`Cargo.toml`, `rust-toolchain.toml`) |
+| **Runtime** | Rust — edition 2024, toolchain 1.100.0 (`rust-toolchain.toml`) |
 | **Depends on** | PostgreSQL 19 + pgvector (`docker-compose.yml`); an embed provider (OpenAI dialect) and a rerank provider (Cohere v2) over HTTP; optional Redis for metering; optional chat provider for `/api/ask` |
 | **Runs on** | Docker (CI publishes to GHCR) or Kubernetes; a native binary for local development; API on port 8092 |
 
@@ -823,9 +823,10 @@ until `status` is no longer `running`:
   internal one, detail in the server log), `finished_at` / `took_ms` set, `verdict` / `reports`
   `null`, `results` `[]`.
 
-One run per tenant at a time: a tenant `POST /api/eval` while one runs is 409 `eval_running`
-(enforced by a unique index on running runs, so it holds across replicas), and the built-in eval
-answers 409 `conflict` as before.
+One eval per tenant at a time, across replicas and across both kinds (migration `0030`,
+`eval_locks`): a tenant run refused by a concurrent one is 409 `eval_running`, and the built-in
+eval answers 409 `conflict` as before. The `eval_runs_one_running` partial index covers stored
+tenant runs; the built-in eval stores no run, so for it the `eval_locks` row is the lock.
 
 A run's worker beats while it scores: about once a second it stamps the run's `heartbeat_at`
 (migration 0015; not part of the API) together with its progress. A `running` run whose heartbeat
