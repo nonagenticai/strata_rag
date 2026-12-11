@@ -27,6 +27,10 @@ pub struct Config {
     pub profile_alpha: f32,
     pub chunk_target: usize,
     pub chunk_overlap: usize,
+    /// `STRATA_RERANK_CANDIDATES`: how many fused rows the cross-encoder scores (default 20;
+    /// floored at `top_k`, capped at the 50-row candidate pool). Measured 2026-12-11 on HotpotQA
+    /// n=50: recall@5 0.96 at 10 → 0.98 at 20, no further gain at 50 while query p50 went
+    /// 0.9 s → 4.7 s; 20 is the knee.
     pub rerank_candidates: usize,
     /// `STRATA_PROVIDERS_FILE`: the deployment's `providers.toml`.
     pub providers_file: PathBuf,
@@ -223,7 +227,7 @@ impl Config {
             profile_alpha: parse(env, "STRATA_PROFILE_ALPHA", "0.7")?,
             chunk_target: parse(env, "STRATA_CHUNK_TARGET", "384")?,
             chunk_overlap: parse(env, "STRATA_CHUNK_OVERLAP", "48")?,
-            rerank_candidates: parse(env, "STRATA_RERANK_CANDIDATES", "8")?,
+            rerank_candidates: parse(env, "STRATA_RERANK_CANDIDATES", "20")?,
             providers_file: PathBuf::from(
                 get(env, "STRATA_PROVIDERS_FILE")
                     .unwrap_or(crate::providers::deployment::DEFAULT_PROVIDERS_FILE),

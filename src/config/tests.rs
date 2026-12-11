@@ -58,7 +58,7 @@ fn defaults_match_contract() {
     assert!((c.profile_alpha - 0.7).abs() < f32::EPSILON);
     assert_eq!(c.chunk_target, 384);
     assert_eq!(c.chunk_overlap, 48);
-    assert_eq!(c.rerank_candidates, 8);
+    assert_eq!(c.rerank_candidates, 20);
     assert_eq!(
         c.providers_file,
         PathBuf::from("/etc/strata/providers.toml")
