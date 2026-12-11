@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- CI and preflight pin the same `ci-workflows` commit, Dependabot manages the benchmark's `uv` lock, and the changes after the 0.2.0 tag are recorded here (#59).
+- Dependency updates: `redis` 1.8.3 → 1.8.4 (#60), and the HotpotQA `uv` group with 4 updates (#63).
+- The HotpotQA benchmark harness sends the bearer and `X-Tenant-Id` on every request (so it can run against a deployed, tenant-scoped instance), seeds a root router plus one leaf per Gutenberg book so tree scope has a routing choice, and runs its offline tests in CI (#68).
+
 ### Fixed
 
 - One document's share of `top_k` can no longer starve the result set: the per-document cap yields to other documents when it would otherwise return fewer than `top_k` rows (#48).
@@ -19,6 +25,10 @@ All notable changes to this project are documented here. The format follows
 - A panic while writing a single metering row is counted, and an outbox that cannot be counted renders `NaN` instead of a misleading number (#56).
 - Licence introspection fails closed when the service omits `revoked`; a provider test's service-side fault answers `200` with `ok: false` (classed `internal`/`misconfigured`) instead of a `5xx`, and the OpenAPI status list for the source-documents delete matches the handler (#57).
 - A document larger than the retrieval candidate pool can no longer starve `top_k` past a bounded total, and `rrf_weighted` rejects a weights/list mismatch (#58).
+- The eval lock's heartbeat consumes its interval's immediate first tick, so a lock that was just acquired is not re-stamped as stale by its own beat (#65).
+- `/api/ask` and the SSE `done` frame return the query's `routing` block — the leaves searched and whether Laya was consulted — the same block `/api/query` returns, instead of dropping it (#66).
+- A licences file readable by group/others refuses startup with the file and the `chmod 600` to run, instead of only warning (#67).
+- The benchmark's judge preflight asks for a verdict in the grading role the scorer uses, so a working judge is not rejected by a word-association probe (#69).
 
 ## [0.2.0] - 2026-12-10
 
