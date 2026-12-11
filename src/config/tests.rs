@@ -18,6 +18,14 @@ fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 fn temp_file(contents: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("strata-cfg-{}.env", uuid::Uuid::now_v7()));
     std::fs::write(&p, contents).expect("write temp env file");
+    // The loader refuses a licences file readable by group/others; make the fixture the way a
+    // correct file is (mode 600), and give one test below the loose mode on purpose.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod temp env file");
+    }
     p
 }
 
@@ -553,6 +561,20 @@ fn merge_env_unreadable_path_is_a_config_error() {
     // A directory exists but cannot be read as a file.
     let err = merge_env(HashMap::new(), Some(&std::env::temp_dir())).unwrap_err();
     assert!(matches!(err, StrataError::Config(_)), "{err:?}");
+}
+
+/// The file holds bearer tokens; a mode any local account can read is a leak, and the error says
+/// what to run. 600 (the only other mode the fixtures use) loads normally.
+#[cfg(unix)]
+#[test]
+fn merge_env_refuses_a_licences_file_readable_by_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = temp_file("VLLM_LICENSE_TOKEN=secret\n");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = merge_env(HashMap::new(), Some(&p)).unwrap_err();
+    std::fs::remove_file(&p).unwrap();
+    assert!(matches!(err, StrataError::Config(_)), "{err:?}");
+    assert!(err.to_string().contains("chmod 600"), "{err}");
 }
 
 #[test]
