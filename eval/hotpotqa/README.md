@@ -31,6 +31,9 @@ this directory. Nothing is imported from the kag repo.
 | full_nobridge | 0.96 | 0.82 |
 | full | 0.93 | 0.84 |
 
+The latest full run of this harness against a released build (5 cells, judge controls, paired
+comparison) is recorded in [`RESULTS.md`](RESULTS.md), with its text-free rows under `results/`.
+
 ## Running
 
 The runner needs a running strata (default `http://127.0.0.1:8092`) with vLLM configured, so
