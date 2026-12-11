@@ -28,6 +28,7 @@ All notable changes to this project are documented here. The format follows
 - The eval lock's heartbeat consumes its interval's immediate first tick, so a lock that was just acquired is not re-stamped as stale by its own beat (#65).
 - `/api/ask` and the SSE `done` frame return the query's `routing` block — the leaves searched and whether Laya was consulted — the same block `/api/query` returns, instead of dropping it (#66).
 - A licences file readable by group/others refuses startup with the file and the `chmod 600` to run, instead of only warning (#67).
+- The benchmark's judge preflight asks for a verdict in the grading role the scorer uses, so a working judge is not rejected by a word-association probe (#69).
 
 ## [0.2.0] - 2026-12-10
 
