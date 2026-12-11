@@ -17,7 +17,7 @@ use crate::expand::ExpansionInfo;
 use crate::inference::InferenceHandle;
 use crate::precedence::Layer;
 use crate::query::{
-    QueryRequest, QueryResponse, QueryResult, StageProvider, StageProviders, Timings,
+    QueryRequest, QueryResponse, QueryResult, RoutingInfo, StageProvider, StageProviders, Timings,
 };
 use crate::search::elapsed_ms;
 use crate::tenant::Tenant;
@@ -92,6 +92,9 @@ pub struct AskResponse {
     /// The numbered prompt sources: one entry per document, in `[n]` order.
     pub documents: Vec<AskDocument>,
     pub results: Vec<QueryResult>,
+    /// Which leaves the query was routed to and whether Laya was consulted
+    /// (the same block `/api/query` returns, `QueryResponse::routing`).
+    pub routing: RoutingInfo,
     pub timings_ms: AskTimings,
     /// The query's stages plus `chat`, the generation (see `QueryResponse::providers`).
     pub providers: StageProviders,
@@ -509,6 +512,7 @@ impl Engine {
             citations,
             documents: prepared.documents,
             results: prepared.resp.results,
+            routing: prepared.resp.routing,
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
                 generate,

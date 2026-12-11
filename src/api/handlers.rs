@@ -798,7 +798,7 @@ pub async fn query(
     tag = "ask",
     request_body(content = serde_json::Value, content_type = "application/json", description = "The AskRequest fields as accepted by `ask`."),
     responses(
-        (status = 200, description = "AskResponse: the answer, citations, providers and timings", body = serde_json::Value),
+        (status = 200, description = "AskResponse: the answer, citations, routing, providers and timings", body = serde_json::Value),
         (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
         (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
         (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),

@@ -104,9 +104,11 @@ Re-posting into a reused store is cheap, because strata dedups by content hash a
 - `answers.jsonl`: the question, gold and answer text.
 - `meta.json`: config, ingest stats, and judge provenance (`served_models`, `failures`).
 
-`leaves_used` and `laya_consulted` are always `null` today. `/api/ask` returns no `routing` block
-(see `AskResponse` in `src/ask.rs`). `leaves_in_results` (the number of distinct `store_path`s
-among the results) is the closest observable value.
+`leaves_used` and `laya_consulted` come from `/api/ask`'s `routing` block (`AskResponse` in
+`src/ask.rs`), the same block `/api/query` returns: the leaves the query was routed to and whether
+Laya was consulted. A server built before that block existed answers without `routing`, and then
+both fields are `null`. `leaves_in_results` (the number of distinct `store_path`s among the
+results) remains the observable value that does not depend on the block.
 
 ## What each scope measures
 
