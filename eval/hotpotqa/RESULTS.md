@@ -1,0 +1,119 @@
+# HotpotQA n=50 — full benchmark (2026-12-11)
+
+The same 50 questions KAG's promoted `n50-20260902` baseline was scored on, run against a
+released strata build that carries every post-0.2.0 unit, with KAG's scorers, KAG's judge and the
+same corpus. Raw rows are under `results/2026-12-11/`: they carry metrics and a one-line judge
+reason, never an answer (`answers.jsonl` is not committed), and `provenance.json` holds the image,
+node, limits and per-cell timestamps this report cites.
+
+## Provenance
+
+| fact | value |
+|---|---|
+| repository | `nonagenticai/strata_rag` at `ef68909` (#66, #67, #68, #69, #70 merged on top of `e21a571`) |
+| service image | `ghcr.io/nonagenticai/strata-rag:sha-ef68909` (`latest` resolves to the same amd64 manifest `sha256:e25ecb2…`; pod imageID `sha256:e5c872f1…`, both in `results/2026-12-11/provenance.json`) |
+| instance | ephemeral `strata-bench` Deployment in ns `strata-rag`, node `mf1`, limits 1 CPU / 1 GiB — the production Deployment's limits — bound to `127.0.0.1` (no `STRATA_API_TOKENS`), tenant `00000000-0000-7000-8000-0000000000b1` |
+| database | ephemeral `pgvector/pgvector:0.8.7-pg19` (the CI image), emptyDir; no production data touched |
+| providers | the live Deployment's `providers.toml` (dev mode): `BAAI/bge-m3` embed + `BAAI/bge-reranker-v2-m3` rerank on `mlx-api-text:9131`; chat via `inference-router` (`model = default`, routed + delegated billing) |
+| judge | `inference-router` → `local-llm`, temperature 0, max_tokens 900, protocol `router`, served model reported `local-llm`, on an active `inference-router` app licence; judge controls in `results/2026-12-11/judge-controls.json` |
+| corpus | HotpotQA distractor n=50: 492 passages ingested as 491 documents (one content-dedup collision covering 2 passage ids), the same dedup KAG's corpus did not have |
+| tree | a seeded root router + one leaf per Gutenberg book (`eval/corpus`, 192 documents at ≤6,000 chars), so `--scope tree` routes among 17 leaves |
+| harness | `eval/hotpotqa` at `ef68909`; offline suite 52 tests, `ruff`, `basedpyright` green, also run by the `eval-tests` CI job |
+
+## Design
+
+`--scope leaf` pins `root_id` to the benchmark leaf: routing starts there, so `--route-mode` has
+no effect and the cell measures the retrieval core (dense + stemmed lexical RRF, rerank,
+generation). One leaf cell is therefore enough; three would be the same run.
+
+`--scope tree` leaves `root_id` null: the question is routed from the root through the seeded
+book leaves plus `hotpotqa-n50`, which is what makes `embed`, `laya` and `hybrid` (and the
+`--expand` HyDE variant) different cells.
+
+## Matrix
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | F1 | cover_em | judge_correct | abstain | leaves | laya | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| leaf-hybrid | 50 | 1 | 0.949 | 0.959 | 0.932 | 0.980 | 0.139 | 0.735 | 0.816 (n=49) | 0 | 1.0 | 0 | 4853 ms | 11916 ms |
+| tree-embed | 50 | 0 | 0.880 | 0.890 | 0.874 | 0.930 | 0.117 | 0.580 | 0.755 (n=49) | 2 | 3.1 | 0 | 4465 ms | 11937 ms |
+| tree-laya | 50 | 0 | 0.180 | 0.180 | 0.175 | 0.180 | 0.047 | 0.280 | 0.180 (n=50) | 39 | 1.6 | 50 | 4493 ms | 6861 ms |
+| tree-hybrid | 50 | 0 | 0.790 | 0.790 | 0.786 | 0.840 | 0.115 | 0.620 | 0.600 (n=50) | 9 | 2.8 | 26 | 4046 ms | 11498 ms |
+| tree-hybrid-expand | 50 | 1 | 0.796 | 0.816 | 0.797 | 0.837 | 0.123 | 0.633 | 0.735 (n=49) | 8 | 2.8 | 26 | 19231 ms | 35863 ms |
+
+p50/p95 are end-to-end wall clock per question over non-error rows, computed with `report.py`'s
+linear-interpolation percentile (the same function the comparison table below uses).
+
+`leaves` is the mean of `routing.leaves` per answered question (the block `/api/ask` now
+returns, #66); `laya` is how many of the 50 questions consulted Laya.
+
+- **The retrieval core is at KAG's level.** `leaf/hybrid` recall@5 0.949 is above KAG
+  `hybrid_rerank` (0.93) and `hybrid` (0.90), just under `full_nobridge` (0.96);
+  judge_correct 0.816 ties `hybrid_rerank`/`full_nobridge` (0.82). The paired comparison
+  (below) finds no significant difference against `full_nobridge` (5 wins / 6 losses / 38 ties,
+  p≈1.0).
+- **Routing is what costs tree scope, and the router choice dominates it.** With the same
+  corpus one level deeper, `tree/embed` keeps recall@5 0.880 while `tree/laya` collapses to
+  0.180: Laya routed these questions to the seeded book leaves instead of `hotpotqa-n50` and the
+  model then abstained 39 times. `tree/hybrid` consults Laya on 26/50 and lands between (0.790).
+  This measures a deliberately synthetic tree (16 Gutenberg book leaves) against Wikipedia
+  questions — the routing finding is about this tree, not a production verdict.
+- `--expand` restores answer quality at tree scope (judge 0.600 → 0.735) and roughly matches
+  KAG `full`'s latency class (p50 19.2 s vs 24.2 s), at 12.3 s of extra query cost per question.
+- Two rows could not be answered (HTTP 503 `generation_unavailable` from the router; one in
+  `leaf/hybrid`, one in `tree/hybrid+expand`). Both are kept as error rows, not dropped.
+  `tree/embed` lost one judge verdict to an unparseable reply after three attempts (hence
+  `n=49`).
+
+## Judge controls
+
+`judge_controls.py` over the same instrument (150 calls; `results/2026-12-11/judge-controls.json`):
+positive controls 50/50 correct (bound ≥48) **pass**; negative 0/50 (bound ≤2) **pass**;
+citation-only 7/50 (bound ≤0) **fail**. The judge accepts a citation-only non-answer about 14% of
+the time, so `judge_correct` is optimistic by roughly that much — the same judge-noise class KAG
+recorded in its own runs (up to 4 rows of swing per mode).
+
+## Comparison with KAG (promoted summary)
+
+Generated by `report.py` from the raw rows (`results/2026-12-11/report.md`):
+
+| system | n | n_scored | n_errors | recall@5 | cover_em | judge_correct | abstain_rate | p50 ms | p95 ms |
+|---|---|---|---|---|---|---|---|---|---|
+| strata leaf/hybrid | 50 | 49 | 1 | 0.949 | 0.735 | 0.816 | 0.000 | 4,853 | 11,916 |
+| strata tree/embed | 50 | 49 | 0 | 0.880 | 0.580 | 0.755 (n=49) | 0.040 | 4,465 | 11,937 |
+| strata tree/laya | 50 | 50 | 0 | 0.180 | 0.280 | 0.180 | 0.780 | 4,493 | 6,861 |
+| strata tree/hybrid | 50 | 50 | 0 | 0.790 | 0.620 | 0.600 | 0.180 | 4,046 | 11,498 |
+| strata tree/hybrid+expand | 50 | 49 | 1 | 0.796 | 0.633 | 0.735 | 0.163 | 19,231 | 35,863 |
+| KAG dense | 50 | 50 | 0 | 0.890 | 0.720 | 0.780 | 0.080 | 4,793 | 17,115 |
+| KAG hybrid | 50 | 50 | 0 | 0.900 | 0.680 | 0.700 | 0.140 | 5,488 | 22,523 |
+| KAG hybrid_rerank | 50 | 50 | 0 | 0.930 | 0.720 | 0.820 | 0.060 | 7,078 | 28,553 |
+| KAG full_nobridge | 50 | 50 | 0 | 0.960 | 0.740 | 0.820 | 0.060 | 20,236 | 41,292 |
+| KAG full | 50 | 50 | 0 | 0.930 | 0.780 | 0.840 | 0.040 | 24,197 | 41,396 |
+
+Paired `judge_correct` on questions both scored (sign test, from `report.py`):
+
+| strata cell | KAG mode | n | strata wins | KAG wins | ties | strata | KAG | p |
+|---|---|---|---|---|---|---|---|---|
+| leaf/hybrid | full_nobridge | 49 | 5 | 6 | 38 | 0.816 | 0.837 | 1.000 |
+| leaf/hybrid | dense | 48 | 10 | 5 | 33 | 0.833 | 0.729 | 0.302 |
+| tree/embed | full_nobridge | 49 | 5 | 9 | 35 | 0.755 | 0.837 | 0.424 |
+| tree/embed | dense | 48 | 8 | 6 | 34 | 0.771 | 0.729 | 0.791 |
+| tree/hybrid | full_nobridge | 50 | 2 | 14 | 34 | 0.600 | 0.840 | 0.004 |
+| tree/hybrid+expand | full_nobridge | 49 | 4 | 10 | 35 | 0.735 | 0.857 | 0.180 |
+| tree/hybrid+expand | dense | 48 | 9 | 9 | 30 | 0.750 | 0.750 | 1.000 |
+
+EM is 0.0 in every strata cell: the answers are prose with citation markers, so token-exact match
+fails; KAG's generated answers scored the same way. Read `judge_correct` and `recall@5`, not EM.
+
+## Caveats
+
+- **Self-grading.** The judge model is `local-llm`, the same model strata generated with, exactly
+  as KAG's baseline was graded (its `deepseek-v4-flash` request name was served by `local-llm`).
+  The judge is noisy, and the citation-only control shows where.
+- **Retrieval depth.** Strata answers from `--top-k 10` chunks; KAG used `top_k` 8 over a
+  50-candidate pool. `recall@5` is on distinct documents in both.
+- **Latency is not like-for-like.** KAG's latency includes HyDE/graph augmentation through the
+  cluster edge; these numbers are wall clock per question against this instance, generation
+  included, `--concurrency 1`.
+- **Corpus.** Strata's leaf holds only the 492 passages; KAG's shared tenant held residue from
+  other runs. The dedup collision is reported per row (`dedup_collisions_top5`,
+  `collision_gold_credits_top5`).
