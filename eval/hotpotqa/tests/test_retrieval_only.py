@@ -114,7 +114,9 @@ def test_score_one_retrieval_only_has_recall_and_no_answer_metrics(tmp_path: Pat
         "timings_ms": {"embed": 1.0, "route": 0.5, "search": 2.0, "rerank": 3.0, "total": 6.5},
     }
     client = _FakeClient(response)
-    args = run.parse_args(["--retrieval-only", "--out", str(tmp_path)])
+    args = run.parse_args(
+        ["--retrieval-only", "--beam", "6", "--min-score", "0.2", "--out", str(tmp_path)]
+    )
 
     row, answer_row = asyncio.run(
         run.score_one(
@@ -139,6 +141,8 @@ def test_score_one_retrieval_only_has_recall_and_no_answer_metrics(tmp_path: Pat
     assert answer_row["answer"] == ""
     assert client.called is not None
     assert client.called["leaf_ids"] == [LEAF]
+    assert client.called["beam"] == 6
+    assert client.called["min_score"] == 0.2
     assert client.called["rerank_candidates"] is None
 
 
