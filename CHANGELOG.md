@@ -13,6 +13,12 @@ All notable changes to this project are documented here. The format follows
 - Background jobs owned by a dead process are swept, and the job heartbeat keeps beating while its work is still running rather than stopping at the first panic (#50).
 - An asynchronous document ingest commits the document and its job's `done` row in one transaction, so a job can no longer report `done` for a document that rolled back (#51).
 - Only one eval per tenant runs at a time across replicas and both eval kinds, so two concurrent requests cannot spend two paid evals (#52).
+- The stemmed lexical list is measured as a retrieval outcome: its test asserts every unstemmed lexical match survives, and the plural is found only with the list on (#53).
+- A tenant eval refuses a question whose expected document or chunk is outside the named leaf instead of scoring it against another leaf's data (#54).
+- The HTTP drain is bounded at 8 s so the metering flush always runs, and a dropped SSE stream cancels the local generation and releases the query permit (#55).
+- A panic while writing a single metering row is counted, and an outbox that cannot be counted renders `NaN` instead of a misleading number (#56).
+- Licence introspection fails closed when the service omits `revoked`; a provider test's service-side fault answers `200` with `ok: false` (classed `internal`/`misconfigured`) instead of a `5xx`, and the OpenAPI status list for the source-documents delete matches the handler (#57).
+- A document larger than the retrieval candidate pool can no longer starve `top_k` past a bounded total, and `rrf_weighted` rejects a weights/list mismatch (#58).
 
 ## [0.2.0] - 2026-12-10
 
