@@ -10,6 +10,11 @@ copied KAG scorers + judge, and writes:
 * ``answers.jsonl`` - question, gold and answer text (kept apart so results stay text-free)
 * ``meta.json``     - run configuration, ingest stats, judge provenance/failure counters
 
+``--retrieval-only`` asks ``POST /api/query`` instead: the same ranked results without a
+generated answer or the judge, so recall is measured at ~1 s/question. It also enables
+``--leaf-ids`` / ``--all-leaves`` (search exact leaves, e.g. the routing ceiling) and the
+``--max-chunks-per-document`` / ``--rerank-candidates`` knobs.
+
 The store is DELETED at the end - also on error and Ctrl-C - unless ``--keep-store``: a leftover
 leaf under the root changes routing for every other strata query, including ``strata eval``.
 """
@@ -80,6 +85,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--limit", type=int, default=0, help="ask only the first N questions")
     ap.add_argument("--no-judge", action="store_true", help="skip the LLM judge")
     ap.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="POST /api/query instead of /api/ask: recall without generation or the judge",
+    )
+    ap.add_argument(
+        "--leaf-ids",
+        default=None,
+        help="comma-separated leaf uuids to search exactly, bypassing routing "
+        "(requires --retrieval-only)",
+    )
+    ap.add_argument(
+        "--all-leaves",
+        action="store_true",
+        help="search every leaf in the tree (the routing ceiling); requires --retrieval-only",
+    )
+    ap.add_argument(
+        "--max-chunks-per-document",
+        type=int,
+        default=None,
+        help="diversity cap override (0 = no cap); default: the server's",
+    )
+    ap.add_argument(
+        "--rerank-candidates",
+        type=int,
+        default=None,
+        help="rerank budget override; the server clamps it down to STRATA_RERANK_CANDIDATES",
+    )
+    ap.add_argument(
         "--token",
         default=os.environ.get("STRATA_API_TOKEN") or None,
         help="service bearer for a server with STRATA_API_TOKENS set (default: $STRATA_API_TOKEN)",
@@ -96,6 +129,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--top-k must be 1..50 (strata's MAX_TOP_K)")
     if args.concurrency < 1:
         ap.error("--concurrency must be >= 1")
+    if args.all_leaves and args.leaf_ids:
+        ap.error("--all-leaves and --leaf-ids are mutually exclusive")
+    if (args.all_leaves or args.leaf_ids) and not args.retrieval_only:
+        ap.error("--all-leaves/--leaf-ids need --retrieval-only (ask has no leaf_ids field)")
+    if args.max_chunks_per_document is not None and args.max_chunks_per_document < 0:
+        ap.error("--max-chunks-per-document must be >= 0")
+    if args.rerank_candidates is not None and args.rerank_candidates < 1:
+        ap.error("--rerank-candidates must be >= 1")
     return args
 
 
@@ -126,6 +167,17 @@ async def ingest_corpus(
     return n
 
 
+async def resolve_leaf_ids(client: StrataClient, args: argparse.Namespace) -> list[str] | None:
+    """The exact leaves a retrieval-only run searches: every leaf for the ceiling run, the
+    caller's list for a probe, or ``None`` to let the server route."""
+    if args.all_leaves:
+        stores = await client.list_stores()
+        return [str(s["id"]) for s in stores if s.get("kind") == "leaf"]
+    if args.leaf_ids:
+        return [x.strip() for x in str(args.leaf_ids).split(",") if x.strip()]
+    return None
+
+
 async def score_one(
     client: StrataClient,
     judge: Judge | None,
@@ -134,6 +186,8 @@ async def score_one(
     args: argparse.Namespace,
     root_id: str | None,
     index: DocIndex,
+    leaf_ids: list[str] | None = None,
+    bench_store_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     row: dict[str, Any] = {
         "example_id": ex.id,
@@ -148,16 +202,34 @@ async def score_one(
         "question": ex.question,
         "gold": ex.all_gold_answers(),
     }
+    # getattr: tests build a partial Namespace; the defaults are the server's own.
+    retrieval_only = getattr(args, "retrieval_only", False)
+    max_chunks = getattr(args, "max_chunks_per_document", None)
+    rerank_candidates = getattr(args, "rerank_candidates", None)
     t0 = time.perf_counter()
     try:
-        resp = await client.ask(
-            ex.question,
-            top_k=args.top_k,
-            route_mode=args.route_mode,
-            root_id=root_id,
-            max_tokens=args.max_tokens,
-            expand=args.expand,
-        )
+        if retrieval_only:
+            resp = await client.query(
+                ex.question,
+                top_k=args.top_k,
+                route_mode=args.route_mode,
+                root_id=root_id,
+                leaf_ids=leaf_ids,
+                expand=args.expand,
+                max_chunks_per_document=max_chunks,
+                rerank_candidates=rerank_candidates,
+            )
+        else:
+            resp = await client.ask(
+                ex.question,
+                top_k=args.top_k,
+                route_mode=args.route_mode,
+                root_id=root_id,
+                max_tokens=args.max_tokens,
+                expand=args.expand,
+                max_chunks_per_document=max_chunks,
+                rerank_candidates=rerank_candidates,
+            )
     except Exception as e:  # one failed ask is a counted error row, never a dropped row
         row["error"] = f"{type(e).__name__}: {e}"[:500]
         row["latency_ms_e2e"] = (time.perf_counter() - t0) * 1000.0
@@ -165,13 +237,18 @@ async def score_one(
         return row, answer_row
     row["latency_ms_e2e"] = (time.perf_counter() - t0) * 1000.0
 
-    answer = str(resp.get("answer") or "")
+    if retrieval_only:
+        answer = ""
+        citations: list[Any] = []
+        abstained, reason = None, None
+    else:
+        answer = str(resp.get("answer") or "")
+        citations = list(resp.get("citations") or [])
+        abstained, reason = persisted(answer, len(citations))
     results = list(resp.get("results") or [])
     timings = resp.get("timings_ms") or {}
-    citations = list(resp.get("citations") or [])
     gold = ex.gold_external_ids()
     ranking = predicted_ranking(results, index, gold)
-    abstained, reason = persisted(answer, len(citations))
 
     routing = resp.get("routing") if isinstance(resp.get("routing"), dict) else None
     expansion = resp.get("expansion") if isinstance(resp.get("expansion"), dict) else None
@@ -193,6 +270,14 @@ async def score_one(
             # The ask reply's routing block; a server without it yields None.
             "leaves_used": len(routing.get("leaves") or []) if routing else None,
             "laya_consulted": routing.get("laya_consulted") if routing else None,
+            # Retrieval diagnostics: which leaves routing picked, and whether the benchmark
+            # leaf was one of them (tree scope only; None elsewhere).
+            "routing_leaves": list(routing.get("leaves") or []) if routing else None,
+            "gold_leaf_selected": (
+                bench_store_id in (routing.get("leaves") or [])
+                if routing is not None and bench_store_id is not None
+                else None
+            ),
             "leaves_in_results": len({tuple(r.get("store_path") or []) for r in results}),
             "latency_ms_query": _f(timings.get("total")),
             "latency_ms_generate": _f(timings.get("generate")),
@@ -205,14 +290,16 @@ async def score_one(
             },
         }
     )
-    try:
-        row.update(
-            await qa.score(ex, answer, judge=judge, abstained=abstained, abstain_reason=reason)
-        )
-    except Exception as e:
-        row["error"] = f"score: {type(e).__name__}: {e}"[:500]
-    if judge is not None and "judge_correct" not in row:
-        row["judge_error"] = judge.last_error
+    if not retrieval_only:
+        assert abstained is not None  # the non-retrieval branch always sets it
+        try:
+            row.update(
+                await qa.score(ex, answer, judge=judge, abstained=abstained, abstain_reason=reason)
+            )
+        except Exception as e:
+            row["error"] = f"score: {type(e).__name__}: {e}"[:500]
+        if judge is not None and "judge_correct" not in row:
+            row["judge_error"] = judge.last_error
     answer_row["answer"] = answer
     return row, answer_row
 
@@ -241,7 +328,7 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
     cfg = BenchConfig()
     judge: Judge | None = None
     judge_http = None
-    if not args.no_judge:
+    if not args.no_judge and not args.retrieval_only:
         judge, judge_http = make_judge(cfg)
 
     meta: dict[str, Any] = {
@@ -252,6 +339,9 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
         "expand": args.expand,
         "top_k": args.top_k,
         "max_tokens": args.max_tokens,
+        "retrieval_only": args.retrieval_only,
+        "max_chunks_per_document": args.max_chunks_per_document,
+        "rerank_candidates": args.rerank_candidates,
         "concurrency": args.concurrency,
         "n_examples_corpus": len(examples),
         "n_examples_asked": len(asked),
@@ -296,12 +386,28 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
             log(f"ingest: {meta['ingest']}")
 
             root_id = state.store_id if args.scope == "leaf" else None
+            leaf_ids = await resolve_leaf_ids(client, args) if args.retrieval_only else None
+            if leaf_ids is not None:
+                if not leaf_ids:
+                    raise RuntimeError("--all-leaves/--leaf-ids selected no leaves")
+                # leaf_ids is the whole target set: routing (and root_id) do not apply.
+                root_id = None
+            meta["targets"] = (
+                {"leaf_ids": leaf_ids} if leaf_ids is not None else {"root_id": root_id}
+            )
             sem = asyncio.Semaphore(args.concurrency)
 
             async def one(ex: Example) -> tuple[dict[str, Any], dict[str, Any]]:
                 async with sem:
                     return await score_one(
-                        client, judge, ex, args=args, root_id=root_id, index=state.index
+                        client,
+                        judge,
+                        ex,
+                        args=args,
+                        root_id=root_id,
+                        index=state.index,
+                        leaf_ids=leaf_ids,
+                        bench_store_id=state.store_id,
                     )
 
             res_path, ans_path = args.out / "results.jsonl", args.out / "answers.jsonl"
