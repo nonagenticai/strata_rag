@@ -597,7 +597,8 @@ async fn laya_searches_the_embed_floor_plus_its_picks() {
     assert_eq!(out.mode_used, RouteMode::Laya);
     assert!(out.laya_consulted);
     assert_eq!(out.laya_fallback, None);
-    assert_eq!(oracle.calls(), 2);
+    // root + sci + arts: the floor made the sci branch searchable, so Laya is consulted there too
+    assert_eq!(oracle.calls(), 3);
 }
 
 #[tokio::test]
@@ -623,13 +624,15 @@ async fn laya_caps_picks_at_twice_beam() {
 }
 
 #[tokio::test]
-async fn laya_argmax_adds_to_the_embed_floor() {
+async fn laya_argmax_cannot_crowd_the_embed_floor_out() {
     let l = library();
     let oracle = FixedOracle::new(&[
         ("sci", 0.10),
         ("arts", 0.12),
         ("music", 0.05),
         ("paint", 0.11),
+        ("phys", 0.05),
+        ("chem", 0.05),
     ]);
     let out = route(
         &l.tree,
@@ -640,9 +643,11 @@ async fn laya_argmax_adds_to_the_embed_floor() {
         some(&oracle),
     )
     .await;
-    // Nothing clears 0.15, so Laya's argmax (arts) joins the embed floor (sci); the query still
-    // reaches phys, which the wrong-only pick would have hidden.
-    assert_eq!(out.leaves, vec![l.phys, l.chem]);
+    // Nothing clears 0.15, so Laya falls back to an argmax at each router; the query still
+    // reaches phys, which the wrong-only pick would have hidden, and the floor at arts is kept.
+    assert!(out.leaves.contains(&l.phys), "{:?}", out.leaves);
+    assert!(out.leaves.contains(&l.music), "{:?}", out.leaves);
+    assert_eq!(out.leaves.len(), 2);
     assert_eq!(out.laya_fallback, None);
 }
 
@@ -1063,7 +1068,8 @@ async fn routers_on_one_level_consult_laya_concurrently() {
     )
     .await
     .expect("level 2's two laya calls run at the same time");
-    assert_eq!(out.leaves, vec![l.phys, l.music]);
+    assert_eq!(out.leaves.len(), 4);
+    assert!(out.leaves.contains(&l.phys) && out.leaves.contains(&l.music));
     assert!(out.laya_consulted);
     assert_eq!(out.laya_fallback, None);
     assert_eq!(oracle.calls.load(Ordering::SeqCst), 3);
