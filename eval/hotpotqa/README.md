@@ -83,11 +83,12 @@ queueing. `--keep-store` and `--reuse-store` are covered below.
 `--retrieval-only` posts `POST /api/query` instead of `/api/ask`: the same ranked `results` that
 ask builds its prompt from, without generation or the judge, so recall is measured at about
 1 s/question. `--leaf-ids a,b,c` searches exactly those leaves and `--all-leaves` searches every
-leaf in the tree (the routing ceiling); both require `--retrieval-only`. `--max-chunks-per-document`
-and `--rerank-candidates` are sent in the body; the server clamps `rerank_candidates` DOWN to the
-deployment's `STRATA_RERANK_CANDIDATES`, so a deeper sweep needs the deployment env changed, not a
-request knob. Every row carries `routing_leaves` and `gold_leaf_selected` (whether the benchmark
-leaf was among the routed leaves; `null` when the server has no `routing` block).
+leaf in the tree (the routing ceiling); both require `--retrieval-only`. `--max-chunks-per-document`,
+`--rerank-candidates`, `--beam` and `--min-score` are sent in the body; the server clamps
+`rerank_candidates` DOWN to the deployment's `STRATA_RERANK_CANDIDATES`, so a deeper rerank sweep
+needs the deployment env changed, not a request knob. Every row carries `routing_leaves` and
+`gold_leaf_selected` (whether the benchmark leaf was among the routed leaves; `null` when the
+server has no `routing` block).
 
 ```bash
 uv run python run.py --retrieval-only --all-leaves --out runs/tree-ceiling

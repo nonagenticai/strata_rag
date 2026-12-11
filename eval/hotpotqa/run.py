@@ -113,6 +113,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="rerank budget override; the server clamps it down to STRATA_RERANK_CANDIDATES",
     )
     ap.add_argument(
+        "--beam",
+        type=int,
+        default=None,
+        help="router beam override (leaves selected per level); default: the server's 3",
+    )
+    ap.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="router minimum cosine for an admitted child; default: the server's 0.35",
+    )
+    ap.add_argument(
         "--token",
         default=os.environ.get("STRATA_API_TOKEN") or None,
         help="service bearer for a server with STRATA_API_TOKENS set (default: $STRATA_API_TOKEN)",
@@ -137,6 +149,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--max-chunks-per-document must be >= 0")
     if args.rerank_candidates is not None and args.rerank_candidates < 1:
         ap.error("--rerank-candidates must be >= 1")
+    if args.beam is not None and not 1 <= args.beam <= 256:
+        ap.error("--beam must be 1..256")
+    if args.min_score is not None and not 0.0 <= args.min_score <= 1.0:
+        ap.error("--min-score must be 0..1")
     return args
 
 
@@ -206,6 +222,8 @@ async def score_one(
     retrieval_only = getattr(args, "retrieval_only", False)
     max_chunks = getattr(args, "max_chunks_per_document", None)
     rerank_candidates = getattr(args, "rerank_candidates", None)
+    beam = getattr(args, "beam", None)
+    min_score = getattr(args, "min_score", None)
     t0 = time.perf_counter()
     try:
         if retrieval_only:
@@ -215,6 +233,8 @@ async def score_one(
                 route_mode=args.route_mode,
                 root_id=root_id,
                 leaf_ids=leaf_ids,
+                beam=beam,
+                min_score=min_score,
                 expand=args.expand,
                 max_chunks_per_document=max_chunks,
                 rerank_candidates=rerank_candidates,
@@ -226,6 +246,8 @@ async def score_one(
                 route_mode=args.route_mode,
                 root_id=root_id,
                 max_tokens=args.max_tokens,
+                beam=beam,
+                min_score=min_score,
                 expand=args.expand,
                 max_chunks_per_document=max_chunks,
                 rerank_candidates=rerank_candidates,
