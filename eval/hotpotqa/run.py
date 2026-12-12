@@ -47,7 +47,16 @@ from strata_client import (
     predicted_ranking,
 )
 
-STORE_NAME = "hotpotqa-n50"
+
+def store_name(data_file: Path) -> str:
+    """The leaf a question file is ingested into: ``hotpotqa-<stem>``.
+
+    Derived, not fixed: the 150-row decision set is its own store, so running it can never
+    collide with — or route into — the n50 leaf.
+    """
+    return f"hotpotqa-{data_file.stem}"
+
+
 STORE_DESCRIPTION = "HotpotQA distractor passages (Wikipedia paragraphs) for benchmarking"
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 
@@ -84,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--reuse-store",
         action="store_true",
-        help=f"reuse an existing {STORE_NAME!r} store (re-POSTs passages; dedup makes it cheap)",
+        help="reuse an existing benchmark store (re-POSTs passages; dedup makes it cheap)",
     )
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--concurrency", type=int, default=1)
@@ -395,17 +404,18 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
                 await preflight_judge(judge)
                 log("judge preflight ok")
 
-            existing = await client.find_store(STORE_NAME)
+            name = store_name(args.data)
+            existing = await client.find_store(name)
             if existing and not args.reuse_store:
                 raise RuntimeError(
-                    f"store {STORE_NAME!r} ({existing['id']}) already exists; pass --reuse-store "
+                    f"store {name!r} ({existing['id']}) already exists; pass --reuse-store "
                     "or delete it (DELETE /api/stores/<id>) first"
                 )
             if existing:
                 state.store_id = str(existing["id"])
                 log(f"reusing store {state.store_id}")
             else:
-                created = await client.create_leaf(STORE_NAME, STORE_DESCRIPTION)
+                created = await client.create_leaf(name, STORE_DESCRIPTION)
                 state.store_id = str(created["id"])
                 state.created_store = True
                 log(f"created store {state.store_id} (parent {created.get('parent_id')})")

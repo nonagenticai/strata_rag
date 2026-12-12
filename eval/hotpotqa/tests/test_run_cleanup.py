@@ -194,7 +194,12 @@ def test_existing_store_without_reuse_is_refused_and_not_deleted(
             json={
                 "stores": [
                     {"id": ROOT, "parent_id": None, "kind": "router", "name": "library"},
-                    {"id": STORE, "parent_id": ROOT, "kind": "leaf", "name": "hotpotqa-n50"},
+                    {
+                        "id": STORE,
+                        "parent_id": ROOT,
+                        "kind": "leaf",
+                        "name": f"hotpotqa-{two_examples.stem}",
+                    },
                 ]
             },
         )

@@ -60,3 +60,13 @@ def test_stops_pulling_once_it_has_n() -> None:
 def test_a_short_stream_returns_short_and_says_so_by_length() -> None:
     assert len(select_positional([row(i) for i in range(2)], n=5)) == 2
     assert select_positional([], n=5) == []
+
+
+def test_the_store_name_follows_the_question_file() -> None:
+    """The decision set must not land in — or collide with — the n50 leaf."""
+    from pathlib import Path
+
+    from run import store_name
+
+    assert store_name(Path("data/n50.jsonl")) == "hotpotqa-n50"
+    assert store_name(Path("data/n150.jsonl")) == "hotpotqa-n150"
