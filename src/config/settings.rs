@@ -304,7 +304,7 @@ impl Config {
             platform_penalty: parse(env, "STRATA_PLATFORM_PENALTY", "0.05")?,
             ask_strategy: match get(env, "STRATA_ASK_STRATEGY") {
                 None => crate::scaffold::Strategy::Single,
-                Some(raw) => crate::scaffold::Strategy::parse(Some(&raw)).map_err(|e| {
+                Some(raw) => crate::scaffold::Strategy::parse(Some(raw)).map_err(|e| {
                     config_err(format!("STRATA_ASK_STRATEGY={raw:?} is invalid: {e}"))
                 })?,
             },
