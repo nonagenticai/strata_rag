@@ -36,7 +36,10 @@
 //! regions = ["eu"]
 //! zdr = true
 //! timeout_ms = 60000
-//! thinking = false                     # vLLM: chat_template_kwargs; omit = not sent
+//! thinking = false                     # reason before answering. Sent as the vLLM extension
+//!                                      # chat_template_kwargs.enable_thinking, or — when
+//!                                      # routed = true — as the inference-router's
+//!                                      # enable_reasoning. Omit = not sent.
 //! temperature = 0.2                    # omit = the server's default
 //! routed = false                       # chat only: true = base_url is the inference-router: it
 //!                                      # bills (X-Effective-Tenant-Id), strata emits no chat event
