@@ -1,3 +1,149 @@
+# HotpotQA n=50 — 2026-12-13 (deployment config, retrieval and answer sweeps)
+
+The same 50 questions, scorers and judge as the 2026-12-11/12 records, run on the image built
+from `b2ba710` (the same binary the live Deployment runs: `latest` and `sha-b2ba710` both resolve
+to `sha256:cfb049f5…`). Nothing in the service's Rust code changed since 2026-12-12 — that record's
+matrix is the baseline — but the **deployment config did**: `STRATA_LEXICAL_STEM` was removed
+(gitops #5659), because two runs showed it costing ranking. This record measures the post-change
+live config and the levers the 2026-12-12 report left open: the routing floor, rerank depth, and
+four answer-generation arms.
+
+## Provenance
+
+| fact | value |
+|---|---|
+| repository | `nonagenticai/strata_rag` at `b2ba710` (eval-only change on top of `56ce659`) |
+| service image | `ghcr.io/nonagenticai/strata-rag:sha-b2ba710` = `latest` = `sha256:cfb049f5…`; the live Deployment runs the same digest |
+| instance | ephemeral `strata-bench` Deployment, ns `strata-rag`, node `mf1`, limits 1 CPU / 1 GiB (the production limits), reached through a `kubectl port-forward`, auth off, tenant `…00b1` |
+| database | ephemeral `pgvector/pgvector:0.8.7-pg19`, emptyDir. `sslmode=disable` is required: the pg19 image answers the SSLRequest and the client resets without it |
+| providers | live `providers.toml` (dev mode): bge-m3 embed, bge-reranker-v2-m3 rerank on `mlx-api-text:9131`; chat via `inference-router` |
+| chat model | **pinned `local-llm`** for every comparison cell — the live `default` alias is a router-side pick we cannot observe from the response, so arms would be confounded. One cell runs `default` to show the deployment's real number |
+| env | `STRATA_LEXICAL_STEM=false` (the code default, and now the deployment), `STRATA_RERANK_CANDIDATES` 20 |
+| judge | inference-router → `local-llm`, temperature 0, max_tokens 900; controls in `results/2026-12-13/judge-controls.json` |
+| questions | `data/n50.jsonl`, sha256 `e9e1b1a7…` |
+| seed | `seed_books.py` sha256 `d96dea97…`, root `bench-books`, 16 leaves, 192 documents at ≤6,000 chars; corpus dir sha256 `f437fe4c…` |
+| corpus | HotpotQA distractor n=50: 491 documents (one content-dedup collision) |
+| raw rows | `results/2026-12-13/` (text-free; `answers.jsonl` is never committed) |
+
+## Matrix (live config: stem off, rerank 20, chat pinned to `local-llm`)
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | F1 | cover_em | judge_correct | abstain | leaves | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| leaf/hybrid | 50 | 0 | 0.980 | 1.000 | 0.958 | 0.980 | 0.118 | 0.860 | 0.920 | 0 | 1.00 | 4,630 ms | 6,517 ms |
+| tree/embed | 50 | 0 | 0.940 | 0.960 | 0.924 | 0.950 | 0.119 | 0.840 | 0.880 | 1 | 3.08 | 4,753 ms | 6,896 ms |
+| tree/laya | 50 | 0 | 0.930 | 0.960 | 0.923 | 0.950 | 0.121 | 0.820 | 0.900 | 1 | 4.14 | 5,037 ms | 6,769 ms |
+| tree/hybrid | 50 | 0 | 0.930 | 0.960 | 0.923 | 0.950 | 0.120 | 0.820 | 0.900 | 2 | 3.68 | 4,908 ms | 6,874 ms |
+| tree/hybrid+expand | 50 | 0 | 0.940 | 0.960 | 0.924 | 0.950 | 0.123 | 0.820 | 0.880 | 1 | 3.68 | 13,328 ms | 18,669 ms |
+| leaf/hybrid, live `default` alias | 50 | 0 | 0.980 | 1.000 | 0.958 | 0.980 | 0.124 | 0.840 | 0.880 | 0 | 1.00 | 4,682 ms | 6,840 ms |
+
+## Before → after against 2026-12-12 (paired on questions both scored)
+
+Two differences are in play against that record: the stem list is off (this run) and the chat
+model is pinned to `local-llm` here but was the router's `default` alias there. The
+`default`-alias cell below separates the second.
+
+| cell | judge wins/losses/ties | sign-test p | mean recall@5 delta |
+|---|---|---|---|
+| leaf/hybrid | 4 / 0 / 46 | 0.125 | +0.000 |
+| tree/embed | 3 / 0 / 47 | 0.250 | +0.010 |
+| tree/laya | 4 / 0 / 46 | 0.125 | +0.000 |
+| tree/hybrid | **6 / 0 / 44** | **0.031** | +0.000 |
+| tree/hybrid+expand | 3 / 0 / 47 | 0.250 | +0.000 |
+
+Every comparison moves in one direction, but only tree/hybrid clears the pre-registered
+significance floor on its own. Recall is unchanged everywhere: the ranking was already at this
+corpus's ceiling, and the gain is in answer quality.
+
+**The deployment change itself**, isolated to the live `default` alias on both sides (2026-12-12
+`leaf-hybrid`, stem on → this record's `default`-alias cell, stem off):
+
+| comparison | judge wins/losses/ties | p | mean recall@5 delta |
+|---|---|---|---|
+| live deployment before → after | **5 / 0 / 45** | **0.062** | **+0.020** |
+
+Pinning `local-llm` is *not* the explanation for the judge movement: the same config run pinned
+scores 0.92 against the alias's 0.88 (0 wins / 2 losses in the alias's favour, p = 0.5). The gain
+is the stem removal, and the 5-to-0 direction is the same one the 2026-12-12 stem A/B measured.
+
+## The sweeps this record carries
+
+### Routing floor (`min_score`) — measured, not landed
+
+Tree/embed, stem off, beam 3, rerank 20. `embed_select` admits top-`beam` plus every child
+≥ `min_score`, capped at 2·beam; the two tree questions whose gold leaf was never searched sit
+below the 0.35 default.
+
+| `min_score` | recall@5 | recall@10 | mean leaves | query p50 |
+|---|---|---|---|---|
+| 0.35 (default) | 0.940 | 0.960 | 3.08 | 1,850 ms |
+| 0.30 | 0.940 | 0.960 | 3.18 | 1,830 ms |
+| 0.25 | 0.940 | 0.960 | 4.24 | 1,864 ms |
+| 0.20 | **0.980** | **1.000** | **5.70** | 1,858 ms |
+
+Recovering both misses requires searching ~2× the leaves. The pre-registered bound was mean
+leaves ≤ 4.0; 0.20 misses it, so the default is unchanged. The knob is per-request
+(`min_score` on `/api/query` and `/api/ask`) for a caller that wants the trade.
+
+### Rerank depth at tree scope — measured, not landed
+
+| rerank budget | recall@5 | recall@10 | query p50 | rerank p50 |
+|---|---|---|---|---|
+| 20 (default) | 0.940 | 0.960 | 1,850 ms | 1,842 ms |
+| 30 | 0.930 | 0.960 | 3,018 ms | 2,938 ms |
+| 50 | 0.930 | 0.960 | 4,994 ms | 4,956 ms |
+
+The three rank-window questions are ranked 6–10 by the cross-encoder itself, not left unscored:
+a deeper budget re-orders them without lifting them, and costs 1.6–2.7× query time.
+
+### The stem list at both scopes — landed as a config removal
+
+Same image, same corpus, same rerank budget, only `STRATA_LEXICAL_STEM` differs:
+
+| scope | stem off | stem on |
+|---|---|---|
+| leaf/hybrid recall@5 | **0.980** | 0.958 |
+| tree/embed recall@5 | **0.940** | 0.930 |
+| questions gaining a gold | — | 0 |
+
+Two runs (2026-12-12 and this sweep) agree. Landed as gitops #5659; the generated column and GIN
+index remain, so re-enabling is one line.
+
+### Answer-generation arms — measured, none landed
+
+Leaf/hybrid, n=50, the same judge, single-factor arms against a control. The control was run
+twice to size the instrument's own noise.
+
+| arm | judge_correct | cover_em | F1 | wins/losses/ties vs control |
+|---|---|---|---|---|
+| B0 control | 0.900 | 0.860 | 0.119 | — |
+| B0′ repeat | 0.898 | 0.837 | — | 1 / 1 / 48 |
+| B1 answer-first instruction | 0.900 | 0.900 | 0.084 | 3 / 3 / 44 |
+| B3 generation temperature 0.0 | 0.920 | 0.800 | 0.117 | 1 / 0 / 49 |
+| B4 generation context top_k 5 | 0.900 | 0.820 | — | 1 / 1 / 48 |
+
+The run-to-run noise is one question, so the pre-registered bar (≥ 6 net discordant wins,
+p ≤ 0.031) is the right bar — and no arm comes close. The `max_tokens` arm was not run: no answer
+exceeded 1,077 characters (~270 tokens) against an 800-token cap, so the arm has nothing to
+measure. `judge_correct` at 0.88–0.92 with retrieval intact on 49/50 is generation-bound and did
+not move.
+
+## Judge controls
+
+Positive 50/50 (bound ≥48) **pass**, negative 0/50 (bound ≤2) **pass**, citation-only 9/50
+(bound 0) **fail** — the same lenient-instrument finding as 2026-12-11 (7/50). `judge_correct` is
+optimistic by roughly that much; the arms above are compared against each other, not against an
+absolute.
+
+## Caveats
+
+n=50; a self-grading judge; a synthetic 17-leaf book tree; latency includes generation and is not
+like-for-like with KAG; `answers.jsonl` is not committed. The chat model is pinned for the arms,
+so the matrix is not the live `default` alias except in the cell that says so.
+
+---
+
+# Baseline record (2026-12-12) — unchanged below
+
 # HotpotQA n=50 — 2026-12-12 (retrieval improvements)
 
 The same 50 questions, scorers and judge as the 2026-12-11 record, run against the image built

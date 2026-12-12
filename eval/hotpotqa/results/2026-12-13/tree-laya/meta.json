@@ -1,0 +1,68 @@
+{
+  "started_at": "2026-12-12T06:57:25.264489+00:00",
+  "base_url": "http://127.0.0.1:18092",
+  "scope": "tree",
+  "route_mode": "laya",
+  "expand": false,
+  "top_k": 10,
+  "max_tokens": 800,
+  "instructions": null,
+  "retrieval_only": false,
+  "max_chunks_per_document": null,
+  "rerank_candidates": null,
+  "concurrency": 1,
+  "n_examples_corpus": 50,
+  "n_examples_asked": 50,
+  "judge": {
+    "judge_protocol": "router",
+    "judge_base_url": "https://api.nonagentic.ai/inference-router",
+    "judge_model": "local-llm",
+    "judge_provider": null,
+    "judge_max_tokens": 900,
+    "judge_timeout_s": 120.0,
+    "judge_retries": 2,
+    "judge_call_budget_s": 300.0,
+    "verify_tls": true,
+    "token_file": "/tmp/judge.env",
+    "token_key": "VLLM_LICENSE_TOKEN"
+  },
+  "auth": {
+    "bearer": false,
+    "tenant": "00000000-0000-7000-8000-0000000000b1"
+  },
+  "health": {
+    "db": "ok",
+    "embed": "ok",
+    "rerank": "ok",
+    "chat": "ok",
+    "laya": "ok"
+  },
+  "store_id": "01a268ba-10b9-7322-a1cb-cc32c7f07841",
+  "ingest": {
+    "n_passages": 492,
+    "n_documents": 491,
+    "created": 0,
+    "existing": 492,
+    "collision_docs": 1,
+    "collided_passages": 2,
+    "seconds": 37.2
+  },
+  "targets": {
+    "root_id": null
+  },
+  "n_rows": 50,
+  "n_errors": 0,
+  "n_expansion_fallbacks": 0,
+  "judge_counters": {
+    "failures": 0,
+    "failed_attempts": 0,
+    "served_models": [
+      "local-llm"
+    ],
+    "served_providers": [
+      "pgx-local"
+    ],
+    "last_error": null
+  },
+  "finished_at": "2026-12-12T07:04:11.981240+00:00"
+}
