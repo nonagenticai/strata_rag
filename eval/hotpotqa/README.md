@@ -9,9 +9,10 @@ this directory. Nothing is imported from the kag repo.
 | file | what |
 |---|---|
 | `data/n50.jsonl` | the 50 raw rows (HF `hotpotqa/hotpot_qa`, `distractor`, `validation`, its first 50 rows): 492 non-empty passages, 2 gold titles per question |
+| `data/n150.jsonl` | the DECISION SET: 150 disjoint rows from the same split (positions 50–199 of the usable stream), sha256 `0056862d2bc99b0a…`. Used only to resolve an arm that lands in the 3–5 net-win band at n=50, where the measured run-to-run noise is one question |
 | `data/kag_n50_20260902.summary.json` | KAG's PROMOTED summary: the reference numbers |
 | `data/kag_n50_20260902.jsonl` | KAG's per-row, text-free scores (250 rows = 5 modes x 50) for latency and the paired comparison |
-| `fetch_dataset.py` | rebuilds `data/n50.jsonl` by streaming the split (`uv run --extra fetch python fetch_dataset.py`) |
+| `fetch_dataset.py` | rebuilds `data/n50.jsonl` by streaming the split (`uv run --extra fetch python fetch_dataset.py`); `--n 150 --offset 50 --out data/n150.jsonl` rebuilds the decision set, excluding the n50 ids by default |
 | `metrics.py`, `qa.py`, `judge.py` | copied from kag `eval/` (headers give the sha); only the imports changed |
 | `examples.py`, `config.py` | trimmed copies of kag `benchmarks/{common,multihop}.py` and the judge part of `config.py` |
 | `strata_client.py` | httpx client and the `document_id` to passage-id mapping |
@@ -75,6 +76,9 @@ It prints `{"root_id": ..., "leaves": 16, "documents": ...}`; the benchmark then
 `--expand` sends `expand: true` (HyDE passage + 3 rewrites, see `src/expand.rs`). Rows that ran
 unexpanded carry `expansion_fallback`, and `meta.json` counts them in `n_expansion_fallbacks`.
 `--limit N` asks only the first N questions, but the full 492-passage corpus is always ingested.
+`--data data/n150.jsonl` runs the 150-row decision set instead, ingesting its own corpus from the
+same file; the n50 matrix cells and the decision set are separate stores, so a run of one never
+sees the other's leaves.
 `--no-judge` skips the judge. `--concurrency` defaults to 1, so latency is not inflated by
 queueing. `--keep-store` and `--reuse-store` are covered below.
 
