@@ -66,7 +66,7 @@ pub struct ScaffoldStep {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ScaffoldInfo {
     pub steps: Vec<ScaffoldStep>,
-    /// Wall time of the chat call (included in `timings_ms.total`).
+    /// Wall time of the planning chat call; 0 when the call was skipped (no sources retrieved).
     pub ms: u64,
     /// Set when the scaffold was requested but did not run; the query then used the single-pass ask.
     #[serde(skip_serializing_if = "Option::is_none")]

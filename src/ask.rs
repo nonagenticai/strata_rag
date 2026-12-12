@@ -520,6 +520,16 @@ impl Engine {
         if !prepared.strategy.is_scaffold() {
             return prepared;
         }
+        // Nothing was retrieved: a plan can only be grounded in sources, so the plan call is
+        // skipped and the answer pass runs on the "(no sources found)" prompt.
+        if prepared.resp.results.is_empty() {
+            prepared.scaffold = Some(scaffold::ScaffoldInfo {
+                steps: Vec::new(),
+                ms: 0,
+                fallback: Some("no sources retrieved".to_string()),
+            });
+            return prepared;
+        }
         let t = Instant::now();
         let body = prepared.messages[1].content.clone();
         let plan = scaffold::run(
@@ -528,8 +538,7 @@ impl Engine {
             scaffold::PLAN_TIMEOUT,
         )
         .await;
-        // 0 is the "no plan ran" sentinel the response serializer skips, so a plan that did run
-        // reports at least 1 ms even when the provider answered within the millisecond.
+        // The plan's wall time; the response omits it only when no plan ran at all (None).
         let ms = elapsed_ms(t);
         match plan {
             Ok(plan) => {
@@ -773,6 +782,22 @@ mod tests {
         assert_eq!(
             msgs[0].content,
             format!("You are the site host.\n\n{SYSTEM_PROMPT}")
+        );
+    }
+
+    #[test]
+    fn scaffold_notes_are_inserted_between_the_sources_and_the_question() {
+        let rs = vec![result("a", &["x"])];
+        let block = source_block(&rs);
+        let notes = "Reasoning notes (not sources; do not cite):\n1. who? — a\n\n";
+        assert_eq!(
+            assemble_user(&block, Some(notes), "q?"),
+            "Sources:\n\n[1] (x)\na\n\nReasoning notes (not sources; do not cite):\n1. who? — a\n\nQuestion: q?"
+        );
+        // Without notes the user message is exactly the single-pass build_prompt's.
+        assert_eq!(
+            assemble_user(&block, None, "q?"),
+            build_prompt("q?", &rs, None)[1].content
         );
     }
 

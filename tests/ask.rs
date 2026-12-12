@@ -1065,6 +1065,45 @@ async fn the_stream_route_emits_retrieval_then_scaffold_answer() {
     assert_eq!(calls[1].1["stream"], json!(true));
 }
 
+#[tokio::test]
+async fn ask_scaffold_with_no_results_skips_the_plan() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+
+    let mut query = QueryRequest::new("quantum photons");
+    query.metadata = Some(json!({"nonexistent": "value"}));
+    let resp = engine
+        .ask(
+            tn(),
+            &AskRequest {
+                query,
+                max_tokens: 800,
+                instructions: None,
+                strategy: Some("scaffold".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(resp.results.is_empty());
+    let scaffold = resp.scaffold.as_ref().expect("the skip is reported");
+    assert!(scaffold.steps.is_empty());
+    assert_eq!(scaffold.fallback.as_deref(), Some("no sources retrieved"));
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 1, "no plan call without sources");
+    let user = calls[0].1["messages"][1]["content"].as_str().unwrap();
+    assert!(user.contains("(no sources found)"), "{user}");
+    assert!(!user.contains("Reasoning notes"), "{user}");
+}
+
 /// A request that names no strategy reports neither the scaffold block nor a plan timing.
 #[tokio::test]
 async fn ask_scaffold_single_path() {
