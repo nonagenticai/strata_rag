@@ -131,12 +131,23 @@ def test_full_run_writes_text_free_results_and_deletes_store(
             )
 
         mock.post("/api/ask").mock(side_effect=ask)
-        assert run.main(_args(two_examples, out)) == 0
+        assert (
+            run.main(
+                _args(
+                    two_examples,
+                    out,
+                    "--instructions",
+                    "State the direct answer first.",
+                )
+            )
+            == 0
+        )
         assert delete.call_count == 1
 
     # the request is FLAT and leaf scope pins root_id to the benchmark store
     assert asks[0]["root_id"] == STORE and asks[0]["top_k"] == 10
     assert asks[0]["route_mode"] == "hybrid" and asks[0]["max_tokens"] == 800
+    assert asks[0]["instructions"] == "State the direct answer first."
     assert isinstance(asks[0]["query"], str)
 
     rows = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
@@ -147,6 +158,7 @@ def test_full_run_writes_text_free_results_and_deletes_store(
     r = ok[0]
     assert r["latency_ms_query"] == 7.0 and r["latency_ms_generate"] == 40.0
     assert r["n_citations"] == 1 and r["abstained"] is False
+    assert r["answer_chars"] == len("It is doc one [1].")
     assert r["leaves_used"] is None and r["laya_consulted"] is None  # not exposed by /api/ask
     assert 0.0 <= r["recall_at_5"] <= 1.0
     text = (out / "results.jsonl").read_text()
@@ -155,6 +167,7 @@ def test_full_run_writes_text_free_results_and_deletes_store(
     assert any(a.get("answer") == "It is doc one [1]." for a in answers)
     meta = json.loads((out / "meta.json").read_text())
     assert meta["n_errors"] == 1 and meta["ingest"]["created"] == meta["ingest"]["n_passages"]
+    assert meta["instructions"] == "State the direct answer first."
 
 
 def test_tree_scope_sends_null_root(two_examples: Path, tmp_path: Path) -> None:

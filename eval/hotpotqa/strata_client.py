@@ -158,6 +158,7 @@ class StrataClient:
         expand: bool = False,
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
+        instructions: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "query": question,
@@ -167,6 +168,10 @@ class StrataClient:
             "max_tokens": max_tokens,
         }
         _retrieval_knobs(body, beam, min_score, expand, max_chunks_per_document, rerank_candidates)
+        # The ask-only field: a job persona prepended to the fixed citation rules. Absent keeps the
+        # body byte-identical to the pre-existing request.
+        if instructions is not None:
+            body["instructions"] = instructions
         return (await self._req("POST", "/api/ask", json=body)).json()
 
     async def query(

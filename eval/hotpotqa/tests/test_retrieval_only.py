@@ -88,6 +88,17 @@ def test_leaf_targets_require_retrieval_only(tmp_path: Path) -> None:
         )
 
 
+def test_instructions_need_generation_and_are_not_blank(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        run.parse_args(
+            ["--retrieval-only", "--instructions", "answer first", "--out", str(tmp_path)]
+        )
+    with pytest.raises(SystemExit):
+        run.parse_args(["--instructions", "   ", "--out", str(tmp_path)])
+    args = run.parse_args(["--instructions", "answer first", "--out", str(tmp_path)])
+    assert args.instructions == "answer first"
+
+
 class _FakeClient:
     def __init__(self, response: dict[str, Any]) -> None:
         self.response = response
@@ -138,6 +149,7 @@ def test_score_one_retrieval_only_has_recall_and_no_answer_metrics(tmp_path: Pat
     assert row["routing_leaves"] == [LEAF]
     assert row["gold_leaf_selected"] is True
     assert row["latency_ms_query"] == 6.5
+    assert row["answer_chars"] is None
     assert answer_row["answer"] == ""
     assert client.called is not None
     assert client.called["leaf_ids"] == [LEAF]

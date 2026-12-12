@@ -74,6 +74,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="query expansion (HyDE passage + 3 rewrites, KAG's FULL-mode technique)",
     )
     ap.add_argument("--max-tokens", type=int, default=800)
+    ap.add_argument(
+        "--instructions",
+        default=None,
+        help="ask-only: instruction text prepended to the server's system prompt "
+        "(AskRequest.instructions); requires generation, so not with --retrieval-only",
+    )
     ap.add_argument("--keep-store", action="store_true", help="do not delete the store at the end")
     ap.add_argument(
         "--reuse-store",
@@ -145,6 +151,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--all-leaves and --leaf-ids are mutually exclusive")
     if (args.all_leaves or args.leaf_ids) and not args.retrieval_only:
         ap.error("--all-leaves/--leaf-ids need --retrieval-only (ask has no leaf_ids field)")
+    if args.instructions is not None:
+        if args.retrieval_only:
+            ap.error("--instructions needs generation; /api/query has no instructions field")
+        if not args.instructions.strip():
+            ap.error("--instructions must not be blank")
     if args.max_chunks_per_document is not None and args.max_chunks_per_document < 0:
         ap.error("--max-chunks-per-document must be >= 0")
     if args.rerank_candidates is not None and args.rerank_candidates < 1:
@@ -224,6 +235,7 @@ async def score_one(
     rerank_candidates = getattr(args, "rerank_candidates", None)
     beam = getattr(args, "beam", None)
     min_score = getattr(args, "min_score", None)
+    instructions = getattr(args, "instructions", None)
     t0 = time.perf_counter()
     try:
         if retrieval_only:
@@ -251,6 +263,7 @@ async def score_one(
                 expand=args.expand,
                 max_chunks_per_document=max_chunks,
                 rerank_candidates=rerank_candidates,
+                instructions=instructions,
             )
     except Exception as e:  # one failed ask is a counted error row, never a dropped row
         row["error"] = f"{type(e).__name__}: {e}"[:500]
@@ -289,6 +302,9 @@ async def score_one(
             "abstained": abstained,
             "abstain_reason": reason,
             "n_citations": len(citations),
+            # Answer size: the truncation signal (`--max-tokens`) and the verbosity control for a
+            # prompt arm. None in retrieval-only mode, where nothing was generated.
+            "answer_chars": len(answer) if not retrieval_only else None,
             # The ask reply's routing block; a server without it yields None.
             "leaves_used": len(routing.get("leaves") or []) if routing else None,
             "laya_consulted": routing.get("laya_consulted") if routing else None,
@@ -361,6 +377,7 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
         "expand": args.expand,
         "top_k": args.top_k,
         "max_tokens": args.max_tokens,
+        "instructions": args.instructions,
         "retrieval_only": args.retrieval_only,
         "max_chunks_per_document": args.max_chunks_per_document,
         "rerank_candidates": args.rerank_candidates,
