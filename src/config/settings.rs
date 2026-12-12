@@ -142,6 +142,9 @@ pub struct Config {
     /// `STRATA_PLATFORM_PENALTY` (default 0.05, within [0, 1]): subtracted from a platform hit's
     /// reranked score, so tenant knowledge wins near-ties.
     pub platform_penalty: f32,
+    /// `STRATA_ASK_STRATEGY` (default `single`): the ask strategy used when a request names none
+    /// (`"single"` or `"scaffold"`); a request's own `strategy` overrides it.
+    pub ask_strategy: crate::scaffold::Strategy,
 }
 
 impl fmt::Debug for Config {
@@ -190,6 +193,7 @@ impl fmt::Debug for Config {
             .field("platform_owner", &self.platform_owner)
             .field("platform_licenses", &self.platform_licenses)
             .field("platform_penalty", &self.platform_penalty)
+            .field("ask_strategy", &self.ask_strategy)
             .finish()
     }
 }
@@ -298,6 +302,12 @@ impl Config {
                 .map(str::to_string)
                 .collect(),
             platform_penalty: parse(env, "STRATA_PLATFORM_PENALTY", "0.05")?,
+            ask_strategy: match get(env, "STRATA_ASK_STRATEGY") {
+                None => crate::scaffold::Strategy::Single,
+                Some(raw) => crate::scaffold::Strategy::parse(Some(raw)).map_err(|e| {
+                    config_err(format!("STRATA_ASK_STRATEGY={raw:?} is invalid: {e}"))
+                })?,
+            },
         };
         cfg.validate()?;
         Ok(cfg)

@@ -26,6 +26,7 @@ pub mod query_cache;
 pub mod reembed;
 pub mod reembed_copy;
 pub mod routing;
+pub mod scaffold;
 pub mod search;
 pub mod store_providers;
 pub mod tenant;

@@ -355,6 +355,7 @@ production), never a tenant's registration.
 | `STRATA_HNSW_EF_SEARCH` | `hnsw.ef_search` for the dense search (default 100, 1–1000). See [Search index](#search-index). |
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
+| `STRATA_ASK_STRATEGY` | The ask strategy a request that names none uses: `single` (default) or `scaffold` (a planning completion, then the answer; see [Pages and citations](#pages-and-citations)). An unknown value is a startup error. |
 | `STRATA_TENANT_QUERY_CONCURRENCY` | Concurrent `POST /api/query`, `/api/ask` and `/api/ask/stream` requests one tenant may run in one process (default 8). The next one is `429 too_many_requests` with `Retry-After: 1`; another tenant is unaffected. The permit is held for the whole request, including the whole SSE stream, and freed when the client disconnects; a dropped stream cancels the local generation, and the provider stops when it sees the connection reset. |
 | `STRATA_TENANT_JOBS` | Background jobs (async ingest, `POST /api/stores/{id}/reembed`, `/reembed-copy`) one tenant may have running (default 4). The next submit is `429 too_many_requests` with `Retry-After: 1`. Counted in the database under a per-tenant lock, so the cap holds across replicas. |
 | `METERING_REDIS_URL` | billing's Redis (`redis://...`), and the metering switch: set = every process records cost events in `metering_outbox`, `strata serve` drains them to this Redis. Secret (may carry a password). Unset = no cost events. See [Metering](#metering). |
@@ -777,6 +778,17 @@ renders preview text never shows a marker, and the deltas concatenate to exactly
 
 A caller may pass `instructions` (at most 16 KiB): the job's persona, prepended to the system
 message before strata's fixed citation rules. Omit it and the prompt is exactly the default one.
+
+A caller may also pass `strategy` (`"single"`, the default, or `"scaffold"`) to make the answer
+two-pass. With `"scaffold"`, one planning completion breaks the question into at most three ordered
+steps and answers each strictly from the numbered sources (an ungrounded step is left `null`), and
+the answer completion then receives those steps as **reasoning notes** — explicitly not sources and
+not citable — alongside the same numbered sources; numbering, markers and URL rewriting are
+unchanged. The response then carries `scaffold` (`steps`, the planner's `ms`, and `fallback` when
+planning failed and the answer ran single-pass anyway — a planning failure never fails the ask) and
+`timings_ms.plan`; both are absent on the single path. The deployment default is
+`STRATA_ASK_STRATEGY`, which a request field overrides. The scaffold costs one extra chat
+completion per ask.
 
 ### Tenant eval questions
 

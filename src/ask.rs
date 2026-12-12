@@ -19,6 +19,7 @@ use crate::precedence::Layer;
 use crate::query::{
     QueryRequest, QueryResponse, QueryResult, RoutingInfo, StageProvider, StageProviders, Timings,
 };
+use crate::scaffold;
 use crate::search::elapsed_ms;
 use crate::tenant::Tenant;
 
@@ -53,6 +54,10 @@ pub struct AskRequest {
     /// the fixed citation rules; absent or empty leaves the prompt exactly as it was.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// `"single"` (default) or `"scaffold"`; overrides `STRATA_ASK_STRATEGY` for this request.
+    /// Any other value is an invalid input.
+    #[serde(default)]
+    pub strategy: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -60,6 +65,9 @@ pub struct AskTimings {
     #[serde(flatten)]
     pub query: Timings,
     pub generate: u64,
+    /// Wall time of the scaffold plan call; absent when no plan ran (`strategy: "single"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
 }
 
 /// One numbered prompt source: a whole document and the chunks of it that were retrieved.
@@ -101,6 +109,9 @@ pub struct AskResponse {
     /// Present only when the request asked for `expand` (see `QueryResponse::expansion`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expansion: Option<ExpansionInfo>,
+    /// Present only when the request asked for the `scaffold` strategy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scaffold: Option<scaffold::ScaffoldInfo>,
 }
 
 /// An ask after validation and retrieval, before generation. `/api/ask/stream` sends the
@@ -112,6 +123,10 @@ pub struct PreparedAsk {
     pub(crate) max_tokens: u32,
     pub(crate) documents: Vec<AskDocument>,
     pub(crate) resp: QueryResponse,
+    pub(crate) strategy: scaffold::Strategy,
+    pub(crate) scaffold: Option<scaffold::ScaffoldInfo>,
+    /// The trimmed query, for rebuilding the user message after a plan.
+    pub(crate) question: String,
 }
 
 /// The retrieved chunks grouped by document: first-appearance order, each group in `ord` order.
@@ -204,13 +219,9 @@ fn system_prompt(instructions: Option<&str>, layered: bool) -> String {
     out
 }
 
-/// User message with one `[n] (label)` block per document — its chunks in document order, blank-line
-/// separated — then the question.
-pub fn build_prompt(
-    query: &str,
-    results: &[QueryResult],
-    instructions: Option<&str>,
-) -> Vec<ChatMessage> {
+/// The `Sources:` block of the user message: one `[n] (label)` block per document — its chunks
+/// in document order, blank-line separated — each followed by a blank line.
+fn source_block(results: &[QueryResult]) -> String {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
     let mut user = String::from("Sources:\n\n");
     if results.is_empty() {
@@ -231,8 +242,31 @@ pub fn build_prompt(
         }
         user.push_str("\n\n");
     }
+    user
+}
+
+/// The user message: the source block, then the optional scaffold reasoning notes, then the
+/// question. Without notes this is exactly the single-pass prompt.
+fn assemble_user(block: &str, notes: Option<&str>, query: &str) -> String {
+    let mut user = String::from(block);
+    if let Some(notes) = notes {
+        user.push_str(notes.trim_end());
+        user.push_str("\n\n");
+    }
     user.push_str("Question: ");
     user.push_str(query);
+    user
+}
+
+/// User message with one `[n] (label)` block per document — its chunks in document order, blank-line
+/// separated — then the question.
+pub fn build_prompt(
+    query: &str,
+    results: &[QueryResult],
+    instructions: Option<&str>,
+) -> Vec<ChatMessage> {
+    let layered = results.iter().any(|r| r.layer == Layer::Platform);
+    let user = assemble_user(&source_block(results), None, query);
     vec![
         ChatMessage {
             role: "system".to_string(),
@@ -458,25 +492,84 @@ impl Engine {
                 i.len()
             )));
         }
+        let strategy = match req.strategy.as_deref() {
+            Some(raw) => scaffold::Strategy::parse(Some(raw))?,
+            None => self.cfg.ask_strategy,
+        };
         let resp = self.query(tenant, &req.query).await?;
         let documents = documents(&resp.results);
-        let messages = build_prompt(
-            req.query.query.trim(),
-            &resp.results,
-            req.instructions.as_deref(),
-        );
+        let question = req.query.query.trim().to_string();
+        let messages = build_prompt(&question, &resp.results, req.instructions.as_deref());
         Ok(PreparedAsk {
             inf,
             messages,
             max_tokens: req.max_tokens,
             documents,
             resp,
+            strategy,
+            scaffold: None,
+            question,
         })
+    }
+
+    /// The scaffold plan, when the prepared ask selected that strategy: one planning chat call
+    /// whose reasoning notes are prepended to the answer prompt. A failed plan never fails the
+    /// ask — the messages stay byte-identical to the single-pass prompt and the failure is
+    /// reported in `scaffold.fallback`.
+    pub async fn plan_ask(&self, mut prepared: PreparedAsk) -> PreparedAsk {
+        if !prepared.strategy.is_scaffold() {
+            return prepared;
+        }
+        // Nothing was retrieved: a plan can only be grounded in sources, so the plan call is
+        // skipped and the answer pass runs on the "(no sources found)" prompt.
+        if prepared.resp.results.is_empty() {
+            prepared.scaffold = Some(scaffold::ScaffoldInfo {
+                steps: Vec::new(),
+                ms: 0,
+                fallback: Some("no sources retrieved".to_string()),
+            });
+            return prepared;
+        }
+        let t = Instant::now();
+        let body = prepared.messages[1].content.clone();
+        let plan = scaffold::run(
+            &prepared.inf,
+            &scaffold::build_messages(&body),
+            scaffold::PLAN_TIMEOUT,
+        )
+        .await;
+        // The plan's wall time; the response omits it only when no plan ran at all (None).
+        let ms = elapsed_ms(t);
+        match plan {
+            Ok(plan) => {
+                let user = assemble_user(
+                    &source_block(&prepared.resp.results),
+                    Some(&scaffold::notes(&plan)),
+                    &prepared.question,
+                );
+                prepared.messages =
+                    vec![prepared.messages[0].clone(), ChatMessage::new("user", user)];
+                prepared.scaffold = Some(scaffold::ScaffoldInfo {
+                    steps: plan.steps,
+                    ms,
+                    fallback: None,
+                });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "scaffold plan failed; falling back to the single-pass ask");
+                prepared.scaffold = Some(scaffold::ScaffoldInfo {
+                    steps: Vec::new(),
+                    ms,
+                    fallback: Some(e.to_string()),
+                });
+            }
+        }
+        prepared
     }
 
     /// `query` within `tenant` (filters included), then generate.
     pub async fn ask(&self, tenant: Tenant, req: &AskRequest) -> Result<AskResponse> {
-        let prepared = self.prepare_ask(tenant, req).await?;
+        let prepared = self.plan_ask(self.prepare_ask(tenant, req).await?).await;
         let t = Instant::now();
         let answer = prepared
             .inf
@@ -507,6 +600,7 @@ impl Engine {
         let answer = with_source_urls(&answer, &prepared.documents);
         let mut providers = prepared.resp.providers;
         providers.chat = prepared.inf.chat_provider().map(StageProvider::from);
+        let plan = prepared.scaffold.as_ref().map(|s| s.ms);
         AskResponse {
             answer,
             citations,
@@ -516,9 +610,11 @@ impl Engine {
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
                 generate,
+                plan,
             },
             providers,
             expansion: prepared.resp.expansion,
+            scaffold: prepared.scaffold,
         }
     }
 }
@@ -686,6 +782,22 @@ mod tests {
         assert_eq!(
             msgs[0].content,
             format!("You are the site host.\n\n{SYSTEM_PROMPT}")
+        );
+    }
+
+    #[test]
+    fn scaffold_notes_are_inserted_between_the_sources_and_the_question() {
+        let rs = vec![result("a", &["x"])];
+        let block = source_block(&rs);
+        let notes = "Reasoning notes (not sources; do not cite):\n1. who? — a\n\n";
+        assert_eq!(
+            assemble_user(&block, Some(notes), "q?"),
+            "Sources:\n\n[1] (x)\na\n\nReasoning notes (not sources; do not cite):\n1. who? — a\n\nQuestion: q?"
+        );
+        // Without notes the user message is exactly the single-pass build_prompt's.
+        assert_eq!(
+            assemble_user(&block, None, "q?"),
+            build_prompt("q?", &rs, None)[1].content
         );
     }
 

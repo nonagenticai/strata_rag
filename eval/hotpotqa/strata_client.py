@@ -159,6 +159,7 @@ class StrataClient:
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
         instructions: str | None = None,
+        strategy: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "query": question,
@@ -172,6 +173,10 @@ class StrataClient:
         # body byte-identical to the pre-existing request.
         if instructions is not None:
             body["instructions"] = instructions
+        # Opt-in ask strategy ("single" | "scaffold"). Omitted means the server's default, so an
+        # absent field keeps today's body byte-identical.
+        if strategy is not None:
+            body["strategy"] = strategy
         return (await self._req("POST", "/api/ask", json=body)).json()
 
     async def query(

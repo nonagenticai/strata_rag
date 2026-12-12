@@ -313,6 +313,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 query: QueryRequest::new(query),
                 max_tokens,
                 instructions: None,
+                strategy: None,
             };
             let resp = engine.ask(tenant, &req).await?;
             println!("{}\n", resp.answer.trim());
