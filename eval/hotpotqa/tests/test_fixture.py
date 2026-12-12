@@ -63,3 +63,14 @@ def test_kag_reference_files_are_the_promoted_baseline() -> None:
         "full": 0.84,
     }
     assert [ladder[m]["recall_at_5"] for m in ladder] == [0.89, 0.9, 0.93, 0.96, 0.93]
+
+
+def test_the_decision_set_is_150_rows_and_disjoint_from_n50() -> None:
+    """A decision set that overlapped n50 would re-measure the questions it is meant to add."""
+    n50 = {json.loads(line)["id"] for line in DATA_FILE.read_text().splitlines() if line.strip()}
+    path = DATA_FILE.parent / "n150.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    ids = {r["id"] for r in rows}
+    assert len(rows) == len(ids) == 150
+    assert not ids & n50, f"{len(ids & n50)} ids repeat n50"
+    assert {r["type"] for r in rows} <= {"bridge", "comparison"}
