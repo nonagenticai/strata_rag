@@ -1,0 +1,95 @@
+{
+  "repository": "nonagenticai/strata_rag",
+  "commit": "b2ba710",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-b2ba710",
+  "image_digest": "sha256:cfb049f5f68969075faa21298ddaa80afeaa2837e74cba907674edab2591e98e",
+  "live_deployment_image": "the same digest: crane digest reports sha-b2ba710 and latest both as sha256:cfb049f5\u2026, verified 2026-12-12",
+  "instance": {
+    "deployment": "strata-bench (ephemeral, deleted after the run)",
+    "namespace": "strata-rag",
+    "node": "mf1",
+    "limits": {
+      "cpu": "1",
+      "memory": "1Gi"
+    },
+    "requests": {
+      "cpu": "10m",
+      "memory": "400Mi"
+    },
+    "bind": "127.0.0.1:8092, reached through a kubectl port-forward",
+    "auth": "no STRATA_API_TOKENS; X-Tenant-Id per request",
+    "tenant": "00000000-0000-7000-8000-0000000000b1",
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir, sslmode=disable (pg19 enables TLS; the client resets on the SSLRequest otherwise)"
+  },
+  "env": {
+    "STRATA_LEXICAL_STEM": "false (code default; the 2026-12-12 live config was true)",
+    "STRATA_RERANK_CANDIDATES": "20 (code default)",
+    "chat model": "pinned local-llm for every comparison cell; the live default alias measured in its own cell"
+  },
+  "providers": "live deployment providers.toml (dev mode): BAAI/bge-m3 embed, bge-reranker-v2-m3 rerank on mlx-api-text:9131; chat via inference-router",
+  "judge": {
+    "protocol": "router",
+    "url": "https://api.nonagentic.ai/inference-router",
+    "model": "local-llm",
+    "temperature": 0.0,
+    "max_tokens": 900,
+    "controls": "positive 50/50, negative 0/50, citation-only 9/50 (bound 0, fails as in 2026-12-11/12)"
+  },
+  "questions": {
+    "file": "eval/hotpotqa/data/n50.jsonl",
+    "sha256": "e9e1b1a7e94efbf7b38140b60b8249f9f8ce4602c023cc787a0a3812d523d762"
+  },
+  "seed": {
+    "script_sha256": "d96dea9769042396ef09202b17772720f5830d6c0f57c08701538850d9704494",
+    "root": "bench-books",
+    "leaves": 16,
+    "documents": 192,
+    "doc_chars": 6000,
+    "corpus_dir_sha256": "f437fe4c20908c82919fd64767ec953b84efbb4bccc455bae10915c9ebfcc53b"
+  },
+  "corpus": {
+    "dataset": "HotpotQA distractor n=50",
+    "documents": 491,
+    "collision_docs": 1
+  },
+  "fixed_after_the_run": "STRATA_LEXICAL_STEM=true removed from the live Deployment (gitops #5659, 2026-12-12)",
+  "chat_model": "pinned local-llm for every comparison cell; leaf-hybrid-live-default is the same config on the deployment's `default` alias",
+  "cells": {
+    "leaf-hybrid-live-default": {
+      "start": "2026-12-12T07:25:47.411430+00:00",
+      "end": "2026-12-12T07:32:21.618305+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "leaf-hybrid": {
+      "start": "2026-12-12T06:44:16.249656+00:00",
+      "end": "2026-12-12T06:50:37.436871+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-embed": {
+      "start": "2026-12-12T06:50:38.101703+00:00",
+      "end": "2026-12-12T06:57:23.848278+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-hybrid-expand": {
+      "start": "2026-12-12T07:10:59.207078+00:00",
+      "end": "2026-12-12T07:25:28.130927+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-hybrid": {
+      "start": "2026-12-12T07:04:20.389417+00:00",
+      "end": "2026-12-12T07:10:58.299190+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    },
+    "tree-laya": {
+      "start": "2026-12-12T06:57:25.264489+00:00",
+      "end": "2026-12-12T07:04:11.981240+00:00",
+      "n_rows": 50,
+      "n_errors": 0
+    }
+  }
+}
