@@ -1,3 +1,80 @@
+# HotpotQA n=50 — 2026-12-14 (reasoning switch, chain-of-thought, beam cap)
+
+The same 50 questions, scorers and judge as the 2026-12-11/12/13 records. This run exists to answer
+one question: **is any remaining benchmark headroom reachable?** The 2026-12-13 decomposition said
+the leaf/tree residue is answer generation — every judge failure with retrieval intact is a
+bridge/comparison question whose answer text is wrong — so the arms here attack generation, and one
+attacks the tree routing residue.
+
+The one new thing in the service is `#79`: a routed chat call now sends the inference-router's
+`enable_reasoning` instead of vLLM's `chat_template_kwargs.enable_thinking`, which the router's
+request model silently dropped. That defect is real and fixed (the deployment's `thinking` knob had
+never had any effect). **Enabling it does not work yet** — see the blocker below — so this record
+measures the arms that are reachable today.
+
+## Instrument identity
+
+| cell | image | n | err | recall@5 | judge_correct |
+|---|---|---|---|---|---|
+| leaf/hybrid, thinking off | `sha-71dd567` (pre-#79) | 50 | 0 | 0.980 | 0.900 |
+| leaf/hybrid, thinking off | `sha-845769b` (#79) | 50 | 0 | 0.980 | 0.880 |
+
+Recall reproduces exactly; the judge differ by one question between two runs of the same config,
+which is the instrument's measured noise (the 2026-12-13 record's B0 vs B0′ differed by one).
+The 2026-12-13 baseline stands at 0.980 / 0.920.
+
+## Arms — none landed
+
+| arm | n | recall@5 | judge_correct | paired vs control |
+|---|---|---|---|---|
+| control: leaf/hybrid, thinking off | 50 | 0.980 | 0.880 | — |
+| chain-of-thought instruction (`--instructions`) | 50 | 0.980 | 0.880 | 1 W / 1 L / 48 T, p = 1.0 |
+| tree/embed, beam 3 (retrieval only) | 50 | 0.940 | — | leaves 3.08 |
+| tree/embed, beam 4 (retrieval only) | 50 | 0.940 | — | 0 W / 0 L, leaves 4.06 |
+
+The chain-of-thought arm was **genuinely applied**: median answer length 231 → 297 characters, so
+the model changed what it wrote, and the judge did not move. Beam 4 admitted one more leaf per
+query (3.08 → 4.06) and recovered nothing: both routing-miss gold leaves rank below the fourth
+child. Pre-registered bounds (≥6 net wins, p ≤ 0.031; mean leaves ≤ 4.0) were not met, so nothing
+was landed.
+
+## Blocker: the router refuses the service's reasoning request
+
+`#79` makes `[default.chat] thinking = true` reach the router. With it set, **every `/api/ask`
+fails** — `503 generation_unavailable`, from a router `400` in ~0.5 s with
+`served_provider=None` (no provider dialled) and no reason in the router's log. `thinking = false`
+returns 200 on the same image, same prompt, same configuration.
+
+What was ruled out, measured on this bench:
+
+| attempt | result |
+|---|---|
+| the exact body strata sends (`system` + 9.7 kB `user` + `enable_reasoning: true`), posted to the same router from inside the bench pod | **200**, with a `reasoning_content` trace |
+| the same, short prompt, from this workstation through the public edge | 200 |
+| model alias `local-llm` vs `tier-medium` | both 400 |
+| `max_tokens` 64 / 800 / 4096 | all 400 |
+| in-cluster service vs public edge | both 400 |
+| `routed = false` (so the vLLM spelling is sent instead) with `thinking = true` | 400 |
+| identity-bearing hand-made call from the pod | refused earlier by the budget gate (429), so its project uuid is not the one strata derives |
+
+A request body capture was not obtainable: `kubectl debug` is denied by PodSecurity, and a sidecar
+listener was inconclusive. The next step belongs on the router side — log the request body or the
+400 detail for `enable_reasoning` requests — not more guessing from strata.
+
+## Judge controls
+
+Identical to the 2026-12-13 instrument: positive 50/50 (bound ≥48) **pass**, negative 0/50
+(bound ≤2) **pass**, citation-only 9/50 (bound 0) **fail** — the known leniency, unchanged, so the
+paired comparisons above hold against the earlier records.
+
+## Caveats
+
+n=50; a self-grading judge; the cells are pinned to `local-llm` (the live `default` alias cell was
+not re-run: #79 does not touch model selection); a synthetic 17-leaf book tree; `answers.jsonl` is
+not committed. Raw text-free rows: `results/2026-12-14/`.
+
+---
+
 # HotpotQA n=50 — 2026-12-13 (deployment config, retrieval and answer sweeps)
 
 The same 50 questions, scorers and judge as the 2026-12-11/12 records, run on the image built

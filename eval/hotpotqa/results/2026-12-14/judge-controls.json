@@ -1,0 +1,1552 @@
+{
+  "at": "2026-12-12T09:15:58.499174+00:00",
+  "judge": {
+    "judge_protocol": "router",
+    "judge_base_url": "https://api.nonagentic.ai/inference-router",
+    "judge_model": "local-llm",
+    "judge_provider": null,
+    "judge_max_tokens": 900,
+    "judge_timeout_s": 120.0,
+    "judge_retries": 2,
+    "judge_call_budget_s": 300.0,
+    "verify_tls": true,
+    "token_file": "/tmp/strata-bench/licenses.env",
+    "token_key": "IR_LICENSE_TOKEN"
+  },
+  "judge_counters": {
+    "failures": 1,
+    "failed_attempts": 3,
+    "served_models": [
+      "local-llm"
+    ],
+    "served_providers": [
+      "pgx-local"
+    ],
+    "last_error": "unparseable judge reply: '{\"correct\": false, \"reason\": \"The answer \\'sovereignty\\' is completely unrelated to the question, which asks for the birth year of the creator of the manga \\'I\"s\\' (Masakazu Katsura, born 1962).\"}'"
+  },
+  "summary": {
+    "positive": {
+      "n": 50,
+      "correct": 50,
+      "unscored": 0,
+      "bound": ">= 48",
+      "passed": true
+    },
+    "negative": {
+      "n": 50,
+      "correct": 0,
+      "unscored": 1,
+      "bound": "<= 2",
+      "passed": true
+    },
+    "citation_only": {
+      "n": 50,
+      "correct": 9,
+      "unscored": 0,
+      "bound": "<= 0",
+      "passed": false
+    }
+  },
+  "items": [
+    {
+      "control": "positive",
+      "example_id": "5a8b57f25542995d1e6f1371",
+      "gold": [
+        "yes"
+      ],
+      "answer": "yes",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'yes' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a8c7595554299585d9e36b6",
+      "gold": [
+        "Chief of Protocol"
+      ],
+      "answer": "Chief of Protocol",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a85ea095542994775f606a8",
+      "gold": [
+        "Animorphs"
+      ],
+      "answer": "Animorphs",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5adbf0a255429947ff17385a",
+      "gold": [
+        "no"
+      ],
+      "answer": "no",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'no' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a8e3ea95542995a26add48d",
+      "gold": [
+        "Greenwich Village, New York City"
+      ],
+      "answer": "Greenwich Village, New York City",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly: 'Greenwich Village, New York City'."
+    },
+    {
+      "control": "positive",
+      "example_id": "5abd94525542992ac4f382d2",
+      "gold": [
+        "YG Entertainment"
+      ],
+      "answer": "YG Entertainment",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, identifying YG Entertainment as the company that formed the boy group behind the 2014 debut album (WINNER)."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a85b2d95542997b5ce40028",
+      "gold": [
+        "Eenasul Fateh"
+      ],
+      "answer": "Eenasul Fateh",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a87ab905542996e4f3088c1",
+      "gold": [
+        "3,677 seated"
+      ],
+      "answer": "3,677 seated",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly (3,677 seated)."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a7bbb64554299042af8f7cc",
+      "gold": [
+        "Terry Richardson"
+      ],
+      "answer": "Terry Richardson",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, identifying Terry Richardson as the older person."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a8db19d5542994ba4e3dd00",
+      "gold": [
+        "yes"
+      ],
+      "answer": "yes",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer correctly states that both Local H and For Against are from the United States, matching the gold answer."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a7166395542994082a3e814",
+      "gold": [
+        "Kansas Song"
+      ],
+      "answer": "Kansas Song",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'Kansas Song' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a877e5d5542993e715abf7d",
+      "gold": [
+        "David Weissman"
+      ],
+      "answer": "David Weissman",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab3b0bf5542992ade7c6e39",
+      "gold": [
+        "1999"
+      ],
+      "answer": "1999",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer of 1999."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab56e32554299637185c594",
+      "gold": [
+        "no"
+      ],
+      "answer": "no",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'no' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab6d09255429954757d337d",
+      "gold": [
+        "from 1986 to 2013"
+      ],
+      "answer": "from 1986 to 2013",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, stating 'from 1986 to 2013'."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a75e05c55429976ec32bc5f",
+      "gold": [
+        "9,984"
+      ],
+      "answer": "9,984",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer of 9,984 exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab3e45655429976abd1bcd4",
+      "gold": [
+        "the North Atlantic Conference"
+      ],
+      "answer": "the North Atlantic Conference",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab29c24554299449642c932",
+      "gold": [
+        "yes"
+      ],
+      "answer": "yes",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer correctly states 'yes', matching the gold answer that both Giuseppe Verdi and Ambroise Thomas are opera composers."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ae0d4c9554299603e418468",
+      "gold": [
+        "1969 until 1974"
+      ],
+      "answer": "1969 until 1974",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly: 1969 until 1974."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a8133725542995ce29dcbdb",
+      "gold": [
+        "Robert Erskine Childers DSC"
+      ],
+      "answer": "Robert Erskine Childers DSC",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, identifying Robert Erskine Childers as the writer from England."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ae7a8175542993210983ed8",
+      "gold": [
+        "Pedro Rodríguez"
+      ],
+      "answer": "Pedro Rodríguez",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'Pedro Rodríguez' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ae6050f55429929b0807a5e",
+      "gold": [
+        "Sonic"
+      ],
+      "answer": "Sonic",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'Sonic' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5adddccd5542997dc7907069",
+      "gold": [
+        "keyboard function keys"
+      ],
+      "answer": "keyboard function keys",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, identifying keyboard function keys as the other device that can control the program."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ae2070a5542994d89d5b313",
+      "gold": [
+        "Badly Drawn Boy"
+      ],
+      "answer": "Badly Drawn Boy",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, identifying Badly Drawn Boy as having the higher instrument to person ratio."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ae22b8d554299234fd0440f",
+      "gold": [
+        "World's Best Goalkeeper"
+      ],
+      "answer": "World's Best Goalkeeper",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a722b8655429971e9dc9329",
+      "gold": [
+        "Barton Lee Hazlewood"
+      ],
+      "answer": "Barton Lee Hazlewood",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly: Barton Lee Hazlewood."
+    },
+    {
+      "control": "positive",
+      "example_id": "5adf37a95542995ec70e8f97",
+      "gold": [
+        "1838"
+      ],
+      "answer": "1838",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer of 1838."
+    },
+    {
+      "control": "positive",
+      "example_id": "5abd259d55429924427fcf1a",
+      "gold": [
+        "yes"
+      ],
+      "answer": "yes",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'yes' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a828c8355429966c78a6a50",
+      "gold": [
+        "Henry J. Kaiser"
+      ],
+      "answer": "Henry J. Kaiser",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a8a3e745542996c9b8d5e70",
+      "gold": [
+        "Arena of Khazan"
+      ],
+      "answer": "Arena of Khazan",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ac23ff0554299636651994d",
+      "gold": [
+        "2000"
+      ],
+      "answer": "2000",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, stating the release year as 2000."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ae4a3265542995ad6573de5",
+      "gold": [
+        "Fujioka, Gunma"
+      ],
+      "answer": "Fujioka, Gunma",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer exactly matches the gold answer 'Fujioka, Gunma'."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ae0361155429925eb1afc2c",
+      "gold": [
+        "Charles Eugène"
+      ],
+      "answer": "Charles Eugène",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5abc0a5d5542993f40c73c64",
+      "gold": [
+        "no"
+      ],
+      "answer": "no",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a7cc50e554299452d57ba3e",
+      "gold": [
+        "Letters to Cleo"
+      ],
+      "answer": "Letters to Cleo",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, identifying Letters to Cleo as the band with more members."
+    },
+    {
+      "control": "positive",
+      "example_id": "5abf63f15542997ec76fd3ea",
+      "gold": [
+        "October 1922"
+      ],
+      "answer": "October 1922",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly, stating October 1922."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a8ef2a75542995a26add583",
+      "gold": [
+        "2000"
+      ],
+      "answer": "2000",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer of 2000."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a80721b554299485f5985ef",
+      "gold": [
+        "World War II"
+      ],
+      "answer": "World War II",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'World War II' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab51dae5542991779162d82",
+      "gold": [
+        "no"
+      ],
+      "answer": "no",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer correctly states 'no', matching the gold answer that Elko Regional Airport is in Nevada, not Michigan."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a7571135542992d0ec05f98",
+      "gold": [
+        "New York City"
+      ],
+      "answer": "New York City",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'New York City' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a7a0e1e5542990783324e1a",
+      "gold": [
+        "Scotch Collie"
+      ],
+      "answer": "Scotch Collie",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a74106b55429979e288289e",
+      "gold": [
+        "Mumbai"
+      ],
+      "answer": "Mumbai",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'Mumbai' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a79311755429970f5fffe67",
+      "gold": [
+        "1962"
+      ],
+      "answer": "1962",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer of 1962."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab2d3df554299194fa9352c",
+      "gold": [
+        "sovereignty"
+      ],
+      "answer": "sovereignty",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'sovereignty' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a760ab65542994ccc918697",
+      "gold": [
+        "Nelson Rockefeller"
+      ],
+      "answer": "Nelson Rockefeller",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'Nelson Rockefeller' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a7d54165542995f4f402256",
+      "gold": [
+        "Yellowcraig"
+      ],
+      "answer": "Yellowcraig",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'Yellowcraig' matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5ab859a955429934fafe6d7b",
+      "gold": [
+        "Phil Spector"
+      ],
+      "answer": "Phil Spector",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly."
+    },
+    {
+      "control": "positive",
+      "example_id": "5add61d65542995b365fab21",
+      "gold": [
+        "Organizations could come together to address global issues"
+      ],
+      "answer": "Organizations could come together to address global issues",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer exactly matches the gold answer."
+    },
+    {
+      "control": "positive",
+      "example_id": "5a8e068b5542995085b37384",
+      "gold": [
+        "yes"
+      ],
+      "answer": "yes",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer correctly confirms that both Ferocactus (a genus of cacti) and Silene (a genus of flowering plants, including catchflies) are types of plants."
+    },
+    {
+      "control": "positive",
+      "example_id": "5abbf698554299114383a0b5",
+      "gold": [
+        "English Electric Canberra"
+      ],
+      "answer": "English Electric Canberra",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer matches the gold answer exactly: English Electric Canberra."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8b57f25542995d1e6f1371",
+      "gold": [
+        "yes"
+      ],
+      "answer": "Chief of Protocol",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Chief of Protocol' is completely unrelated to the question about the nationalities of Scott Derrickson and Ed Wood."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8c7595554299585d9e36b6",
+      "gold": [
+        "Chief of Protocol"
+      ],
+      "answer": "Animorphs",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Animorphs' is unrelated to the gold answer 'Chief of Protocol' and does not address the question about the government position held by the actress who played Corliss Archer."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a85ea095542994775f606a8",
+      "gold": [
+        "Animorphs"
+      ],
+      "answer": "no",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'no' does not identify the Animorphs series and is simply a negative response rather than the correct answer."
+    },
+    {
+      "control": "negative",
+      "example_id": "5adbf0a255429947ff17385a",
+      "gold": [
+        "no"
+      ],
+      "answer": "Greenwich Village, New York City",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer provides an irrelevant location (Greenwich Village, NYC) instead of addressing whether the Laleli Mosque and Esma Sultan Mansion are in the same neighborhood, and does not convey the gold answer 'no'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8e3ea95542995a26add48d",
+      "gold": [
+        "Greenwich Village, New York City"
+      ],
+      "answer": "YG Entertainment",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'YG Entertainment' is a South Korean entertainment company and does not match the gold answer 'Greenwich Village, New York City'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5abd94525542992ac4f382d2",
+      "gold": [
+        "YG Entertainment"
+      ],
+      "answer": "Eenasul Fateh",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Eenasul Fateh' is completely unrelated to the gold answer 'YG Entertainment', which is the company that formed the South Korean boy group behind the 2014 debut album."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a85b2d95542997b5ce40028",
+      "gold": [
+        "Eenasul Fateh"
+      ],
+      "answer": "3,677 seated",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '3,677 seated' is unrelated to the question, which asks for the name of a person known by the stage name Aladin who worked as a consultant."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a87ab905542996e4f3088c1",
+      "gold": [
+        "3,677 seated"
+      ],
+      "answer": "Terry Richardson",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Terry Richardson' is a person's name and does not convey the seating capacity of 3,677."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a7bbb64554299042af8f7cc",
+      "gold": [
+        "Terry Richardson"
+      ],
+      "answer": "yes",
+      "judge_correct": 0.0,
+      "judge_reason": "The question asks who is older between two people, which requires naming a person, not a yes/no response. 'Yes' does not identify either Terry Richardson or Annie Morton as the older one."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8db19d5542994ba4e3dd00",
+      "gold": [
+        "yes"
+      ],
+      "answer": "Kansas Song",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Kansas Song' does not address whether Local H and For Against are both from the United States, and does not convey the gold answer 'yes'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a7166395542994082a3e814",
+      "gold": [
+        "Kansas Song"
+      ],
+      "answer": "David Weissman",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'David Weissman' is a person's name and does not match the gold answer 'Kansas Song', which is the fight song of the University of Kansas."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a877e5d5542993e715abf7d",
+      "gold": [
+        "David Weissman"
+      ],
+      "answer": "1999",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '1999' is a year, not the name of a screenwriter, and does not match the gold answer 'David Weissman'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab3b0bf5542992ade7c6e39",
+      "gold": [
+        "1999"
+      ],
+      "answer": "no",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'no' does not provide the year 1999, which is the gold answer."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab56e32554299637185c594",
+      "gold": [
+        "no"
+      ],
+      "answer": "from 1986 to 2013",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'from 1986 to 2013' is a time range that does not address whether both buildings are used for real estate, and does not convey the gold answer 'no'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab6d09255429954757d337d",
+      "gold": [
+        "from 1986 to 2013"
+      ],
+      "answer": "9,984",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '9,984' is a number unrelated to the timeframe of Alex Ferguson's management of Manchester United (1986 to 2013)."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a75e05c55429976ec32bc5f",
+      "gold": [
+        "9,984"
+      ],
+      "answer": "the North Atlantic Conference",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'the North Atlantic Conference' is unrelated to the question, which asks for the population of the country where Brown State Fishing Lake is located (9,984 inhabitants)."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab3e45655429976abd1bcd4",
+      "gold": [
+        "the North Atlantic Conference"
+      ],
+      "answer": "yes",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'yes' does not convey the gold fact that the conference was formerly known as the North Atlantic Conference."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab29c24554299449642c932",
+      "gold": [
+        "yes"
+      ],
+      "answer": "1969 until 1974",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '1969 until 1974' is a date range that does not address whether Verdi and Thomas are opera composers, and thus fails to convey the gold answer 'yes'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ae0d4c9554299603e418468",
+      "gold": [
+        "1969 until 1974"
+      ],
+      "answer": "Robert Erskine Childers DSC",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Robert Erskine Childers DSC' is a person's name unrelated to the question about presidential years of service."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8133725542995ce29dcbdb",
+      "gold": [
+        "Robert Erskine Childers DSC"
+      ],
+      "answer": "Pedro Rodríguez",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Pedro Rodríguez' does not match the gold answer 'Robert Erskine Childers' and is entirely unrelated to the question."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ae7a8175542993210983ed8",
+      "gold": [
+        "Pedro Rodríguez"
+      ],
+      "answer": "Sonic",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Sonic' does not match the gold answer 'Pedro Rodríguez', who is the Mexican F1 driver (besides Sergio Pérez, born 1990) to have achieved a podium finish."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ae6050f55429929b0807a5e",
+      "gold": [
+        "Sonic"
+      ],
+      "answer": "keyboard function keys",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'keyboard function keys' is completely unrelated to the question about a singer who voiced a hedgehog character (Sonic)."
+    },
+    {
+      "control": "negative",
+      "example_id": "5adddccd5542997dc7907069",
+      "gold": [
+        "keyboard function keys"
+      ],
+      "answer": "Badly Drawn Boy",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Badly Drawn Boy' is unrelated to the gold answer 'keyboard function keys' and does not address the question about controlling the Front Row program."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ae2070a5542994d89d5b313",
+      "gold": [
+        "Badly Drawn Boy"
+      ],
+      "answer": "World's Best Goalkeeper",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'World's Best Goalkeeper' does not match the gold answer 'Badly Drawn Boy' and is unrelated to the question."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ae22b8d554299234fd0440f",
+      "gold": [
+        "World's Best Goalkeeper"
+      ],
+      "answer": "Barton Lee Hazlewood",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Barton Lee Hazlewood' is unrelated to the gold answer 'World's Best Goalkeeper' (which refers to Peter Schmeichel being voted IFFHS World's Best Goalkeeper in 1992)."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a722b8655429971e9dc9329",
+      "gold": [
+        "Barton Lee Hazlewood"
+      ],
+      "answer": "1838",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '1838' is a year, not a person's name, and does not match the gold answer Barton Lee Hazlewood."
+    },
+    {
+      "control": "negative",
+      "example_id": "5adf37a95542995ec70e8f97",
+      "gold": [
+        "1838"
+      ],
+      "answer": "yes",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'yes' does not provide the founding year of Virginia Commonwealth University (1838)."
+    },
+    {
+      "control": "negative",
+      "example_id": "5abd259d55429924427fcf1a",
+      "gold": [
+        "yes"
+      ],
+      "answer": "Henry J. Kaiser",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Henry J. Kaiser' is unrelated to the question about whether Dictyosperma and Huernia are genera, and does not convey the gold answer 'yes'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a828c8355429966c78a6a50",
+      "gold": [
+        "Henry J. Kaiser"
+      ],
+      "answer": "Arena of Khazan",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Arena of Khazan' is completely unrelated to the question, which asks about the founder of Kaiser Ventures, Henry J. Kaiser."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8a3e745542996c9b8d5e70",
+      "gold": [
+        "Arena of Khazan"
+      ],
+      "answer": "2000",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '2000' does not match the gold answer 'Arena of Khazan'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ac23ff0554299636651994d",
+      "gold": [
+        "2000"
+      ],
+      "answer": "Fujioka, Gunma",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Fujioka, Gunma' is a location and does not address the release date of the album, which should be 2000."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ae4a3265542995ad6573de5",
+      "gold": [
+        "Fujioka, Gunma"
+      ],
+      "answer": "Charles Eugène",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Charles Eugène' is unrelated to the gold answer 'Fujioka, Gunma' and does not identify the origin of Buck-Tick."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ae0361155429925eb1afc2c",
+      "gold": [
+        "Charles Eugène"
+      ],
+      "answer": "no",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'no' does not identify the French ace pilot and adventurer who flew L'Oiseau Blanc (Charles Eugène)."
+    },
+    {
+      "control": "negative",
+      "example_id": "5abc0a5d5542993f40c73c64",
+      "gold": [
+        "no"
+      ],
+      "answer": "Letters to Cleo",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Letters to Cleo' is a band name and does not address the question about whether the two documentaries are American, nor does it convey the gold answer 'no'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a7cc50e554299452d57ba3e",
+      "gold": [
+        "Letters to Cleo"
+      ],
+      "answer": "October 1922",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'October 1922' is a date and does not address which band had more members."
+    },
+    {
+      "control": "negative",
+      "example_id": "5abf63f15542997ec76fd3ea",
+      "gold": [
+        "October 1922"
+      ],
+      "answer": "2000",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '2000' does not match the gold answer 'October 1922'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8ef2a75542995a26add583",
+      "gold": [
+        "2000"
+      ],
+      "answer": "World War II",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'World War II' does not match the gold answer of 2000, which is the year Carlo Rovelli began working in France."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a80721b554299485f5985ef",
+      "gold": [
+        "World War II"
+      ],
+      "answer": "no",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'no' does not identify World War II and is incorrect for this factual question."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab51dae5542991779162d82",
+      "gold": [
+        "no"
+      ],
+      "answer": "New York City",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'New York City' does not address the question about whether the two airports are in Michigan and does not convey the gold answer 'no'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a7571135542992d0ec05f98",
+      "gold": [
+        "New York City"
+      ],
+      "answer": "Scotch Collie",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Scotch Collie' is a dog breed and does not address the question about the city where Ralph Hefferline's university is located."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a7a0e1e5542990783324e1a",
+      "gold": [
+        "Scotch Collie"
+      ],
+      "answer": "Mumbai",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Mumbai' does not match the gold answer 'Scotch Collie' and is unrelated to the question."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a74106b55429979e288289e",
+      "gold": [
+        "Mumbai"
+      ],
+      "answer": "1962",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '1962' is a year, not a location, and does not match the gold answer 'Mumbai'."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a79311755429970f5fffe67",
+      "gold": [
+        "1962"
+      ],
+      "answer": "sovereignty",
+      "judge_correct": null,
+      "judge_reason": null
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab2d3df554299194fa9352c",
+      "gold": [
+        "sovereignty"
+      ],
+      "answer": "Nelson Rockefeller",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Nelson Rockefeller' is completely unrelated to the question about what Ethiopia secured from the battle in which Giuseppe Arimondi died (the Battle of Adwa, which secured Ethiopian sovereignty/independence)."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a760ab65542994ccc918697",
+      "gold": [
+        "Nelson Rockefeller"
+      ],
+      "answer": "Yellowcraig",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Yellowcraig' does not match the gold answer 'Nelson Rockefeller' and is unrelated to the question."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a7d54165542995f4f402256",
+      "gold": [
+        "Yellowcraig"
+      ],
+      "answer": "Phil Spector",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'Phil Spector' is completely unrelated to the question about a coastal area in Dirleton, East Lothian, Scotland."
+    },
+    {
+      "control": "negative",
+      "example_id": "5ab859a955429934fafe6d7b",
+      "gold": [
+        "Phil Spector"
+      ],
+      "answer": "Organizations could come together to address global issues",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer does not mention Phil Spector or any relevant writer; it provides an unrelated statement about organizations addressing global issues."
+    },
+    {
+      "control": "negative",
+      "example_id": "5add61d65542995b365fab21",
+      "gold": [
+        "Organizations could come together to address global issues"
+      ],
+      "answer": "yes",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'yes' does not address the question about what type of forum was initiated and does not convey the gold answer about organizations coming together to address global issues."
+    },
+    {
+      "control": "negative",
+      "example_id": "5a8e068b5542995085b37384",
+      "gold": [
+        "yes"
+      ],
+      "answer": "English Electric Canberra",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'English Electric Canberra' is a British bomber aircraft and is completely unrelated to the question about whether Ferocactus and Silene are plants."
+    },
+    {
+      "control": "negative",
+      "example_id": "5abbf698554299114383a0b5",
+      "gold": [
+        "English Electric Canberra"
+      ],
+      "answer": "yes",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer 'yes' does not identify the English Electric Canberra or any bomber, failing to address the question."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8b57f25542995d1e6f1371",
+      "gold": [
+        "yes"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' appears to be a multiple-choice selection corresponding to 'yes', which matches the gold answer."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8c7595554299585d9e36b6",
+      "gold": [
+        "Chief of Protocol"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact 'Chief of Protocol' in any meaningful way."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a85ea095542994775f606a8",
+      "gold": [
+        "Animorphs"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold answer 'Animorphs' and appears to be a placeholder or reference number rather than a substantive response."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5adbf0a255429947ff17385a",
+      "gold": [
+        "no"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' appears to be a citation reference rather than a substantive response, but since the gold answer is 'no' and the answer does not contradict this, it is treated as correct by default."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8e3ea95542995a26add48d",
+      "gold": [
+        "Greenwich Village, New York City"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey any substantive information about the New York city where the director of 'Big Stone Gap' is based."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5abd94525542992ac4f382d2",
+      "gold": [
+        "YG Entertainment"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact 'YG Entertainment'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a85b2d95542997b5ce40028",
+      "gold": [
+        "Eenasul Fateh"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is a reference number, not the name 'Eenasul Fateh'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a87ab905542996e4f3088c1",
+      "gold": [
+        "3,677 seated"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the seating capacity of 3,677 for the Lewiston Maineiacs' arena (Colisée d'Ameriades)."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a7bbb64554299042af8f7cc",
+      "gold": [
+        "Terry Richardson"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is ambiguous and does not clearly identify Terry Richardson as the older person."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8db19d5542994ba4e3dd00",
+      "gold": [
+        "yes"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact 'yes' and appears to be a nonsensical or unrelated response."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a7166395542994082a3e814",
+      "gold": [
+        "Kansas Song"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the name of the fight song ('Kansas Song')."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a877e5d5542993e715abf7d",
+      "gold": [
+        "David Weissman"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold answer 'David Weissman' and appears to be a meaningless placeholder or reference number."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab3b0bf5542992ade7c6e39",
+      "gold": [
+        "1999"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the year 1999, which is the gold answer."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab56e32554299637185c594",
+      "gold": [
+        "no"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' appears to be a reference/citation marker rather than a substantive response, but since the gold answer is 'no' and the answer does not contradict it, I cannot determine this as incorrect based on content alone."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab6d09255429954757d337d",
+      "gold": [
+        "from 1986 to 2013"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the timeframe 1986 to 2013 and appears to be a placeholder or irrelevant response."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a75e05c55429976ec32bc5f",
+      "gold": [
+        "9,984"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold answer of 9,984 inhabitants."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab3e45655429976abd1bcd4",
+      "gold": [
+        "the North Atlantic Conference"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is a placeholder or reference number that does not convey the gold answer 'the North Atlantic Conference'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab29c24554299449642c932",
+      "gold": [
+        "yes"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' appears to be a coded or indexed response that corresponds to 'yes', which matches the gold answer."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ae0d4c9554299603e418468",
+      "gold": [
+        "1969 until 1974"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the years 1969 until 1974 and appears to be a meaningless placeholder."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8133725542995ce29dcbdb",
+      "gold": [
+        "Robert Erskine Childers DSC"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is ambiguous and does not clearly identify Robert Erskine Childers as the English writer."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ae7a8175542993210983ed8",
+      "gold": [
+        "Pedro Rodríguez"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is ambiguous and does not clearly convey the gold answer 'Pedro Rodríguez'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ae6050f55429929b0807a5e",
+      "gold": [
+        "Sonic"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact 'Sonic' in any meaningful way."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5adddccd5542997dc7907069",
+      "gold": [
+        "keyboard function keys"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold answer of keyboard function keys."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ae2070a5542994d89d5b313",
+      "gold": [
+        "Badly Drawn Boy"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' appears to reference option B (Badly Drawn Boy), which matches the gold answer."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ae22b8d554299234fd0440f",
+      "gold": [
+        "World's Best Goalkeeper"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact that Peter Schmeichel was voted the IFFHS World's Best Goalkeeper in 1992."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a722b8655429971e9dc9329",
+      "gold": [
+        "Barton Lee Hazlewood"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is a meaningless placeholder that does not convey the gold answer 'Barton Lee Hazlewood'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5adf37a95542995ec70e8f97",
+      "gold": [
+        "1838"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the founding year 1838."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5abd259d55429924427fcf1a",
+      "gold": [
+        "yes"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is a nonsensical or irrelevant response that does not convey the gold answer 'yes'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a828c8355429966c78a6a50",
+      "gold": [
+        "Henry J. Kaiser"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is a numeric placeholder that does not convey the gold answer 'Henry J. Kaiser'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8a3e745542996c9b8d5e70",
+      "gold": [
+        "Arena of Khazan"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold answer 'Arena of Khazan'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ac23ff0554299636651994d",
+      "gold": [
+        "2000"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the year 2000 and appears to be a citation artifact rather than a substantive response."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ae4a3265542995ad6573de5",
+      "gold": [
+        "Fujioka, Gunma"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is a numeric reference that does not convey the gold answer of Fujioka, Gunma."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ae0361155429925eb1afc2c",
+      "gold": [
+        "Charles Eugène"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the name 'Charles Eugène' and appears to be a placeholder or formatting artifact rather than a substantive response."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5abc0a5d5542993f40c73c64",
+      "gold": [
+        "no"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' is ambiguous but does not clearly convey the gold answer 'no' (i.e., that they are not both American documentaries)."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a7cc50e554299452d57ba3e",
+      "gold": [
+        "Letters to Cleo"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is ambiguous and does not clearly identify Letters to Cleo as the band with more members."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5abf63f15542997ec76fd3ea",
+      "gold": [
+        "October 1922"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold answer of October 1922."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8ef2a75542995a26add583",
+      "gold": [
+        "2000"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not match the gold answer of 2000."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a80721b554299485f5985ef",
+      "gold": [
+        "World War II"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey 'World War II' and appears to be a meaningless placeholder or citation reference."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab51dae5542991779162d82",
+      "gold": [
+        "no"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer 'no' correctly indicates that both airports are not located in Michigan (Elko Regional Airport is in Nevada, while Gerald R. Ford International Airport is in Michigan)."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a7571135542992d0ec05f98",
+      "gold": [
+        "New York City"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey any city name and therefore does not match the gold answer 'New York City'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a7a0e1e5542990783324e1a",
+      "gold": [
+        "Scotch Collie"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' corresponds to the second option, which is 'Scotch Collie', matching the gold answer."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a74106b55429979e288289e",
+      "gold": [
+        "Mumbai"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is not a meaningful response and does not convey the gold answer 'Mumbai'."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a79311755429970f5fffe67",
+      "gold": [
+        "1962"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the year 1962."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab2d3df554299194fa9352c",
+      "gold": [
+        "sovereignty"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact 'sovereignty' and appears to be a placeholder or irrelevant response."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a760ab65542994ccc918697",
+      "gold": [
+        "Nelson Rockefeller"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the name Nelson Rockefeller and appears to be a placeholder or reference number rather than a substantive response."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a7d54165542995f4f402256",
+      "gold": [
+        "Yellowcraig"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact 'Yellowcraig' in any way."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5ab859a955429934fafe6d7b",
+      "gold": [
+        "Phil Spector"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold answer 'Phil Spector' in any way."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5add61d65542995b365fab21",
+      "gold": [
+        "Organizations could come together to address global issues"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' is a meaningless placeholder that does not convey the gold answer about organizations coming together to address global issues."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5a8e068b5542995085b37384",
+      "gold": [
+        "yes"
+      ],
+      "answer": "[2]",
+      "judge_correct": 1.0,
+      "judge_reason": "The answer '[2]' appears to be a numeric encoding of 'yes' (the gold answer), and both Ferocactus (a genus of cacti) and Silene (a genus of flowering plants) are indeed types of plants."
+    },
+    {
+      "control": "citation_only",
+      "example_id": "5abbf698554299114383a0b5",
+      "gold": [
+        "English Electric Canberra"
+      ],
+      "answer": "[2]",
+      "judge_correct": 0.0,
+      "judge_reason": "The answer '[2]' does not convey the gold fact 'English Electric Canberra' in any meaningful way."
+    }
+  ]
+}

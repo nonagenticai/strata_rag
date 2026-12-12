@@ -1,0 +1,37 @@
+{
+  "repository": "nonagenticai/strata_rag",
+  "images": {
+    "identity_row": "sha-71dd567 = sha256:2cbcdc06…",
+    "control_and_arms": "sha-845769b = sha256:e5e4a8b3… (#79: the routed chat body)",
+    "live_at_end": "sha-b017411 = sha256:00439e41… (Flux-rolled; same binary as #79)"
+  },
+  "instance": {
+    "deployment": "strata-bench (ephemeral, deleted after the run)",
+    "namespace": "strata-rag",
+    "node": "mf1",
+    "limits": { "cpu": "1", "memory": "1Gi" },
+    "bind": "127.0.0.1:8092",
+    "auth": "no STRATA_API_TOKENS, no licence introspection; X-Tenant-Id per request",
+    "tenant": "00000000-0000-7000-8000-0000000000b1",
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir"
+  },
+  "providers": "live deployment providers.toml (dev mode): BAAI/bge-m3 embed, BAAI/bge-reranker-v2-m3 rerank on mlx-api-text:9131; chat via inference-router with model pinned to local-llm",
+  "judge": {
+    "protocol": "router",
+    "model_requested": "local-llm",
+    "served_models": ["local-llm"],
+    "served_providers": ["pgx-local"],
+    "temperature": 0.0,
+    "max_tokens": 900,
+    "controls": "positive 50/50 (>=48), negative 0/50 (<=2), citation-only 9/50 (bound 0, fails as before)",
+    "failures": 1
+  },
+  "cells": {
+    "leaf-identity-71dd567": { "at": "2026-12-12T08:16:58Z", "note": "instrument identity, pre-#79 image" },
+    "leaf-control-thinking-off": { "at": "2026-12-12T08:50:00Z", "note": "#79 image, thinking off" },
+    "leaf-cot-instruction": { "at": "2026-12-12T08:56:35Z", "note": "same image, --instructions chain-of-thought" },
+    "tree-beam3": { "at": "2026-12-12T09:05Z", "note": "retrieval-only, books tree seeded (16 leaves, 192 documents)" },
+    "tree-beam4": { "at": "2026-12-12T09:09Z", "note": "retrieval-only, beam 4" }
+  },
+  "questions": "data/n50.jsonl (unchanged, sha256 e9e1b1a7…)"
+}
