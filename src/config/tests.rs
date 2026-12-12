@@ -502,6 +502,19 @@ fn secrets_never_appear_in_debug_output() {
 }
 
 #[test]
+fn ask_strategy_defaults_to_single_and_parses_scaffold() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.ask_strategy, crate::scaffold::Strategy::Single);
+    let c = Config::from_map(&map(&[("STRATA_ASK_STRATEGY", "scaffold")])).unwrap();
+    assert_eq!(c.ask_strategy, crate::scaffold::Strategy::Scaffold);
+    let c = Config::from_map(&map(&[("STRATA_ASK_STRATEGY", "single")])).unwrap();
+    assert_eq!(c.ask_strategy, crate::scaffold::Strategy::Single);
+    let err = Config::from_map(&map(&[("STRATA_ASK_STRATEGY", "bogus")])).unwrap_err();
+    assert!(matches!(err, StrataError::Config(_)), "{err:?}");
+    assert!(err.to_string().contains("STRATA_ASK_STRATEGY"), "{err}");
+}
+
+#[test]
 fn parse_env_file_handles_comments_quotes_export_and_equals() {
     let parsed = parse_env_file(
         "# a comment\n\

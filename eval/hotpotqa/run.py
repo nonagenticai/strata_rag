@@ -89,6 +89,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="ask-only: instruction text prepended to the server's system prompt "
         "(AskRequest.instructions); requires generation, so not with --retrieval-only",
     )
+    ap.add_argument(
+        "--strategy",
+        choices=("single", "scaffold"),
+        default=None,
+        help="ask-only: opt-in answer strategy (AskRequest.strategy); default: the server's "
+        "'single', recorded in meta as the effective strategy",
+    )
     ap.add_argument("--keep-store", action="store_true", help="do not delete the store at the end")
     ap.add_argument(
         "--reuse-store",
@@ -189,6 +196,17 @@ def _f(x: Any) -> float | None:
     return float(x) if isinstance(x, int | float) else None
 
 
+def _i(x: Any) -> int | None:
+    return int(x) if isinstance(x, int | float) else None
+
+
+def _steps(x: Any) -> int | None:
+    """The scaffold step count: the response carries the steps themselves, a test mock an int."""
+    if isinstance(x, list):
+        return len(x)
+    return _i(x)
+
+
 async def ingest_corpus(
     client: StrataClient, store_id: str, examples: list[Example], index: DocIndex
 ) -> int:
@@ -245,6 +263,7 @@ async def score_one(
     beam = getattr(args, "beam", None)
     min_score = getattr(args, "min_score", None)
     instructions = getattr(args, "instructions", None)
+    strategy = getattr(args, "strategy", None)
     t0 = time.perf_counter()
     try:
         if retrieval_only:
@@ -273,6 +292,7 @@ async def score_one(
                 max_chunks_per_document=max_chunks,
                 rerank_candidates=rerank_candidates,
                 instructions=instructions,
+                strategy=strategy,
             )
     except Exception as e:  # one failed ask is a counted error row, never a dropped row
         row["error"] = f"{type(e).__name__}: {e}"[:500]
@@ -296,6 +316,8 @@ async def score_one(
 
     routing = resp.get("routing") if isinstance(resp.get("routing"), dict) else None
     expansion = resp.get("expansion") if isinstance(resp.get("expansion"), dict) else None
+    # The scaffold block, present only when the answer used the opt-in scaffold strategy.
+    scaffold = resp.get("scaffold") if isinstance(resp.get("scaffold"), dict) else None
     row.update(
         {
             "n_gold": len(gold),
@@ -331,6 +353,11 @@ async def score_one(
             # null when not requested; a fallback string means this row ran UNexpanded
             "expansion_fallback": expansion.get("fallback") if expansion else None,
             "latency_ms_expand": _f(expansion.get("ms")) if expansion else None,
+            # Scaffold facts: the fallback reason and step count the server reported, plus the
+            # planner's wall time; all None unless this row answered with the scaffold strategy.
+            "scaffold_fallback": scaffold.get("fallback") if scaffold else None,
+            "scaffold_steps": _steps(scaffold.get("steps")) if scaffold else None,
+            "latency_ms_scaffold": _i(timings.get("plan")),
             "timings_ms": {
                 k: _f(timings.get(k))
                 for k in ("embed", "route", "search", "rerank", "total", "generate")
@@ -387,6 +414,8 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
         "top_k": args.top_k,
         "max_tokens": args.max_tokens,
         "instructions": args.instructions,
+        # The effective ask strategy: an omitted flag means the server's "single".
+        "strategy": args.strategy or "single",
         "retrieval_only": args.retrieval_only,
         "max_chunks_per_document": args.max_chunks_per_document,
         "rerank_candidates": args.rerank_candidates,

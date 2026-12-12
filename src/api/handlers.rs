@@ -947,6 +947,15 @@ pub async fn ask_stream(
         // the client disconnects (the generation below is raced against `tx.closed()`, so a
         // dropped body cancels it and drops `_slot` at once)
         let _slot = slot;
+        // The scaffold plan runs before the first answer delta; racing it against the client
+        // leaving releases `_slot` at once instead of after the plan call.
+        let prepared = tokio::select! {
+            p = engine.plan_ask(prepared) => p,
+            _ = tx.closed() => {
+                tracing::debug!("ask stream: client left before planning");
+                return;
+            }
+        };
         // Deltas carry the same text `done` carries: a citation marker that resolves to a source
         // URL is rewritten as it streams, so a consumer that renders preview text (care-bus's
         // agent_delta, MCP progress) never shows the visitor a `[1]` it cannot open. The rewriter

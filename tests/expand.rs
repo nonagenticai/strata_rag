@@ -256,6 +256,7 @@ async fn ask_reports_the_expansion_it_searched_with() {
                 query: req(true),
                 max_tokens: 100,
                 instructions: None,
+                strategy: None,
             },
         )
         .await

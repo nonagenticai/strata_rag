@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -146,6 +146,7 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
         query: QueryRequest::new("quantum photons"),
         max_tokens: 800,
         instructions: None,
+        strategy: None,
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
     assert_eq!(resp.results.len(), 2);
@@ -221,6 +222,7 @@ async fn ask_cites_a_web_document_by_its_url() {
         query: QueryRequest::new("quantum photons"),
         max_tokens: 800,
         instructions: None,
+        strategy: None,
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
     assert_eq!(
@@ -308,6 +310,7 @@ async fn ask_prepared_streams_content_deltas_and_returns_the_same_answer() {
         query: QueryRequest::new("quantum photons"),
         max_tokens: 800,
         instructions: None,
+        strategy: None,
     };
     let prepared = engine.prepare_ask(tn(), &req).await.unwrap();
     let mut deltas: Vec<String> = Vec::new();
@@ -582,6 +585,7 @@ async fn ask_without_a_chat_provider_is_409_provider_not_configured() {
                 query: QueryRequest::new("anything"),
                 max_tokens: 800,
                 instructions: None,
+                strategy: None,
             },
         )
         .await
@@ -613,6 +617,7 @@ async fn ask_with_chat_down_is_generation_unavailable_but_query_still_works() {
                 query: QueryRequest::new("quantum photons"),
                 max_tokens: 800,
                 instructions: None,
+                strategy: None,
             },
         )
         .await
@@ -714,9 +719,381 @@ async fn ask_rejects_zero_max_tokens() {
                 query: QueryRequest::new("x"),
                 max_tokens: 0,
                 instructions: None,
+                strategy: None,
             },
         )
         .await
         .unwrap_err();
     assert!(matches!(err, StrataError::InvalidInput(_)), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scaffold strategy (`strategy: "scaffold"`): one plan call, then the answer pass.
+
+const SCAFFOLD_PLAN: &str = r#"{"steps":[{"question":"What emits photons?","answer":"electron transitions [2]"},{"question":"What do they carry?","answer":null}]}"#;
+const SCAFFOLD_ANSWER: &str = "Photons are emitted on transitions [2] and carry energy [1].";
+
+fn answer_frame() -> Json<Value> {
+    Json(json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": SCAFFOLD_ANSWER}}]}))
+}
+
+fn plan_frame() -> Json<Value> {
+    Json(json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": SCAFFOLD_PLAN}}]}))
+}
+
+fn record(seen: &Seen, headers: &HeaderMap, body: Value) -> usize {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut calls = seen.0.lock().unwrap();
+    calls.push((auth, body));
+    calls.len()
+}
+
+/// Call 1 returns the plan, later calls the normal answer.
+async fn chat_plan_then_answer(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if record(&seen, &headers, body) == 1 {
+        plan_frame()
+    } else {
+        answer_frame()
+    }
+}
+
+#[tokio::test]
+async fn ask_scaffold_plans_then_answers() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_plan_then_answer))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+
+    let req = AskRequest {
+        query: QueryRequest::new("quantum photons"),
+        max_tokens: 800,
+        instructions: None,
+        strategy: Some("scaffold".to_string()),
+    };
+    let resp = engine.ask(tn(), &req).await.unwrap();
+
+    assert!(!resp.answer.is_empty());
+    assert!(
+        !resp.citations.is_empty(),
+        "the answer pass still cites its sources"
+    );
+    let scaffold = resp.scaffold.as_ref().expect("scaffold info is reported");
+    assert_eq!(scaffold.steps.len(), 2);
+    assert_eq!(scaffold.steps[0].question, "What emits photons?");
+    assert_eq!(
+        scaffold.steps[0].answer.as_deref(),
+        Some("electron transitions [2]")
+    );
+    assert_eq!(scaffold.steps[1].answer, None);
+    assert!(scaffold.fallback.is_none(), "{scaffold:?}");
+    let json = serde_json::to_value(&resp).unwrap();
+    assert!(
+        json["timings_ms"]["plan"].as_u64().is_some(),
+        "the plan timing is serialized: {json}"
+    );
+
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one plan call, then one answer call");
+    assert!(
+        calls[0].1["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Output strict JSON"),
+        "call 1 is the planning prompt: {}",
+        calls[0].1
+    );
+    let plan_user = calls[0].1["messages"][1]["content"].as_str().unwrap();
+    assert!(plan_user.starts_with("Sources:\n\n[1] (library / physics)"));
+    assert!(
+        plan_user.ends_with("Question: quantum photons"),
+        "{plan_user}"
+    );
+    let block = plan_user.split("Question: ").next().unwrap();
+    assert!(
+        block.contains("[1] (library / physics)") && block.contains("[2] (library / physics)"),
+        "{block}"
+    );
+    let answer_user = calls[1].1["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        answer_user.contains("Reasoning notes (not sources; do not cite):"),
+        "{answer_user}"
+    );
+    assert!(
+        answer_user.starts_with(block),
+        "the answer pass carries the same source block: {answer_user}"
+    );
+    assert!(answer_user.ends_with("Question: quantum photons"));
+}
+
+/// Call 1 fails with a provider error, call 2 is the normal answer: the ask still succeeds on the
+/// single-pass prompt.
+async fn chat_plan_down_then_answer(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if record(&seen, &headers, body) == 1 {
+        StatusCode::BAD_GATEWAY.into_response()
+    } else {
+        answer_frame().into_response()
+    }
+}
+
+#[tokio::test]
+async fn ask_scaffold_falls_back_to_single_pass() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_plan_down_then_answer))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+
+    let resp = engine
+        .ask(
+            tn(),
+            &AskRequest {
+                query: QueryRequest::new("quantum photons"),
+                max_tokens: 800,
+                instructions: None,
+                strategy: Some("scaffold".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.answer, SCAFFOLD_ANSWER);
+    let scaffold = resp.scaffold.as_ref().expect("the fallback is reported");
+    assert!(scaffold.steps.is_empty());
+    assert!(
+        scaffold
+            .fallback
+            .as_deref()
+            .is_some_and(|f| f.contains("502")),
+        "{scaffold:?}"
+    );
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "the failed plan, then the single-pass answer"
+    );
+    let answer_user = calls[1].1["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        !answer_user.contains("Reasoning notes"),
+        "the fallback prompt is byte-identical to the single pass: {answer_user}"
+    );
+    assert!(answer_user.ends_with("Question: quantum photons"));
+}
+
+#[tokio::test]
+async fn ask_unknown_strategy_is_invalid_input() {
+    let (engine, _db) = test_engine().await;
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .with_state(Seen::default()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let err = engine
+        .ask(
+            tn(),
+            &AskRequest {
+                query: QueryRequest::new("x"),
+                max_tokens: 800,
+                instructions: None,
+                strategy: Some("bogus".to_string()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StrataError::InvalidInput(_)), "{err:?}");
+    assert_eq!(err.status(), 422, "the handler answers 422");
+}
+
+#[tokio::test]
+async fn ask_single_strategy_matches_absent_strategy() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+
+    for strategy in [None, Some("single".to_string())] {
+        let resp = engine
+            .ask(
+                tn(),
+                &AskRequest {
+                    query: QueryRequest::new("quantum photons"),
+                    max_tokens: 800,
+                    instructions: None,
+                    strategy,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(resp.scaffold.is_none());
+    }
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one chat call per ask");
+    assert_eq!(
+        serde_json::to_string(&calls[0].1).unwrap(),
+        serde_json::to_string(&calls[1].1).unwrap(),
+        "absent and \"single\" send byte-identical bodies"
+    );
+}
+
+/// A plan call (`stream` absent/false) then the answer as SSE deltas.
+async fn chat_plan_then_sse(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let stream = body["stream"] == json!(true);
+    record(&seen, &headers, body);
+    if stream {
+        let frames = "data: {\"choices\":[{\"delta\":{\"content\":\"Photons are emitted on \"}}]}\n\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"transitions [2] and carry energy [1].\"}}]}\n\n\
+                      data: [DONE]\n\n";
+        ([(header::CONTENT_TYPE, "text/event-stream")], frames).into_response()
+    } else {
+        plan_frame().into_response()
+    }
+}
+
+#[tokio::test]
+async fn the_stream_route_emits_retrieval_then_scaffold_answer() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_plan_then_sse))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ask/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"query": "quantum photons", "strategy": "scaffold"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(common::with_tenant(req)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+
+    let events: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("event: "))
+        .collect();
+    assert_eq!(events.first(), Some(&"retrieval"), "{text}");
+    assert_eq!(
+        events.iter().filter(|e| **e == "delta").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(events.last(), Some(&"done"), "{text}");
+
+    let mut deltas: Vec<String> = Vec::new();
+    let mut done: Option<Value> = None;
+    let mut event = String::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("event: ") {
+            event = name.to_string();
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            match event.as_str() {
+                "delta" => deltas.push(
+                    serde_json::from_str::<Value>(data).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                ),
+                "done" => done = Some(serde_json::from_str(data).unwrap()),
+                _ => {}
+            }
+        }
+    }
+    let done = done.expect("the stream ends with done");
+    assert_eq!(deltas.concat(), SCAFFOLD_ANSWER);
+    assert_eq!(deltas.concat(), done["answer"].as_str().unwrap());
+    assert_eq!(
+        done["scaffold"]["steps"].as_array().map(Vec::len),
+        Some(2),
+        "the done frame reports the plan: {done}"
+    );
+    assert!(done["timings_ms"]["plan"].as_u64().is_some(), "{done}");
+
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one plan call, one streamed answer call");
+    assert_ne!(
+        calls[0].1["stream"],
+        json!(true),
+        "the plan is a plain call"
+    );
+    assert_eq!(calls[1].1["stream"], json!(true));
+}
+
+/// A request that names no strategy reports neither the scaffold block nor a plan timing.
+#[tokio::test]
+async fn ask_scaffold_single_path() {
+    let (engine, _db) = test_engine().await;
+    physics_corpus(&engine).await;
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .with_state(Seen::default()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let resp = engine
+        .ask(
+            tn(),
+            &AskRequest {
+                query: QueryRequest::new("quantum photons"),
+                max_tokens: 800,
+                instructions: None,
+                strategy: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resp.scaffold.is_none());
+    let json = serde_json::to_value(&resp).unwrap();
+    assert!(json.get("scaffold").is_none(), "{json}");
+    assert!(
+        json["timings_ms"].get("plan").is_none(),
+        "no plan ran, so no plan timing: {json}"
+    );
 }
