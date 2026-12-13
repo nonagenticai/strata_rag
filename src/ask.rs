@@ -25,6 +25,12 @@ use crate::tenant::Tenant;
 
 pub const MAX_ANSWER_TOKENS: u32 = 8192;
 
+/// Most documents the multi-hop step queries may leave the answer with, original sources included.
+const MULTI_HOP_MAX_DOCUMENTS: usize = 20;
+
+/// Hits requested per multi-hop step: focused, not a second full result set.
+const MULTI_HOP_STEP_TOP_K: usize = 3;
+
 /// Most `instructions` one ask may carry: a job's persona, not a second corpus.
 pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
 
@@ -54,8 +60,8 @@ pub struct AskRequest {
     /// the fixed citation rules; absent or empty leaves the prompt exactly as it was.
     #[serde(default)]
     pub instructions: Option<String>,
-    /// `"single"` (default) or `"scaffold"`; overrides `STRATA_ASK_STRATEGY` for this request.
-    /// Any other value is an invalid input.
+    /// `"single"` (default), `"scaffold"` or `"multi_hop"`; overrides `STRATA_ASK_STRATEGY` for
+    /// this request. Any other value is an invalid input.
     #[serde(default)]
     pub strategy: Option<String>,
 }
@@ -127,6 +133,11 @@ pub struct PreparedAsk {
     pub(crate) scaffold: Option<scaffold::ScaffoldInfo>,
     /// The trimmed query, for rebuilding the user message after a plan.
     pub(crate) question: String,
+    /// The caller's instructions, kept so the system message can be rebuilt when a step query
+    /// adds a platform source (the precedence rule must follow the layered sources).
+    pub(crate) instructions: Option<String>,
+    /// The request's query fields, cloned in `prepare_ask`: the base of each multi-hop step query.
+    pub(crate) query: QueryRequest,
 }
 
 /// The retrieved chunks grouped by document: first-appearance order, each group in `ord` order.
@@ -173,6 +184,36 @@ fn merged_pages(results: &[QueryResult], idx: &[usize]) -> (Option<i32>, Option<
     let start = idx.iter().filter_map(|&i| results[i].page_start).min();
     let end = idx.iter().filter_map(|&i| results[i].page_end).max();
     (start, end)
+}
+
+/// Append `extra` to `base`: a chunk already present (by `chunk_id`) is skipped, and once the
+/// merged set carries `max_documents` distinct documents nothing from a further document is added.
+/// Returns the merged results and how many distinct documents `extra` added.
+fn merge_step_results(
+    mut base: Vec<QueryResult>,
+    extra: &[QueryResult],
+    max_documents: usize,
+) -> (Vec<QueryResult>, usize) {
+    let mut documents: Vec<Uuid> = Vec::new();
+    for r in &base {
+        if !documents.contains(&r.document_id) {
+            documents.push(r.document_id);
+        }
+    }
+    let before = documents.len();
+    for r in extra {
+        if base.iter().any(|b| b.chunk_id == r.chunk_id) {
+            continue;
+        }
+        if !documents.contains(&r.document_id) {
+            if documents.len() >= max_documents {
+                break;
+            }
+            documents.push(r.document_id);
+        }
+        base.push(r.clone());
+    }
+    (base, documents.len() - before)
 }
 
 /// The bracketed label of one source: its store path, then the document title and pages when known
@@ -509,6 +550,8 @@ impl Engine {
             strategy,
             scaffold: None,
             question,
+            instructions: req.instructions.clone(),
+            query: req.query.clone(),
         })
     }
 
@@ -516,8 +559,12 @@ impl Engine {
     /// whose reasoning notes are prepended to the answer prompt. A failed plan never fails the
     /// ask — the messages stay byte-identical to the single-pass prompt and the failure is
     /// reported in `scaffold.fallback`.
-    pub async fn plan_ask(&self, mut prepared: PreparedAsk) -> PreparedAsk {
-        if !prepared.strategy.is_scaffold() {
+    ///
+    /// For `multi_hop`, each grounded plan step also becomes a focused query over the same leaves,
+    /// and the documents it adds are merged into the answer's sources (deduped, at most
+    /// [`MULTI_HOP_MAX_DOCUMENTS`] in all) before the answer prompt is rebuilt.
+    pub async fn plan_ask(&self, tenant: Tenant, mut prepared: PreparedAsk) -> PreparedAsk {
+        if !prepared.strategy.is_scaffold() && !prepared.strategy.is_multi_hop() {
             return prepared;
         }
         // Nothing was retrieved: a plan can only be grounded in sources, so the plan call is
@@ -527,6 +574,7 @@ impl Engine {
                 steps: Vec::new(),
                 ms: 0,
                 fallback: Some("no sources retrieved".to_string()),
+                retrieved: 0,
             });
             return prepared;
         }
@@ -542,6 +590,50 @@ impl Engine {
         let ms = elapsed_ms(t);
         match plan {
             Ok(plan) => {
+                let mut retrieved = 0;
+                if prepared.strategy.is_multi_hop() && !prepared.resp.routing.leaves.is_empty() {
+                    let mut merged = prepared.resp.results.clone();
+                    let original_len = merged.len();
+                    for step in &plan.steps {
+                        let mut sub = prepared.query.clone();
+                        sub.query = step.question.clone();
+                        sub.top_k = MULTI_HOP_STEP_TOP_K;
+                        sub.expand = false;
+                        sub.root_id = None;
+                        sub.root_ids = None;
+                        sub.leaf_ids = Some(prepared.resp.routing.leaves.clone());
+                        match self.query(tenant, &sub).await {
+                            Ok(r) => {
+                                let (next, added) =
+                                    merge_step_results(merged, &r.results, MULTI_HOP_MAX_DOCUMENTS);
+                                merged = next;
+                                retrieved += added;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    question = %step.question,
+                                    "multi-hop step query failed; continuing with the sources so far"
+                                );
+                            }
+                        }
+                    }
+                    // Any added chunk widens the evidence, even when it belongs to a document that
+                    // was already present; a platform source also changes the precedence rule.
+                    if merged.len() != original_len {
+                        prepared.resp.results = merged;
+                        prepared.documents = documents(&prepared.resp.results);
+                        let layered = prepared
+                            .resp
+                            .results
+                            .iter()
+                            .any(|r| r.layer == Layer::Platform);
+                        prepared.messages[0] = ChatMessage::new(
+                            "system",
+                            system_prompt(prepared.instructions.as_deref(), layered),
+                        );
+                    }
+                }
                 let user = assemble_user(
                     &source_block(&prepared.resp.results),
                     Some(&scaffold::notes(&plan)),
@@ -553,6 +645,7 @@ impl Engine {
                     steps: plan.steps,
                     ms,
                     fallback: None,
+                    retrieved,
                 });
             }
             Err(e) => {
@@ -561,6 +654,7 @@ impl Engine {
                     steps: Vec::new(),
                     ms,
                     fallback: Some(e.to_string()),
+                    retrieved: 0,
                 });
             }
         }
@@ -569,7 +663,9 @@ impl Engine {
 
     /// `query` within `tenant` (filters included), then generate.
     pub async fn ask(&self, tenant: Tenant, req: &AskRequest) -> Result<AskResponse> {
-        let prepared = self.plan_ask(self.prepare_ask(tenant, req).await?).await;
+        let prepared = self
+            .plan_ask(tenant, self.prepare_ask(tenant, req).await?)
+            .await;
         let t = Instant::now();
         let answer = prepared
             .inf
@@ -1044,5 +1140,30 @@ mod tests {
         let r: AskRequest =
             serde_json::from_str(r#"{"query":"x","instructions":"You are the host."}"#).unwrap();
         assert_eq!(r.instructions.as_deref(), Some("You are the host."));
+    }
+
+    #[test]
+    fn merge_step_results_dedupes_by_chunk_and_caps_documents() {
+        let existing = Uuid::now_v7();
+        let base = vec![chunk_of(existing, "base", 0, &["x"])];
+        let dup = base[0].clone();
+        let new_doc = Uuid::now_v7();
+        let (merged, added) = merge_step_results(
+            base.clone(),
+            &[dup, chunk_of(new_doc, "added", 0, &["x"])],
+            20,
+        );
+        assert_eq!(merged.len(), 2, "the duplicate chunk_id is skipped");
+        assert_eq!(added, 1);
+
+        // The cap counts documents, the seed included: with a cap of 2, only one new document
+        // enters and the rest of that step's hits are dropped.
+        let seed = chunk_of(Uuid::now_v7(), "seed", 0, &["x"]);
+        let extra: Vec<QueryResult> = (0..5)
+            .map(|i| chunk_of(Uuid::now_v7(), &format!("d{i}"), 0, &["x"]))
+            .collect();
+        let (merged, added) = merge_step_results(vec![seed], &extra, 2);
+        assert_eq!(merged.len(), 2, "the seed plus exactly one new document");
+        assert_eq!(added, 1);
     }
 }

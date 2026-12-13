@@ -56,12 +56,20 @@ def test_strategy_sent_when_given() -> None:
     assert _ask(strategy="scaffold")["strategy"] == "scaffold"
 
 
+def test_multi_hop_strategy_sent_when_given() -> None:
+    assert _ask(strategy="multi_hop")["strategy"] == "multi_hop"
+
+
 def test_parser_defaults_strategy_to_none() -> None:
     assert run.parse_args(["--out", "x"]).strategy is None
 
 
 def test_parser_accepts_strategy() -> None:
     assert run.parse_args(["--out", "x", "--strategy", "scaffold"]).strategy == "scaffold"
+
+
+def test_parser_accepts_multi_hop_strategy() -> None:
+    assert run.parse_args(["--out", "x", "--strategy", "multi_hop"]).strategy == "multi_hop"
 
 
 def test_parser_rejects_unknown_strategy() -> None:

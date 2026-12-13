@@ -950,7 +950,7 @@ pub async fn ask_stream(
         // The scaffold plan runs before the first answer delta; racing it against the client
         // leaving releases `_slot` at once instead of after the plan call.
         let prepared = tokio::select! {
-            p = engine.plan_ask(prepared) => p,
+            p = engine.plan_ask(tenant, prepared) => p,
             _ = tx.closed() => {
                 tracing::debug!("ask stream: client left before planning");
                 return;

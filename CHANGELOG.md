@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "multi_hop"`: the scaffold plan, then a focused retrieval for each grounded step, whose new documents are merged into the answer's sources (deduped, at most 20 documents) and counted in `scaffold.retrieved`. A failed step query is logged and the ask continues with the sources it has.
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "scaffold"` (default `STRATA_ASK_STRATEGY`, `single`): a planning completion lists and grounds the reasoning steps from the sources, then the answer completion receives them as non-citable notes. A planning failure falls back to the single-pass answer and is reported in `scaffold.fallback`; the response gains `scaffold` and `timings_ms.plan`.
 
 ### Changed

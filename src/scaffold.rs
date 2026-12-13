@@ -36,22 +36,29 @@ pub enum Strategy {
     #[default]
     Single,
     Scaffold,
+    MultiHop,
 }
 
 impl Strategy {
-    /// `None`, an empty string and `"single"` name the single-pass ask; `"scaffold"` the plan.
+    /// `None`, an empty string and `"single"` name the single-pass ask; `"scaffold"` the plan;
+    /// `"multi_hop"` the plan plus a focused retrieval per step.
     pub fn parse(raw: Option<&str>) -> Result<Strategy> {
         match raw {
             None | Some("") | Some("single") => Ok(Strategy::Single),
             Some("scaffold") => Ok(Strategy::Scaffold),
+            Some("multi_hop") => Ok(Strategy::MultiHop),
             Some(_) => Err(StrataError::InvalidInput(
-                "strategy must be \"single\" or \"scaffold\"".to_string(),
+                "strategy must be \"single\", \"scaffold\" or \"multi_hop\"".to_string(),
             )),
         }
     }
 
     pub fn is_scaffold(self) -> bool {
         matches!(self, Strategy::Scaffold)
+    }
+
+    pub fn is_multi_hop(self) -> bool {
+        matches!(self, Strategy::MultiHop)
     }
 }
 
@@ -71,6 +78,15 @@ pub struct ScaffoldInfo {
     /// Set when the scaffold was requested but did not run; the query then used the single-pass ask.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// Documents the multi-hop step queries added to the answer's sources (0 for the scaffold
+    /// strategy, and omitted when 0). A document already among the sources is not counted again.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub retrieved: usize,
+}
+
+/// `true` for 0, so a count that did not change is omitted from the response.
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The parsed plan: the usable steps after trimming, capping and truncation.
@@ -173,7 +189,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strategy_parses_the_two_names_and_rejects_anything_else() {
+    fn strategy_parses_the_names_and_rejects_anything_else() {
         for raw in [None, Some(""), Some("single")] {
             assert_eq!(Strategy::parse(raw).unwrap(), Strategy::Single);
         }
@@ -181,15 +197,29 @@ mod tests {
             Strategy::parse(Some("scaffold")).unwrap(),
             Strategy::Scaffold
         );
+        assert_eq!(
+            Strategy::parse(Some("multi_hop")).unwrap(),
+            Strategy::MultiHop
+        );
         assert!(Strategy::Scaffold.is_scaffold());
+        assert!(!Strategy::Scaffold.is_multi_hop());
+        assert!(Strategy::MultiHop.is_multi_hop());
+        assert!(!Strategy::MultiHop.is_scaffold());
         assert!(!Strategy::Single.is_scaffold());
+        assert!(!Strategy::Single.is_multi_hop());
         assert_eq!(Strategy::default(), Strategy::Single);
-        for raw in [Some("Scaffold"), Some("scaffold "), Some("two-pass")] {
+        for raw in [
+            Some("Scaffold"),
+            Some("scaffold "),
+            Some("two-pass"),
+            Some("multihop"),
+            Some("multi"),
+        ] {
             assert!(
                 matches!(
                     Strategy::parse(raw),
                     Err(StrataError::InvalidInput(ref m))
-                        if m == "strategy must be \"single\" or \"scaffold\""
+                        if m == "strategy must be \"single\", \"scaffold\" or \"multi_hop\""
                 ),
                 "{raw:?}"
             );

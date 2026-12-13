@@ -88,6 +88,50 @@ async fn physics_corpus(engine: &Engine) -> Uuid {
     leaf
 }
 
+/// Three documents in one leaf: the original query (with `top_k: 1`) reaches a photon document;
+/// only the multi-hop step query for "harbour survey" reaches the harbour document.
+const HARBOUR: &str = "the harbour survey counts the fishing boats at Quillmere harbour";
+
+async fn multihop_corpus(engine: &Engine) -> Uuid {
+    let root = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: None,
+                kind: StoreKind::Router,
+                name: "library".to_string(),
+                description: "root".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let leaf = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "reference".to_string(),
+                description: "reference works".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    for (source, text) in [
+        ("photons.txt", PHOTONS),
+        ("levels.txt", LEVELS),
+        ("harbour.txt", HARBOUR),
+    ] {
+        engine
+            .ingest(tn(), leaf, source.to_string(), None, text)
+            .await
+            .unwrap();
+    }
+    leaf
+}
+
 /// One published blog article: a sitemap/url ingest sends the page's final URL as the document
 /// `source`, which is what makes its marker resolvable to a URL.
 async fn site_corpus(engine: &Engine) {
@@ -743,6 +787,14 @@ fn plan_frame() -> Json<Value> {
         "message": {"role": "assistant", "content": SCAFFOLD_PLAN}}]}))
 }
 
+/// A plan whose one step names the harbour document the original `top_k: 1` query did not reach.
+const MULTI_HOP_PLAN: &str = r#"{"steps":[{"question":"harbour survey","answer":null}]}"#;
+
+fn multi_hop_plan_frame() -> Json<Value> {
+    Json(json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": MULTI_HOP_PLAN}}]}))
+}
+
 fn record(seen: &Seen, headers: &HeaderMap, body: Value) -> usize {
     let auth = headers
         .get(header::AUTHORIZATION)
@@ -761,6 +813,19 @@ async fn chat_plan_then_answer(
 ) -> Json<Value> {
     if record(&seen, &headers, body) == 1 {
         plan_frame()
+    } else {
+        answer_frame()
+    }
+}
+
+/// Call 1 returns the harbour-targeting plan, later calls the normal answer.
+async fn chat_multi_hop_plan_then_answer(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if record(&seen, &headers, body) == 1 {
+        multi_hop_plan_frame()
     } else {
         answer_frame()
     }
@@ -1134,5 +1199,150 @@ async fn ask_scaffold_single_path() {
     assert!(
         json["timings_ms"].get("plan").is_none(),
         "no plan ran, so no plan timing: {json}"
+    );
+}
+
+/// The original query reaches only one photon document; the plan's step query reaches the harbour
+/// document and the answer pass sees it among the sources.
+#[tokio::test]
+async fn ask_multi_hop_retrieves_a_missing_source() {
+    let (engine, _db) = test_engine().await;
+    multihop_corpus(&engine).await;
+    // The original query, on its own, never sees the harbour document.
+    let mut original = QueryRequest::new("quantum photons");
+    original.top_k = 1;
+    let pre = engine.query(tn(), &original).await.unwrap();
+    assert_eq!(pre.results.len(), 1);
+    assert!(
+        !pre.results.iter().any(|r| r.text == HARBOUR),
+        "top_k 1 does not reach the harbour document"
+    );
+
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(chat_multi_hop_plan_then_answer),
+            )
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+
+    let resp = engine
+        .ask(
+            tn(),
+            &AskRequest {
+                query: original,
+                max_tokens: 800,
+                instructions: None,
+                strategy: Some("multi_hop".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        resp.results.iter().any(|r| r.text == HARBOUR),
+        "the step query's document is among the answer's sources: {:?}",
+        resp.results.iter().map(|r| &r.text).collect::<Vec<_>>()
+    );
+    // The mock answer cites [2] then [1]: the rebuilt numbering must resolve those markers to the
+    // right documents, in first-mention order. (Citations are derived from `documents`, so a
+    // subset check would be tautological; this pins the marker -> document mapping.)
+    let mut expected: Vec<Uuid> = Vec::new();
+    for n in [2usize, 1] {
+        if let Some(d) = resp.documents.get(n - 1) {
+            expected.extend(d.chunk_ids.clone());
+        }
+    }
+    assert!(!expected.is_empty());
+    assert_eq!(
+        resp.citations, expected,
+        "the answer's [2]/[1] resolve through the rebuilt numbering: {:?}",
+        resp.citations
+    );
+    let harbour_doc = resp
+        .results
+        .iter()
+        .find(|r| r.text == HARBOUR)
+        .expect("the harbour document is among the sources")
+        .document_id;
+    let (i, numbered) = resp
+        .documents
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.document_id == harbour_doc)
+        .expect("the harbour document is numbered");
+    assert_eq!(numbered.number, i + 1, "numbering follows document order");
+    let scaffold = resp
+        .scaffold
+        .as_ref()
+        .expect("multi-hop reports the scaffold block");
+    assert!(scaffold.retrieved >= 1, "{scaffold:?}");
+    assert!(scaffold.fallback.is_none(), "{scaffold:?}");
+
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one plan call, then one answer call");
+    let answer_user = calls[1].1["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        answer_user.contains(HARBOUR),
+        "the answer prompt carries the newly retrieved document: {answer_user}"
+    );
+}
+
+/// The same corpus and plan, with `strategy: "scaffold"`: the step is reasoning only and triggers
+/// no retrieval, so the harbour document stays out and `scaffold.retrieved` is absent.
+#[tokio::test]
+async fn ask_scaffold_does_not_requery() {
+    let (engine, _db) = test_engine().await;
+    multihop_corpus(&engine).await;
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(chat_multi_hop_plan_then_answer),
+            )
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+
+    let mut query = QueryRequest::new("quantum photons");
+    query.top_k = 1;
+    let resp = engine
+        .ask(
+            tn(),
+            &AskRequest {
+                query,
+                max_tokens: 800,
+                instructions: None,
+                strategy: Some("scaffold".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        !resp.results.iter().any(|r| r.text == HARBOUR),
+        "the scaffold strategy runs no step query"
+    );
+    let scaffold = resp.scaffold.as_ref().expect("the scaffold is reported");
+    assert_eq!(scaffold.retrieved, 0);
+    assert!(scaffold.fallback.is_none(), "{scaffold:?}");
+    let json = serde_json::to_value(&resp).unwrap();
+    assert!(
+        json["scaffold"].get("retrieved").is_none(),
+        "a zero count is omitted: {json}"
+    );
+
+    let calls = seen.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one plan call, then one answer call");
+    let answer_user = calls[1].1["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        !answer_user.contains(HARBOUR),
+        "the harbour document was never retrieved: {answer_user}"
     );
 }

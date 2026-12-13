@@ -91,7 +91,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--strategy",
-        choices=("single", "scaffold"),
+        choices=("single", "scaffold", "multi_hop"),
         default=None,
         help="ask-only: opt-in answer strategy (AskRequest.strategy); default: the server's "
         "'single', recorded in meta as the effective strategy",
