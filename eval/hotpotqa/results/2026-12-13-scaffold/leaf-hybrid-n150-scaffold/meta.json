@@ -1,0 +1,69 @@
+{
+  "started_at": "2026-12-13T16:35:43.856093+00:00",
+  "base_url": "http://127.0.0.1:18093",
+  "scope": "leaf",
+  "route_mode": "hybrid",
+  "expand": false,
+  "top_k": 10,
+  "max_tokens": 800,
+  "instructions": null,
+  "strategy": "scaffold",
+  "retrieval_only": false,
+  "max_chunks_per_document": null,
+  "rerank_candidates": null,
+  "concurrency": 1,
+  "n_examples_corpus": 150,
+  "n_examples_asked": 150,
+  "judge": {
+    "judge_protocol": "router",
+    "judge_base_url": "https://api.nonagentic.ai/inference-router",
+    "judge_model": "local-llm",
+    "judge_provider": null,
+    "judge_max_tokens": 900,
+    "judge_timeout_s": 120.0,
+    "judge_retries": 2,
+    "judge_call_budget_s": 300.0,
+    "verify_tls": true,
+    "token_file": "/tmp/strata-bench/licenses.env",
+    "token_key": "IR_LICENSE_TOKEN"
+  },
+  "auth": {
+    "bearer": false,
+    "tenant": "00000000-0000-7000-8000-0000000000b1"
+  },
+  "health": {
+    "db": "ok",
+    "embed": "ok",
+    "rerank": "ok",
+    "chat": "ok",
+    "laya": "ok"
+  },
+  "store_id": "01a27030-c84d-7324-99cf-e0a33eb6d773",
+  "ingest": {
+    "n_passages": 1487,
+    "n_documents": 1487,
+    "created": 0,
+    "existing": 1487,
+    "collision_docs": 0,
+    "collided_passages": 0,
+    "seconds": 109.5
+  },
+  "targets": {
+    "root_id": "01a27030-c84d-7324-99cf-e0a33eb6d773"
+  },
+  "n_rows": 150,
+  "n_errors": 1,
+  "n_expansion_fallbacks": 0,
+  "judge_counters": {
+    "failures": 0,
+    "failed_attempts": 0,
+    "served_models": [
+      "local-llm"
+    ],
+    "served_providers": [
+      "pgx-local"
+    ],
+    "last_error": null
+  },
+  "finished_at": "2026-12-13T17:05:49.908278+00:00"
+}

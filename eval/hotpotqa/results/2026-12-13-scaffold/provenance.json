@@ -1,0 +1,88 @@
+{
+  "repository": "nonagenticai/strata_rag at d11fead (#82: opt-in scaffold strategy)",
+  "images": {
+    "bench": "ghcr.io/nonagenticai/strata-rag:sha-d11fead = sha256:66c76b1d8ab83e563b3022be5b5080fc40b6dd1c66fccb9096bfd1e876190ea0 (the digest the live Deployment references)"
+  },
+  "instance": {
+    "deployment": "strata-bench (ephemeral, deleted after the run) + a separate pg-bench Deployment, ns strata-rag",
+    "node": "mf1",
+    "limits": {
+      "strata-bench": {
+        "cpu": "1",
+        "memory": "1Gi"
+      },
+      "pg-bench": {
+        "cpu": "1",
+        "memory": "1Gi"
+      }
+    },
+    "database": "pgvector/pgvector:0.8.7-pg19, ephemeral container-local postgres (POSTGRES_DB=postgres, host authentication bypassed), the app URL with sslmode=disable",
+    "auth": "off: no STRATA_API_TOKENS and no STRATA_LICENSE_INTROSPECT_URL; tenant from X-Tenant-Id",
+    "bind": "loopback only; no pod-IP probes (readiness was checked through the port-forward)"
+  },
+  "providers": "the gitops providers.toml dev defaults, [default.chat] pinned to local-llm, thinking false, temperature 0.2",
+  "judge": {
+    "protocol": "router",
+    "url": "https://api.nonagentic.ai/inference-router",
+    "model_requested": "local-llm",
+    "temperature": 0.0,
+    "max_tokens": 900,
+    "controls": "positive 50/50 (>=48), negative 0/50 with 1 unscored (<=2), citation-only 8/50 (bound 0, fails as before)",
+    "failures": 1
+  },
+  "questions": {
+    "n50": "data/n50.jsonl sha256 e9e1b1a7e94efbf7b38140b60b8249f9f8ce4602c023cc787a0a3812d523d762",
+    "n150": "data/n150.jsonl sha256 0056862d2bc99b0a2b9bb0ab92b4c10957efc875552b79f1f04698f4d2b77b15"
+  },
+  "cells": {
+    "leaf-hybrid-n150-scaffold": {
+      "started_at": "2026-12-13T16:35:43.856093+00:00",
+      "finished_at": "2026-12-13T17:05:49.908278+00:00",
+      "n_examples_asked": 150,
+      "n_errors": 1,
+      "scope": "leaf",
+      "route_mode": "hybrid",
+      "top_k": 10,
+      "strategy": "scaffold",
+      "store_id": "01a27030-c84d-7324-99cf-e0a33eb6d773"
+    },
+    "leaf-hybrid-n150-single": {
+      "started_at": "2026-12-13T16:16:12.726133+00:00",
+      "finished_at": "2026-12-13T16:35:35.068599+00:00",
+      "n_examples_asked": 150,
+      "n_errors": 0,
+      "scope": "leaf",
+      "route_mode": "hybrid",
+      "top_k": 10,
+      "strategy": "single",
+      "store_id": "01a27030-c84d-7324-99cf-e0a33eb6d773"
+    },
+    "leaf-hybrid-n50-scaffold": {
+      "started_at": "2026-12-13T16:05:23.201361+00:00",
+      "finished_at": "2026-12-13T16:15:59.663685+00:00",
+      "n_examples_asked": 50,
+      "n_errors": 0,
+      "scope": "leaf",
+      "route_mode": "hybrid",
+      "top_k": 10,
+      "strategy": "scaffold",
+      "store_id": "01a27026-df02-74f5-bcfa-d9a2d4125701"
+    },
+    "leaf-hybrid-n50-single": {
+      "started_at": "2026-12-13T15:56:52.726390+00:00",
+      "finished_at": "2026-12-13T16:04:33.706542+00:00",
+      "n_examples_asked": 50,
+      "n_errors": 0,
+      "scope": "leaf",
+      "route_mode": "hybrid",
+      "top_k": 10,
+      "strategy": null,
+      "store_id": "01a2701f-192d-7331-a470-f0a88cfd6c12"
+    }
+  },
+  "notes": [
+    "The bench differs from the 2026-12-13/14 recipe in shape only: pg-bench is its own Deployment with a password and a NetworkPolicy, and the app has no probes because it binds 127.0.0.1. Auth is off by omitting the licence-introspect URL.",
+    "answers.jsonl is not committed.",
+    "The scaffold strategy is opt-in; it is NOT the deployment default and the live Deployment was not changed."
+  ]
+}
