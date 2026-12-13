@@ -16,9 +16,9 @@
         "memory": "1Gi"
       }
     },
-    "bind": "127.0.0.1:8092; no pod-IP probes (the app binds loopback; readiness was checked through the port-forward)",
-    "database": "pgvector/pgvector:0.8.7-pg19, postgres:benchpass@pg-bench.strata-rag.svc.cluster.local:5432/postgres?sslmode=disable",
-    "auth": "off: no STRATA_API_TOKENS and no STRATA_LICENSE_INTROSPECT_URL; tenant from X-Tenant-Id"
+    "database": "pgvector/pgvector:0.8.7-pg19, ephemeral container-local postgres (POSTGRES_DB=postgres, host authentication bypassed), the app URL with sslmode=disable",
+    "auth": "off: no STRATA_API_TOKENS and no STRATA_LICENSE_INTROSPECT_URL; tenant from X-Tenant-Id",
+    "bind": "loopback only; no pod-IP probes (readiness was checked through the port-forward)"
   },
   "providers": "the gitops providers.toml dev defaults, [default.chat] pinned to local-llm, thinking false, temperature 0.2",
   "judge": {
