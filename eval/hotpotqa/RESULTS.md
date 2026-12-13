@@ -1,3 +1,60 @@
+# The scaffold strategy — 2026-12-13 (n=50 and n=150)
+
+The first measurement of `strategy: "scaffold"` (#82, image `sha-d11fead`): one planning completion
+breaks the question into grounded steps, then the answer completion receives them as non-citable
+notes. Same questions, scorers and judge as the other records; the judge controls ran first.
+
+## Instrument identity (n=50 leaf/hybrid, no strategy)
+
+| cell | n | err | recall@5 | recall@10 | judge_correct | cover_em | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|
+| leaf/hybrid, identity | 50 | 0 | 0.980 | 1.000 | 0.900 | 0.820 | 4,648 ms | 6,818 ms |
+
+The 2026-12-13 baseline is 0.980 / 1.000 / 0.920; 0.900 is within the instrument's one-question
+noise, so the cell is comparable. (This identity row ran with the pre-#82 harness, which sends no
+`strategy`; the service then has no strategy field in its meta. The served path is the single pass.)
+
+## The arm
+
+| cell | n | err | recall@5 | recall@10 | judge_correct | cover_em | fallbacks | steps | plan p50 | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| n=50 leaf/hybrid, scaffold | 50 | 0 | 0.980 | 1.000 | 0.920 | 0.840 | 0 | 2.44 | 3.9 s | 8,203 ms | 12,628 ms |
+| n=150 leaf/hybrid, control | 150 | 0 | 0.920 | 0.943 | 0.867 | 0.800 | — | — | — | 4,194 ms | 5,835 ms |
+| n=150 leaf/hybrid, scaffold | 150 | 1 | 0.919 | 0.943 | 0.859 | 0.799 | 1 | 2.53 | 3.9 s | 8,530 ms | 14,407 ms |
+
+Paired by question id:
+
+- n=50: **2 W / 1 L / 47 T, p = 1.0**; recall identical; p50 4.65 → 8.20 s (1.76×).
+- n=150: **2 W / 3 L / 145 T, p = 1.0**; recall 1 loss (the one error row); p50 4.19 → 8.53 s (2.03×).
+
+**Verdict: the scaffold does not clear the pre-registered bar (net ≥ 6, p ≤ 0.05).** It is not made
+the deployment default; the capability stays opt-in and the live Deployment is unchanged. The one
+error row is the fail-open path working: the plan emitted `question: null`, the parser refused it,
+and the ask answered from the byte-identical single-pass prompt (`scaffold.fallback` set).
+
+## Why: at n=150 the residue is retrieval, not generation
+
+Of the control's 20 judge failures (19 bridge, 1 comparison), **13 miss one of the two gold
+documents from the returned context entirely** (recall@5 = 0.5; the prompt carries top-10), and only
+7 have both gold documents in it. The scaffold can reach only those 7: it fixed 2 and lost 3
+elsewhere. At n=50 the opposite held — every failure had full evidence — which is why the same arm
+reads neutral there and why the earlier generation-only diagnosis did not transfer to the larger
+decision set.
+
+The next arm is therefore **per-step focused retrieval**: the plan's sub-questions become a second
+query, so the missing bridge document is fetched before the answer pass.
+
+## Judge controls
+
+Positive 50/50 (bound ≥ 48) **pass**; negative 0/50 with 1 unscored (bound ≤ 2) **pass**;
+citation-only 8/50 (bound 0) **fails**, the same leniency as every prior record — the paired
+comparisons hold against the earlier records.
+
+Raw text-free rows: `results/2026-12-13-scaffold/`. `answers.jsonl` is not committed; the ephemeral
+bench stack was deleted and verified gone.
+
+---
+
 # HotpotQA n=50 — 2026-12-14 (reasoning switch, chain-of-thought, beam cap)
 
 The same 50 questions, scorers and judge as the 2026-12-11/12/13 records. This run exists to answer
