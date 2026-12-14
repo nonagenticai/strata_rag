@@ -1,0 +1,119 @@
+{
+  "erb_repo": "/Users/georgedekker/src/EnterpriseRAG-Bench",
+  "command": [
+    "/Users/georgedekker/src/EnterpriseRAG-Bench/.venv/bin/python",
+    "-m",
+    "src.scripts.answer_evaluation.metrics_based_eval",
+    "--answers-file",
+    "/private/tmp/erb-run-gold-multihop/answers.jsonl",
+    "--questions-file",
+    "/Users/georgedekker/Movies/nonagenticai/strata_rag/eval/enterpriserag/data/questions.jsonl",
+    "--results-file",
+    "/private/tmp/erb-run-gold-multihop/erb_results.json",
+    "--updated-questions-file",
+    "/private/tmp/erb-run-gold-multihop/questions_updated.jsonl",
+    "--no-correction",
+    "--skip-citation-stripping",
+    "--parallelism",
+    "8"
+  ],
+  "results_file": "/private/tmp/erb-run-gold-multihop/erb_results.json",
+  "aggregate_stats": {
+    "total_questions": 500,
+    "completed_questions": 500,
+    "skipped_rows": 0,
+    "num_corrected_questions": 0,
+    "average_correctness_pct": 83.8,
+    "average_completeness_pct": 85.28,
+    "combined_correctness_completeness_score": 79.55,
+    "average_recall_pct": 95.99,
+    "average_invalid_extra_docs": 8.15
+  },
+  "question_type_stats": {
+    "basic": {
+      "count": 175,
+      "average_correctness_pct": 88.57,
+      "average_completeness_pct": 90.35,
+      "combined_correctness_completeness_score": 87.89,
+      "average_recall_pct": 98.29,
+      "average_invalid_extra_docs": 8.15
+    },
+    "semantic": {
+      "count": 125,
+      "average_correctness_pct": 82.4,
+      "average_completeness_pct": 81.59,
+      "combined_correctness_completeness_score": 77.89,
+      "average_recall_pct": 94.4,
+      "average_invalid_extra_docs": 9.82
+    },
+    "intra_document_reasoning": {
+      "count": 40,
+      "average_correctness_pct": 80.0,
+      "average_completeness_pct": 92.71,
+      "combined_correctness_completeness_score": 80.0,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 8.55
+    },
+    "project_related": {
+      "count": 40,
+      "average_correctness_pct": 82.5,
+      "average_completeness_pct": 68.62,
+      "combined_correctness_completeness_score": 59.05,
+      "average_recall_pct": 91.08,
+      "average_invalid_extra_docs": 3.95
+    },
+    "constrained": {
+      "count": 30,
+      "average_correctness_pct": 73.33,
+      "average_completeness_pct": 91.37,
+      "combined_correctness_completeness_score": 71.95,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 8.6
+    },
+    "conflicting_info": {
+      "count": 20,
+      "average_correctness_pct": 85.0,
+      "average_completeness_pct": 85.51,
+      "combined_correctness_completeness_score": 80.54,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 6.0
+    },
+    "completeness": {
+      "count": 20,
+      "average_correctness_pct": 60.0,
+      "average_completeness_pct": 61.09,
+      "combined_correctness_completeness_score": 51.92,
+      "average_recall_pct": 73.5,
+      "average_invalid_extra_docs": 6.55
+    },
+    "miscellaneous": {
+      "count": 20,
+      "average_correctness_pct": 100.0,
+      "average_completeness_pct": 94.58,
+      "combined_correctness_completeness_score": 94.58,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 8.35
+    },
+    "high_level": {
+      "count": 10,
+      "average_correctness_pct": 50.0,
+      "average_completeness_pct": 71.0,
+      "combined_correctness_completeness_score": 50.0,
+      "average_recall_pct": 0.0,
+      "average_invalid_extra_docs": 0.0
+    },
+    "info_not_found": {
+      "count": 20,
+      "average_correctness_pct": 100.0,
+      "average_completeness_pct": 95.0,
+      "combined_correctness_completeness_score": 95.0,
+      "average_recall_pct": 0.0,
+      "average_invalid_extra_docs": 0.0
+    }
+  },
+  "n_questions": 500,
+  "finished_at": "2026-12-14T15:46:38.927875+00:00",
+  "no_correction": true,
+  "skip_citation_stripping": true,
+  "score_file": "/private/tmp/erb-run-gold-multihop/score.json"
+}

@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- EnterpriseRAG-Bench 2026-12-14 record: the first official-scorer run (500 questions, gold scope, `multi_hop` live default, `local-llm` judge via `judge_shim.py`): combined correctness×completeness 79.55, correctness 83.80 %, completeness 85.28 %, 500/500 scored; full-corpus ingest is blocked by the 1 M-token leaf guard and a measured 1.0–1.4 docs/s ingest rate (~4–6 days) and is recorded in `eval/enterpriserag/RESULTS.md`.
 - `eval/enterpriserag/judge_shim.py`, a loopback Anthropic-Messages bridge that lets ERB's official scorer run against the estate's OpenAI-vLLM endpoint (no external provider key; `local-llm` judge), clamping ERB's hardcoded `max_tokens` 64000.
 - `/api/ask` and `/api/ask/stream` report the effective `strategy` (`"single"`, `"scaffold"` or `"multi_hop"`) in the response, and both eval harnesses record it from the reply instead of assuming `single` when no `--strategy` flag is passed.
 - A self-contained EnterpriseRAG-Bench harness at `eval/enterpriserag/` (500-question pinned fixture, streaming parquet/zip/ERB-clone corpus loaders, resumable bounded-concurrency ingest, text-free per-question results, ERB answer-schema output, and `metrics_based_eval` scoring via an `--erb-repo` checkout), with offline pytest/ruff/basedpyright CI.
