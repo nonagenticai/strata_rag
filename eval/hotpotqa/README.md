@@ -20,6 +20,12 @@ this directory. Nothing is imported from the kag repo.
 | `judge_vllm.py` | OpenAI-vLLM judge transport (`STRATA_BENCH_JUDGE_PROTOCOL=vllm`): a `Judge` subclass, so `judge.py` stays verbatim |
 | `judge_controls.py` | positive / negative / citation-only controls on the judge, written to `runs/judge-controls.json` |
 | `rejudge.py` | offline re-scoring of a finished run from `answers.jsonl` (no strata calls) |
+
+`qa.py`'s rubric is KAG's copy **plus one clause**: an answer that states no fact of its own — a
+bare citation marker such as `[2]`, an option letter, a number with no stated fact, or a
+restatement of the question — is incorrect. Without it the judge read `[2]` as a real answer in
+7–9 of the 50 citation-only controls, whose bound is 0; those false positives make every absolute
+`judge_correct` optimistic (the paired comparisons are unaffected).
 | `run.py` / `report.py` | runner and report |
 
 ## Reference numbers (KAG, promoted)

@@ -171,3 +171,14 @@ def test_parquet_loader_streams_batches(tmp_path: Path, monkeypatch: pytest.Monk
     assert [d.dsid for d in docs] == ["dsid_1", "dsid_3"]
     assert docs[0].source_type == "slack" and docs[0].title == "T1" and docs[0].text == "C1"
     assert docs[1].source_type == "gmail" and docs[1].title == "" and docs[1].text == "C3"
+
+
+def test_only_filter_reads_exactly_the_requested_documents(tmp_path: Path) -> None:
+    """Gold-scope ingest must not read the whole corpus: a wanted dsid is the only file opened."""
+    root = _make_clone(tmp_path / "erb")
+    # Break the other document's file: with only={'dsid_bbb'} it must never be read.
+    (root / "generated_data" / "sources" / "slack" / "general" / "a.json").unlink()
+    docs = list(iter_erb_clone(root, only={"dsid_bbb"}))
+    assert [d.dsid for d in docs] == ["dsid_bbb"]
+    zip_path = _make_zip(tmp_path / "all_documents.zip")
+    assert [d.dsid for d in iter_zip(zip_path, only={"dsid_aaa"})] == ["dsid_aaa"]

@@ -38,7 +38,6 @@ from constants import QUESTIONS_FILE
 from corpus import (
     CorpusError,
     Document,
-    filter_documents,
     iter_corpus_specs,
 )
 from questions import Question, load_questions
@@ -483,7 +482,7 @@ async def run_async(
                 gold_found = set()
 
                 def tracked_gold() -> Iterator[Document]:
-                    for doc in filter_documents(iter_corpus_specs(args.corpus), wanted):
+                    for doc in iter_corpus_specs(args.corpus, only=wanted):
                         gold_found.add(doc.dsid)
                         yield doc
 
