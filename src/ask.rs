@@ -109,6 +109,9 @@ pub struct AskResponse {
     /// Which leaves the query was routed to and whether Laya was consulted
     /// (the same block `/api/query` returns, `QueryResponse::routing`).
     pub routing: RoutingInfo,
+    /// The strategy this ask actually ran: `"single"`, `"scaffold"` or `"multi_hop"` —
+    /// resolved from the request, else the server's `STRATA_ASK_STRATEGY` default.
+    pub strategy: String,
     pub timings_ms: AskTimings,
     /// The query's stages plus `chat`, the generation (see `QueryResponse::providers`).
     pub providers: StageProviders,
@@ -703,6 +706,7 @@ impl Engine {
             documents: prepared.documents,
             results: prepared.resp.results,
             routing: prepared.resp.routing,
+            strategy: prepared.strategy.as_str().to_string(),
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
                 generate,

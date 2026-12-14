@@ -77,7 +77,9 @@ def test_parser_rejects_unknown_strategy() -> None:
         run.parse_args(["--out", "x", "--strategy", "bogus"])
 
 
-def _run_once(tmp_path: Path, *extra: str) -> tuple[Path, list[dict[str, Any]]]:
+def _run_once(
+    tmp_path: Path, *extra: str, server_strategy: str | None = "multi_hop"
+) -> tuple[Path, list[dict[str, Any]]]:
     """One mocked run over the first example; returns the output dir and every ask body."""
     data = tmp_path / "n1.jsonl"
     data.write_text(DATA_FILE.read_text().splitlines()[0] + "\n")
@@ -94,17 +96,20 @@ def _run_once(tmp_path: Path, *extra: str) -> tuple[Path, list[dict[str, Any]]]:
         )
 
     def ask(request: httpx.Request) -> httpx.Response:
-        bodies.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "answer": "A [1].",
-                "citations": ["c1"],
-                "results": [],
-                "scaffold": {"fallback": "step_timeout", "steps": 3},
-                "timings_ms": {"total": 9, "generate": 5, "plan": 12},
-            },
-        )
+        body = json.loads(request.content)
+        bodies.append(body)
+        payload: dict[str, Any] = {
+            "answer": "A [1].",
+            "citations": ["c1"],
+            "results": [],
+            "scaffold": {"fallback": "step_timeout", "steps": 3},
+            "timings_ms": {"total": 9, "generate": 5, "plan": 12},
+        }
+        # Mirror the server: it reports the effective strategy, not the request echo alone.
+        effective = body.get("strategy") or server_strategy
+        if effective is not None:
+            payload["strategy"] = effective
+        return httpx.Response(200, json=payload)
 
     with respx.mock(base_url=BASE, assert_all_called=False) as mock:
         mock.get("/health").respond(200, json={"status": "ok"})
@@ -125,10 +130,28 @@ def _run_once(tmp_path: Path, *extra: str) -> tuple[Path, list[dict[str, Any]]]:
     return out, bodies
 
 
-def test_meta_defaults_to_single_and_ask_omits_strategy(tmp_path: Path) -> None:
+def test_meta_records_the_server_default_when_the_ask_omits_strategy(tmp_path: Path) -> None:
     out, bodies = _run_once(tmp_path)
     assert "strategy" not in bodies[0]
     meta = json.loads((out / "meta.json").read_text())
+    assert meta["strategy_requested"] is None
+    assert meta["strategy"] == "multi_hop"
+    row = json.loads((out / "results.jsonl").read_text())
+    assert row["strategy"] == "multi_hop"
+
+
+def test_meta_reports_unreported_when_the_server_omits_its_strategy(tmp_path: Path) -> None:
+    out, _ = _run_once(tmp_path, server_strategy=None)
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["strategy"] == "unreported"
+    row = json.loads((out / "results.jsonl").read_text())
+    assert row["strategy"] is None
+
+
+def test_meta_falls_back_to_the_requested_strategy_on_an_older_server(tmp_path: Path) -> None:
+    out, _ = _run_once(tmp_path, "--strategy", "single", server_strategy=None)
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["strategy_requested"] == "single"
     assert meta["strategy"] == "single"
 
 
@@ -138,6 +161,7 @@ def test_meta_records_scaffold_and_row_carries_scaffold_facts(tmp_path: Path) ->
     meta = json.loads((out / "meta.json").read_text())
     assert meta["strategy"] == "scaffold"
     row = json.loads((out / "results.jsonl").read_text())
+    assert row["strategy"] == "scaffold"
     assert row["scaffold_fallback"] == "step_timeout"
     assert row["scaffold_steps"] == 3
     assert row["latency_ms_scaffold"] == 12

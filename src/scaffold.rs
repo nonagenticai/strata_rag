@@ -60,6 +60,15 @@ impl Strategy {
     pub fn is_multi_hop(self) -> bool {
         matches!(self, Strategy::MultiHop)
     }
+
+    /// The wire name this strategy was requested by (`"single"`, `"scaffold"`, `"multi_hop"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Strategy::Single => "single",
+            Strategy::Scaffold => "scaffold",
+            Strategy::MultiHop => "multi_hop",
+        }
+    }
 }
 
 /// One planned step: its sub-question and the answer drawn from the sources, if any.
@@ -208,6 +217,14 @@ mod tests {
         assert!(!Strategy::Single.is_scaffold());
         assert!(!Strategy::Single.is_multi_hop());
         assert_eq!(Strategy::default(), Strategy::Single);
+        for (strategy, name) in [
+            (Strategy::Single, "single"),
+            (Strategy::Scaffold, "scaffold"),
+            (Strategy::MultiHop, "multi_hop"),
+        ] {
+            assert_eq!(strategy.as_str(), name);
+            assert_eq!(Strategy::parse(Some(strategy.as_str())).unwrap(), strategy);
+        }
         for raw in [
             Some("Scaffold"),
             Some("scaffold "),

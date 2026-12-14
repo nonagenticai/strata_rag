@@ -794,7 +794,9 @@ the planner's `ms`, and `fallback` when
 planning failed and the answer ran single-pass anyway — a planning failure never fails the ask) and
 `timings_ms.plan`; both are absent on the single path. The deployment default is
 `STRATA_ASK_STRATEGY`, which a request field overrides. The scaffold costs one extra chat
-completion per ask; multi-hop adds one retrieval per step.
+completion per ask; multi-hop adds one retrieval per step. The response also reports the effective
+`strategy` (`"single"`, `"scaffold"` or `"multi_hop"`) that actually ran — the requested value or
+the server's default — so a caller never has to assume which one the deployment chose.
 
 ### Tenant eval questions
 
