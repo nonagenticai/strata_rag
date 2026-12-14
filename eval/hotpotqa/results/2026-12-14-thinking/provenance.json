@@ -1,0 +1,41 @@
+{
+  "repository": "nonagenticai/strata_rag",
+  "measured": "2026-12-14",
+  "images": {
+    "cell": "sha-9be624d = the chat thinking-spelling fix (#85): a routed lane sends enable_reasoning even when metering is off",
+    "control": "sha-349c946 = sha256:caee94dc… (the control recorded in results/2026-12-14-second-hop/)"
+  },
+  "instance": {
+    "deployments": ["pg-bench", "strata-bench"],
+    "namespace": "strata-rag",
+    "node": "mf1",
+    "limits": { "cpu": "1", "memory": "1Gi" },
+    "bind": "127.0.0.1:18092 via kubectl port-forward",
+    "auth": "no STRATA_API_TOKENS; X-Tenant-Id per request",
+    "tenant": "00000000-0000-7000-8000-0000000000b1",
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir, sslmode=disable"
+  },
+  "providers": "live deployment providers.toml (dev mode), chat pinned to local-llm, thinking = true for the cell; the control ran the same file with thinking = false on sha-349c946",
+  "judge": {
+    "protocol": "router",
+    "url": "https://api.nonagentic.ai/inference-router",
+    "model_requested": "local-llm",
+    "served_models": ["local-llm"],
+    "served_providers": ["pgx-local"],
+    "temperature": 0.0,
+    "max_tokens": 900,
+    "rubric": "v1 (the v2 controls are recorded in results/2026-12-14-second-hop/judge-controls-v2.json and do not change these verdicts)"
+  },
+  "cells": {
+    "leaf-hybrid-thinking": {
+      "strategy": "single",
+      "thinking": true,
+      "n": 150,
+      "note": "0 errors; paired against the second-hop control (thinking off, sha-349c946): 4W/1L/144T, p=0.375"
+    }
+  },
+  "questions": {
+    "file": "data/n150.jsonl",
+    "sha256": "0056862d2bc99b0a2b9bb0ab92b4c10957efc875552b79f1f04698f4d2b77b15"
+  }
+}

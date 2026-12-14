@@ -39,6 +39,26 @@ sign-test **p=0.027**, which clears the pre-registered bar. Recall is unchanged 
 the step-retrieved documents are appended after the first ranking, so the gain is evidence in the
 answer prompt, not in the top-5 recall metric. 0 plan fallbacks; latency is 3× the single pass.
 
+## The reasoning arm (`thinking = true`)
+
+Now that #85 makes the switch reach the router, the arm the earlier records could not run was
+measured on the fixed image (`sha-9be624d`), single strategy, n=150:
+
+| cell | n | err | recall@5 | recall@10 | judge_correct | abstain | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|
+| control (thinking off, `sha-349c946`) | 149 | 1 | 0.919 | 0.943 | 0.866 (129/149) | 1 | 5,832 ms | 10,828 ms |
+| `thinking = true` (`sha-9be624d`) | 150 | 0 | 0.920 | 0.943 | 0.887 (133/150) | 0 | 13,904 ms | 30,931 ms |
+
+Paired by question: 4W / 1L / 144T (net +3), exact sign-test p=0.375 — **below the pre-registered
+bar; not landed**. The reasoning mode adds ~8 s per answer and moves the judge 2.1 points, but at
+this sample the effect is not distinguishable from noise. It stays opt-in (`[default.chat]
+thinking = false`), recorded as a near-miss; a `multi_hop + thinking` arm is the untried
+combination.
+
+Comparability: the two cells ran on different images (349c946 vs 9be624d). The only behavioural
+difference is the thinking spelling, which is inert when `thinking = false`, so the control stands;
+raw rows: `results/2026-12-14-thinking/`.
+
 ## Judge v2
 
 The cells above were judged with the v1 rubric (citation-only 9/50, as in every record). The v2
