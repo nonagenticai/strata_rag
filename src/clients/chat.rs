@@ -6,13 +6,17 @@
 //! error classes, the SSRF guard and the response cap: see `super::provider`. Chat is NOT retried:
 //! a generation is slow and costly, and a retry after a timeout or 5xx can double it.
 //!
-//! Thinking (`[default.chat] thinking`) has TWO spellings and the wrong one is silently inert.
-//! A routed lane speaks the inference-router's `enable_reasoning`, which the router forwards to
-//! its provider as `chat_template_kwargs.reasoning_effort` (the cluster's pgx-local maps false to
-//! `"none"` and true to `"high"`). A direct OpenAI-dialect server gets vLLM's own
-//! `chat_template_kwargs.enable_thinking`. Sending the vLLM spelling to the router does nothing:
-//! its request model has no such field and ignores unknown keys, so until this fix the
-//! deployment's `thinking` setting was inert end to end and failed without a word.
+//! Thinking (`[default.chat] thinking`) has TWO spellings and the wrong one is not inert: it is a
+//! 400. A routed lane speaks the inference-router's `enable_reasoning`, which the router forwards
+//! to its provider as `chat_template_kwargs.reasoning_effort` (the cluster's pgx-local maps false
+//! to `"none"` and true to `"high"`). A direct OpenAI-dialect server gets vLLM's own
+//! `chat_template_kwargs.enable_thinking`. Sending the vLLM spelling to the router does not get
+//! ignored: the router keeps the caller's key AND inserts its forced dialect, so vLLM receives
+//! both and rejects the request — measured 2026-12-14: `400 conflict thinking settings:
+//! enable_thinking=True reasoning_effort='off'`. The spelling is therefore chosen by the lane's
+//! configured `routed` flag ([`ChatClient::with_routed`]), never by whether this particular call
+//! has identity headers to send: with metering off there are no headers, and the old rule
+//! silently picked the vLLM spelling for a router lane.
 //!
 //! Thinking models (our vLLM `local-llm`) can put leading whitespace in `message.content` and a
 //! separate `message.reasoning`: the content is trimmed, `reasoning` ignored, and empty content
@@ -117,6 +121,10 @@ pub struct ChatClient {
     http: ProviderHttp,
     model: String,
     options: ChatOptions,
+    /// The lane's configured `[default.chat] routed` flag: the thinking switch's SPELLING comes
+    /// from here, while [`RouterIdentity`] (the headers) is a per-call value that is absent when
+    /// metering is off. Conflating the two sent the vLLM spelling to the router (2026-12-14 400).
+    routed: bool,
 }
 
 impl fmt::Debug for ChatClient {
@@ -125,6 +133,7 @@ impl fmt::Debug for ChatClient {
             .field("http", &self.http)
             .field("model", &self.model)
             .field("options", &self.options)
+            .field("routed", &self.routed)
             .finish()
     }
 }
@@ -262,22 +271,26 @@ impl ChatClient {
             .without_retries(),
             model: model.to_string(),
             options,
+            routed: false,
         })
+    }
+
+    /// The thinking switch's spelling follows the lane's configured `routed` flag. This is NOT
+    /// derivable from the per-call [`RouterIdentity`]: with metering off the identity is `None`
+    /// even on a router lane, and picking the vLLM spelling from that sent `enable_thinking` to
+    /// the router, which forwarded it alongside its own forced `reasoning_effort` and was
+    /// rejected by vLLM (400, measured 2026-12-14).
+    pub fn with_routed(mut self, routed: bool) -> Self {
+        self.routed = routed;
+        self
     }
 
     /// The request body: `model`, `messages`, `max_tokens`, and the options that are set.
     ///
-    /// `routed` selects the thinking switch's SPELLING, not its value. The inference-router's
-    /// request model has no `chat_template_kwargs` field and ignores unknown keys, so the vLLM
-    /// extension below would be dropped on that path and `thinking` would be inert; its own
-    /// `enable_reasoning` is the field it forwards to the provider.
-    fn body(
-        &self,
-        messages: &[ChatMessage],
-        max_tokens: u32,
-        options: ChatOptions,
-        routed: bool,
-    ) -> Value {
+    /// The thinking spelling comes from `self.routed` (the lane's config), never from the
+    /// per-call identity: the router speaks `enable_reasoning`, a direct OpenAI-dialect server
+    /// speaks vLLM's `chat_template_kwargs.enable_thinking`.
+    fn body(&self, messages: &[ChatMessage], max_tokens: u32, options: ChatOptions) -> Value {
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -287,7 +300,7 @@ impl ChatClient {
             body["temperature"] = json!(t);
         }
         if let Some(thinking) = options.thinking {
-            if routed {
+            if self.routed {
                 body["enable_reasoning"] = json!(thinking);
             } else {
                 body["chat_template_kwargs"] = json!({ "enable_thinking": thinking });
@@ -308,7 +321,7 @@ impl ChatClient {
         max_tokens: u32,
         routed: Option<&RouterIdentity>,
     ) -> Result<String> {
-        let body = self.body(messages, max_tokens, self.options, routed.is_some());
+        let body = self.body(messages, max_tokens, self.options);
         let headers = match routed {
             Some(id) => id.headers().map_err(|name| {
                 self.http
@@ -343,7 +356,7 @@ impl ChatClient {
         routed: Option<&RouterIdentity>,
         on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> Result<String> {
-        let mut body = self.body(messages, max_tokens, self.options, routed.is_some());
+        let mut body = self.body(messages, max_tokens, self.options);
         body["stream"] = json!(true);
         let headers = match routed {
             Some(id) => id.headers().map_err(|name| {
@@ -409,12 +422,7 @@ impl ChatClient {
             thinking: self.options.thinking.map(|_| false),
             temperature: self.options.temperature,
         };
-        let body = self.body(
-            &[ChatMessage::new("user", "Reply with OK.")],
-            1,
-            options,
-            false,
-        );
+        let body = self.body(&[ChatMessage::new("user", "Reply with OK.")], 1, options);
         let resp: ChatResponse = self
             .http
             .post_json("/chat/completions", &body, MAX_RESPONSE_BYTES)
@@ -560,9 +568,9 @@ mod tests {
         }
     }
 
-    /// The router's request model has no `chat_template_kwargs` field and ignores unknown keys,
-    /// so the vLLM spelling is dropped there and `thinking` would be inert. The routed lane must
-    /// speak the router's own `enable_reasoning` — and must NOT also send the dead field.
+    /// The routed lane must speak the router's own `enable_reasoning` — and must NOT also send
+    /// the vLLM spelling: the router keeps the caller's key AND inserts its forced dialect
+    /// (`reasoning_effort`), so vLLM sees both and rejects the request (400, 2026-12-14).
     #[tokio::test]
     async fn the_routed_lane_speaks_the_routers_thinking_field() {
         for (thinking, want) in [(Some(false), json!(false)), (Some(true), json!(true))] {
@@ -574,7 +582,8 @@ mod tests {
                     thinking,
                     temperature: Some(0.2),
                 },
-            );
+            )
+            .with_routed(true);
             assert_eq!(c.complete_for(&msgs(), 64, Some(&id)).await.unwrap(), "ok");
             let body = seen.lock().unwrap()[0].1.clone();
             assert_eq!(body["enable_reasoning"], want, "{thinking:?}: {body}");
@@ -584,6 +593,50 @@ mod tests {
             );
             assert_eq!(body["model"], json!("local-llm"));
         }
+    }
+
+    /// The incident this fixes (2026-12-14): metering off means no [`RouterIdentity`], but the
+    /// lane is still the router. The spelling must come from the lane's config, so a meterless
+    /// routed lane still sends `enable_reasoning` — never the vLLM key that vLLM 400s on when the
+    /// router adds its forced `reasoning_effort`.
+    #[tokio::test]
+    async fn a_routed_lane_without_identity_still_speaks_the_routers_field() {
+        let (base, seen) = mock(|| content(json!("ok"))).await;
+        let c = client_with(
+            &base,
+            ChatOptions {
+                thinking: Some(true),
+                temperature: None,
+            },
+        )
+        .with_routed(true);
+        c.complete(&msgs(), 8).await.unwrap();
+        let body = seen.lock().unwrap()[0].1.clone();
+        assert_eq!(body["enable_reasoning"], json!(true), "{body}");
+        assert!(body.get("chat_template_kwargs").is_none(), "{body}");
+    }
+
+    /// The other direction: identity headers do not make a call routed. A direct server keeps
+    /// vLLM's spelling even when the caller supplies a [`RouterIdentity`].
+    #[tokio::test]
+    async fn identity_headers_do_not_change_an_unrouted_lanes_spelling() {
+        let (base, seen) = mock(|| content(json!("ok"))).await;
+        let id = router_identity();
+        let c = client_with(
+            &base,
+            ChatOptions {
+                thinking: Some(true),
+                temperature: None,
+            },
+        );
+        c.complete_for(&msgs(), 8, Some(&id)).await.unwrap();
+        let body = seen.lock().unwrap()[0].1.clone();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": true}),
+            "{body}"
+        );
+        assert!(body.get("enable_reasoning").is_none(), "{body}");
     }
 
     /// A direct OpenAI-dialect server keeps vLLM's own spelling and never sees the router's.

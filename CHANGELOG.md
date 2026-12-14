@@ -7,7 +7,6 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "multi_hop"`: the scaffold plan, then a focused retrieval for each grounded step, whose new documents are merged into the answer's sources (deduped, at most 20 documents) and counted in `scaffold.retrieved`. A failed step query is logged and the ask continues with the sources it has.
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "scaffold"` (default `STRATA_ASK_STRATEGY`, `single`): a planning completion lists and grounds the reasoning steps from the sources, then the answer completion receives them as non-citable notes. A planning failure falls back to the single-pass answer and is reported in `scaffold.fallback`; the response gains `scaffold` and `timings_ms.plan`.
 
@@ -19,6 +18,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The `thinking` switch's spelling now follows the lane's configured `routed` flag instead of the per-call router identity, which is absent when metering is off: a router lane without metering sent vLLM's `enable_thinking`, the router added its own forced `reasoning_effort`, and vLLM rejected the pair with `400 conflict thinking settings`, turning every `/api/ask` into a 503.
 - One document's share of `top_k` can no longer starve the result set: the per-document cap yields to other documents when it would otherwise return fewer than `top_k` rows (#48).
 - The metering writer's liveness gauge is read when `/metrics` is scraped, after the recorder exists, instead of before it, so it no longer reports a healthy writer as absent (#49).
 - Background jobs owned by a dead process are swept, and the job heartbeat keeps beating while its work is still running rather than stopping at the first panic (#50).

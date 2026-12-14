@@ -150,8 +150,10 @@ api_key = "env:VLLM_LICENSE_TOKEN"   # sent as Authorization: Bearer <licence>
 regions = ["eu"]
 zdr = true
 timeout_ms = 15000            # behind care-bus (faq_ask gives up at 18 s); default 60000
-thinking = false              # chat_template_kwargs.enable_thinking (vLLM); on, the model can
-                              # spend the whole max_tokens budget reasoning; omit = not sent
+thinking = false              # the spelling follows `routed` (below): a routed lane sends the
+                              # router's enable_reasoning, any other lane sends vLLM's
+                              # chat_template_kwargs.enable_thinking. On, the model can spend the
+                              # whole max_tokens budget reasoning; omit = not sent
 temperature = 0.2             # omit = not sent (the server's default)
 routed = false                # chat only (refused on embed/rerank; tenants cannot set it): true =
                               # base_url is the inference-router, which bills the call: strata sends
