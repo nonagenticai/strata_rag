@@ -102,3 +102,33 @@ def test_results_row_for_partial_context_matches_is_true_abstention() -> None:
     assert row["abstain_reason"] == metrics.PARTIAL_ABSTAIN_REASON
     assert row["abstained"] is False
     assert row["abstained"] == metrics.row_is_true_abstention(row)
+
+
+def test_judge_rubric_rejects_an_answer_with_no_fact_of_its_own() -> None:
+    """The citation-only control fails at 7-9/50 because the rubric never said a marker is not an
+    answer. The clause is sent to the judge, and the judge's verdict on it is what the row keeps."""
+    import asyncio
+
+    import qa
+    from examples import Example
+
+    rubric = qa._CORRECTNESS_SYSTEM
+    assert "states no fact of its own" in rubric
+    assert "citation marker" in rubric
+    assert "restatement of the question" in rubric
+
+    seen: dict[str, object] = {}
+
+    class Capture:
+        async def judge_json(self, system: str, user: str, **k: object) -> dict[str, object]:
+            seen["system"] = system
+            seen["user"] = user
+            return {"correct": False, "reason": "a bare marker states no fact"}
+
+    ex = Example(id="x", benchmark="hotpotqa", question="q?", gold_answer="Paris")
+    row = asyncio.run(
+        qa.score(ex, "[2]", judge=Capture(), abstained=False)  # type: ignore[arg-type]
+    )
+    assert seen["system"] == rubric
+    assert "[2]" in str(seen["user"])
+    assert row["judge_correct"] == 0.0
