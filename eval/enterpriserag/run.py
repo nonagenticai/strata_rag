@@ -350,6 +350,13 @@ async def answer_one(
     routing = resp.get("routing") if isinstance(resp.get("routing"), dict) else None
     row.update(
         {
+            # The strategy the server reports it ran (`AskResponse.strategy`); None in
+            # retrieval-only mode or from a server that predates the field.
+            "strategy": (
+                resp.get("strategy")
+                if not args.retrieval_only and isinstance(resp.get("strategy"), str)
+                else None
+            ),
             "answer_chars": len(answer) if not args.retrieval_only else None,
             "n_citations": len(citations),
             "n_results": len(results),
@@ -421,7 +428,9 @@ async def run_async(
         "top_k": args.top_k,
         "route_mode": args.route_mode,
         "max_tokens": args.max_tokens,
-        "strategy": args.strategy or "single",
+        # The strategy the request named (None = the server's configured default). The effective
+        # strategy is read from every AskResponse.strategy and recorded below.
+        "strategy_requested": args.strategy,
         "instructions": args.instructions,
         "retrieval_only": args.retrieval_only,
         "concurrency": args.concurrency,
@@ -524,6 +533,7 @@ async def run_async(
             remaining = [q for q in selected if q.question_id not in resume_ok]
             sem = asyncio.Semaphore(args.concurrency)
             n_errors = 0
+            strategies_seen: set[str] = set()
 
             async def one(q: Question) -> tuple[dict[str, Any], dict[str, Any]]:
                 async with sem:
@@ -544,6 +554,8 @@ async def run_async(
                     af.write(json.dumps(ans, ensure_ascii=False) + "\n")
                     if "error" in row:
                         n_errors += 1
+                    if isinstance(row.get("strategy"), str):
+                        strategies_seen.add(row["strategy"])
                 rf.flush()
                 af.flush()
                 done_count = len(resume_ok)
@@ -553,6 +565,8 @@ async def run_async(
                         row, ans = await fut
                         done_count += 1
                         n_errors += "error" in row
+                        if isinstance(row.get("strategy"), str):
+                            strategies_seen.add(row["strategy"])
                         rf.write(json.dumps(row, ensure_ascii=False) + "\n")
                         af.write(json.dumps(ans, ensure_ascii=False) + "\n")
                         rf.flush()
@@ -569,6 +583,16 @@ async def run_async(
             meta["n_rows"] = len(selected)
             meta["n_errors"] = n_errors
             meta["n_resumed_questions"] = len(resume_ok)
+            seen = sorted(strategies_seen)
+            if len(seen) == 1:
+                meta["strategy"] = seen[0]
+            elif seen:
+                meta["strategy"] = "mixed"
+                meta["strategies_seen"] = seen
+            elif args.strategy is not None:
+                meta["strategy"] = args.strategy
+            else:
+                meta["strategy"] = "unreported"
 
             if not args.no_score:
                 summary = score.score_run(

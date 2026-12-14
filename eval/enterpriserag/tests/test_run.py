@@ -128,6 +128,8 @@ def _ask_responder(
                 "citations": ["c1"] if gold else [],
                 "results": results,
                 "routing": {"leaves": [STORE], "laya_consulted": False},
+                # Mirror the server: the effective strategy (the request's, else the default).
+                "strategy": body.get("strategy") or "multi_hop",
                 "timings_ms": {
                     "embed": 1,
                     "route": 0,
@@ -699,5 +701,10 @@ def test_instructions_and_strategy_are_sent_only_when_given(tmp_path: Path) -> N
         assert run.main(_args(data, corpus, tmp_path / "o", "--ingest", "gold")) == 0
     (body,) = bodies
     assert "instructions" not in body and "strategy" not in body
+    meta = json.loads((tmp_path / "o" / "meta.json").read_text())
+    assert meta["strategy_requested"] is None
+    assert meta["strategy"] == "multi_hop"
+    row = json.loads((tmp_path / "o" / "results.jsonl").read_text())
+    assert row["strategy"] == "multi_hop"
     # questions file is loadable through the same validation
     assert [q.question_id for q in load_questions(data)] == [rows[0]["question_id"]]
