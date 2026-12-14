@@ -1,0 +1,703 @@
+"""run.py against a mocked strata (respx): schema, cleanup, ingest modes, resume, retrieval."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+import run
+from constants import QUESTIONS_FILE
+from questions import load_questions
+
+BASE = "http://strata.test"
+ROOT = "00000000-0000-7000-8000-000000000001"
+STORE = "00000000-0000-7000-8000-0000000000aa"
+
+
+def _subset_questions(tmp_path: Path, rows: list[dict[str, Any]]) -> Path:
+    p = tmp_path / "questions.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return p
+
+
+def _first_rows(n: int) -> list[dict[str, Any]]:
+    lines = QUESTIONS_FILE.read_text().splitlines()[:n]
+    return [json.loads(line) for line in lines]
+
+
+def _make_corpus(tmp_path: Path, gold_dsids: list[str], extra: list[str] = ()) -> Path:
+    zip_path = tmp_path / "corpus.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for i, dsid in enumerate([*gold_dsids, *extra]):
+            zf.writestr(
+                f"{dsid}__slack_doc_{i}.txt",
+                f"Title {dsid}\n\nBody for {dsid}",
+            )
+    return zip_path
+
+
+def _mock_tree(mock: respx.MockRouter, *, existing_name: str | None = None) -> respx.Route:
+    mock.get("/health").respond(200, json={"status": "ok"})
+    stores: list[dict[str, Any]] = [
+        {"id": ROOT, "parent_id": None, "kind": "router", "name": "library"}
+    ]
+    if existing_name is not None:
+        stores.append({"id": STORE, "parent_id": ROOT, "kind": "leaf", "name": existing_name})
+    mock.get("/api/stores").respond(200, json={"stores": stores})
+    if existing_name is None:
+        mock.post("/api/stores").respond(201, json={"id": STORE, "parent_id": ROOT, "kind": "leaf"})
+    return mock.delete(f"/api/stores/{STORE}").respond(204)
+
+
+def _ingest_recorder(mock: respx.MockRouter, *, collision: bool = False) -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+    ids_by_source: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        source_id = body.get("source_id")
+        if collision and len(seen) == 2:
+            # identical-text dedup: second dsid gets the first document's id
+            document_id = next(iter(ids_by_source.values()))
+            return httpx.Response(
+                200, json={"status": "existing", "id": document_id, "source_id": source_id}
+            )
+        document_id = f"doc-{len(seen)}"
+        if source_id:
+            ids_by_source[source_id] = document_id
+        return httpx.Response(
+            201,
+            json={"status": "created", "id": document_id, "source_id": source_id},
+        )
+
+    mock.post(f"/api/stores/{STORE}/documents").mock(side_effect=handler)
+    return seen
+
+
+def _args(data: Path, corpus: Path, out: Path, *extra: str) -> list[str]:
+    return [
+        "--base-url",
+        BASE,
+        "--no-score",
+        "--data",
+        str(data),
+        "--corpus",
+        str(corpus),
+        "--out",
+        str(out),
+        *extra,
+    ]
+
+
+def _ask_responder(
+    rows: list[dict[str, Any]], *, fail_on_call: int | None = None
+) -> tuple[Any, list[dict[str, Any]]]:
+    bodies: list[dict[str, Any]] = []
+    by_question = {r["question"]: r for r in rows}
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        body = json.loads(request.content)
+        bodies.append(body)
+        if fail_on_call is not None and calls["n"] == fail_on_call:
+            return httpx.Response(502, json={"error": {"code": "upstream_unavailable"}})
+        q = by_question.get(body["query"])
+        gold = q["expected_doc_ids"] if q else []
+        results = [
+            {
+                "chunk_id": f"c{i}",
+                "document_id": f"doc-x{i}",
+                "source_id": dsid,
+                "store_path": ["library", "enterpriserag-questions"],
+                "text": "retrieved text must never appear in results.jsonl",
+            }
+            for i, dsid in enumerate(gold)
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "answer": f"Answer for {q['question_id']} [1]." if q else "Answer [1].",
+                "citations": ["c1"] if gold else [],
+                "results": results,
+                "routing": {"leaves": [STORE], "laya_consulted": False},
+                "timings_ms": {
+                    "embed": 1,
+                    "route": 0,
+                    "search": 2,
+                    "rerank": 3,
+                    "total": 7,
+                    "generate": 40,
+                },
+            },
+        )
+
+    return handler, bodies
+
+
+def test_store_name_is_deterministic() -> None:
+    assert run.store_name(Path("data/questions.jsonl")) == "enterpriserag-questions"
+    assert run.store_name(Path("/x/custom.jsonl")) == "enterpriserag-custom"
+
+
+def test_full_run_writes_erb_schema_text_free_results_meta_and_deletes_store(
+    tmp_path: Path,
+) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    gold = [d for r in rows for d in r["expected_doc_ids"]]
+    corpus = _make_corpus(tmp_path, gold, extra=["dsid_unrelated"])
+    out = tmp_path / "out"
+
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        delete = _mock_tree(mock)
+        ingest = _ingest_recorder(mock)
+        ask_handler, ask_bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        rc = run.main(
+            _args(
+                data,
+                corpus,
+                out,
+                "--ingest",
+                "gold",
+                "--instructions",
+                "Answer directly.",
+                "--strategy",
+                "scaffold",
+            )
+        )
+    assert rc == 0
+    assert delete.call_count == 1
+    # --ingest gold posts only the selected questions' gold documents
+    assert [b["source_id"] for b in ingest] == sorted(gold) or {
+        b["source_id"] for b in ingest
+    } == set(gold)
+    assert "dsid_unrelated" not in {b["source_id"] for b in ingest}
+    assert all("text" in b and "title" in b and "source" in b for b in ingest)
+    assert {b["source"] for b in ingest} <= {"slack"}
+    # ask request is flat and pins root_id to the benchmark leaf
+    assert len(ask_bodies) == 2
+    for body in ask_bodies:
+        assert body["root_id"] == STORE
+        assert body["top_k"] == 10
+        assert body["route_mode"] == "hybrid"
+        assert body["max_tokens"] == 1024
+        assert body["instructions"] == "Answer directly."
+        assert body["strategy"] == "scaffold"
+
+    # answers.jsonl is exactly ERB's schema, no question text
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    assert len(answers) == 2
+    for a in answers:
+        assert set(a) == {"question_id", "answer", "document_ids"}
+        assert a["question_id"].startswith("qst_")
+        assert a["answer"].startswith("Answer for")
+        assert isinstance(a["document_ids"], list)
+    assert answers[0]["document_ids"] == [rows[0]["expected_doc_ids"][0]]
+    assert answers[1]["document_ids"] == [rows[1]["expected_doc_ids"][0]]
+
+    # results.jsonl is text-free and carries per-question metrics
+    res_text = (out / "results.jsonl").read_text()
+    for r in rows:
+        assert r["question"] not in res_text
+        assert r["gold_answer"] not in res_text
+    assert "Answer for qst_" not in res_text
+    assert "retrieved text must never appear" not in res_text
+    results = [json.loads(x) for x in res_text.splitlines()]
+    assert [r["question_id"] for r in results] == [r["question_id"] for r in rows]
+    r0 = results[0]
+    assert r0["doc_recall"] == 1.0
+    assert r0["invalid_extra_docs"] == 0
+    assert r0["n_gold"] == 1 and r0["n_gold_retrieved"] == 1
+    assert r0["n_results"] == 1 and r0["n_documents_retrieved"] == 1
+    assert r0["n_citations"] == 1 and r0["answer_chars"] == len(answers[0]["answer"])
+    assert r0["latency_ms_query"] == 7.0 and r0["latency_ms_generate"] == 40.0
+    assert r0["leaves_used"] == 1 and r0["laya_consulted"] is False
+
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["store_id"] == STORE and meta["store_name"] == "enterpriserag-questions"
+    assert meta["ingest"] == "gold" and meta["quality_measurement"] is False
+    assert meta["ingest_stats"]["created"] == 2
+    assert meta["ingest_stats"]["gold_docs_found"] == 2
+    assert meta["ingest_stats"]["gold_docs_missing"] == 0
+    assert meta["n_rows"] == 2 and meta["n_errors"] == 0
+    assert meta["instructions"] == "Answer directly."
+    assert meta["strategy"] == "scaffold"
+    # checkpoint lines are {dsid, document_id, status}
+    ckpt = [json.loads(x) for x in (out / "ingest_checkpoint.jsonl").read_text().splitlines()]
+    assert len(ckpt) == 2
+    assert all(set(c) == {"dsid", "document_id", "status"} for c in ckpt)
+    assert {c["dsid"] for c in ckpt} == set(gold)
+
+
+def test_no_gold_questions_have_null_recall(tmp_path: Path) -> None:
+    row = _first_rows(1)[0]
+    no_gold = {
+        "question_id": "qst_0999",
+        "question_type": "info_not_found",
+        "source_types": [],
+        "question": "Is this answerable?",
+        "expected_doc_ids": [],
+        "gold_answer": "The answer must say it is not found.",
+        "answer_facts": ["The answer must state the query is not answerable."],
+    }
+    rows = [row, no_gold]
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, row["expected_doc_ids"])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, _ = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, corpus, out, "--ingest", "gold")) == 0
+    results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    by_id = {r["question_id"]: r for r in results}
+    assert by_id["qst_0999"]["doc_recall"] is None
+    assert by_id["qst_0999"]["invalid_extra_docs"] is None
+    assert by_id["qst_0999"]["n_gold"] == 0
+    assert by_id[row["question_id"]]["doc_recall"] == 1.0
+
+
+def test_error_rows_are_preserved_in_both_outputs(tmp_path: Path) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    gold = [d for r in rows for d in r["expected_doc_ids"]]
+    corpus = _make_corpus(tmp_path, gold)
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        delete = _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, _ = _ask_responder(rows, fail_on_call=2)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, corpus, out, "--ingest", "gold")) == 0
+        assert delete.call_count == 1
+    results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    assert len(results) == 2
+    errs = [r for r in results if "error" in r]
+    assert len(errs) == 1 and "HTTP 502" in errs[0]["error"]
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    assert len(answers) == 2
+    assert {a["question_id"] for a in answers} == {r["question_id"] for r in rows}
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["n_errors"] == 1 and meta["n_rows"] == 2
+
+
+def test_corpus_ingest_sends_every_document(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    gold = rows[0]["expected_doc_ids"]
+    corpus = _make_corpus(tmp_path, gold, extra=["dsid_unrelated"])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        ingest = _ingest_recorder(mock)
+        ask_handler, _ = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, corpus, out, "--ingest", "corpus")) == 0
+    assert {b["source_id"] for b in ingest} == {*gold, "dsid_unrelated"}
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["ingest"] == "corpus" and meta["quality_measurement"] is True
+    assert meta["ingest_stats"]["n_unique_dsids"] == 2
+
+
+def test_collision_falls_back_to_document_id_inverse(tmp_path: Path) -> None:
+    row = _first_rows(1)[0]
+    gold_dsid = row["expected_doc_ids"][0]
+    # Add a second question whose gold dsid shares the same text (simulated collision).
+    other_dsid = "dsid_c0ffee"
+    row2 = dict(row)
+    row2["question_id"] = "qst_0002"
+    row2["question"] = "Second question?"
+    row2["expected_doc_ids"] = [other_dsid]
+    rows = [row, row2]
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, [gold_dsid, other_dsid])
+    out = tmp_path / "out"
+
+    def ask(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        target = gold_dsid if body["query"] == row["question"] else other_dsid
+        if target == other_dsid:
+            # no source_id in this reply: the inverse document_id -> dsids must credit it
+            return httpx.Response(
+                200,
+                json={
+                    "answer": "Second [1].",
+                    "citations": ["c1"],
+                    "results": [{"chunk_id": "c1", "document_id": "doc-1"}],
+                    "timings_ms": {"total": 1, "generate": 1},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "answer": "First [1].",
+                "citations": ["c1"],
+                "results": [{"chunk_id": "c1", "document_id": "doc-1", "source_id": gold_dsid}],
+                "timings_ms": {"total": 1, "generate": 1},
+            },
+        )
+
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock, collision=True)
+        mock.post("/api/ask").mock(side_effect=ask)
+        assert run.main(_args(data, corpus, out, "--ingest", "gold")) == 0
+    answers = {
+        a["question_id"]: a
+        for a in (json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines())
+    }
+    assert answers["qst_0002"]["document_ids"] == [other_dsid]
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["ingest_stats"]["collision_docs"] == 1
+    assert meta["ingest_stats"]["existing"] == 1
+
+
+def test_store_deleted_when_ingest_fails(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        delete = _mock_tree(mock)
+        mock.post(f"/api/stores/{STORE}/documents").respond(
+            500, json={"error": {"code": "internal", "message": "boom"}}
+        )
+        with pytest.raises(Exception, match="HTTP 500"):
+            run.main(_args(data, corpus, tmp_path / "out", "--ingest", "gold"))
+        assert delete.call_count == 1
+
+
+def test_store_deleted_on_keyboard_interrupt(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        delete = _mock_tree(mock)
+        _ingest_recorder(mock)
+
+        def interrupt(request: httpx.Request) -> httpx.Response:
+            raise KeyboardInterrupt
+
+        mock.post("/api/ask").mock(side_effect=interrupt)
+        assert run.main(_args(data, corpus, tmp_path / "out", "--ingest", "gold")) == 130
+        assert delete.call_count == 1
+
+
+def test_keep_store_skips_delete(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        delete = _mock_tree(mock)
+        mock.post(f"/api/stores/{STORE}/documents").respond(500, json={})
+        with pytest.raises(Exception, match="HTTP 500"):
+            run.main(_args(data, corpus, tmp_path / "out", "--keep-store", "--ingest", "gold"))
+        assert delete.call_count == 0
+
+
+def test_existing_store_without_reuse_is_refused_and_not_deleted(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        mock.get("/health").respond(200, json={})
+        mock.get("/api/stores").respond(
+            200,
+            json={
+                "stores": [
+                    {"id": ROOT, "parent_id": None, "kind": "router", "name": "library"},
+                    {
+                        "id": STORE,
+                        "parent_id": ROOT,
+                        "kind": "leaf",
+                        "name": "enterpriserag-questions",
+                    },
+                ]
+            },
+        )
+        delete = mock.delete(f"/api/stores/{STORE}").respond(204)
+        with pytest.raises(RuntimeError, match="already exists"):
+            run.main(_args(data, corpus, tmp_path / "out", "--ingest", "gold"))
+        assert delete.call_count == 0
+
+
+def test_ingest_checkpoint_resume_skips_done_dsids(tmp_path: Path) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    gold = [d for r in rows for d in r["expected_doc_ids"]]
+    resumed_dsid, remaining_dsid = gold[0], gold[1]
+    corpus = _make_corpus(tmp_path, gold)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "ingest_checkpoint.jsonl").write_text(
+        json.dumps({"dsid": resumed_dsid, "document_id": "doc-resumed", "status": "created"}) + "\n"
+    )
+    ask_bodies: list[dict[str, Any]] = []
+
+    def ask(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        ask_bodies.append(body)
+        if body["query"] == rows[0]["question"]:
+            # no source_id: resolves through the checkpoint-populated inverse index
+            results = [{"chunk_id": "c1", "document_id": "doc-resumed"}]
+        else:
+            results = [{"chunk_id": "c2", "document_id": "doc-2", "source_id": remaining_dsid}]
+        return httpx.Response(
+            200,
+            json={
+                "answer": "A [1].",
+                "citations": ["c1"],
+                "results": results,
+                "timings_ms": {"total": 2, "generate": 3},
+            },
+        )
+
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        delete = _mock_tree(mock, existing_name="enterpriserag-questions")
+        ingest = _ingest_recorder(mock)
+        mock.post("/api/ask").mock(side_effect=ask)
+        rc = run.main(
+            _args(
+                data,
+                corpus,
+                out,
+                "--ingest",
+                "gold",
+                "--resume",
+                "--reuse-store",
+            )
+        )
+        assert rc == 0
+        assert delete.call_count == 1
+    # only the not-yet-checkpointed dsid was POSTed
+    assert [b["source_id"] for b in ingest] == [remaining_dsid]
+    answers = {
+        a["question_id"]: a
+        for a in (json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines())
+    }
+    assert answers[rows[0]["question_id"]]["document_ids"] == [resumed_dsid]
+    assert answers[rows[1]["question_id"]]["document_ids"] == [remaining_dsid]
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["ingest_stats"]["resumed"] == 1
+    assert meta["ingest_stats"]["created"] == 1
+    assert meta["store_reused"] is True
+
+
+def test_resume_by_question_id_skips_completed_and_retries_errors(tmp_path: Path) -> None:
+    rows = _first_rows(3)
+    data = _subset_questions(tmp_path, rows)
+    gold = [d for r in rows for d in r["expected_doc_ids"]]
+    corpus = _make_corpus(tmp_path, gold)
+    out = tmp_path / "out"
+    out.mkdir()
+    # qst_0001 completed; qst_0002 errored last time -> both parts of the contract
+    done_row = {
+        "question_id": rows[0]["question_id"],
+        "question_type": "basic",
+        "doc_recall": 1.0,
+    }
+    err_row = {
+        "question_id": rows[1]["question_id"],
+        "question_type": "basic",
+        "error": "StrataApiError: HTTP 502",
+    }
+    (out / "results.jsonl").write_text(json.dumps(done_row) + "\n" + json.dumps(err_row) + "\n")
+    (out / "answers.jsonl").write_text(
+        json.dumps(
+            {
+                "question_id": rows[0]["question_id"],
+                "answer": "Old answer [1].",
+                "document_ids": [rows[0]["expected_doc_ids"][0]],
+            }
+        )
+        + "\n"
+        + json.dumps({"question_id": rows[1]["question_id"], "answer": "", "document_ids": []})
+        + "\n"
+    )
+
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, ask_bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, corpus, out, "--ingest", "gold", "--resume")) == 0
+
+    asked_queries = {b["query"] for b in ask_bodies}
+    assert rows[0]["question"] not in asked_queries  # already completed
+    assert rows[1]["question"] in asked_queries  # error row is retried
+    assert rows[2]["question"] in asked_queries
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    by_id = {a["question_id"]: a for a in answers}
+    assert len(answers) == 3
+    assert by_id[rows[0]["question_id"]]["answer"] == "Old answer [1]."
+    assert by_id[rows[1]["question_id"]]["answer"].startswith("Answer for")
+    results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    assert len(results) == 3
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["n_resumed_questions"] == 1
+    assert meta["n_rows"] == 3 and meta["n_errors"] == 0
+
+
+def test_retrieval_only_uses_query_without_generation(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    out = tmp_path / "out"
+    query_bodies: list[dict[str, Any]] = []
+
+    def query(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        query_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "chunk_id": "c1",
+                        "document_id": "doc-1",
+                        "source_id": rows[0]["expected_doc_ids"][0],
+                    }
+                ],
+                "routing": {"leaves": [STORE], "laya_consulted": False},
+                "timings_ms": {"total": 5, "rerank": 2},
+            },
+        )
+
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        delete = _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_route = mock.post("/api/ask").respond(500, json={})
+        mock.post("/api/query").mock(side_effect=query)
+        assert run.main(_args(data, corpus, out, "--ingest", "gold", "--retrieval-only")) == 0
+        assert ask_route.call_count == 0
+        assert delete.call_count == 1
+
+    (body,) = query_bodies
+    assert body["query"] == rows[0]["question"]
+    assert body["top_k"] == 10 and body["route_mode"] == "hybrid"
+    assert body["root_id"] == STORE
+    assert "max_tokens" not in body
+    assert "instructions" not in body and "strategy" not in body
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    assert answers[0]["answer"] == ""
+    assert answers[0]["document_ids"] == [rows[0]["expected_doc_ids"][0]]
+    res = json.loads((out / "results.jsonl").read_text())
+    assert res["answer_chars"] is None and res["n_citations"] == 0
+    assert res["doc_recall"] == 1.0
+    assert res["latency_ms_query"] == 5.0
+
+
+def test_parser_rejects_generation_knobs_in_retrieval_only(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        run.parse_args(
+            ["--corpus", "x.zip", "--retrieval-only", "--instructions", "hi", "--out", "o"]
+        )
+    with pytest.raises(SystemExit):
+        run.parse_args(
+            ["--corpus", "x.zip", "--retrieval-only", "--strategy", "scaffold", "--out", "o"]
+        )
+    with pytest.raises(SystemExit):
+        run.parse_args(["--corpus", "x.zip", "--out", "o"])  # no --no-score / --erb-repo
+    args = run.parse_args(["--corpus", "x.zip", "--no-score", "--out", "o"])
+    assert args.top_k == 10 and args.max_tokens == 1024
+    assert args.route_mode == "hybrid" and args.concurrency == 1
+    assert args.ingest == "corpus"
+
+
+def test_default_scoring_invokes_score_run_and_requires_valid_erb_repo(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    out = tmp_path / "out"
+    erb = tmp_path / "erb"
+    scorer = erb / "src" / "scripts" / "answer_evaluation" / "metrics_based_eval.py"
+    scorer.parent.mkdir(parents=True)
+    scorer.write_text("# fake\n")
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_score_run(**kw: Any) -> dict[str, Any]:
+        calls.append(kw)
+        return {
+            "results_file": str(kw["out_dir"] / "erb_results.json"),
+            "command": ["python", "-m", "metrics"],
+            "aggregate_stats": {"average_recall_pct": 100.0},
+            "question_type_stats": {"basic": {"count": 1}},
+        }
+
+    import score
+
+    monkeypatch.setattr(score, "score_run", fake_score_run)  # type: ignore[attr-defined]
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, _ = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        rc = run.main(
+            [
+                "--base-url",
+                BASE,
+                "--data",
+                str(data),
+                "--corpus",
+                str(corpus),
+                "--out",
+                str(out),
+                "--ingest",
+                "gold",
+                "--erb-repo",
+                str(erb),
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 1
+    assert calls[0]["answers_file"] == out / "answers.jsonl"
+    assert calls[0]["questions_file"] == data
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["scoring"]["aggregate_stats"]["average_recall_pct"] == 100.0
+
+    # Missing ERB checkout fails before any strata call.
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        mock.get("/health").respond(200, json={})
+        with pytest.raises(score.ScoreError, match="EnterpriseRAG-Bench"):
+            run.main(
+                [
+                    "--base-url",
+                    BASE,
+                    "--data",
+                    str(data),
+                    "--corpus",
+                    str(corpus),
+                    "--out",
+                    str(tmp_path / "bad"),
+                    "--erb-repo",
+                    str(tmp_path / "nope"),
+                ]
+            )
+
+
+def test_instructions_and_strategy_are_sent_only_when_given(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, corpus, tmp_path / "o", "--ingest", "gold")) == 0
+    (body,) = bodies
+    assert "instructions" not in body and "strategy" not in body
+    # questions file is loadable through the same validation
+    assert [q.question_id for q in load_questions(data)] == [rows[0]["question_id"]]

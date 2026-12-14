@@ -1,0 +1,629 @@
+"""Run the EnterpriseRAG-Bench benchmark against a live strata server.
+
+    uv run python run.py --corpus ~/data/erb/all_documents.zip --ingest corpus \\
+        --erb-repo ~/src/EnterpriseRAG-Bench --out runs/full
+
+Flow: create (or reuse) the deterministic leaf store ``enterpriserag-<data stem>``, stream-ingest
+documents (``--ingest corpus`` = the real measurement; ``--ingest gold`` = only the selected
+questions' ``expected_doc_ids``, a fast pipeline smoke that is NOT a quality measurement), ask
+each question through ``POST /api/ask`` (or ``POST /api/query`` with ``--retrieval-only``), map
+``results[].source_id`` back to ERB dsids, and write:
+
+* ``answers.jsonl`` — ERB schema, one row per question: ``{question_id, answer, document_ids}``
+* ``results.jsonl`` — text-free per-question metrics (timings, counts, doc recall, error rows)
+* ``meta.json``     — configuration, ingest statistics, store id, counts, score summary
+* ``ingest_checkpoint.jsonl`` — ``{dsid, document_id, status}`` for resumable ingest
+* ``score.json``    — ERB scorer summary (unless ``--no-score``; requires ``--erb-repo``)
+
+The store is DELETED at the end — also on error and Ctrl-C — unless ``--keep-store``: a leftover
+leaf under the root changes routing for every other strata query.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import score
+from constants import QUESTIONS_FILE
+from corpus import (
+    CorpusError,
+    Document,
+    filter_documents,
+    iter_corpus_specs,
+)
+from questions import Question, load_questions
+from strata_client import (
+    ASK_STRATEGIES,
+    ROUTE_MODES,
+    DocIndex,
+    StrataClient,
+    delete_store_sync,
+    map_results_to_dsids,
+)
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8092"
+STORE_DESCRIPTION = "EnterpriseRAG-Bench documents for benchmarking"
+CHECKPOINT_FILE = "ingest_checkpoint.jsonl"
+
+
+def store_name(data_file: Path) -> str:
+    """Deterministic leaf name for a question file: ``enterpriserag-<stem>``."""
+    return f"enterpriserag-{data_file.stem}"
+
+
+def log(msg: str) -> None:
+    print(f"[enterpriserag {datetime.now(UTC):%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="strata EnterpriseRAG-Bench benchmark")
+    ap.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    ap.add_argument(
+        "--tenant",
+        default=os.environ.get("STRATA_TENANT_ID") or None,
+        help="tenant uuid sent as X-Tenant-Id (default: $STRATA_TENANT_ID)",
+    )
+    ap.add_argument(
+        "--token",
+        default=os.environ.get("STRATA_API_TOKEN") or None,
+        help="service bearer (default: $STRATA_API_TOKEN)",
+    )
+    ap.add_argument("--data", type=Path, default=QUESTIONS_FILE)
+    ap.add_argument(
+        "--corpus",
+        action="append",
+        default=None,
+        metavar="PATH_OR_GLOB",
+        help="corpus path or glob (repeatable): parquet file/dir, ERB all_documents.zip, or an "
+        "ERB clone directory containing generated_data/",
+    )
+    ap.add_argument(
+        "--erb-repo",
+        type=Path,
+        default=None,
+        help="path to a pinned EnterpriseRAG-Bench checkout for official scoring",
+    )
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--top-k", type=int, default=10)
+    ap.add_argument("--route-mode", choices=ROUTE_MODES, default="hybrid")
+    ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument(
+        "--strategy",
+        choices=ASK_STRATEGIES,
+        default=None,
+        help="ask-only: opt-in answer strategy (AskRequest.strategy)",
+    )
+    ap.add_argument(
+        "--instructions",
+        default=None,
+        help="ask-only: instructions prepended to the server's system prompt",
+    )
+    ap.add_argument("--concurrency", type=int, default=1)
+    ap.add_argument("--limit", type=int, default=0, help="ask only the first N questions")
+    ap.add_argument(
+        "--ingest",
+        choices=("corpus", "gold"),
+        default="corpus",
+        help="corpus: ingest every document (real measurement); gold: ingest only the selected "
+        "questions' expected_doc_ids (fast pipeline smoke, NOT a quality measurement)",
+    )
+    ap.add_argument(
+        "--reuse-store",
+        action="store_true",
+        help="reuse an existing benchmark store (POSTs dedup; resume skips checkpointed dsids)",
+    )
+    ap.add_argument("--keep-store", action="store_true", help="do not delete the store at the end")
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume ingest from ingest_checkpoint.jsonl and skip question_ids already answered",
+    )
+    ap.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="POST /api/query instead of /api/ask (no generated answer)",
+    )
+    ap.add_argument("--no-score", action="store_true", help="skip the ERB scorer subprocess")
+    ap.add_argument(
+        "--erb-args",
+        default="",
+        help="extra arguments appended to ERB's metrics_based_eval command (shell-split)",
+    )
+    args = ap.parse_args(argv)
+    if not args.corpus:
+        ap.error("--corpus is required (parquet path/dir, ERB zip, or ERB clone directory)")
+    if not 1 <= args.top_k <= 50:
+        ap.error("--top-k must be 1..50 (strata's MAX_TOP_K)")
+    if args.max_tokens < 1:
+        ap.error("--max-tokens must be >= 1")
+    if args.concurrency < 1:
+        ap.error("--concurrency must be >= 1")
+    if args.limit < 0:
+        ap.error("--limit must be >= 0")
+    if args.instructions is not None:
+        if args.retrieval_only:
+            ap.error("--instructions needs generation; /api/query has no instructions field")
+        if not args.instructions.strip():
+            ap.error("--instructions must not be blank")
+    if args.strategy is not None and args.retrieval_only:
+        ap.error("--strategy needs generation; /api/query has no strategy field")
+    if not args.no_score and args.erb_repo is None:
+        ap.error("--erb-repo is required unless --no-score (or pass --no-score for a no-score run)")
+    return args
+
+
+@dataclass
+class RunState:
+    """Shared with the sync ``finally`` so cleanup survives a dead event loop."""
+
+    store_id: str | None = None
+    created_store: bool = False
+    index: DocIndex = field(default_factory=DocIndex)
+
+
+@dataclass
+class IngestStats:
+    n_documents_seen: int = 0
+    n_unique_dsids: int = 0
+    resumed: int = 0
+    created: int = 0
+    existing: int = 0
+
+
+def _f(x: Any) -> float | None:
+    return float(x) if isinstance(x, int | float) else None
+
+
+def _load_checkpoint(path: Path) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    if not path.is_file():
+        return rows
+    with path.open(encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"{path}:{lineno}: invalid checkpoint JSON: {e}") from e
+            if not isinstance(raw, dict):
+                raise RuntimeError(f"{path}:{lineno}: checkpoint row must be an object")
+            dsid = raw.get("dsid")
+            document_id = raw.get("document_id")
+            status = raw.get("status") or "existing"
+            if not isinstance(dsid, str) or not dsid or not isinstance(document_id, str):
+                raise RuntimeError(f"{path}:{lineno}: checkpoint row needs dsid and document_id")
+            rows.append({"dsid": dsid, "document_id": document_id, "status": str(status)})
+    return rows
+
+
+async def ingest_documents(
+    client: StrataClient,
+    store_id: str,
+    documents: Iterable[Document],
+    index: DocIndex,
+    *,
+    concurrency: int,
+    resume_map: dict[str, str],
+    checkpoint_fh: Any,
+) -> IngestStats:
+    """Bounded-concurrency streaming ingest with a resumable checkpoint line per document."""
+    stats = IngestStats()
+    sem = asyncio.Semaphore(concurrency)
+    seen: set[str] = set()
+    pending: set[asyncio.Task[tuple[Document, dict[str, Any]]]] = set()
+
+    async def one(doc: Document) -> tuple[Document, dict[str, Any]]:
+        async with sem:
+            out = await client.ingest(
+                store_id,
+                text=doc.text,
+                source=doc.source_type or "enterpriserag",
+                title=doc.title,
+                source_id=doc.dsid,
+            )
+            return doc, out
+
+    it: Iterator[Document] = iter(documents)
+    exhausted = False
+
+    def record(doc: Document, out: dict[str, Any]) -> None:
+        document_id = str(out.get("id") or "")
+        raw_status = str(out.get("status") or "")
+        status = "created" if raw_status == "created" else "existing"
+        index.add(document_id, doc.dsid, status)
+        if status == "created":
+            stats.created += 1
+        else:
+            stats.existing += 1
+        rec = {"dsid": doc.dsid, "document_id": document_id, "status": status}
+        checkpoint_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        checkpoint_fh.flush()
+
+    try:
+        while not exhausted or pending:
+            while not exhausted and len(pending) < max(concurrency * 2, 1):
+                try:
+                    doc = next(it)
+                except StopIteration:
+                    exhausted = True
+                    break
+                stats.n_documents_seen += 1
+                if doc.dsid in seen:
+                    continue
+                seen.add(doc.dsid)
+                stats.n_unique_dsids += 1
+                if doc.dsid in resume_map:
+                    stats.resumed += 1
+                    continue
+                pending.add(asyncio.create_task(one(doc)))
+            if pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    doc, out = task.result()
+                    record(doc, out)
+    except BaseException:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        raise
+    return stats
+
+
+async def answer_one(
+    client: StrataClient,
+    question: Question,
+    *,
+    args: argparse.Namespace,
+    store_id: str,
+    index: DocIndex,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    row: dict[str, Any] = {
+        "question_id": question.question_id,
+        "question_type": question.question_type,
+        "source_types": list(question.source_types),
+        "route_mode": args.route_mode,
+        "top_k": args.top_k,
+        "ingest": args.ingest,
+    }
+    answer_row: dict[str, Any] = {
+        "question_id": question.question_id,
+        "answer": "",
+        "document_ids": [],
+    }
+    t0 = time.perf_counter()
+    try:
+        if args.retrieval_only:
+            resp = await client.query(
+                question.question,
+                top_k=args.top_k,
+                route_mode=args.route_mode,
+                root_id=store_id,
+            )
+        else:
+            resp = await client.ask(
+                question.question,
+                top_k=args.top_k,
+                route_mode=args.route_mode,
+                root_id=store_id,
+                max_tokens=args.max_tokens,
+                instructions=args.instructions,
+                strategy=args.strategy,
+            )
+    except Exception as e:  # one failed question is a counted error row, never dropped
+        row["error"] = f"{type(e).__name__}: {e}"[:500]
+        row["latency_ms_e2e"] = (time.perf_counter() - t0) * 1000.0
+        return row, answer_row
+    row["latency_ms_e2e"] = (time.perf_counter() - t0) * 1000.0
+
+    results = list(resp.get("results") or [])
+    gold = list(question.expected_doc_ids)
+    doc_ids = map_results_to_dsids(results, index, gold)
+    gold_set = set(gold)
+    retrieved_set = set(doc_ids)
+    if gold_set:
+        matched = len(gold_set & retrieved_set)
+        recall: float | None = matched / len(gold_set)
+        invalid_extra: int | None = len(retrieved_set - gold_set)
+    else:
+        matched = 0
+        recall = None
+        invalid_extra = None
+
+    if args.retrieval_only:
+        answer = ""
+        citations: list[Any] = []
+    else:
+        answer = str(resp.get("answer") or "")
+        citations = list(resp.get("citations") or [])
+    timings = resp.get("timings_ms") or {}
+    routing = resp.get("routing") if isinstance(resp.get("routing"), dict) else None
+    row.update(
+        {
+            "answer_chars": len(answer) if not args.retrieval_only else None,
+            "n_citations": len(citations),
+            "n_results": len(results),
+            "n_documents_retrieved": len(doc_ids),
+            "n_gold": len(gold),
+            "n_gold_retrieved": matched,
+            "doc_recall": recall,
+            "invalid_extra_docs": invalid_extra,
+            "leaves_used": len(routing.get("leaves") or []) if routing else None,
+            "laya_consulted": routing.get("laya_consulted") if routing else None,
+            "latency_ms_query": _f(timings.get("total")),
+            "latency_ms_generate": _f(timings.get("generate")),
+            "timings_ms": {
+                k: _f(timings.get(k))
+                for k in ("embed", "route", "search", "rerank", "total", "generate")
+            },
+        }
+    )
+    answer_row["answer"] = answer
+    answer_row["document_ids"] = doc_ids
+    return row, answer_row
+
+
+def _resume_rows(
+    results_path: Path, answers_path: Path, selected_ids: set[str]
+) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+    """Previously answered question_ids (error rows are retried, never skipped)."""
+    results: dict[str, dict[str, Any]] = {}
+    if results_path.is_file():
+        for line in results_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            qid = row.get("question_id")
+            if isinstance(qid, str) and qid in selected_ids and "error" not in row:
+                results[qid] = row
+    answers: dict[str, dict[str, Any]] = {}
+    if answers_path.is_file():
+        for line in answers_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            qid = row.get("question_id")
+            if isinstance(qid, str) and qid in selected_ids:
+                answers[qid] = row
+    return {qid: (row, answers[qid]) for qid, row in results.items() if qid in answers}
+
+
+async def run_async(
+    args: argparse.Namespace,
+    state: RunState,
+    *,
+    documents: Iterable[Document] | None = None,
+    gold_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    questions = load_questions(args.data)
+    selected = questions[: args.limit] if args.limit > 0 else questions
+    args.out.mkdir(parents=True, exist_ok=True)
+    if not args.no_score:
+        score.validate_erb_repo(args.erb_repo)
+
+    meta: dict[str, Any] = {
+        "started_at": datetime.now(UTC).isoformat(),
+        "base_url": args.base_url,
+        "data": str(args.data),
+        "corpus": list(args.corpus),
+        "ingest": args.ingest,
+        "quality_measurement": args.ingest == "corpus",
+        "top_k": args.top_k,
+        "route_mode": args.route_mode,
+        "max_tokens": args.max_tokens,
+        "strategy": args.strategy or "single",
+        "instructions": args.instructions,
+        "retrieval_only": args.retrieval_only,
+        "concurrency": args.concurrency,
+        "limit": args.limit,
+        "n_questions_total": len(questions),
+        "n_questions_selected": len(selected),
+        "erb_repo": str(args.erb_repo) if args.erb_repo and not args.no_score else None,
+        "auth": {"bearer": args.token is not None, "tenant": args.tenant},
+    }
+
+    selected_gold_ids = {d for q in selected for d in q.expected_doc_ids}
+    try:
+        async with StrataClient(args.base_url, token=args.token, tenant=args.tenant) as client:
+            meta["health"] = await client.health()
+            name = store_name(args.data)
+            existing = await client.find_store(name)
+            if existing and not args.reuse_store:
+                raise RuntimeError(
+                    f"store {name!r} ({existing['id']}) already exists; pass --reuse-store "
+                    "or delete it (DELETE /api/stores/<id>) first"
+                )
+            if existing:
+                state.store_id = str(existing["id"])
+                log(f"reusing store {state.store_id}")
+            else:
+                created = await client.create_leaf(name, STORE_DESCRIPTION)
+                state.store_id = str(created["id"])
+                state.created_store = True
+                log(f"created store {state.store_id} (parent {created.get('parent_id')})")
+            meta["store_id"] = state.store_id
+            meta["store_name"] = name
+            meta["store_reused"] = bool(existing)
+
+            checkpoint_path = args.out / CHECKPOINT_FILE
+            resume_map: dict[str, str] = {}
+            active_checkpoint_resume = bool(args.resume and existing and checkpoint_path.is_file())
+            if active_checkpoint_resume:
+                for rec in _load_checkpoint(checkpoint_path):
+                    if rec["dsid"] in resume_map:
+                        continue
+                    resume_map[rec["dsid"]] = rec["document_id"]
+                    state.index.add(rec["document_id"], rec["dsid"], rec["status"], count=False)
+
+            if documents is not None:
+                doc_iter: Iterable[Document] = documents
+                gold_found: set[str] = set()
+            elif args.ingest == "gold":
+                wanted = gold_ids if gold_ids is not None else selected_gold_ids
+                gold_found = set()
+
+                def tracked_gold() -> Iterator[Document]:
+                    for doc in filter_documents(iter_corpus_specs(args.corpus), wanted):
+                        gold_found.add(doc.dsid)
+                        yield doc
+
+                doc_iter = tracked_gold()
+            else:
+                doc_iter = iter_corpus_specs(args.corpus)
+                gold_found = set()
+
+            checkpoint_mode = "a" if active_checkpoint_resume else "w"
+            t_ingest = time.perf_counter()
+            with checkpoint_path.open(checkpoint_mode, encoding="utf-8") as ckpt:
+                istats = await ingest_documents(
+                    client,
+                    state.store_id,
+                    doc_iter,
+                    state.index,
+                    concurrency=args.concurrency,
+                    resume_map=resume_map,
+                    checkpoint_fh=ckpt,
+                )
+            ingest_meta: dict[str, Any] = {
+                "mode": args.ingest,
+                "n_documents_seen": istats.n_documents_seen,
+                "n_unique_dsids": istats.n_unique_dsids,
+                "resumed": istats.resumed,
+                "created": istats.created,
+                "existing": istats.existing,
+                "n_documents_indexed": len(state.index.sources),
+                "collision_docs": state.index.collision_docs(),
+                "collided_dsids": state.index.collided_dsids(),
+                "seconds": round(time.perf_counter() - t_ingest, 1),
+                "checkpoint_file": str(checkpoint_path),
+            }
+            if args.ingest == "gold":
+                wanted = gold_ids if gold_ids is not None else selected_gold_ids
+                ingest_meta["gold_docs_expected"] = len(wanted)
+                ingest_meta["gold_docs_found"] = len(gold_found)
+                ingest_meta["gold_docs_missing"] = len(wanted - gold_found)
+                if wanted - gold_found:
+                    log(f"WARNING: {len(wanted - gold_found)} gold dsid(s) not found in corpus")
+            meta["ingest_stats"] = ingest_meta
+            log(f"ingest: {ingest_meta}")
+
+            res_path = args.out / "results.jsonl"
+            ans_path = args.out / "answers.jsonl"
+            selected_ids = {q.question_id for q in selected}
+            resume_ok = _resume_rows(res_path, ans_path, selected_ids) if args.resume else {}
+            remaining = [q for q in selected if q.question_id not in resume_ok]
+            sem = asyncio.Semaphore(args.concurrency)
+            n_errors = 0
+
+            async def one(q: Question) -> tuple[dict[str, Any], dict[str, Any]]:
+                async with sem:
+                    return await answer_one(
+                        client, q, args=args, store_id=state.store_id or "", index=state.index
+                    )
+
+            with (
+                res_path.open("w", encoding="utf-8") as rf,
+                ans_path.open("w", encoding="utf-8") as af,
+            ):
+                for q in selected:
+                    pair = resume_ok.get(q.question_id)
+                    if pair is None:
+                        continue
+                    row, ans = pair
+                    rf.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    af.write(json.dumps(ans, ensure_ascii=False) + "\n")
+                    if "error" in row:
+                        n_errors += 1
+                rf.flush()
+                af.flush()
+                done_count = len(resume_ok)
+                tasks = [asyncio.create_task(one(q)) for q in remaining]
+                try:
+                    for fut in asyncio.as_completed(tasks):
+                        row, ans = await fut
+                        done_count += 1
+                        n_errors += "error" in row
+                        rf.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        af.write(json.dumps(ans, ensure_ascii=False) + "\n")
+                        rf.flush()
+                        af.flush()
+                        log(
+                            f"{done_count}/{len(selected)} {row['question_id']} "
+                            f"recall={row.get('doc_recall')} err={'error' in row}"
+                        )
+                except BaseException:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            meta["n_rows"] = len(selected)
+            meta["n_errors"] = n_errors
+            meta["n_resumed_questions"] = len(resume_ok)
+
+            if not args.no_score:
+                summary = score.score_run(
+                    erb_repo=args.erb_repo,
+                    answers_file=ans_path,
+                    questions_file=args.data,
+                    out_dir=args.out,
+                    erb_args=args.erb_args,
+                )
+                meta["scoring"] = {
+                    "score_file": str(args.out / "score.json"),
+                    "results_file": summary.get("results_file"),
+                    "command": summary.get("command"),
+                    "aggregate_stats": summary.get("aggregate_stats"),
+                    "question_type_stats": summary.get("question_type_stats"),
+                }
+                print(score.format_summary(summary))
+    finally:
+        meta["finished_at"] = datetime.now(UTC).isoformat()
+        (args.out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    state = RunState()
+    rc = 1
+    try:
+        meta = asyncio.run(run_async(args, state))
+        log(f"done: {meta.get('n_rows')} rows, {meta.get('n_errors')} errors -> {args.out}")
+        rc = 0
+    except KeyboardInterrupt:
+        log("interrupted")
+        rc = 130
+    except CorpusError as e:
+        log(f"corpus error: {e}")
+        raise
+    finally:
+        if state.store_id and not args.keep_store:
+            try:
+                gone = delete_store_sync(
+                    args.base_url,
+                    state.store_id,
+                    token=args.token,
+                    tenant=args.tenant,
+                )
+                log(f"deleted store {state.store_id}" if gone else "store already gone")
+            except Exception as e:
+                log(f"FAILED to delete store {state.store_id}: {e} - delete it by hand")
+                rc = rc or 1
+        elif state.store_id:
+            log(f"kept store {state.store_id} (--keep-store)")
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
