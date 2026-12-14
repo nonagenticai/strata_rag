@@ -1,3 +1,76 @@
+# The second-hop arm and the reasoning switch — 2026-12-14 (n=150)
+
+Two things happened on this date: the merged `multi_hop` arm (#84) was measured on the 150-row
+decision set, and the reasoning switch that had blocked the generation arms since 12-14 was
+diagnosed and fixed. Raw text-free rows, the paired report and the provenance:
+`results/2026-12-14-second-hop/`.
+
+## The reasoning switch was not the model — it was the client's spelling
+
+With `thinking = true`, every `/api/ask` failed as `503 generation_unavailable` from a router 400
+in about 1 s, and the identical body posted by hand returned 200. The measured cause, reproduced
+from a pod in `strata-rag`:
+
+1. strata chose the thinking *spelling* from whether the call carried a `RouterIdentity`
+   (`src/clients/chat.rs`), and that identity is absent whenever metering is off. A router lane
+   with metering off therefore sent vLLM's `chat_template_kwargs.enable_thinking`;
+2. the router's `pgx-local` forces its own dialect and inserted `chat_template_kwargs
+   .reasoning_effort = "none"` **without removing the caller's key**;
+3. vLLM rejected the pair with `400 {"error":{"message":"conflict thinking settings:
+   enable_thinking=True reasoning_effort='off'"}}`.
+
+Fix, merged as #85: the spelling is a property of the lane's `[default.chat] routed` config, and
+the per-call identity only decides whether the billing headers are attached. Verified on the fixed
+image `sha-9be624d` with `thinking = true`: a real ask returns 200 with a non-empty answer. The
+router-side hardening (drop the redundant spelling when a dialect is forced, and log every refusal
+with its reason) is queued as conveyor#2550 — the router logs no refusal at all today.
+
+## The second-hop arm (`multi_hop`, #84)
+
+| cell | n | n_scored | n_errors | recall@5 | recall@10 | judge_correct | abstain | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| control `single` | 150 | 149 | 1 | 0.919 | 0.943 | 0.866 (129/149) | 1 | 5,832 ms | 10,828 ms |
+| `multi_hop` (as run) | 150 | 147 | 3 | 0.918 | 0.942 | 0.918 (135/147) | 0 | 17,984 ms | 31,598 ms |
+| `multi_hop` (the 3 errors re-run) | 150 | 150 | 0 | 0.920 | 0.943 | 0.920 (138/150) | 0 | — | — |
+
+Paired by question: 13W/5L/128T as run (p=0.096); **16W/5L/128T with the three transient router
+502 rows re-run in place** (each was a control win; all three came back correct) — net +11, exact
+sign-test **p=0.027**, which clears the pre-registered bar. Recall is unchanged by construction:
+the step-retrieved documents are appended after the first ranking, so the gain is evidence in the
+answer prompt, not in the top-5 recall metric. 0 plan fallbacks; latency is 3× the single pass.
+
+## The reasoning arm (`thinking = true`)
+
+Now that #85 makes the switch reach the router, the arm the earlier records could not run was
+measured on the fixed image (`sha-9be624d`), single strategy, n=150:
+
+| cell | n | err | recall@5 | recall@10 | judge_correct | abstain | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|
+| control (thinking off, `sha-349c946`) | 149 | 1 | 0.919 | 0.943 | 0.866 (129/149) | 1 | 5,832 ms | 10,828 ms |
+| `thinking = true` (`sha-9be624d`) | 150 | 0 | 0.920 | 0.943 | 0.887 (133/150) | 0 | 13,904 ms | 30,931 ms |
+
+Paired by question: 4W / 1L / 144T (net +3), exact sign-test p=0.375 — **below the pre-registered
+bar; not landed**. The reasoning mode adds ~8 s per answer and moves the judge 2.1 points, but at
+this sample the effect is not distinguishable from noise. It stays opt-in (`[default.chat]
+thinking = false`), recorded as a near-miss; a `multi_hop + thinking` arm is the untried
+combination.
+
+Comparability: the two cells ran on different images (349c946 vs 9be624d). The only behavioural
+difference is the thinking spelling, which is inert when `thinking = false`, so the control stands;
+raw rows: `results/2026-12-14-thinking/`.
+
+## Judge v2
+
+The cells above were judged with the v1 rubric (citation-only 9/50, as in every record). The v2
+rubric (an answer that states no fact of its own is incorrect) zeroes the citation-only control
+(0/50, positive 50/50, negative 0/50) and leaves the saved control answers' judge_correct
+unchanged at 0.866 — so both the v1 columns and every earlier record stay comparable (PR #86).
+
+## Landing
+
+`STRATA_ASK_STRATEGY=multi_hop` in gitops PR #5682, on the measured win above; rollback is the one
+line.
+
 # The scaffold strategy — 2026-12-13 (n=50 and n=150)
 
 The first measurement of `strategy: "scaffold"` (#82, image `sha-d11fead`): one planning completion

@@ -89,3 +89,25 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
           uv run basedpyright
+
+  # The EnterpriseRAG-Bench harness (eval/enterpriserag) is a second offline Python eval project
+  # alongside HotpotQA. Its tests are respx-mocked and never touch network or a real ERB checkout.
+  # NOT a required check - the ruleset names only `ci / checks`, `ci / no-private-refs` and
+  # `ci / secret-scan`, so adding a job here cannot change what blocks a merge.
+  eval-tests-enterpriserag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pinned to the uv that generated eval/enterpriserag/uv.lock.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.10"
+      - name: pytest, ruff, basedpyright
+        working-directory: eval/enterpriserag
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          uv run pytest -q
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run basedpyright
