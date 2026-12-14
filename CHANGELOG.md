@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- HotpotQA live-default record 2026-12-14 (image `sha-f2bc6a3`, judge v2): n=150 paired live default vs single 17W/5L/128T, p=0.0169 (judge 0.9267 vs 0.8467); n=50 matrix under `multi_hop` (leaf 0.980 recall@5, tree/embed 0.940, tree/hybrid 0.930); 0 errors in all 7 cells; see `eval/hotpotqa/RESULTS.md`.
 - EnterpriseRAG-Bench 2026-12-14 record: the first official-scorer run (500 questions, gold scope, `multi_hop` live default, `local-llm` judge via `judge_shim.py`): combined correctness×completeness 79.55, correctness 83.80 %, completeness 85.28 %, 500/500 scored; full-corpus ingest is blocked by the 1 M-token leaf guard and a measured 1.0–1.4 docs/s ingest rate (~4–6 days) and is recorded in `eval/enterpriserag/RESULTS.md`.
 - `eval/enterpriserag/judge_shim.py`, a loopback Anthropic-Messages bridge that lets ERB's official scorer run against the estate's OpenAI-vLLM endpoint (no external provider key; `local-llm` judge), clamping ERB's hardcoded `max_tokens` 64000.
 - `/api/ask` and `/api/ask/stream` report the effective `strategy` (`"single"`, `"scaffold"` or `"multi_hop"`) in the response, and both eval harnesses record it from the reply instead of assuming `single` when no `--strategy` flag is passed.

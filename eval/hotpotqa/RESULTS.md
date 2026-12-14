@@ -1,3 +1,70 @@
+# Live-default record — 2026-12-14 (merged image, `multi_hop` default, judge v2)
+
+This is the post-merge record: `STRATA_ASK_STRATEGY=multi_hop` is the live default, both eval
+harnesses read the effective strategy from `AskResponse.strategy` (#94), and the judge is rubric
+v2 (#86). Image `ghcr.io/nonagenticai/strata-rag:sha-f2bc6a3` (`sha256:0d3f5326…` — the digest
+serving the production pod), ephemeral production-limit bench on mf1, concurrency 1, providers
+pinned chat to `local-llm`. Raw rows, meta and provenance: `results/2026-12-14-live/`.
+
+## Judge controls (v2)
+
+`judge-controls.json`: positive 50/50 (bound ≥48), negative 0/50 (bound ≤2), citation-only 0/50
+(bound ≤0) — all pass. Every cell served `local-llm` / `pgx-local`, 0 judge failures, 0 error
+rows.
+
+## n=50 matrix — live default (`multi_hop`)
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | F1 | cover_em | judge_correct | abstain | leaves | laya | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| leaf/hybrid | 50 | 0 | 0.980 | 0.990 | 0.953 | 0.980 | 0.120 | 0.840 | 0.880 | 0.000 | 1.00 | 0 | 12,899 ms | 19,209 ms |
+| tree/embed | 50 | 0 | 0.940 | 0.960 | 0.924 | 0.950 | 0.117 | 0.820 | 0.840 | 0.020 | 3.08 | 0 | 13,768 ms | 20,624 ms |
+| tree/laya | 50 | 0 | 0.930 | 0.960 | 0.923 | 0.950 | 0.119 | 0.800 | 0.840 | 0.040 | 4.14 | 50 | 13,818 ms | 18,901 ms |
+| tree/hybrid | 50 | 0 | 0.930 | 0.960 | 0.923 | 0.950 | 0.117 | 0.840 | 0.880 | 0.040 | 3.66 | 26 | 14,184 ms | 20,656 ms |
+| tree/hybrid+expand | 50 | 0 | 0.940 | 0.960 | 0.924 | 0.950 | 0.117 | 0.820 | 0.880 | 0.020 | 3.62 | 26 | 30,980 ms | 194,190 ms |
+
+- **Retrieval is unchanged from the 2026-12-13 matrix** (same leaf scores, same tree scores, same
+  leaf counts): multi_hop adds step-retrieved evidence to the answer prompt, not to the ranking.
+- **Judge correctness moved within run noise**: leaf 0.880 vs 0.920, embed 0.840 vs 0.880, laya
+  0.840 vs 0.900, hybrid 0.880 vs 0.900, expand 0.880 vs 0.880 — differences of 0–3 questions per
+  50, and the judge rubric changed (v1 leniency is gone). The n=150 pair below is the
+  statistically powered comparison.
+- **Latency**: p50 ~13–14 s per question (multi_hop plan + answer) vs 4.6–5.0 s single in the
+  2026-12-13 record. `tree/hybrid+expand`'s p95 194 s is inflated by a shared embedding-service
+  outage during that cell (embed p50 20,276 ms / p95 153,162 ms vs 0–214 ms in every other
+  cell); its correctness/recall are unaffected.
+- `tree/laya` consults Laya on all 50 questions and routes 4.14 leaves mean; the hybrid cells
+  consult it on 26/50 and land at 3.62–3.66 leaves.
+
+## n=150 decision set — live default vs single control (paired)
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | F1 | cover_em | judge_correct | abstain | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| live default (`multi_hop`, no `--strategy`) | 150 | 0 | 0.9233 | 0.9467 | 0.915 | 0.971 | 0.119 | 0.880 | **0.9267** (139/150) | 0.000 | 20,179 ms | 32,068 ms |
+| control (`--strategy single`) | 150 | 0 | 0.9200 | 0.9433 | 0.914 | 0.971 | 0.111 | 0.800 | **0.8467** (127/150) | 0.007 | 5,845 ms | 8,978 ms |
+
+Paired by question id: **17 wins / 5 losses / 128 ties, exact two-sided sign test p = 0.0169**
+(net +12). Recall is unchanged (the step sources are appended for the answer prompt), and both
+cells are 0-error with every row reporting the strategy actually run (`multi_hop` / `single`).
+This is the first measurement where `meta.strategy` is read from the service rather than assumed.
+
+## Provenance and method
+
+| fact | value |
+|---|---|
+| repository / image | `nonagenticai/strata_rag` main `f2bc6a3` (eval-only on `6087e3f`); image `sha-f2bc6a3`, digest `sha256:0d3f5326…` — the live production pod digest |
+| instance | ephemeral `pg-bench` + `strata-bench`, namespace `strata-rag`, node `mf1`, limits 1 CPU / 1 GiB (production limits), reached by port-forward, auth off, tenant `…00b1` |
+| env | `STRATA_ASK_STRATEGY=multi_hop`; providers.toml pinned chat `local-llm` via inference-router, thinking off; embed/rerank `mlx-api-text:9131` |
+| corpus | n=50: 492 passages → 491 documents (one content-dedup collision); n=150: 1,487 passages decided; seeded tree 17 leaves (16 Gutenberg books + benchmark leaf), 192 seed docs |
+| judge | router protocol, `local-llm` (served `pgx-local`), temperature 0, max_tokens 900, 2 retries, rubric v2; controls passed |
+| timing | n=150 pair 15:55–17:25 UTC; n=50 matrix 17:26–19:16 UTC (two cells' ingestion each ~74 s) |
+| cleanup | ephemeral stack deleted and namespace verified clean (only `strata-rag` remains); temporary licence file deleted; production pod untouched (1/1, 0 restarts) |
+
+Caveats: self-grading judge; synthetic 17-leaf Gutenberg tree for the routing cells; latency is
+wall clock at concurrency 1 and includes generation; `answers.jsonl` is not committed; the
+expand cell's latency was hit by an external embedding-service slowdown.
+
+---
+
 # The second-hop arm and the reasoning switch — 2026-12-14 (n=150)
 
 Two things happened on this date: the merged `multi_hop` arm (#84) was measured on the 150-row

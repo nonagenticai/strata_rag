@@ -1,0 +1,141 @@
+{
+  "record": "HotpotQA 2026-12-14 live-default record: n=50 matrix + n=150 decision set, merged image, strategy=multi_hop default, judge v2",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "f2bc6a3",
+    "note": "f2bc6a3 is eval-only on top of 6087e3f (#94, AskResponse.strategy); the service binary is unchanged. The n=150 pair and matrix ran on the f2bc6a3 image."
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-f2bc6a3",
+    "digest": "sha256:0d3f53263e632eb5003681ed4b129ae6c0f7190bb6950b74669170692a849646",
+    "live_deployment": "the same digest was serving the production pod at record time"
+  },
+  "instance": {
+    "deployment": "ephemeral strata-bench + pg-bench in namespace strata-rag, node mf1 (deleted after the run)",
+    "limits": {
+      "cpu": "1",
+      "memory": "1Gi",
+      "note": "production limits"
+    },
+    "bind": "127.0.0.1:8092, reached through a kubectl port-forward + ssh tunnel",
+    "env": "STRATA_ASK_STRATEGY=multi_hop; auth off; tenant 00000000-0000-7000-8000-0000000000b1",
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir",
+    "providers": "live deployment providers.toml (dev mode), chat pinned to local-llm through inference-router, thinking off; embed/rerank on mlx-api-text:9131"
+  },
+  "judge": {
+    "protocol": "router",
+    "model_requested": "local-llm",
+    "served_models": [
+      "local-llm"
+    ],
+    "served_providers": [
+      "pgx-local"
+    ],
+    "temperature": 0.0,
+    "max_tokens": 900,
+    "retries": 2,
+    "rubric": "v2 (#86: an answer that states no fact of its own is incorrect)",
+    "controls": "results/2026-12-14-live/judge-controls.json: positive 50/50 (>=48) pass, negative 0/50 (<=2) pass, citation-only 0/50 (<=0) pass",
+    "failures": 0
+  },
+  "questions": {
+    "n50": "data/n50.jsonl (sha256 e9e1b1a7...)",
+    "n150": "data/n150.jsonl (sha256 0056862d2bc99b0a...)",
+    "tree": "seed_books.py: root router + 16 Gutenberg book leaves, 192 documents"
+  },
+  "cells": [
+    {
+      "name": "leaf-hybrid",
+      "n": 50,
+      "scope": "leaf",
+      "route_mode": "hybrid",
+      "strategy": "multi_hop",
+      "errors": 0,
+      "ingested_docs": 491,
+      "ingest_seconds": 75.7,
+      "started_at": "2026-12-14T17:25:17.880300+00:00",
+      "finished_at": "2026-12-14T17:39:54.214801+00:00"
+    },
+    {
+      "name": "tree-embed",
+      "n": 50,
+      "scope": "tree",
+      "route_mode": "embed",
+      "strategy": "multi_hop",
+      "errors": 0,
+      "ingested_docs": 491,
+      "ingest_seconds": 75.4,
+      "started_at": "2026-12-14T17:39:55.162574+00:00",
+      "finished_at": "2026-12-14T17:54:49.124649+00:00"
+    },
+    {
+      "name": "tree-laya",
+      "n": 50,
+      "scope": "tree",
+      "route_mode": "laya",
+      "strategy": "multi_hop",
+      "errors": 0,
+      "ingested_docs": 491,
+      "ingest_seconds": 73.5,
+      "started_at": "2026-12-14T17:54:49.961633+00:00",
+      "finished_at": "2026-12-14T18:09:37.536523+00:00"
+    },
+    {
+      "name": "tree-hybrid",
+      "n": 50,
+      "scope": "tree",
+      "route_mode": "hybrid",
+      "strategy": "multi_hop",
+      "errors": 0,
+      "ingested_docs": 491,
+      "ingest_seconds": 75.0,
+      "started_at": "2026-12-14T18:09:39.614635+00:00",
+      "finished_at": "2026-12-14T18:25:12.829584+00:00"
+    },
+    {
+      "name": "tree-hybrid-expand",
+      "n": 50,
+      "scope": "tree",
+      "route_mode": "hybrid",
+      "expand": true,
+      "strategy": "multi_hop",
+      "errors": 0,
+      "ingested_docs": 491,
+      "ingest_seconds": 111.1,
+      "started_at": "2026-12-14T18:25:24.711140+00:00",
+      "finished_at": "2026-12-14T19:15:59.395252+00:00",
+      "note": "The shared embedding service degraded during this cell (embed p50 20,276 ms, p95 153,162 ms vs p50 <=214 ms in the other cells), so its p50/p95 wall-clock latency (30,980 / 194,190 ms) is inflated by that outage; correctness/recall are unaffected."
+    },
+    {
+      "name": "n150-multihop",
+      "n": 150,
+      "scope": "leaf",
+      "route_mode": "hybrid",
+      "strategy": "multi_hop",
+      "errors": 0,
+      "ingested_docs": 1487,
+      "ingest_seconds": 231.3,
+      "started_at": "2026-12-14T15:51:06.944925+00:00",
+      "finished_at": "2026-12-14T16:57:59.043059+00:00"
+    },
+    {
+      "name": "n150-single",
+      "n": 150,
+      "scope": "leaf",
+      "route_mode": "hybrid",
+      "strategy": "single",
+      "errors": 0,
+      "ingested_docs": 1487,
+      "ingest_seconds": 229.6,
+      "started_at": "2026-12-14T16:58:01.295235+00:00",
+      "finished_at": "2026-12-14T17:25:15.476484+00:00"
+    }
+  ],
+  "notes": {
+    "concurrency": "1 for every cell",
+    "strategies": "meta.strategy and every row's strategy field come from AskResponse.strategy (#94): the five n=50 cells and n150-multihop ran strategy=multi_hop via the deployment default with no --strategy flag; n150-single ran --strategy single and rows report single",
+    "n150_pair": "paired by question id: 17 wins / 5 losses / 128 ties, exact two-sided sign test p=0.0169; judge_correct 0.9267 vs 0.8467; recall@5 0.9233 vs 0.9200; recall@10 0.9467 vs 0.9433",
+    "answers_committed": false,
+    "bench_cleanup": "ephemeral stack deleted and namespace read back clean (only strata-rag remains); temporary licences file deleted; production pod untouched (1/1, 0 restarts)"
+  }
+}
