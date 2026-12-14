@@ -193,6 +193,7 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
         strategy: None,
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
+    assert_eq!(resp.strategy, "single");
     assert_eq!(resp.results.len(), 2);
     assert_eq!(
         resp.answer,
@@ -477,6 +478,7 @@ async fn the_stream_route_emits_retrieval_deltas_then_done() {
         "the done frame carries the routing block: {done}"
     );
     assert_eq!(done["routing"]["laya_consulted"], serde_json::json!(false));
+    assert_eq!(done["strategy"], serde_json::json!("single"));
 }
 
 /// Through the real router: a marker split across deltas never reaches the client as a marker —
@@ -851,7 +853,7 @@ async fn ask_scaffold_plans_then_answers() {
         strategy: Some("scaffold".to_string()),
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
-
+    assert_eq!(resp.strategy, "scaffold");
     assert!(!resp.answer.is_empty());
     assert!(
         !resp.citations.is_empty(),
@@ -1242,6 +1244,7 @@ async fn ask_multi_hop_retrieves_a_missing_source() {
         )
         .await
         .unwrap();
+    assert_eq!(resp.strategy, "multi_hop");
 
     assert!(
         resp.results.iter().any(|r| r.text == HARBOUR),

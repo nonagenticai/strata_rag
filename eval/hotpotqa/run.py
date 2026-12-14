@@ -336,6 +336,13 @@ async def score_one(
             # Answer size: the truncation signal (`--max-tokens`) and the verbosity control for a
             # prompt arm. None in retrieval-only mode, where nothing was generated.
             "answer_chars": len(answer) if not retrieval_only else None,
+            # The strategy the server reports it ran (`AskResponse.strategy`); None in
+            # retrieval-only mode or from a server that predates the field.
+            "strategy": (
+                resp.get("strategy")
+                if not retrieval_only and isinstance(resp.get("strategy"), str)
+                else None
+            ),
             # The ask reply's routing block; a server without it yields None.
             "leaves_used": len(routing.get("leaves") or []) if routing else None,
             "laya_consulted": routing.get("laya_consulted") if routing else None,
@@ -414,8 +421,9 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
         "top_k": args.top_k,
         "max_tokens": args.max_tokens,
         "instructions": args.instructions,
-        # The effective ask strategy: an omitted flag means the server's "single".
-        "strategy": args.strategy or "single",
+        # The strategy the request named (None = the server's configured default). The effective
+        # strategy is read from every AskResponse.strategy and recorded below.
+        "strategy_requested": args.strategy,
         "retrieval_only": args.retrieval_only,
         "max_chunks_per_document": args.max_chunks_per_document,
         "rerank_candidates": args.rerank_candidates,
@@ -490,6 +498,7 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
 
             res_path, ans_path = args.out / "results.jsonl", args.out / "answers.jsonl"
             n_err = n_unexpanded = 0
+            strategies_seen: set[str] = set()
             with (
                 res_path.open("w", encoding="utf-8") as rf,
                 ans_path.open("w", encoding="utf-8") as af,
@@ -498,6 +507,8 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
                     row, ans = await fut
                     n_err += "error" in row
                     n_unexpanded += row.get("expansion_fallback") is not None
+                    if isinstance(row.get("strategy"), str):
+                        strategies_seen.add(row["strategy"])
                     rf.write(json.dumps(row, ensure_ascii=False) + "\n")
                     af.write(json.dumps(ans, ensure_ascii=False) + "\n")
                     rf.flush()
@@ -510,6 +521,16 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
             meta["n_errors"] = n_err
             # rows that asked for expansion but ran without it (vLLM error / unparseable reply)
             meta["n_expansion_fallbacks"] = n_unexpanded
+            seen = sorted(strategies_seen)
+            if len(seen) == 1:
+                meta["strategy"] = seen[0]
+            elif seen:
+                meta["strategy"] = "mixed"
+                meta["strategies_seen"] = seen
+            elif args.strategy is not None:
+                meta["strategy"] = args.strategy
+            else:
+                meta["strategy"] = "unreported"
     finally:
         if judge is not None:
             meta["judge_counters"] = {
