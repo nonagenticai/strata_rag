@@ -219,6 +219,46 @@ fn merge_step_results(
     (base, documents.len() - before)
 }
 
+/// Reranks the merged multi-hop evidence against the original question so a document a step query
+/// found competes with the first retrieval for the returned ranking. A platform source keeps the
+/// precedence order its query applied; a rerank failure keeps the merged order.
+async fn rerank_merged(
+    inf: &InferenceHandle,
+    question: &str,
+    results: Vec<QueryResult>,
+) -> Vec<QueryResult> {
+    if results.len() < 2 || results.iter().any(|r| r.layer == Layer::Platform) || !inf.has_rerank()
+    {
+        return results;
+    }
+    let passages: Vec<String> = results.iter().map(|r| r.text.clone()).collect();
+    match inf.rerank(question.to_string(), passages).await {
+        Ok(scores) => apply_rerank_scores(results, &scores),
+        Err(e) => {
+            tracing::warn!(error = %e, "multi-hop merge rerank failed; keeping the merged order");
+            results
+        }
+    }
+}
+
+/// Sets each result's rerank score from `scores` (one per result, in input order) and sorts by it,
+/// stably: equal scores keep the merged order.
+fn apply_rerank_scores(mut results: Vec<QueryResult>, scores: &[f32]) -> Vec<QueryResult> {
+    if scores.len() != results.len() {
+        return results;
+    }
+    for (r, s) in results.iter_mut().zip(scores) {
+        r.scores.rerank = Some(*s);
+    }
+    results.sort_by(|a, b| {
+        b.scores
+            .rerank
+            .unwrap_or(f32::MIN)
+            .total_cmp(&a.scores.rerank.unwrap_or(f32::MIN))
+    });
+    results
+}
+
 /// The bracketed label of one source: its store path, then the document title and pages when known
 /// (`library / physics · Survey · p. 2–3`), so the answer can name where a statement comes from.
 /// With `layered` (platform sources present) prefixed by its layer (spec platform-knowledge §6.4):
@@ -563,9 +603,12 @@ impl Engine {
     /// ask — the messages stay byte-identical to the single-pass prompt and the failure is
     /// reported in `scaffold.fallback`.
     ///
-    /// For `multi_hop`, each grounded plan step also becomes a focused query over the same leaves,
+    /// For `multi_hop`, each plan step also becomes a focused query with the request's own
+    /// targeting (so a tree-scope step routes again and can reach a leaf the first route missed),
     /// and the documents it adds are merged into the answer's sources (deduped, at most
-    /// [`MULTI_HOP_MAX_DOCUMENTS`] in all) before the answer prompt is rebuilt.
+    /// [`MULTI_HOP_MAX_DOCUMENTS`] in all). The merged set is reranked against the original
+    /// question, so step-found evidence competes with the first retrieval for the returned
+    /// ranking, before the answer prompt is rebuilt.
     pub async fn plan_ask(&self, tenant: Tenant, mut prepared: PreparedAsk) -> PreparedAsk {
         if !prepared.strategy.is_scaffold() && !prepared.strategy.is_multi_hop() {
             return prepared;
@@ -597,16 +640,21 @@ impl Engine {
                 if prepared.strategy.is_multi_hop() && !prepared.resp.routing.leaves.is_empty() {
                     let mut merged = prepared.resp.results.clone();
                     let original_len = merged.len();
+                    let mut leaves_used = prepared.resp.routing.leaves.clone();
                     for step in &plan.steps {
                         let mut sub = prepared.query.clone();
                         sub.query = step.question.clone();
                         sub.top_k = MULTI_HOP_STEP_TOP_K;
                         sub.expand = false;
-                        sub.root_id = None;
-                        sub.root_ids = None;
-                        sub.leaf_ids = Some(prepared.resp.routing.leaves.clone());
+                        // The request's own targeting stays: a root-scoped step routes again from
+                        // the root, so a leaf the first route missed can still be reached.
                         match self.query(tenant, &sub).await {
                             Ok(r) => {
+                                for leaf in &r.routing.leaves {
+                                    if !leaves_used.contains(leaf) {
+                                        leaves_used.push(*leaf);
+                                    }
+                                }
                                 let (next, added) =
                                     merge_step_results(merged, &r.results, MULTI_HOP_MAX_DOCUMENTS);
                                 merged = next;
@@ -621,9 +669,13 @@ impl Engine {
                             }
                         }
                     }
+                    prepared.resp.routing.leaves = leaves_used;
                     // Any added chunk widens the evidence, even when it belongs to a document that
-                    // was already present; a platform source also changes the precedence rule.
+                    // was already present. Rerank the merged set against the original question so
+                    // step-found evidence competes for the returned ranking; platform rows keep
+                    // their precedence order.
                     if merged.len() != original_len {
+                        merged = rerank_merged(&prepared.inf, &prepared.question, merged).await;
                         prepared.resp.results = merged;
                         prepared.documents = documents(&prepared.resp.results);
                         let layered = prepared
@@ -1169,5 +1221,43 @@ mod tests {
         let (merged, added) = merge_step_results(vec![seed], &extra, 2);
         assert_eq!(merged.len(), 2, "the seed plus exactly one new document");
         assert_eq!(added, 1);
+    }
+
+    #[test]
+    fn merged_rerank_lets_step_evidence_compete_for_the_ranking() {
+        let existing = Uuid::now_v7();
+        let step_doc = Uuid::now_v7();
+        let base = vec![chunk_of(existing, "first retrieval", 0, &["x"])];
+        let (merged, _) =
+            merge_step_results(base, &[chunk_of(step_doc, "step evidence", 0, &["x"])], 20);
+        // The original question's rerank prefers the step-found chunk.
+        let reranked = apply_rerank_scores(merged, &[0.2, 0.9]);
+        assert_eq!(reranked[0].document_id, step_doc);
+        assert_eq!(reranked[0].scores.rerank, Some(0.9));
+        assert_eq!(reranked[1].document_id, existing);
+        assert_eq!(reranked[1].scores.rerank, Some(0.2));
+    }
+
+    #[test]
+    fn apply_rerank_scores_keeps_order_on_equal_scores_and_length_mismatch() {
+        let mut a = chunk_of(Uuid::now_v7(), "a", 0, &["x"]);
+        let mut b = chunk_of(Uuid::now_v7(), "b", 0, &["x"]);
+        a.scores.rerank = Some(0.1);
+        b.scores.rerank = Some(0.9);
+        let (a_id, b_id) = (a.document_id, b.document_id);
+        let equal = apply_rerank_scores(vec![a.clone(), b.clone()], &[0.5, 0.5]);
+        assert_eq!(equal[0].document_id, a_id, "ties keep the merged order");
+        assert_eq!(equal[1].document_id, b_id);
+        let short = apply_rerank_scores(vec![a, b], &[0.5]);
+        assert_eq!(
+            short.len(),
+            2,
+            "a score vector of the wrong length changes nothing"
+        );
+        assert_eq!(
+            short[0].scores.rerank,
+            Some(0.1),
+            "the old scores are untouched"
+        );
     }
 }
