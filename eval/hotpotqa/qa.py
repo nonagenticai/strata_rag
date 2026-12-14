@@ -59,7 +59,10 @@ _CORRECTNESS_SYSTEM = (
     "rest is NOT an abstention: grade the substantive content it DOES state, exactly as "
     "you would grade any other answer — correct=true if that content clearly conveys the "
     "gold fact, correct=false if it does not. "
-    "The declaration of insufficiency is never itself evidence either way."
+    "The declaration of insufficiency is never itself evidence either way. "
+    "An ANSWER that states no fact of its own — only a citation marker such as [2], a bare "
+    "option letter, a number with no stated fact, or a restatement of the question — is "
+    "correct=false, whatever it appears to encode."
 )
 
 
