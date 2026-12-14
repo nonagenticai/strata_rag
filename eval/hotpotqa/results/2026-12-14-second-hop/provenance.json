@@ -1,0 +1,50 @@
+{
+  "repository": "nonagenticai/strata_rag",
+  "measured": "2026-12-14",
+  "images": {
+    "cells": "sha-349c946 = sha256:caee94dc95309435128e0a1679f4fbed1668a56c9c8d4c26f8548ddeb894a14f (multi_hop #84; the digest the live Deployment ran)",
+    "thinking_cell": "sha-9be624d = the chat thinking-spelling fix (#85); see the thinking section when present"
+  },
+  "instance": {
+    "deployments": ["pg-bench", "strata-bench"],
+    "namespace": "strata-rag",
+    "node": "mf1",
+    "limits": { "cpu": "1", "memory": "1Gi" },
+    "bind": "127.0.0.1:8092 via kubectl port-forward",
+    "auth": "no STRATA_API_TOKENS, no licence introspection; X-Tenant-Id per request",
+    "tenant": "00000000-0000-7000-8000-0000000000b1",
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir, sslmode=disable"
+  },
+  "providers": "live deployment providers.toml (dev mode): BAAI/bge-m3 embed, BAAI/bge-reranker-v2-m3 rerank on mlx-api-text:9131; chat via inference-router",
+  "judge": {
+    "protocol": "router",
+    "url": "https://api.nonagentic.ai/inference-router",
+    "model_requested": "local-llm",
+    "served_models": ["local-llm"],
+    "served_providers": ["pgx-local"],
+    "temperature": 0.0,
+    "max_tokens": 900,
+    "rubric": "v1 for the cells (citation-only 9/50, as every prior record); v2 controls zeroed it (0/50) with no verdict change on the saved answers",
+    "controls_v2": {
+      "positive": "50/50",
+      "negative": "0/50",
+      "citation_only": "0/50"
+    }
+  },
+  "cells": {
+    "leaf-hybrid-single": { "strategy": "single", "n": 150, "note": "control; 1 transient 503 row" },
+    "leaf-hybrid-multihop": { "strategy": "multi_hop", "n": 150, "note": "the arm; 3 transient 502 rows" },
+    "leaf-hybrid-multihop-recheck": { "strategy": "multi_hop", "n": 3, "note": "the 3 errored questions re-run in place, all correct" }
+  },
+  "questions": {
+    "file": "data/n150.jsonl",
+    "sha256": "0056862d2bc99b0a2b9bb0ab92b4c10957efc875552b79f1f04698f4d2b77b15",
+    "disjoint_from": "data/n50.jsonl"
+  },
+  "ingest": {
+    "passages": 1487,
+    "documents": 1487,
+    "dedup_collisions": 0,
+    "seconds": 224.8
+  }
+}
