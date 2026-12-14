@@ -166,9 +166,12 @@ fn build_chat(
     routed: bool,
 ) -> Result<Arc<ChatLane>> {
     Ok(Arc::new(
-        ChatLane::new(Arc::new(chat_client(spec, guarded)?), spec.concurrency)
-            .with_meta(meta(owner, spec))
-            .with_routed(routed),
+        ChatLane::new(
+            Arc::new(chat_client(spec, guarded)?.with_routed(routed)),
+            spec.concurrency,
+        )
+        .with_meta(meta(owner, spec))
+        .with_routed(routed),
     ))
 }
 
