@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `eval/enterpriserag/judge_shim.py`, a loopback Anthropic-Messages bridge that lets ERB's official scorer run against the estate's OpenAI-vLLM endpoint (no external provider key; `local-llm` judge), clamping ERB's hardcoded `max_tokens` 64000.
 - A self-contained EnterpriseRAG-Bench harness at `eval/enterpriserag/` (500-question pinned fixture, streaming parquet/zip/ERB-clone corpus loaders, resumable bounded-concurrency ingest, text-free per-question results, ERB answer-schema output, and `metrics_based_eval` scoring via an `--erb-repo` checkout), with offline pytest/ruff/basedpyright CI.
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "multi_hop"`: the scaffold plan, then a focused retrieval for each grounded step, whose new documents are merged into the answer's sources (deduped, at most 20 documents) and counted in `scaffold.retrieved`. A failed step query is logged and the ask continues with the sources it has.
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "scaffold"` (default `STRATA_ASK_STRATEGY`, `single`): a planning completion lists and grounds the reasoning steps from the sources, then the answer completion receives them as non-citable notes. A planning failure falls back to the single-pass answer and is reported in `scaffold.fallback`; the response gains `scaffold` and `timings_ms.plan`.
