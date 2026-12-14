@@ -86,7 +86,9 @@ def detect_format(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
-def iter_parquet(path: Path, *, batch_size: int = 2048) -> Iterator[Document]:
+def iter_parquet(
+    path: Path, *, batch_size: int = 2048, only: set[str] | None = None
+) -> Iterator[Document]:
     try:
         import pyarrow.parquet as pq  # pyright: ignore[reportMissingImports]
     except ImportError as e:
@@ -106,6 +108,8 @@ def iter_parquet(path: Path, *, batch_size: int = 2048) -> Iterator[Document]:
             for i in range(n):
                 dsid = data["doc_id"][i]
                 if dsid is None or str(dsid) == "":
+                    continue
+                if only is not None and str(dsid) not in only:
                     continue
                 yield Document(
                     dsid=str(dsid),
@@ -149,7 +153,7 @@ def _source_type_from_name(name: str) -> str:
     return "unknown"
 
 
-def iter_zip(path: Path) -> Iterator[Document]:
+def iter_zip(path: Path, *, only: set[str] | None = None) -> Iterator[Document]:
     try:
         zf = zipfile.ZipFile(path)
     except zipfile.BadZipFile as e:
@@ -163,6 +167,8 @@ def iter_zip(path: Path) -> Iterator[Document]:
             if parsed is None:
                 continue
             dsid, name = parsed
+            if only is not None and dsid not in only:
+                continue
             raw = zf.read(info)
             body = raw.decode("utf-8", errors="replace")
             title, content = split_zip_document(body)
@@ -225,7 +231,7 @@ def _clone_source_type(rel_path: str, doc: Mapping[str, Any]) -> str:
     return source or "unknown"
 
 
-def iter_erb_clone(path: Path) -> Iterator[Document]:
+def iter_erb_clone(path: Path, *, only: set[str] | None = None) -> Iterator[Document]:
     gd = _find_generated_data(path)
     if gd is None:
         raise CorpusError(f"{path}: expected generated_data/uuid_index.json + sources/")
@@ -236,7 +242,8 @@ def iter_erb_clone(path: Path) -> Iterator[Document]:
         raise CorpusError(f"{gd / 'uuid_index.json'}: cannot read index: {e}") from e
     if not isinstance(index, dict):
         raise CorpusError(f"{gd / 'uuid_index.json'}: index must be a JSON object")
-    for dsid in sorted(index):
+    selected = sorted(index) if only is None else sorted(set(index) & only)
+    for dsid in selected:
         rel = index[dsid]
         if not isinstance(rel, str) or not rel:
             raise CorpusError(f"{dsid}: invalid relative path {rel!r} in uuid_index.json")
@@ -261,15 +268,15 @@ def iter_erb_clone(path: Path) -> Iterator[Document]:
 # ---------------------------------------------------------------------------
 
 
-def iter_corpus(path: Path | str) -> Iterator[Document]:
+def iter_corpus(path: Path | str, *, only: set[str] | None = None) -> Iterator[Document]:
     p = Path(path)
     fmt = detect_format(p)
     if fmt == "parquet":
-        yield from iter_parquet(p)
+        yield from iter_parquet(p, only=only)
     elif fmt == "zip":
-        yield from iter_zip(p)
+        yield from iter_zip(p, only=only)
     else:
-        yield from iter_erb_clone(p)
+        yield from iter_erb_clone(p, only=only)
 
 
 def _expand_spec(spec: str) -> list[Path]:
@@ -296,9 +303,9 @@ def resolve_corpus_paths(specs: Sequence[str]) -> list[Path]:
     return paths
 
 
-def iter_corpus_specs(specs: Sequence[str]) -> Iterator[Document]:
+def iter_corpus_specs(specs: Sequence[str], *, only: set[str] | None = None) -> Iterator[Document]:
     for path in resolve_corpus_paths(specs):
-        yield from iter_corpus(path)
+        yield from iter_corpus(path, only=only)
 
 
 def filter_documents(docs: Iterable[Document], wanted: set[str]) -> Iterator[Document]:
