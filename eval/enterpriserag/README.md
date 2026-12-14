@@ -214,9 +214,20 @@ model next to any score produced this way.
 
 ## Cost and caveats
 
-- **Ingest cost.** The full corpus is 511,962 documents (~3.7 GB). Ingest is synchronous
-  embedding + indexing per document; expect it to dominate wall time and embedding cost. Use
-  `--reuse-store` + `--resume` after an interruption, or test one source type / slice zip first.
+- **Ingest cost.** The full corpus is 511,962 documents (~3.7 GB, 2.46 B characters). Ingest is
+  synchronous embedding + indexing per document; expect it to dominate wall time and embedding
+  cost. Measured 2026-12-14 on an ephemeral bench: 0.96 docs/s at concurrency 8 (500-document
+  sample, 2 CPU) and 1.37 docs/s at concurrency 4 (722 gold documents in 525 s), so the full
+  corpus is ~4–6 days of ingestion. Use `--reuse-store` + `--resume` after an interruption, or
+  test one source type / slice zip first.
+- **Leaf capacity (measured 2026-12-14).** Strata caps a leaf at `STRATA_LEAF_MAX_TOKENS`
+  (default 1,000,000). A 500-document corpus sample failed with `409 leaf_full` at document 373
+  on the default cap; the 500 questions' 722 gold documents alone total 1.32 M tokens (5,154
+  chunks). The full corpus is ~688 M tokens by the same measure — about 688 default-sized
+  leaves. A single-leaf `--ingest corpus` run cannot complete against the default cap; the
+  harness and strata need multi-leaf sharding (~hundreds of leaves) before the full-corpus
+  leaderboard protocol is runnable. Gold-scope runs for all 500 questions also need the
+  bench's `STRATA_LEAF_MAX_TOKENS` raised (10 M in the 2026-12-14 record).
 - **Judge non-determinism.** ERB's metrics are LLM-judged (correctness, per-fact completeness,
   and the default 3-judge correction flow), so identical runs can differ by a few points. Treat
   small deltas as noise. `--no-correction --skip-citation-stripping` removes the biggest sources

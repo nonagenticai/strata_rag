@@ -1,0 +1,120 @@
+{
+  "record": "EnterpriseRAG-Bench 500-question gold-scope run, 2026-12-14",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "f2bc6a3",
+    "note": "#93 (the judge bridge) is eval-only on top of 6087e3f; the service binary is identical."
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-6087e3f",
+    "digest": "sha256:03ec4cea9ed65f4668e9fc3ed26ae24e08f83f7aa1e7392fc91d2ba7abd4218c",
+    "final_main_tag": "ghcr.io/nonagenticai/strata-rag:sha-f2bc6a3",
+    "final_main_digest": "sha256:0d3f53263e632eb5003681ed4b129ae6c0f7190bb6950b74669170692a849646",
+    "note": "The ERB run ran on sha-6087e3f (#94, which adds AskResponse.strategy); #93 merged afterwards adds only eval code."
+  },
+  "instance": {
+    "deployment": "ephemeral strata-bench + pg-bench in namespace strata-rag, node mf1 (deleted after the run)",
+    "limits": {
+      "strata-bench": {"cpu": "2", "memory": "2Gi"},
+      "pg-bench": {"cpu": "4", "memory": "8Gi"},
+      "note": "The ERB stack was scaled above the production 1 CPU / 1 GiB limits so the 1.32 M-token gold store and its HNSW index fit; the HotpotQA measurement uses the production limits."
+    },
+    "bind": "127.0.0.1:8092",
+    "strategy": "multi_hop (STRATA_ASK_STRATEGY default)",
+    "top_k": 10,
+    "route_mode": "hybrid",
+    "max_tokens": 1024,
+    "concurrency": 4,
+    "tenant": "00000000-0000-7000-8000-0000000000b1",
+    "auth": "none (no STRATA_API_TOKENS, no licence introspection)",
+    "env_bench_only": {
+      "STRATA_LEAF_MAX_TOKENS": "10000000",
+      "why": "The 500 questions' 722 gold documents total 1,320,325 tokens (measured: leaf token_count 1320325, 5154 chunks), already above the default 1,000,000-token leaf guard; the guard was raised for the bench so the gold-scope store fits one leaf. Retrieval is over those 722 documents."
+    },
+    "database": "pgvector/pgvector:0.8.7-pg19, emptyDir",
+    "providers": "live deployment providers.toml (dev mode): BAAI/bge-m3 embed, BAAI/bge-reranker-v2-m3 rerank on mlx-api-text:9131; chat via inference-router pinned to local-llm, thinking off"
+  },
+  "corpus": {
+    "source": "HuggingFace onyx-dot-app/EnterpriseRAG-Bench data/documents/test.parquet",
+    "file_bytes": 1409893131,
+    "sha256": "6b0747bf160af9427b12101537d53056ac592ada9831c1a98ae01fa50a8d2a9f",
+    "documents": 511962,
+    "content_chars": 2464987973,
+    "gold_dsids_expected": 722,
+    "gold_rows_found": 723,
+    "note": "The parquet has 723 rows whose doc_id is a gold dsid for 722 unique gold dsids (one dsid appears twice)."
+  },
+  "ingest": {
+    "mode": "gold (only the 500 questions' 722 gold documents; not the full 511,962-document corpus)",
+    "documents_ingested": 722,
+    "collisions": 0,
+    "seconds": 525.1,
+    "store_id": "01a27476-d5d4-72c7-9716-3a2eed7298ba",
+    "checkpoint": "722 lines; a later --resume pass skipped all 722 in 7.8 s",
+    "store_deleted_at_end": true
+  },
+  "full_corpus_blocker": {
+    "leaf_token_cap_default": 1000000,
+    "leaf_token_cap_source": "src/config/settings.rs STRATA_LEAF_MAX_TOKENS",
+    "measured_single_leaf_failure": "A 500-document sample on the default cap hit 409 leaf_full at document 373 (997998 + 2755 > 1000000 tokens, 6m28s).",
+    "estimated_full_corpus_tokens": 688000000,
+    "estimate_method": "2,464,987,973 chars x 0.279 tokens/char (measured on the 722 gold docs: 1,320,325 tokens / 4,732,896 chars)",
+    "leaves_needed_at_default_cap": 688,
+    "measured_ingest_rate_docs_per_s": "0.96 (500-doc sample, concurrency 8, 2 CPU bench) to 1.37 (722 gold docs, concurrency 4, 525.1 s)",
+    "wall_time_estimate": "511,962 documents at 1.0-1.4 docs/s = 4.2-6.2 days, before HNSW index growth",
+    "conclusion": "The full-corpus run is not feasible in this session and cannot fit one leaf at the default cap; the harness would need multi-leaf sharding (~688 leaves by token cap) plus multi-day ingestion. This record therefore measures gold-scope answer quality, not the leaderboard's full-corpus retrieval."
+  },
+  "run_timeline": {
+    "ingest_started": "2026-12-14T12:11:14Z",
+    "ingest_finished": "2026-12-14T12:19:59Z",
+    "first_ask_pass": "2026-12-14T12:19:59Z concurrency 4, stopped with kill -9 at 2 answered rows (store/checkpoint preserved) to try concurrency 8",
+    "concurrency_8_attempt": "12:21:45-12:22:15Z; failed fast with HTTP 502 upstream_unavailable (rerank timeout 10 s under 8 concurrent asks, bench log WARN rerank unavailable: retryable: timeout). Its error rows were discarded by the next resume pass.",
+    "resumed_run": "2026-12-14T12:22:27Z concurrency 4, --reuse-store --resume; ingest resume 7.8 s; asks 12:22:35-15:09:35Z; 500/500 rows, strategies all multi_hop",
+    "retried_rows": [
+      {"question_id": "qst_0212", "error": "ReadTimeout", "retry": "isolated gold-scope store (1 question, 1 gold doc), multi_hop, latency 188.3 s, doc_recall 1.0"},
+      {"question_id": "qst_0447", "error": "ReadTimeout (failed twice)", "retry": "isolated gold-scope store (1 question, 6 gold docs), multi_hop, latency 237.8 s, doc_recall 1.0"}
+    ],
+    "final_rows": 500,
+    "final_error_rows": 0,
+    "meta_n_errors": 2,
+    "meta_note": "meta.json is the resumed run's own record (n_errors 2, n_resumed_questions 2); the two ReadTimeout rows were retried in isolated single-question stores and spliced into results.jsonl/answers.jsonl (originals kept as results.initial.jsonl / answers.initial.jsonl in the temp run dir, not committed)."
+  },
+  "source": {
+    "harness": "eval/enterpriserag at f2bc6a3",
+    "questions": "data/questions.jsonl (500 rows, sha256 f9524b9157cd43aae36b99333a124738804306ea6d07f332d49faa6d3d147905)",
+    "answers_committed": false,
+    "results_committed": "text-free results.jsonl (no question, gold or answer text)"
+  },
+  "judge": {
+    "scorer": "EnterpriseRAG-Bench metrics_based_eval at commit d36685e273713975ee20299bbf1ab64165575b3c",
+    "command": "python -m src.scripts.answer_evaluation.metrics_based_eval --answers-file answers.jsonl --questions-file questions.jsonl --results-file erb_results.json --updated-questions-file questions_updated.jsonl --no-correction --skip-citation-stripping --parallelism 8",
+    "model": "local-llm via inference-router (https://api.nonagentic.ai/inference-router/api/chat/completions, bearer = strata-rag deployment IR_LICENSE_TOKEN)",
+    "transport": "eval/enterpriserag/judge_shim.py (loopback Anthropic-Messages bridge; max_tokens clamped 2048, temperature 0.0, enable_thinking false)",
+    "llm_provider_env": "LLM_PROVIDER=anthropic LLM_MODEL_NAME=local-llm CHEAP_LLM_MODEL_NAME=local-llm",
+    "completed_questions": 500,
+    "skipped_rows": 0,
+    "caveats": [
+      "The judge is local-llm — the model the system also answers with — so this is a self-graded, reproducible baseline, not leaderboard-comparable to ERB's GPT-5/Claude judge.",
+      "--no-correction and --skip-citation-stripping (harness defaults) skip ERB's 3-judge gold-correction flow and citation stripping.",
+      "Gold-scope retrieval: only the 722 gold documents were ingested. average_recall_pct (95.99) and average_invalid_extra_docs (8.15) are therefore not comparable to the leaderboard's full-corpus numbers; correctness/completeness/combined are measured against the official gold answers with the official scorer.",
+      "The ERB scorer emits average_recall_pct 0.0 for the 30 questions without gold documents (high_level, info_not_found), which pulls the aggregate recall down."
+    ]
+  },
+  "aggregate_stats": {
+    "average_correctness_pct": 83.8,
+    "average_completeness_pct": 85.28,
+    "combined_correctness_completeness_score": 79.55,
+    "average_recall_pct": 95.99,
+    "average_invalid_extra_docs": 8.15
+  },
+  "latency_ms": {
+    "e2e_p50": 70864,
+    "e2e_p95": 162381,
+    "query_p50": 2871,
+    "query_p95": 5761,
+    "generate_p50": 32031,
+    "generate_p95": 92918,
+    "note": "concurrency 4; e2e includes the multi_hop plan call, which is not in timings_ms.generate."
+  },
+  "bench_stack_cleanup": "strata-bench and pg-bench Deployment/Service/ConfigMap/Secret/NetworkPolicy deleted after the ERB run (recreated with production limits for the HotpotQA record); the temporary licences file /tmp/strata-bench/licenses.env deleted after all benchmark runs."
+}
