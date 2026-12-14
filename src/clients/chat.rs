@@ -682,6 +682,7 @@ mod tests {
         let mut sink = |_: &str| -> Result<()> { Ok(()) };
         assert_eq!(
             client(&base)
+                .with_routed(true)
                 .complete_stream_for(&msgs(), 64, Some(&id), &mut sink)
                 .await
                 .unwrap(),
@@ -691,6 +692,23 @@ mod tests {
         assert_eq!(body["enable_reasoning"], json!(false), "{body}");
         assert!(body.get("chat_template_kwargs").is_none(), "{body}");
         assert_eq!(body["stream"], json!(true));
+    }
+
+    /// The stream path takes the spelling from the lane too: a meterless routed stream (no
+    /// identity) must send `enable_reasoning`, the same rule as the non-stream call.
+    #[tokio::test]
+    async fn a_routed_stream_without_identity_still_speaks_the_routers_field() {
+        let frames = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+        let (base, seen) = mock(move || sse(frames)).await;
+        let mut sink = |_: &str| -> Result<()> { Ok(()) };
+        client(&base)
+            .with_routed(true)
+            .complete_stream_for(&msgs(), 64, None, &mut sink)
+            .await
+            .unwrap();
+        let body = seen.lock().unwrap()[0].1.clone();
+        assert_eq!(body["enable_reasoning"], json!(false), "{body}");
+        assert!(body.get("chat_template_kwargs").is_none(), "{body}");
     }
 
     /// Options that are not set are not sent: the body stays plain OpenAI.
