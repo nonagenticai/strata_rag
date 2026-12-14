@@ -1,0 +1,212 @@
+# EnterpriseRAG-Bench harness for strata
+
+Benchmarks the strata HTTP API on [EnterpriseRAG-Bench](https://github.com/onyx-dot-app/EnterpriseRAG-Bench)
+(MIT, pinned commit `d36685e273713975ee20299bbf1ab64165575b3c`): **500 questions** over one
+global **511,962-document** enterprise corpus (about 3.7 GB) across nine source types (slack,
+gmail, linear, google_drive, hubspot, fireflies, github, jira, confluence).
+
+It sits alongside [`eval/hotpotqa/`](../hotpotqa/) and follows the same shape: a self-contained
+`uv` project with flat modules, offline `respx` tests, and a deterministic cleanup of the
+benchmark store. HotpotQA measures multi-hop QA over ~500 Wikipedia passages with a copied KAG
+judge; this harness measures enterprise retrieval + answer quality with **ERB's own official
+scorer** invoked as a subprocess from a user-supplied pinned ERB checkout — the judge is never
+reimplemented here.
+
+## Files
+
+| file | what |
+|---|---|
+| `data/questions.jsonl` | the committed 500-question fixture (764,927 bytes, sha256 `f9524b91...`) |
+| `constants.py` | pinned ERB commit, fixture sha256, question-type counts, ERB scorer path |
+| `questions.py` | load + validate `questions.jsonl` rows |
+| `fetch_questions.py` | deterministic download from the pinned commit, sha256-verified; `--extra` also fetches `extra_questions.jsonl` |
+| `corpus.py` | streaming corpus loaders (parquet, ERB zip, ERB clone JSON layout) + gold-doc filtering |
+| `strata_client.py` | httpx client, ingest with `source_id = dsid`, `results[].source_id` → dsid mapping |
+| `run.py` | ingest + ask/query runner; writes `answers.jsonl`, `results.jsonl`, `meta.json`, checkpoint |
+| `score.py` | invokes ERB's `metrics_based_eval` subprocess and summarises `score.json` |
+| `tests/` | offline pytest suite (respx + tmp_path; no network, no real ERB checkout) |
+
+## Question categories
+
+ERB's 500 leaderboard questions, exactly as committed (`questions.py` validates the counts):
+
+| category | count | description |
+|---|---:|---|
+| basic | 175 | Simple questions with a single ground-truth document. |
+| semantic | 125 | Like basic but roundabout, with little keyword overlap. |
+| intra_document_reasoning | 40 | Combines distant sections of one long document. |
+| project_related | 40 | Aggregates related documents from one project/initiative. |
+| constrained | 30 | Multiple relevant documents, qualifiers disqualify all but one answer. |
+| conflicting_info | 20 | Documents contradict each other; the answer must be complete and correct. |
+| completeness | 20 | Requires fetching all relevant documents (up to 10). |
+| miscellaneous | 20 | Informal, off-topic or loosely organised documents. |
+| high_level | 10 | No single document holds the answer (no gold doc ids). |
+| info_not_found | 20 | Answer is unavailable; gold answer is an abstention instruction (no gold doc ids). |
+
+30 questions (high_level + info_not_found) have empty `expected_doc_ids`.
+
+## Corpus: sources, pinning and fetching
+
+The corpus is **never downloaded or committed by this repo**. Obtain one of the three layouts:
+
+1. **HuggingFace parquet** — `onyx-dot-app/EnterpriseRAG-Bench`, file
+   `data/documents/test.parquet` (1.41 GB; columns `doc_id, source_type, title, content`).
+   Needs the optional `corpus` extra (`pyarrow`): `uv sync --extra corpus`. Pass the parquet file
+   or a directory containing it with `--corpus`.
+2. **ERB release zip** — `all_documents.zip` (about 3.7 GB) from ERB's latest GitHub release.
+   Flat entries `{dsid}__{name}.txt` whose body is title + blank line + content. Pass the zip
+   path (or a `<source_type>_slice_<n>.zip` / glob) with `--corpus`.
+3. **ERB clone JSON layout** — a clone of the ERB repo at the pinned commit; the loader reads
+   `generated_data/uuid_index.json` (`dsid -> relative path`) and
+   `generated_data/sources/**/*.json`, using ERB's `title_field_name` / `content_field_names`
+   extraction. Pass the clone root (or the `generated_data` dir) with `--corpus`.
+
+All loaders stream documents; the 511,962-document corpus is never materialised in memory.
+`--corpus` is repeatable and accepts globs, e.g. `--corpus '~/data/erb/*_slice_*.zip'`.
+
+Questions are pinned and committed: `questions.jsonl` is byte-identical to ERB commit
+`d36685e273713975ee20299bbf1ab64165575b3c` (sha256
+`f9524b9157cd43aae36b99333a124738804306ea6d07f332d49faa6d3d147905`). Rebuild it with:
+
+```bash
+cd eval/enterpriserag
+uv run python fetch_questions.py            # verifies sha256, writes data/questions.jsonl
+uv run python fetch_questions.py --extra    # also extra_questions.jsonl (100 metadata questions)
+```
+
+## Answer and score contract
+
+`run.py` writes `answers.jsonl` in ERB's answer schema — exactly one row per asked question,
+question and gold text excluded:
+
+```json
+{"question_id": "qst_0001", "answer": "...", "document_ids": ["dsid_..."]}
+```
+
+`document_ids` is the system's retrieved document set in result rank order, mapped from strata's
+`results[].source_id` (set to the ERB `dsid` on ingest) and, for text-dedup collisions, from the
+`document_id → dsids` inverse. Each retrieve/ask result is one document; chunks are deduplicated.
+
+Official scoring is ERB's own script, invoked with `cwd` set to the `--erb-repo` checkout:
+
+```bash
+python -m src.scripts.answer_evaluation.metrics_based_eval \
+  --answers-file ... --questions-file ... --results-file ... \
+  --updated-questions-file ... --no-correction --skip-citation-stripping
+```
+
+- `--no-correction` is the default. ERB's 3-judge gold-correction flow rewrites gold answers and
+  facts and needs the full 3.7 GB corpus; skipping it makes scoring repeatable against the
+  committed `questions.jsonl` with no corpus. Use `--with-correction` only if you have the corpus
+  and want the leaderboard correction flow.
+- `--skip-citation-stripping` is the default. Strata emits `[n]` citation markers, not ERB
+  `dsid_` doc ids; the LLM stripping pass would only add judge calls and noise. Disable with
+  `--with-citation-stripping`.
+- The judge runs on ERB's own LLM configuration (`LLM_PROVIDER`, `LLM_API_KEY`,
+  `LLM_MODEL_NAME` in the environment); the harness passes the environment through unchanged and
+  never requires a network in its tests.
+- The scorer subprocess uses ERB's own Python environment: `$ERB_PYTHON` if set, else
+  `<erb-repo>/.venv/bin/python` or `<erb-repo>/venv/bin/python`, else the current interpreter.
+  This harness's venv has only `httpx` (plus dev tools), not ERB's LLM dependencies.
+
+`score.py` parses ERB's `results.json` into `score.json` and prints a table:
+`aggregate_stats` (`average_correctness_pct`, `average_completeness_pct`,
+`combined_correctness_completeness_score` — the leaderboard Overall Score,
+`average_recall_pct`, `average_invalid_extra_docs`) and `question_type_stats` per category.
+
+## Running
+
+Default server is `http://127.0.0.1:8092`. Auth uses `--tenant` (default `$STRATA_TENANT_ID`)
+and `--token` (default `$STRATA_API_TOKEN`); both headers are sent on every request including
+cleanup.
+
+```bash
+cd eval/enterpriserag
+uv sync                                   # add --extra corpus for parquet
+
+# Fast pipeline smoke — NOT a quality number: ingests only the 3 questions' gold docs
+uv run python run.py \
+  --corpus ~/data/erb/all_documents.zip \
+  --ingest gold --limit 3 \
+  --erb-repo ~/src/EnterpriseRAG-Bench \
+  --out runs/smoke
+
+# Real measurement — ingests the full 511,962-document corpus
+uv run python run.py \
+  --corpus ~/data/erb/all_documents.zip \
+  --ingest corpus \
+  --erb-repo ~/src/EnterpriseRAG-Bench \
+  --out runs/full
+
+# Retrieval only (POST /api/query, no generation); score only doc recall
+uv run python run.py --corpus ... --ingest corpus --retrieval-only --no-score --out runs/retrieval
+
+# Re-score a finished run later (no strata calls)
+uv run python score.py --erb-repo ~/src/EnterpriseRAG-Bench \
+  --answers runs/full/answers.jsonl --out runs/full/score.json
+```
+
+Key flags: `--top-k 10`, `--route-mode hybrid`, `--max-tokens 1024`, `--strategy`,
+`--instructions`, `--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--reuse-store`,
+`--keep-store`, `--resume`, `--retrieval-only`, `--no-score`, `--erb-args '...'`.
+
+`--ingest gold` is a pipeline smoke test: it ingests only the selected questions'
+`expected_doc_ids`, so document recall is trivially possible and the score is NOT comparable to
+the leaderboard. `meta.json` records `quality_measurement: false` for it.
+
+### Store lifecycle and resume
+
+The leaf store is named deterministically `enterpriserag-<data stem>` (e.g.
+`enterpriserag-questions`), created under the existing root router or as root on an empty
+server. Every document is ingested with `source` = ERB source type, `title`, and
+`source_id` = `dsid`. Ingest is bounded-concurrency and writes a resumable
+`ingest_checkpoint.jsonl` (`{dsid, document_id, status}`); with `--resume --reuse-store` and an
+existing store, checkpointed dsids are skipped. `--resume` also skips question_ids already
+present in `results.jsonl` without an error (error rows are retried).
+
+The store is deleted with `DELETE /api/stores/{id}` at the end — including on error and Ctrl-C —
+unless `--keep-store`, because a leftover leaf changes routing for every other strata query. It
+refuses to start if the store already exists unless `--reuse-store`.
+
+### Outputs
+
+- `answers.jsonl` — ERB schema (`question_id`, `answer`, `document_ids`); question and gold text
+  are never written.
+- `results.jsonl` — text-free per-question metrics: question_id, question_type, source_types,
+  timings (`latency_ms_e2e`, `latency_ms_query`, `latency_ms_generate`, `timings_ms`),
+  `n_results`, `n_documents_retrieved`, `n_gold`, `n_gold_retrieved`, `doc_recall` (null when no
+  gold docs), `invalid_extra_docs` (null when no gold docs), `answer_chars`, `n_citations`,
+  routing counts. Failed questions are preserved as rows with `error`; never dropped.
+- `meta.json` — config, store id/name, ingest stats (created/existing/resumed/collisions/seconds),
+  gold-doc coverage for `--ingest gold`, counts, scoring summary.
+- `score.json` — ERB scorer aggregate and question_type_stats (written by `score.py`).
+
+## Cost and caveats
+
+- **Ingest cost.** The full corpus is 511,962 documents (~3.7 GB). Ingest is synchronous
+  embedding + indexing per document; expect it to dominate wall time and embedding cost. Use
+  `--reuse-store` + `--resume` after an interruption, or test one source type / slice zip first.
+- **Judge non-determinism.** ERB's metrics are LLM-judged (correctness, per-fact completeness,
+  and the default 3-judge correction flow), so identical runs can differ by a few points. Treat
+  small deltas as noise. `--no-correction --skip-citation-stripping` removes the biggest sources
+  of variance and cost.
+- **Correction flow needs the corpus.** Enabling `--with-correction` requires ERB's full corpus
+  and document index to regenerate gold answers/facts; the harness defaults it off.
+- **Retrieval-only scoring.** ERB with empty answers still reports `average_recall_pct` and
+  `average_invalid_extra_docs`, but correctness/completeness will be ~0; use a recall-only arm
+  with that in mind.
+- **No private defaults.** The harness defaults to localhost and public URLs only; the corpus
+  and ERB checkout are supplied by the operator.
+
+## Tests
+
+```bash
+uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv run basedpyright
+```
+
+The suite is fully offline: `respx` mocks strata, the ERB subprocess is mocked, and corpus tests
+build small zip/JSON fixtures in `tmp_path`. It covers fixture integrity (500 questions, type
+counts, 30 without gold docs, sha256), deterministic store naming, auth headers on every call
+and cleanup, the full run's ERB answer schema and text-free results, error rows, store cleanup
+on error/Ctrl-C/`--keep-store`, ingest checkpoint resume, `--ingest gold` subsetting,
+retrieval-only mode, question_id resume, and score-command construction.

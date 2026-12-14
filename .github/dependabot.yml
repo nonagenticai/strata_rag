@@ -16,6 +16,14 @@ updates:
       uv:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+  - package-ecosystem: uv
+    directory: /eval/enterpriserag
+    schedule: { interval: weekly, day: monday }
+    open-pull-requests-limit: 5
+    groups:
+      uv-enterpriserag:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly, day: monday }
