@@ -664,7 +664,7 @@ async fn tenant_and_platform_boundaries_are_enforced() {
         .await
         .unwrap();
     let mut conn = engine.pool.acquire().await.unwrap();
-    strata_rag::db::platform::register_pack(&mut *conn, platform(), "base", 1, pack_root)
+    strata_rag::db::platform::register_pack(&mut conn, platform(), "base", 1, pack_root)
         .await
         .expect("register pack");
     drop(conn);
