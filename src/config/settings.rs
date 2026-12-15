@@ -146,7 +146,7 @@ pub struct Config {
     /// `STRATA_ASK_STRATEGY` (default `single`): the ask strategy used when a request names none
     /// (`"single"` or `"scaffold"`); a request's own `strategy` overrides it.
     pub ask_strategy: crate::scaffold::Strategy,
-    /// `STRATA_ASK_EXPAND_DOCUMENTS` (default false): when true, `/api/ask` includes every chunk
+    /// `STRATA_ASK_EXPAND_DOCUMENTS` (default true): when true, `/api/ask` includes every chunk
     /// of each retrieved document (bounded by `ask_document_context_max_chars`) in the answer
     /// prompt, not only the matched chunks.
     pub ask_expand_documents: bool,
@@ -321,7 +321,7 @@ impl Config {
                     config_err(format!("STRATA_ASK_STRATEGY={raw:?} is invalid: {e}"))
                 })?,
             },
-            ask_expand_documents: parse(env, "STRATA_ASK_EXPAND_DOCUMENTS", "false")?,
+            ask_expand_documents: parse(env, "STRATA_ASK_EXPAND_DOCUMENTS", "true")?,
             ask_document_context_max_chars: parse(
                 env,
                 "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS",

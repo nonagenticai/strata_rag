@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `/api/ask` document-context expansion now defaults **on** (`STRATA_ASK_EXPAND_DOCUMENTS=true`): on the ERB weak-category subset it raised combined correctness/completeness from 52.2 to 74.1 (paired correctness 12W/2L, sign p=0.013). Set `STRATA_ASK_EXPAND_DOCUMENTS=false` to restore matched-chunks-only prompts.
 - EnterpriseRAG-Bench harness ingest skips a document that normalises to empty (whitespace/control-only) instead of sending it to the store and aborting the whole ingest on the 422.
 - Layered/multi-model query plan: when platform knowledge is on, a query targeting the caller's own tree searches every granted readable platform pack alongside it (explicit `leaf_ids` stays exact; an explicit platform root stays pack-scoped), with tenant-over-platform precedence/dedupe unchanged, candidate-level RRF across owner/model groups, and `timings_by_model[].layer` telemetry.
 - EnterpriseRAG-Bench `--tree --leaf-manifest`: `semantic_shards.py` clusters document titles (spherical k-means, budget-split leaves, router groups) into a `{dsid, router, leaf}` JSONL manifest, and the harness creates that semantic router/leaf tree and routes each document to its assigned leaf.
