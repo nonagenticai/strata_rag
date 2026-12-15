@@ -312,7 +312,6 @@ def test_corpus_ingest_sends_every_document(tmp_path: Path) -> None:
     assert meta["ingest_stats"]["n_unique_dsids"] == 2
 
 
-
 def test_corpus_ingest_skips_document_that_normalises_to_empty(tmp_path: Path) -> None:
     rows = _first_rows(1)
     data = _subset_questions(tmp_path, rows)
@@ -333,6 +332,7 @@ def test_corpus_ingest_skips_document_that_normalises_to_empty(tmp_path: Path) -
     meta = json.loads((out / "meta.json").read_text())
     assert meta["ingest_stats"]["n_unique_dsids"] == len(gold)
     assert meta["ingest_stats"]["n_documents_seen"] == len(gold)
+
 
 def test_collision_falls_back_to_document_id_inverse(tmp_path: Path) -> None:
     row = _first_rows(1)[0]

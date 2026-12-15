@@ -26,8 +26,8 @@ import asyncio
 import json
 import os
 import sys
-import unicodedata
 import time
+import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -475,13 +475,13 @@ class TreeSharder:
         return out
 
 
-
 def _empty_after_normalisation(text: str) -> bool:
     """True when Rust normalize() would reduce the text to empty (only whitespace/controls/BOM)."""
     for c in text:
         if not c.isspace() and c != "\ufeff" and not unicodedata.category(c).startswith("C"):
             return False
     return True
+
 
 async def ingest_documents(
     client: StrataClient,
