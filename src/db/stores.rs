@@ -175,6 +175,17 @@ pub async fn get_store(conn: &mut PgConnection, tenant: Tenant, id: Uuid) -> Res
     row_to_store(&row)
 }
 
+/// Serialises writers per tenant for the rest of the transaction. Every write transaction takes
+/// this lock first, so their different row-lock orders (leaf-then-ancestors for a document write,
+/// subtree-deepest-first for a recursive store delete) can never form a deadlock cycle.
+pub async fn lock_tenant_writes(conn: &mut PgConnection, tenant: Tenant) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 7))")
+        .bind(tenant.id().to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// `get_store` under a row lock.
 pub async fn get_store_for_update(
     conn: &mut PgConnection,

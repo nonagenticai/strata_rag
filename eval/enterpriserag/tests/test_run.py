@@ -711,6 +711,54 @@ def test_instructions_and_strategy_are_sent_only_when_given(tmp_path: Path) -> N
     assert [q.question_id for q in load_questions(data)] == [rows[0]["question_id"]]
 
 
+def test_batch_size_uses_the_batch_endpoint(tmp_path: Path) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, [d for r in rows for d in r["expected_doc_ids"]])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        mock.get("/health").respond(200, json={"status": "ok"})
+        mock.get("/api/stores").respond(
+            200,
+            json={"stores": [{"id": ROOT, "parent_id": None, "kind": "router", "name": "library"}]},
+        )
+        mock.post("/api/stores").respond(201, json={"id": STORE, "parent_id": ROOT, "kind": "leaf"})
+        mock.delete(f"/api/stores/{STORE}").respond(204)
+        seen: list[dict[str, Any]] = []
+
+        def batch_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen.append(body)
+            docs = body["documents"]
+            return httpx.Response(
+                200,
+                json={
+                    "documents": [
+                        {"status": "created", "id": f"doc-{i}", "source_id": d.get("source_id")}
+                        for i, d in enumerate(docs)
+                    ]
+                },
+            )
+
+        mock.post(f"/api/stores/{STORE}/documents/batch").mock(side_effect=batch_handler)
+        ask_handler, _ = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert (
+            run.main(
+                _args(data, corpus, tmp_path / "batch", "--ingest", "gold", "--batch-size", "2")
+            )
+            == 0
+        )
+    assert len(seen) == 1
+    assert len(seen[0]["documents"]) == 2
+    assert {d["source_id"] for d in seen[0]["documents"]} == {
+        d for r in rows for d in r["expected_doc_ids"]
+    }
+    meta = json.loads((tmp_path / "batch" / "meta.json").read_text())
+    assert meta["batch_size"] == 2
+    assert meta["ingest_stats"]["created"] == 2
+
+
 def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -> None:
     rows = _first_rows(1)
     data = _subset_questions(tmp_path, rows)
