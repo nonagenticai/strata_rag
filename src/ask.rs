@@ -751,7 +751,7 @@ impl Engine {
                     if merged.len() != original_len {
                         merged = rerank_merged(&prepared.inf, &prepared.question, merged).await;
                         if prepared.expand_documents {
-                            match self.expand_document_evidence(tenant, merged).await {
+                            match self.expand_document_evidence(tenant, merged.clone()).await {
                                 Ok(expanded) => merged = expanded,
                                 Err(e) => tracing::warn!(
                                     error = %e,
