@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use common::tn;
 
-fn app_of(engine: Engine) -> axum::Router {
-    strata_rag::api::router(Arc::new(engine)).expect("router")
+fn app_of(engine: Arc<Engine>) -> axum::Router {
+    strata_rag::api::router(engine).expect("router")
 }
 
 fn json_req(method: &str, uri: &str, body: Value) -> Request<Body> {
@@ -77,8 +77,9 @@ async fn leaf(engine: &Engine) -> Uuid {
 #[tokio::test]
 async fn summaries_round_trip_replace_delete_and_are_searchable() {
     let (engine, _db) = common::test_engine().await;
+    let engine = Arc::new(engine);
     let leaf = leaf(&engine).await;
-    let app = app_of(engine.clone());
+    let app = app_of(Arc::clone(&engine));
     let uri = format!("/api/stores/{leaf}/summaries");
 
     let resp = app
@@ -167,8 +168,9 @@ async fn summaries_round_trip_replace_delete_and_are_searchable() {
 #[tokio::test]
 async fn summaries_reject_empty_text_and_are_tenant_scoped() {
     let (engine, _db) = common::test_engine().await;
+    let engine = Arc::new(engine);
     let leaf = leaf(&engine).await;
-    let app = app_of(engine);
+    let app = app_of(Arc::clone(&engine));
     let uri = format!("/api/stores/{leaf}/summaries");
 
     let resp = app
