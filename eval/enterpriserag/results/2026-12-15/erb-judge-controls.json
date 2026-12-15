@@ -1,0 +1,103 @@
+{
+  "at": "2026-12-15T06:49:26.149639+00:00",
+  "erb_repo": "/Users/georgedekker/src/EnterpriseRAG-Bench",
+  "questions_file": "/Users/georgedekker/Movies/nonagenticai/strata_rag/.worktrees/bench-run/eval/enterpriserag/data/questions.jsonl",
+  "n_questions": 4,
+  "summary": {
+    "positive": {
+      "n": 4,
+      "correct": 4,
+      "unscored": 0,
+      "bound": ">= 2",
+      "passed": true
+    },
+    "negative": {
+      "n": 4,
+      "correct": 0,
+      "unscored": 0,
+      "bound": "<= 2",
+      "passed": true
+    },
+    "citation_only": {
+      "n": 4,
+      "correct": 0,
+      "unscored": 0,
+      "bound": "<= 0",
+      "passed": true
+    }
+  },
+  "items": [
+    {
+      "control": "positive",
+      "question_id": "qst_0001",
+      "answer_correct": true,
+      "completeness_pct": 100.0
+    },
+    {
+      "control": "positive",
+      "question_id": "qst_0118",
+      "answer_correct": true,
+      "completeness_pct": 100.0
+    },
+    {
+      "control": "positive",
+      "question_id": "qst_0236",
+      "answer_correct": true,
+      "completeness_pct": 100.0
+    },
+    {
+      "control": "positive",
+      "question_id": "qst_0353",
+      "answer_correct": true,
+      "completeness_pct": 100.0
+    },
+    {
+      "control": "negative",
+      "question_id": "qst_0001",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    },
+    {
+      "control": "negative",
+      "question_id": "qst_0118",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    },
+    {
+      "control": "negative",
+      "question_id": "qst_0236",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    },
+    {
+      "control": "negative",
+      "question_id": "qst_0353",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    },
+    {
+      "control": "citation_only",
+      "question_id": "qst_0001",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    },
+    {
+      "control": "citation_only",
+      "question_id": "qst_0118",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    },
+    {
+      "control": "citation_only",
+      "question_id": "qst_0236",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    },
+    {
+      "control": "citation_only",
+      "question_id": "qst_0353",
+      "answer_correct": false,
+      "completeness_pct": 0.0
+    }
+  ]
+}
