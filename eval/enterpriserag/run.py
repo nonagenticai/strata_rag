@@ -97,6 +97,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--route-mode", choices=ROUTE_MODES, default="hybrid")
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument(
+        "--max-chunks-per-document",
+        type=int,
+        default=None,
+        help="diversity cap override (0 = no cap); default: the server's",
+    )
+    ap.add_argument(
+        "--rerank-candidates",
+        type=int,
+        default=None,
+        help="rerank budget override; the server clamps it down to STRATA_RERANK_CANDIDATES",
+    )
+    ap.add_argument(
+        "--beam",
+        type=int,
+        default=None,
+        help="router beam override (leaves selected per level); default: the server's 3",
+    )
+    ap.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="router minimum cosine for an admitted child; default: the server's 0.35",
+    )
+    ap.add_argument(
         "--strategy",
         choices=ASK_STRATEGIES,
         default=None,
@@ -149,6 +173,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--concurrency must be >= 1")
     if args.limit < 0:
         ap.error("--limit must be >= 0")
+    if args.max_chunks_per_document is not None and args.max_chunks_per_document < 0:
+        ap.error("--max-chunks-per-document must be >= 0")
+    if args.rerank_candidates is not None and args.rerank_candidates < 1:
+        ap.error("--rerank-candidates must be >= 1")
+    if args.beam is not None and not 1 <= args.beam <= 256:
+        ap.error("--beam must be 1..256")
+    if args.min_score is not None and not 0.0 <= args.min_score <= 1.0:
+        ap.error("--min-score must be 0..1")
     if args.instructions is not None:
         if args.retrieval_only:
             ap.error("--instructions needs generation; /api/query has no instructions field")
@@ -303,12 +335,19 @@ async def answer_one(
     }
     t0 = time.perf_counter()
     try:
+        knobs = {
+            "beam": args.beam,
+            "min_score": args.min_score,
+            "max_chunks_per_document": args.max_chunks_per_document,
+            "rerank_candidates": args.rerank_candidates,
+        }
         if args.retrieval_only:
             resp = await client.query(
                 question.question,
                 top_k=args.top_k,
                 route_mode=args.route_mode,
                 root_id=store_id,
+                **knobs,
             )
         else:
             resp = await client.ask(
@@ -319,6 +358,7 @@ async def answer_one(
                 max_tokens=args.max_tokens,
                 instructions=args.instructions,
                 strategy=args.strategy,
+                **knobs,
             )
     except Exception as e:  # one failed question is a counted error row, never dropped
         row["error"] = f"{type(e).__name__}: {e}"[:500]
@@ -380,6 +420,53 @@ async def answer_one(
     return row, answer_row
 
 
+def annotate_erb_scores(results_path: Path, question_scores: Iterable[dict[str, Any]]) -> int:
+    """Merge ERB's per-question numeric scores into results.jsonl (text-free).
+
+    ``score.score_run`` returns a per-question projection with no judge text; copying the numeric
+    fields onto each result row makes paired significance tests possible across runs/arms.
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in question_scores:
+        qid = row.get("question_id")
+        if not isinstance(qid, str) or not qid:
+            continue
+        correct = row.get("answer_correct")
+        completeness = row.get("completeness_pct")
+        entry: dict[str, Any] = {}
+        if isinstance(correct, bool):
+            entry["erb_answer_correct"] = correct
+        if isinstance(completeness, int | float) and not isinstance(completeness, bool):
+            entry["erb_completeness_pct"] = float(completeness)
+            if isinstance(correct, bool):
+                entry["erb_combined"] = float(completeness) if correct else 0.0
+        doc_recall = row.get("document_recall_pct")
+        if isinstance(doc_recall, int | float) and not isinstance(doc_recall, bool):
+            entry["erb_document_recall_pct"] = float(doc_recall)
+        extra = row.get("invalid_extra_docs")
+        if isinstance(extra, int) and not isinstance(extra, bool):
+            entry["erb_invalid_extra_docs"] = extra
+        if entry:
+            by_id[qid] = entry
+    if not by_id or not results_path.is_file():
+        return 0
+    rows = [
+        json.loads(line)
+        for line in results_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    annotated = 0
+    for row in rows:
+        fields = by_id.get(str(row.get("question_id")))
+        if fields:
+            row.update(fields)
+            annotated += 1
+    results_path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
+    )
+    return annotated
+
+
 def _resume_rows(
     results_path: Path, answers_path: Path, selected_ids: set[str]
 ) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
@@ -428,6 +515,10 @@ async def run_async(
         "top_k": args.top_k,
         "route_mode": args.route_mode,
         "max_tokens": args.max_tokens,
+        "beam": args.beam,
+        "min_score": args.min_score,
+        "max_chunks_per_document": args.max_chunks_per_document,
+        "rerank_candidates": args.rerank_candidates,
         # The strategy the request named (None = the server's configured default). The effective
         # strategy is read from every AskResponse.strategy and recorded below.
         "strategy_requested": args.strategy,
@@ -602,12 +693,16 @@ async def run_async(
                     out_dir=args.out,
                     erb_args=args.erb_args,
                 )
+                q_scores = summary.get("question_scores") or []
+                n_annotated = annotate_erb_scores(res_path, q_scores)
                 meta["scoring"] = {
                     "score_file": str(args.out / "score.json"),
                     "results_file": summary.get("results_file"),
                     "command": summary.get("command"),
                     "aggregate_stats": summary.get("aggregate_stats"),
                     "question_type_stats": summary.get("question_type_stats"),
+                    "n_question_scores": len(q_scores),
+                    "annotated_rows": n_annotated,
                 }
                 print(score.format_summary(summary))
     finally:

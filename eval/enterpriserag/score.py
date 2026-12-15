@@ -184,6 +184,43 @@ def _run_subprocess(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[st
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False)
 
 
+def extract_question_scores(results: dict[str, Any]) -> list[dict[str, Any]]:
+    """Text-free per-question projection of ERB's ``questions`` list.
+
+    Only numeric/boolean fields are kept (the judge's ``correctness_reasoning`` is text and is
+    deliberately dropped), so the output can be committed and used for paired tests.
+    """
+    questions = results.get("questions")
+    if not isinstance(questions, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in questions:
+        if not isinstance(raw, dict):
+            continue
+        qid = raw.get("question_id")
+        if not isinstance(qid, str) or not qid:
+            continue
+        row: dict[str, Any] = {"question_id": qid}
+        qtype = raw.get("question_type")
+        if isinstance(qtype, str):
+            row["question_type"] = qtype
+        correct = raw.get("answer_correct")
+        if isinstance(correct, bool):
+            row["answer_correct"] = correct
+        completeness = raw.get("completeness_pct")
+        if isinstance(completeness, int | float) and not isinstance(completeness, bool):
+            row["completeness_pct"] = float(completeness)
+        doc_recall = raw.get("document_recall_pct")
+        if isinstance(doc_recall, int | float) and not isinstance(doc_recall, bool):
+            row["document_recall_pct"] = float(doc_recall)
+        extra = raw.get("invalid_extra_docs")
+        if isinstance(extra, int) and not isinstance(extra, bool):
+            row["invalid_extra_docs"] = extra
+        out.append(row)
+    out.sort(key=lambda r: str(r["question_id"]))
+    return out
+
+
 def summarize_results(
     results: dict[str, Any],
     *,
@@ -200,6 +237,7 @@ def summarize_results(
         "results_file": str(results_file),
         "aggregate_stats": aggregate if isinstance(aggregate, dict) else {},
         "question_type_stats": qstats if isinstance(qstats, dict) else {},
+        "question_scores": extract_question_scores(results),
         "n_questions": len(questions) if isinstance(questions, list) else 0,
         "finished_at": datetime.now(UTC).isoformat(),
     }
