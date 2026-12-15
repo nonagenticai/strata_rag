@@ -653,6 +653,10 @@ async fn wait_done(app: &Router, source: Uuid, job: &str) -> Value {
 async fn reembed_copy_moves_all_chunks_with_target_model() {
     let s = setup().await;
     let (main, _sea) = main_tree(&s.engine).await;
+    s.engine
+        .put_store_summaries(tn(), main, vec!["a summary of the sea tree".to_string()])
+        .await
+        .unwrap();
     let source_chunks: Vec<(String, Vector)> =
         sqlx::query_as("SELECT text, embedding FROM chunks ORDER BY text")
             .fetch_all(&s.db.pool)
@@ -748,6 +752,21 @@ async fn reembed_copy_moves_all_chunks_with_target_model() {
             ("reef.txt".to_string(), None),
             ("sea.txt".to_string(), Some("Sea".to_string())),
         ]
+    );
+    // summaries copied to the mirror and re-embedded by B
+    let copied_summaries: Vec<(String, Vector)> =
+        sqlx::query_as("SELECT text, embedding FROM store_summaries WHERE store_id = $1")
+            .bind(gen2)
+            .fetch_all(&s.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(copied_summaries.len(), 1);
+    assert_eq!(copied_summaries[0].0, "a summary of the sea tree");
+    assert!(
+        cosine(
+            &copied_summaries[0].1.to_vec(),
+            &reversed("a summary of the sea tree")
+        ) > 0.9999
     );
     // rollups: gen2 counts its copied content
     let (tokens, chunks): (i64, i64) =

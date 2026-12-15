@@ -162,6 +162,34 @@ impl Engine {
                 member_ids.len()
             )));
         }
+        // Store summary passages are node-level vectors too; they must be re-embedded into the
+        // new model or a multi-level query would compare them in the old vector space.
+        let summary_rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT id, store_id, text FROM store_summaries \
+             WHERE store_id = ANY($1) ORDER BY id",
+        )
+        .bind(member_ids.as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut summary_vecs: Vec<(Uuid, Uuid, String, Vec<f32>)> =
+            Vec::with_capacity(summary_rows.len());
+        for part in summary_rows.chunks(batch) {
+            let vecs = inf
+                .embed(part.iter().map(|(_, _, text)| text.clone()).collect())
+                .await?;
+            if vecs.len() != part.len() {
+                return Err(StrataError::Model(format!(
+                    "{} embeddings for {} store summaries",
+                    vecs.len(),
+                    part.len()
+                )));
+            }
+            summary_vecs.extend(
+                part.iter()
+                    .zip(vecs)
+                    .map(|((id, store_id, text), v)| (*id, *store_id, text.clone(), v)),
+            );
+        }
         // chunk texts and vectors one batch at a time; the vectors go to the staging table
         let chunk_ids: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM chunks WHERE store_id = ANY($1) ORDER BY id")
@@ -271,6 +299,32 @@ impl Engine {
             .bind(tenant.id())
             .execute(&mut *tx)
             .await?;
+        }
+        for (id, store_id, text, vec) in &summary_vecs {
+            let changed = sqlx::query(
+                "UPDATE store_summaries SET embedding = $2, embed_model = $3, updated_at = now() \
+                 WHERE id = $1 AND store_id = $4 AND text = $5",
+            )
+            .bind(id)
+            .bind(Vector::from(vec.clone()))
+            .bind(model)
+            .bind(store_id)
+            .bind(text)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed != 1 {
+                return Err(changed_meanwhile(format!("the summaries under {root}")));
+            }
+        }
+        // no summary may have been added after the read (it would still carry the old model)
+        let summary_now: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM store_summaries WHERE store_id = ANY($1)")
+                .bind(member_ids.as_slice())
+                .fetch_one(&mut *tx)
+                .await?;
+        if usize::try_from(summary_now).unwrap_or(usize::MAX) != summary_vecs.len() {
+            return Err(changed_meanwhile(format!("the summaries under {root}")));
         }
         // every vector changed: rebuild the leaves' running sums exactly, then the rollups
         // deepest first (a router aggregates its children's fresh content_vecs)

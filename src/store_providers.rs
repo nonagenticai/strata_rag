@@ -34,7 +34,12 @@ async fn is_empty(conn: &mut sqlx::PgConnection, store: &StoreRow) -> Result<boo
             .bind(store.id)
             .fetch_one(&mut *conn)
             .await?;
-    Ok(!docs)
+    let summaries: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM store_summaries WHERE store_id = $1)")
+            .bind(store.id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(!docs && !summaries)
 }
 
 impl Engine {
