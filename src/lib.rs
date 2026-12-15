@@ -13,6 +13,7 @@ pub mod engine;
 pub mod error;
 pub mod eval;
 pub mod expand;
+pub mod hierarchy;
 pub mod inference;
 pub mod ingest;
 pub mod ingest_jobs;

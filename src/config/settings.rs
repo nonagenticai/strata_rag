@@ -116,6 +116,9 @@ pub struct Config {
     /// Concurrent re-embed copies one process runs (`STRATA_REEMBED_COPY_CONCURRENCY`, default
     /// 2): each one holds a permit for its whole life, and a further request is a retryable 429.
     pub reembed_copy_concurrency: usize,
+    /// Concurrent semantic hierarchy builds one process runs
+    /// (`STRATA_HIERARCHY_CONCURRENCY`, default 1): a further request is a retryable 429.
+    pub hierarchy_concurrency: usize,
     /// Concurrent query/ask requests ONE TENANT may run in this process
     /// (`STRATA_TENANT_QUERY_CONCURRENCY`, default 8): the next one is a retryable 429 with
     /// `Retry-After`, and another tenant is unaffected.
@@ -208,6 +211,7 @@ impl fmt::Debug for Config {
             .field("db_idle_timeout_s", &self.db_idle_timeout_s)
             .field("db_max_lifetime_s", &self.db_max_lifetime_s)
             .field("ingest_concurrency", &self.ingest_concurrency)
+            .field("hierarchy_concurrency", &self.hierarchy_concurrency)
             .field("tenant_query_concurrency", &self.tenant_query_concurrency)
             .field("tenant_jobs", &self.tenant_jobs)
             .field("db_statement_timeout_ms", &self.db_statement_timeout_ms)
@@ -310,6 +314,7 @@ impl Config {
             query_embed_cache: parse(env, "STRATA_QUERY_EMBED_CACHE", "1024")?,
             ingest_concurrency: parse(env, "STRATA_INGEST_CONCURRENCY", "2")?,
             reembed_copy_concurrency: parse(env, "STRATA_REEMBED_COPY_CONCURRENCY", "2")?,
+            hierarchy_concurrency: parse(env, "STRATA_HIERARCHY_CONCURRENCY", "1")?,
             tenant_query_concurrency: parse(env, "STRATA_TENANT_QUERY_CONCURRENCY", "8")?,
             tenant_jobs: parse(env, "STRATA_TENANT_JOBS", "4")?,
             db_max_connections: parse(env, "STRATA_DB_MAX_CONNECTIONS", "16")?,
@@ -389,6 +394,11 @@ impl Config {
         if self.embed_batch == 0 {
             return Err(config_err(
                 "STRATA_BULK_EMBED_BATCH must be >= 1".to_string(),
+            ));
+        }
+        if self.hierarchy_concurrency == 0 {
+            return Err(config_err(
+                "STRATA_HIERARCHY_CONCURRENCY must be >= 1".to_string(),
             ));
         }
         if self.provider_bulk_concurrency == 0 {

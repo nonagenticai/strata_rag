@@ -67,6 +67,7 @@ fn defaults_match_contract() {
     assert!(c.deployment.is_none(), "from_map never reads the file");
     assert!(c.provider_key.is_none());
     assert_eq!((c.embed_batch, c.provider_bulk_concurrency), (32, 2));
+    assert_eq!(c.hierarchy_concurrency, 1);
     assert_eq!(c.laya_url, "https://api.nonagentic.ai/laya");
     assert!(c.laya_token.is_none());
     assert_eq!(c.laya_model, "jev-latest");
@@ -153,6 +154,7 @@ fn overrides_are_parsed() {
         ("STRATA_REQUEST_TIMEOUT_MS", "1500"),
         ("STRATA_TENANT_QUERY_CONCURRENCY", "3"),
         ("STRATA_TENANT_JOBS", "2"),
+        ("STRATA_HIERARCHY_CONCURRENCY", "3"),
         ("LAYA_LICENSE_TOKEN", "laya-secret-value"),
     ]))
     .expect("valid overrides");
@@ -164,6 +166,7 @@ fn overrides_are_parsed() {
     assert_eq!(c.rerank_candidates, 16);
     assert_eq!(c.hierarchical_rerank_candidates, 120);
     assert_eq!((c.tenant_query_concurrency, c.tenant_jobs), (3, 2));
+    assert_eq!(c.hierarchy_concurrency, 3);
     assert_eq!(c.providers_file, PathBuf::from("/srv/providers.toml"));
     assert_eq!(c.provider_key.as_ref().map(Secret::expose), Some(KEY_B64));
     assert_eq!((c.embed_batch, c.provider_bulk_concurrency), (8, 1));
@@ -226,6 +229,7 @@ fn invalid_values_are_config_errors() {
         ("STRATA_DB_MAX_LIFETIME_S", "60"),
         ("STRATA_TENANT_QUERY_CONCURRENCY", "0"),
         ("STRATA_TENANT_JOBS", "0"),
+        ("STRATA_HIERARCHY_CONCURRENCY", "0"),
     ];
     for (k, v) in bad {
         let err = match Config::from_map(&map(&[(*k, *v)])) {

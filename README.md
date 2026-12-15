@@ -353,6 +353,40 @@ copies them to the mirror (re-embedding, or reusing vectors when `copy_vectors` 
 search is exact (`db::summaries::search`) and owner-scoped like chunk search; the multi-level query
 planner is wired to it in the next architecture unit.
 
+### Semantic hierarchy builder
+
+`POST /api/stores/{id}/hierarchy` builds a new tree from the documents of `id`'s tree (the source
+must be a root of the caller's, outside a published platform pack) in the background and answers
+`202` with a job. It is deterministic and resumable: document vectors are the normalised means of
+the existing chunk embeddings (nothing is re-embedded), spherical k-means (seeded) clusters the
+documents into leaves under both the token and chunk budgets, leaf centroids are recursively
+clustered into routers of at most `router_fanout` children, and summary passages are generated
+bottom-up (leaf summaries from sampled source chunks, router summaries from child labels; both use
+the same extractive format as `POST .../summaries/generate`).
+
+The body is all optional: `leaf_ids` (subset of the source root's leaves to copy), `leaf_max_tokens`
+(default and maximum `STRATA_LEAF_MAX_TOKENS`), `leaf_max_chunks` (default 5000, ≤ 1000000),
+`router_fanout` (default 8, 2–64), `seed` (default 7) and `delete_source` (default `false`). A
+document over either leaf budget is `422 invalid_input` before any job row is written. Planning and
+summary generation checkpoint into `hierarchy_job_*` staging tables (`migrations/0032`), so a failed
+or killed process writes nothing to the live tree and `POST /api/stores/{id}/hierarchy/{job}/resume`
+continues from the persisted phase (`vectorize`, `cluster`, `summaries`, `finalize`). If the source
+tree changes after the checkpoint, resume fails `409 conflict` and writes nothing.
+
+`GET /api/stores/{id}/hierarchy/{job}` reports `state` (`running`/`done`/`failed`), `phase`,
+`documents_done`/`documents_total`, `nodes_done`/`nodes_total`, `target_root` when done,
+`embed_model`, the resolved options, `error?`, and timestamps. Another tenant's job is `404`; a
+running job whose process stopped beating reads `failed` (`interrupted`). The final transaction
+locks the source subtree, re-checks its digest, inserts the new stores, documents, chunks with
+their original embeddings and generated summaries (with a per-node `source_digest`), recomputes
+the rollups, and swaps the root atomically: the new tree takes the source root's name, while the
+old tree is retained under an archived `"{name} (previous {job})"` root unless `delete_source` is
+true, in which case the old tree is deleted in the same transaction. A failed finalize rolls the
+whole transaction back, leaving the source and store set untouched. Builds count toward
+`STRATA_TENANT_JOBS`, are capped per process by `STRATA_HIERARCHY_CONCURRENCY` (default 1, `429`
+when full), reject a source whose leaf embed model differs from the tenant's resolved model
+(`409 embed_model_mismatch`), and never copy another tenant's documents.
+
 ### Environment
 
 | Variable | Notes |
@@ -379,7 +413,8 @@ planner is wired to it in the next architecture unit.
 | `STRATA_ASK_STRATEGY` | The ask strategy a request that names none uses: `single` (default), `scaffold` or `multi_hop` (a planning completion, then the answer; see [Pages and citations](#pages-and-citations)). An unknown value is a startup error. |
 | `STRATA_ASK_EXPAND_DOCUMENTS` | Include every chunk of each retrieved document in the `/api/ask` prompt (default `true`), not only the matched chunks; bounded by `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default `160000`). |
 | `STRATA_TENANT_QUERY_CONCURRENCY` | Concurrent `POST /api/query`, `/api/ask` and `/api/ask/stream` requests one tenant may run in one process (default 8). The next one is `429 too_many_requests` with `Retry-After: 1`; another tenant is unaffected. The permit is held for the whole request, including the whole SSE stream, and freed when the client disconnects; a dropped stream cancels the local generation, and the provider stops when it sees the connection reset. |
-| `STRATA_TENANT_JOBS` | Background jobs (async ingest, `POST /api/stores/{id}/reembed`, `/reembed-copy`) one tenant may have running (default 4). The next submit is `429 too_many_requests` with `Retry-After: 1`. Counted in the database under a per-tenant lock, so the cap holds across replicas. |
+| `STRATA_TENANT_JOBS` | Background jobs (async ingest, `POST /api/stores/{id}/reembed`, `/reembed-copy`, `/hierarchy`) one tenant may have running (default 4). The next submit is `429 too_many_requests` with `Retry-After: 1`. Counted in the database under a per-tenant lock, so the cap holds across replicas. |
+| `STRATA_HIERARCHY_CONCURRENCY` | Concurrent semantic hierarchy builds one process runs (default 1). A further build is `429 too_many_requests`; a resume shares the same cap. |
 | `METERING_REDIS_URL` | billing's Redis (`redis://...`), and the metering switch: set = every process records cost events in `metering_outbox`, `strata serve` drains them to this Redis. Secret (may carry a password). Unset = no cost events. See [Metering](#metering). |
 | `STRATA_PLATFORM_OWNER` / `STRATA_PLATFORM_LICENSES` / `STRATA_PLATFORM_PENALTY` | Platform knowledge: see [Tenants](#tenants) and [Platform knowledge](#platform-knowledge). |
 | `METERING_STREAM` | Stream the cost events go to. Default `billing:costs`; set it explicitly in the deployment (billing's emitter guide). |
