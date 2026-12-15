@@ -3,6 +3,8 @@
 //! re-checks dedupe and cap, inserts, and recomputes the ancestors. Also the delete paths
 //! (one document, or a source's stale documents) that share the leaf-first lock order.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -424,6 +426,208 @@ impl Engine {
             .await
     }
 
+    /// Ingests several documents into one leaf in a single transaction (`POST
+    /// /api/stores/{id}/documents/batch`). Documents are validated, normalised, chunked and
+    /// embedded first — in batched embed calls, with duplicate content embedded once — then
+    /// written under one lock and one ancestor roll-up. Any invalid document rejects the whole
+    /// batch before a row is written. A duplicate content hash (already in the store or earlier
+    /// in the batch) answers `Existing` with the existing document's id; a same-source repeat
+    /// refreshes its provenance like `ingest_document`.
+    pub async fn ingest_batch(
+        &self,
+        tenant: Tenant,
+        store_id: Uuid,
+        docs: Vec<BatchDocument>,
+    ) -> Result<Vec<IngestOutcome>> {
+        if docs.is_empty() {
+            return Err(StrataError::InvalidInput(
+                "documents must not be empty".to_string(),
+            ));
+        }
+        if docs.len() > MAX_BATCH_DOCUMENTS {
+            return Err(StrataError::InvalidInput(format!(
+                "at most {MAX_BATCH_DOCUMENTS} documents per batch, got {}",
+                docs.len()
+            )));
+        }
+        let inf = self.inference_for(tenant, Some(store_id)).await?;
+        let leaf = {
+            let mut conn = self.pool.acquire().await?;
+            let leaf = stores::get_store(&mut conn, tenant, store_id).await?;
+            if leaf.kind != StoreKind::Leaf {
+                return Err(StrataError::InvalidTarget(format!(
+                    "store {store_id} is a router; documents can only be added to a leaf"
+                )));
+            }
+            crate::db::platform::assert_writable(&mut *conn, store_id).await?;
+            self.check_lineage_embed_model(&mut conn, store_id, inf.embed_model_id()?)
+                .await?;
+            leaf
+        };
+
+        struct Prepared {
+            source: String,
+            title: Option<String>,
+            hash: Vec<u8>,
+            doc_tokens: i32,
+            chunks: Vec<Chunk>,
+            origin: SourceFields,
+            embeddings: Vec<Vec<f32>>,
+        }
+        let mut prepared: Vec<Prepared> = Vec::with_capacity(docs.len());
+        let mut first_of: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut texts: Vec<String> = Vec::new();
+        let mut owners: Vec<usize> = Vec::new();
+        for doc in docs {
+            let mut origin = doc.tag.validate()?;
+            let provenance = doc.knowledge.apply(&mut origin)?;
+            check_platform_license(
+                self.cfg.platform_owner,
+                self.cfg.platform_licenses,
+                store_id,
+                leaf.tenant,
+                provenance.as_ref(),
+            )?;
+            let normalized = normalize(&doc.text);
+            if normalized.is_empty() {
+                return Err(StrataError::InvalidInput(
+                    "document is empty after normalisation".to_string(),
+                ));
+            }
+            let hash = Sha256::digest(normalized.as_bytes()).to_vec();
+            let chunks = chunk_text(
+                &normalized,
+                self.tc.as_ref(),
+                self.cfg.chunk_target,
+                self.cfg.chunk_overlap,
+            );
+            if chunks.is_empty() {
+                return Err(StrataError::InvalidInput(
+                    "document produced no chunks".to_string(),
+                ));
+            }
+            let doc_tokens = i32::try_from(self.tc.count(&normalized)).map_err(|_| {
+                StrataError::InvalidInput("document exceeds 2^31 tokens".to_string())
+            })?;
+            let idx = prepared.len();
+            if !first_of.contains_key(&hash) {
+                first_of.insert(hash.clone(), idx);
+                for c in &chunks {
+                    texts.push(c.text.clone());
+                    owners.push(idx);
+                }
+            }
+            prepared.push(Prepared {
+                source: doc.source,
+                title: doc.title,
+                hash,
+                doc_tokens,
+                chunks,
+                origin,
+                embeddings: Vec::new(),
+            });
+        }
+        if !texts.is_empty() {
+            let vectors = inf.embed(texts).await?;
+            if vectors.len() != owners.len() {
+                return Err(StrataError::Model(format!(
+                    "{} embeddings for {} chunks",
+                    vectors.len(),
+                    owners.len()
+                )));
+            }
+            for (vector, &idx) in vectors.into_iter().zip(&owners) {
+                prepared[idx].embeddings.push(vector);
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
+        let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
+        crate::db::platform::assert_writable(&mut *tx, store_id).await?;
+        let mut seen: HashMap<Vec<u8>, DocumentRow> = HashMap::new();
+        let mut new_tokens: i64 = 0;
+        let mut is_dup: Vec<bool> = vec![false; prepared.len()];
+        for (i, p) in prepared.iter().enumerate() {
+            if let Some(pos) = first_of.get(&p.hash)
+                && *pos != i
+            {
+                is_dup[i] = true;
+                continue;
+            }
+            if let Some(doc) = documents::find_document_by_hash(&mut tx, store_id, &p.hash).await? {
+                seen.insert(p.hash.clone(), doc);
+            } else {
+                new_tokens = new_tokens.saturating_add(i64::from(p.doc_tokens));
+            }
+        }
+        check_cap(
+            store_id,
+            locked.token_count,
+            new_tokens,
+            self.cfg.leaf_max_tokens,
+        )?;
+        let mut outcomes = Vec::with_capacity(prepared.len());
+        for (i, p) in prepared.iter().enumerate() {
+            if is_dup[i] {
+                let row = seen.get(&p.hash).cloned().ok_or_else(|| {
+                    StrataError::Model("duplicate document has no first copy".to_string())
+                })?;
+                outcomes.push(IngestOutcome::Existing(row));
+                continue;
+            }
+            if let Some(existing) = seen.get(&p.hash).cloned() {
+                let row = if same_source(&existing, &p.origin) {
+                    let row = reconcile_existing(
+                        &mut tx,
+                        tenant,
+                        existing,
+                        &p.source,
+                        p.title.as_deref(),
+                        &p.origin,
+                    )
+                    .await?;
+                    seen.insert(p.hash.clone(), row.clone());
+                    row
+                } else {
+                    existing
+                };
+                outcomes.push(IngestOutcome::Existing(row));
+                continue;
+            }
+            let doc_id = documents::insert_document(
+                &mut tx,
+                store_id,
+                &p.source,
+                p.title.as_deref(),
+                &p.hash,
+                p.doc_tokens,
+                &p.origin,
+            )
+            .await?;
+            documents::insert_chunks(&mut tx, doc_id, store_id, &p.chunks, &p.embeddings).await?;
+            let row = DocumentRow {
+                id: doc_id,
+                store_id,
+                source: p.source.clone(),
+                title: p.title.clone(),
+                token_count: p.doc_tokens,
+                chunk_count: p.chunks.len() as i64,
+                source_id: p.origin.source_id.clone(),
+                source_run: p.origin.source_run.clone(),
+                metadata: p.origin.metadata.clone().unwrap_or_default(),
+                topic_keys: p.origin.topic_keys.clone().unwrap_or_default(),
+                supersedes: p.origin.supersedes.clone().unwrap_or_default(),
+            };
+            seen.insert(p.hash.clone(), row.clone());
+            outcomes.push(IngestOutcome::Created(row));
+        }
+        stores::recompute_upwards(&mut tx, tenant, store_id, self.cfg.profile_alpha).await?;
+        tx.commit().await?;
+        self.cache.invalidate(tenant).await;
+        Ok(outcomes)
+    }
+
     async fn ingest_document_inner(
         &self,
         tenant: Tenant,
@@ -655,6 +859,7 @@ impl Engine {
         origin: &SourceFields,
     ) -> Result<DocumentRow> {
         let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
         // it may have been deleted while we embedded
@@ -749,6 +954,7 @@ impl Engine {
         origin: &SourceFields,
     ) -> Result<Option<DocumentRow>> {
         let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
         let Some(doc) = documents::find_document_by_hash(&mut tx, store_id, hash).await? else {
@@ -778,6 +984,7 @@ impl Engine {
         job: Option<Uuid>,
     ) -> Result<std::result::Result<Uuid, DocumentRow>> {
         let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
         if let Some(doc) = documents::find_document_by_hash(&mut tx, store_id, hash).await? {
@@ -841,6 +1048,7 @@ impl Engine {
         store_id: Uuid,
         target: LeafDelete<'_>,
     ) -> Result<LeafOutcome> {
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         match stores::get_store_for_update(&mut tx, tenant, store_id).await {
             Ok(_) => {}
             // the leaf (and with it its documents, by cascade) was deleted while we waited

@@ -25,8 +25,8 @@ use crate::eval::{
     resolve_tree_path, verdict_passes,
 };
 use crate::ingest::{
-    IngestOutcome, IngestRequest, KnowledgeTag, Provenance, PruneReport, PruneRequest, SourceTag,
-    source_field,
+    BatchDocument, IngestOutcome, IngestRequest, KnowledgeTag, Provenance, PruneReport,
+    PruneRequest, SourceTag, source_field,
 };
 use crate::providers::{
     ProviderTestResult, ProvidersView, PutProviders, PutStoreProviders, StoreProvidersView,
@@ -109,6 +109,15 @@ struct IngestJson {
     #[serde(default)]
     #[schema(value_type = Object)]
     provenance: Option<Provenance>,
+}
+
+/// The request body of `POST /api/stores/{id}/documents/batch`: up to
+/// [`crate::ingest::MAX_BATCH_DOCUMENTS`] documents, each with the same fields as the single
+/// ingest JSON body.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchIngestJson {
+    documents: Vec<IngestJson>,
 }
 
 /// Default `source` for API ingests that name none.
@@ -465,6 +474,65 @@ pub async fn ingest_document(
         IngestOutcome::Existing(_) => StatusCode::OK,
     };
     Ok((status, Json(outcome)))
+}
+
+/// `POST /api/stores/{id}/documents/batch`: ingest up to 128 documents into one leaf with one
+/// batched embed pass, one transaction and one ancestor roll-up. Answers 200 with one outcome per
+/// document in request order (`status` `created` or `existing`, carrying `id` and the document's
+/// fields). Any invalid document rejects the whole batch before a row is written.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/documents/batch",
+    tag = "documents",
+    params(("id" = Uuid, Path, description = "leaf store id")),
+    request_body(
+        content(BatchIngestJson = "application/json"),
+        description = "`{documents: [{text, source?, title?, source_id?, source_run?, metadata?, topic_keys?, supersedes?, provenance?}]}` (1..=128 documents)."
+    ),
+    responses(
+        (status = 200, description = "One ingest outcome per document, in request order", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "a published pack store, the leaf is full, or an embed-model conflict", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid body or document, or a platform document without provenance", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn ingest_documents_batch(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    body: std::result::Result<Json<BatchIngestJson>, JsonRejection>,
+) -> Result<Json<serde_json::Value>> {
+    let store_id = path_id(id)?;
+    let body = json_body(body)?;
+    let docs = body
+        .documents
+        .into_iter()
+        .map(|j| BatchDocument {
+            source: j.source.unwrap_or_else(|| DEFAULT_API_SOURCE.to_string()),
+            title: j.title,
+            text: j.text,
+            tag: SourceTag {
+                source_id: j.source_id,
+                source_run: j.source_run,
+                metadata: j.metadata,
+            },
+            knowledge: KnowledgeTag {
+                topic_keys: j.topic_keys,
+                supersedes: j.supersedes,
+                provenance: j.provenance,
+            },
+        })
+        .collect();
+    let outcomes = engine.ingest_batch(tenant, store_id, docs).await?;
+    Ok(Json(serde_json::json!({ "documents": outcomes })))
 }
 
 /// `POST /api/stores/{id}/documents/async`: the same body as `POST .../documents`, answered 202
