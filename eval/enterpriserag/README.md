@@ -24,7 +24,7 @@ reimplemented here.
 | `strata_client.py` | httpx client, ingest with `source_id = dsid`, `results[].source_id` → dsid mapping |
 | `run.py` | ingest + ask/query runner; writes `answers.jsonl`, `results.jsonl`, `meta.json`, checkpoint |
 | `score.py` | invokes ERB's `metrics_based_eval` subprocess and summarises `score.json` |
-| `judge_shim.py` | local Anthropic-Messages bridge so ERB's judge runs on the estate's OpenAI-vLLM endpoint with no external key |
+| `judge_shim.py` | local Anthropic-Messages bridge so ERB's judge runs on the estate's inference-router OpenAI-compatible endpoint with no external key |
 | `tests/` | offline pytest suite (respx + tmp_path; no network, no real ERB checkout) |
 
 ## Question categories
@@ -221,12 +221,15 @@ ERB's scorer chooses its judge through `LLM_PROVIDER` and its own SDK client. Th
 `anthropic` provider builds `anthropic.Anthropic(api_key=...)` and streams `POST /v1/messages`;
 the SDK honors `ANTHROPIC_BASE_URL`. `judge_shim.py` serves that small slice of the Anthropic
 Messages API (streaming SSE and JSON) on loopback and translates each call to one non-streaming
-`POST <upstream>/v1/chat/completions` — by default the estate vLLM edge (`model: local-llm`,
+`POST <upstream>/v1/chat/completions` — the estate inference-router (`model: local-llm`,
 thinking off), the same instrument every HotpotQA judge record used — so the official scorer
-runs with no OpenAI or Anthropic key:
+runs with no OpenAI or Anthropic key. Supply the upstream with `--upstream-url` or
+`ERB_JUDGE_UPSTREAM_URL` (the internal router base ending `/api/chat/completions`); no default is
+checked in because this repository is public.
 
 ```bash
 cd eval/enterpriserag
+export ERB_JUDGE_UPSTREAM_URL=https://<internal-router-host>/api/chat/completions
 uv run python judge_shim.py --port 18096 &            # token: ~/.config/strata-rag/licenses.env VLLM_LICENSE_TOKEN
 LLM_PROVIDER=anthropic LLM_API_KEY=shim LLM_MODEL_NAME=local-llm \
 CHEAP_LLM_MODEL_NAME=local-llm ANTHROPIC_BASE_URL=http://127.0.0.1:18096 \
@@ -237,8 +240,9 @@ uv run python score.py --erb-repo ~/src/EnterpriseRAG-Bench \
 The shim clamps the Anthropic client's hardcoded `max_tokens = 64000` to `--max-tokens`
 (default 2048, because the served model rejects requests larger than its context), forces
 `temperature 0.0` and `enable_thinking: false`, and reads the bearer licence token from a file
-(`--token-file`, `--token-key`), never argv. `--upstream-url`, `--model` and `--timeout-s` are
-configurable or env (`ERB_JUDGE_UPSTREAM_URL`, `ERB_JUDGE_MODEL`).
+(`--token-file`, `--token-key`), never argv. `--upstream-url` is required (or set
+`ERB_JUDGE_UPSTREAM_URL`); `--model` and `--timeout-s` are configurable (`--model` also reads
+`ERB_JUDGE_MODEL`).
 
 **Caveat.** The judge model is `local-llm` — the same model the system answers with under the
 estate config — so the resulting score is a self-graded, reproducible baseline, **not** a

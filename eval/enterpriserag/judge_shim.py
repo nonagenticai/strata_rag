@@ -5,9 +5,11 @@ EnterpriseRAG-Bench's scorer picks its LLM through ``LLM_PROVIDER`` and its own 
 ``client.messages.stream(...)``, and the Anthropic SDK honors ``ANTHROPIC_BASE_URL``. This module
 serves the small slice of ``POST /v1/messages`` that ERB uses (streaming SSE and non-streaming
 JSON) and translates each call to one non-streaming ``POST <upstream>/v1/chat/completions`` — the
-same estate vLLM edge (``model: local-llm``, thinking off) that every HotpotQA record's judge
+estate inference-router (``model: local-llm``, thinking off) that every HotpotQA record's judge
 used — so the official scorer runs with no OpenAI/Anthropic key and the judge model is an estate
-model, recorded as such in the results.
+model, recorded as such in the results. The upstream base is supplied by the caller through
+``--upstream-url`` or ``ERB_JUDGE_UPSTREAM_URL``; no default is checked in because this
+repository is public.
 
 ERB's Anthropic client hardcodes ``max_tokens = 64000``; the shim clamps it to ``--max-tokens``
 (default 2048) because the served model rejects a request larger than its context.
@@ -15,6 +17,7 @@ ERB's Anthropic client hardcodes ``max_tokens = 64000``; the shim clamps it to `
 Run the shim beside the scorer:
 
     cd eval/enterpriserag
+    export ERB_JUDGE_UPSTREAM_URL=https://<internal-router-host>/api/chat/completions
     uv run python judge_shim.py --port 18096 &
     LLM_PROVIDER=anthropic LLM_API_KEY=shim LLM_MODEL_NAME=local-llm \\
     CHEAP_LLM_MODEL_NAME=local-llm ANTHROPIC_BASE_URL=http://127.0.0.1:18096 \\
@@ -45,7 +48,6 @@ import httpx
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18096
-DEFAULT_UPSTREAM_URL = "https://api.nonagentic.ai/vllm"
 DEFAULT_MODEL = "local-llm"
 DEFAULT_TOKEN_FILE = "~/.config/strata-rag/licenses.env"
 DEFAULT_TOKEN_KEY = "VLLM_LICENSE_TOKEN"
@@ -61,13 +63,19 @@ class ShimConfigError(RuntimeError):
 
 @dataclass(frozen=True)
 class ShimConfig:
-    upstream_url: str = DEFAULT_UPSTREAM_URL
+    upstream_url: str
     model: str = DEFAULT_MODEL
     token: str = ""
     max_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float = DEFAULT_TEMPERATURE
     timeout_s: float = DEFAULT_TIMEOUT_S
     verbose: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.upstream_url.strip():
+            raise ShimConfigError(
+                "an upstream URL is required: pass --upstream-url or set ERB_JUDGE_UPSTREAM_URL"
+            )
 
     def chat_url(self) -> str:
         base = self.upstream_url.rstrip("/")
@@ -391,8 +399,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument(
         "--upstream-url",
-        default=os.environ.get("ERB_JUDGE_UPSTREAM_URL", DEFAULT_UPSTREAM_URL),
-        help="OpenAI-compatible base URL (default: the estate vLLM edge)",
+        default=os.environ.get("ERB_JUDGE_UPSTREAM_URL", "").strip(),
+        help=(
+            "OpenAI-compatible base URL for the estate inference-router (required; or set "
+            "ERB_JUDGE_UPSTREAM_URL; no default is checked in)"
+        ),
     )
     ap.add_argument("--model", default=os.environ.get("ERB_JUDGE_MODEL", DEFAULT_MODEL))
     ap.add_argument("--token-file", default=DEFAULT_TOKEN_FILE)
@@ -402,6 +413,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
+    if not args.upstream_url:
+        ap.error("--upstream-url is required unless ERB_JUDGE_UPSTREAM_URL is set")
     if args.port < 1 or args.port > 65535:
         ap.error("--port must be 1..65535")
     if args.max_tokens < 1:

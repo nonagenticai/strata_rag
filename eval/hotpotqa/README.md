@@ -50,8 +50,8 @@ that `/api/ask` can generate. It also needs a judge licence token.
 cd eval/hotpotqa
 uv sync
 
-# judge via the public edge
-export STRATA_BENCH_JUDGE_URL=https://api.nonagentic.ai/inference-router
+# judge via the internal router: supply its base URL (no default is checked in to this public repo)
+export STRATA_BENCH_JUDGE_URL=https://<internal-router-host>
 export STRATA_BENCH_JUDGE_TOKEN_FILE=~/.config/strata-rag/licenses.env   # strata's format
 export STRATA_BENCH_JUDGE_TOKEN_KEY=VLLM_LICENSE_TOKEN                   # key inside the file
 
@@ -107,7 +107,8 @@ uv run python run.py --retrieval-only --all-leaves --out runs/tree-ceiling
 ### Judge transport
 
 `STRATA_BENCH_JUDGE_PROTOCOL=router` (default) calls inference-router's `/api/chat/completions`,
-as KAG did. strata's licence token is for the `vllm` app only, so the router answers it with
+as KAG did, and requires `STRATA_BENCH_JUDGE_URL` to be set to the internal router base. strata's
+licence token is for the `vllm` app only, so the router answers it with
 403 `app_route_mismatch`. `STRATA_BENCH_JUDGE_PROTOCOL=vllm` calls the same instrument directly:
 `POST https://api.nonagentic.ai/vllm/v1/chat/completions` (the default URL for that protocol) with
 `model: local-llm` and `chat_template_kwargs: {enable_thinking: false}`. That is exactly what the

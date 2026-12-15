@@ -285,6 +285,7 @@ class Judge:
 
     @staticmethod
     def make_http(cfg: BenchConfig) -> httpx.AsyncClient:
+        base_url = cfg.require_judge_url()
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {cfg.require_license_token()}",
@@ -292,7 +293,7 @@ class Judge:
         if cfg.judge_provider:
             headers["X-Provider"] = cfg.judge_provider
         return httpx.AsyncClient(
-            base_url=cfg.judge_base_url,
+            base_url=base_url,
             headers=headers,
             verify=cfg.verify_tls,
             timeout=cfg.judge_timeout_s,

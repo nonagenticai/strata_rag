@@ -34,10 +34,21 @@ def _cfg(monkeypatch: pytest.MonkeyPatch, token_file: Path, protocol: str | None
     return BenchConfig()
 
 
-def test_router_stays_the_default(monkeypatch: pytest.MonkeyPatch, token_file: Path) -> None:
+def test_router_requires_an_explicit_url(monkeypatch: pytest.MonkeyPatch, token_file: Path) -> None:
     cfg = _cfg(monkeypatch, token_file, None)
     assert cfg.judge_protocol == "router"
-    assert cfg.judge_base_url == "https://api.nonagentic.ai/inference-router"
+    assert cfg.judge_base_url == ""
+    with pytest.raises(ValueError, match="STRATA_BENCH_JUDGE_URL"):
+        make_judge(cfg)
+
+
+def test_router_uses_the_supplied_url(monkeypatch: pytest.MonkeyPatch, token_file: Path) -> None:
+    monkeypatch.setenv("STRATA_BENCH_JUDGE_PROTOCOL", "router")
+    monkeypatch.setenv("STRATA_BENCH_JUDGE_URL", "https://router.test/inference-router")
+    monkeypatch.setenv("STRATA_BENCH_JUDGE_TOKEN_FILE", str(token_file))
+    cfg = BenchConfig()
+    assert cfg.judge_protocol == "router"
+    assert cfg.judge_base_url == "https://router.test/inference-router"
     judge, http = make_judge(cfg)
     assert type(judge) is Judge
     asyncio.run(http.aclose())
