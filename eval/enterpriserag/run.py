@@ -162,6 +162,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--keep-store", action="store_true", help="do not delete the store at the end")
     ap.add_argument(
+        "--ingest-only",
+        action="store_true",
+        help="ingest and exit without asking (keeps the store for a later --reuse-store run)",
+    )
+    ap.add_argument(
         "--resume",
         action="store_true",
         help="resume ingest from ingest_checkpoint.jsonl and skip question_ids already answered",
@@ -779,6 +784,11 @@ async def run_async(
             meta["ingest_stats"] = ingest_meta
             log(f"ingest: {ingest_meta}")
 
+            if args.ingest_only:
+                meta["n_rows"] = 0
+                meta["n_errors"] = 0
+                return meta
+
             res_path = args.out / "results.jsonl"
             ans_path = args.out / "answers.jsonl"
             selected_ids = {q.question_id for q in selected}
@@ -888,7 +898,9 @@ def main(argv: list[str] | None = None) -> int:
         log(f"corpus error: {e}")
         raise
     finally:
-        if state.store_id and not args.keep_store:
+        if state.store_id and args.ingest_only:
+            log(f"ingest-only: kept store {state.store_id} for reuse")
+        elif state.store_id and not args.keep_store:
             try:
                 gone = delete_store_sync(
                     args.base_url,

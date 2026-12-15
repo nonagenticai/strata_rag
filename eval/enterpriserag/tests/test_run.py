@@ -992,3 +992,23 @@ def test_tree_mode_reuses_existing_root_and_refuses_kind_mismatch(tmp_path: Path
             },
         )
         run.main(_args(data, corpus, tmp_path / "o2", "--ingest", "gold", "--reuse-store"))
+
+
+def test_ingest_only_skips_asks_scoring_and_cleanup(tmp_path: Path) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, [d for r in rows for d in r["expected_doc_ids"]])
+    out = tmp_path / "ingest"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_route = mock.post("/api/ask").respond(500, json={})
+        assert (
+            run.main(_args(data, corpus, out, "--ingest", "gold", "--ingest-only", "--no-score"))
+            == 0
+        )
+        assert ask_route.call_count == 0
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["n_rows"] == 0
+    assert meta["ingest_stats"]["created"] == 2
+    assert not (out / "results.jsonl").exists()

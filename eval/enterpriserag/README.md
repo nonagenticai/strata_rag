@@ -150,7 +150,8 @@ uv run python score.py --erb-repo ~/src/EnterpriseRAG-Bench \
 Key flags: `--top-k 10`, `--route-mode hybrid`, `--max-tokens 1024`, `--strategy`,
 `--instructions`, `--max-chunks-per-document`, `--rerank-candidates`, `--beam`, `--min-score`,
 `--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--tree`, `--leaf-char-budget`, `--reuse-store`, `--keep-store`,
-`--resume`, `--retrieval-only`, `--no-score`, `--erb-args '...'`. The four retrieval knobs are
+`--resume`, `--retrieval-only`, `--ingest-only`, `--no-score`, `--erb-args '...'`. `--ingest-only`
+stops after ingest and keeps the store for a later `--reuse-store` run. The four retrieval knobs are
 sent only when given and are recorded in `meta.json`; the server clamps them down to its
 deployment values.
 
