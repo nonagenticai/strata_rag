@@ -486,7 +486,7 @@ pub async fn ingest_document(
     tag = "documents",
     params(("id" = Uuid, Path, description = "leaf store id")),
     request_body(
-        content(BatchIngestJson = "application/json"),
+        content((BatchIngestJson = "application/json")),
         description = "`{documents: [{text, source?, title?, source_id?, source_run?, metadata?, topic_keys?, supersedes?, provenance?}]}` (1..=128 documents)."
     ),
     responses(

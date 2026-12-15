@@ -267,6 +267,20 @@ pub fn source_field(name: &str, value: Option<String>) -> Result<Option<String>>
     Ok(Some(v.to_string()))
 }
 
+/// One document of a batch ingest request (`Engine::ingest_batch`).
+#[derive(Debug, Clone)]
+pub struct BatchDocument {
+    /// File path or caller-supplied label.
+    pub source: String,
+    pub title: Option<String>,
+    pub text: String,
+    pub tag: SourceTag,
+    pub knowledge: KnowledgeTag,
+}
+
+/// Most documents one batch ingest request may carry.
+pub const MAX_BATCH_DOCUMENTS: usize = 128;
+
 /// One document to ingest (`Engine::ingest_document`).
 #[derive(Debug, Clone)]
 pub struct IngestRequest<'a> {
@@ -483,7 +497,7 @@ impl Engine {
             let provenance = doc.knowledge.apply(&mut origin)?;
             check_platform_license(
                 self.cfg.platform_owner,
-                self.cfg.platform_licenses,
+                &self.cfg.platform_licenses,
                 store_id,
                 leaf.tenant,
                 provenance.as_ref(),
