@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use common::{other, platform, test_config, test_engine, tn};
 
-async fn make_engine(
+fn make_engine(
     pool: sqlx::PgPool,
     embedder: Box<dyn Embedder>,
     cfg: strata_rag::config::Config,
@@ -260,8 +260,7 @@ async fn builds_deterministic_tree_copies_vectors_generates_summaries_and_swaps_
         db.pool.clone(),
         Box::new(RejectChunkEmbedder { forbidden }),
         test_config(),
-    )
-    .await;
+    );
     let options = HierarchyBuildRequest {
         leaf_ids: None,
         leaf_max_tokens: Some(8),
@@ -624,7 +623,7 @@ async fn tenant_and_platform_boundaries_are_enforced() {
     // A published platform pack is frozen: building from it is refused as pack_published.
     let mut cfg = test_config();
     cfg.platform_owner = Some(platform());
-    let platform_engine = make_engine(engine.pool.clone(), Box::new(FakeEmbedder), cfg).await;
+    let platform_engine = make_engine(engine.pool.clone(), Box::new(FakeEmbedder), cfg);
     let pack_root = platform_engine
         .create_store(
             platform(),
@@ -691,8 +690,7 @@ async fn failure_is_atomic_and_resume_continues_from_the_persisted_plan() {
             fail: Arc::clone(&failing),
         }),
         test_config(),
-    )
-    .await;
+    );
     let options = HierarchyBuildRequest {
         leaf_max_tokens: Some(8),
         leaf_max_chunks: Some(2),
@@ -777,8 +775,7 @@ async fn source_change_after_checkpoint_prevents_resume_and_writes_nothing() {
             fail: Arc::clone(&failing),
         }),
         test_config(),
-    )
-    .await;
+    );
     let started = engine
         .start_hierarchy(
             tn(),

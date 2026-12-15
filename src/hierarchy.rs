@@ -142,7 +142,7 @@ struct BuildOptions {
     delete_source: bool,
 }
 
-const JOB_COLS: &str = "id, tenant, source_store, state, phase, leaf_ids, leaf_max_tokens, \
+const JOB_COLS: &str = "id, source_store, state, phase, leaf_ids, leaf_max_tokens, \
                         leaf_max_chunks, router_fanout, seed, delete_source, embed_model, \
                         source_digest, target_root, documents_total, documents_done, nodes_total, \
                         nodes_done, error, started_at, finished_at";
@@ -150,7 +150,6 @@ const JOB_COLS: &str = "id, tenant, source_store, state, phase, leaf_ids, leaf_m
 #[derive(Debug, Clone)]
 struct JobRow {
     id: Uuid,
-    tenant: Uuid,
     source_store: Uuid,
     state: String,
     phase: String,
@@ -175,7 +174,6 @@ struct JobRow {
 fn job_from_row(row: &PgRow) -> Result<JobRow> {
     Ok(JobRow {
         id: row.try_get("id")?,
-        tenant: row.try_get("tenant")?,
         source_store: row.try_get("source_store")?,
         state: row.try_get("state")?,
         phase: row.try_get("phase")?,
@@ -317,7 +315,6 @@ struct PlanNodeRow {
     name: String,
     description: String,
     ord: i32,
-    token_count: i64,
     chunk_count: i64,
     centroid: Vec<f32>,
     desc_vec: Option<Vec<f32>>,
@@ -333,7 +330,6 @@ fn plan_node_row(row: &PgRow) -> Result<PlanNodeRow> {
         name: row.try_get("name")?,
         description: row.try_get("description")?,
         ord: row.try_get("ord")?,
-        token_count: row.try_get("token_count")?,
         chunk_count: row.try_get("chunk_count")?,
         centroid: row.try_get::<Vector, _>("centroid")?.to_vec(),
         desc_vec: row
@@ -870,11 +866,11 @@ impl Engine {
             )
             .bind(job_row.id)
             .bind(doc_ids.as_slice())
-            .bind(titles.as_slice())
-            .bind(tokens.as_slice())
-            .bind(chunk_counts.as_slice())
-            .bind(hashes.as_slice())
-            .bind(embeddings.as_slice())
+            .bind(&titles)
+            .bind(&tokens)
+            .bind(&chunk_counts)
+            .bind(&hashes)
+            .bind(&embeddings)
             .execute(&self.pool)
             .await?;
             let done: i64 =
@@ -1029,8 +1025,8 @@ impl Engine {
     /// checkpointing each node in `hierarchy_job_summaries`.
     async fn hierarchy_summaries(&self, job_row: &JobRow, inf: &InferenceHandle) -> Result<()> {
         let rows = sqlx::query(
-            "SELECT node_key, parent_key, kind, name, description, ord, token_count, \
-                    chunk_count, centroid, desc_vec, source_digest \
+            "SELECT node_key, parent_key, kind, name, description, ord, chunk_count, centroid, \
+                    desc_vec, source_digest \
              FROM hierarchy_job_nodes WHERE job_id = $1 ORDER BY ord",
         )
         .bind(job_row.id)
@@ -1071,8 +1067,8 @@ impl Engine {
                  WHERE n.job_id = $1 AND n.node_key = u.node_key",
             )
             .bind(job_row.id)
-            .bind(keys.as_slice())
-            .bind(vectors.as_slice())
+            .bind(&keys)
+            .bind(&vectors)
             .execute(&self.pool)
             .await?;
             for (&i, vector) in batch.iter().zip(vecs) {
@@ -1305,8 +1301,8 @@ impl Engine {
         }
 
         let node_rows = sqlx::query(
-            "SELECT node_key, parent_key, kind, name, description, ord, token_count, \
-                    chunk_count, centroid, desc_vec, source_digest \
+            "SELECT node_key, parent_key, kind, name, description, ord, chunk_count, centroid, \
+                    desc_vec, source_digest \
              FROM hierarchy_job_nodes WHERE job_id = $1 ORDER BY ord",
         )
         .bind(job)
