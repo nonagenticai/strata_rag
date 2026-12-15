@@ -18,6 +18,7 @@ from questions import load_questions
 BASE = "http://strata.test"
 ROOT = "00000000-0000-7000-8000-000000000001"
 STORE = "00000000-0000-7000-8000-0000000000aa"
+GROUP = "00000000-0000-7000-8000-0000000000bb"
 
 
 def _subset_questions(tmp_path: Path, rows: list[dict[str, Any]]) -> Path:
@@ -848,3 +849,146 @@ def test_scoring_annotates_results_with_text_free_erb_question_scores(
     assert r1["erb_combined"] == 0.0
     meta = json.loads((out / "meta.json").read_text())
     assert meta["scoring"]["annotated_rows"] == 2
+
+
+def test_tree_mode_shards_by_source_type_routes_from_root_and_deletes_recursively(
+    tmp_path: Path,
+) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    gold = [d for r in rows for d in r["expected_doc_ids"]]
+    corpus = _make_corpus(tmp_path, gold)  # both docs have source_type "slack"
+    out = tmp_path / "out"
+    created_stores: list[dict[str, Any]] = []
+    patched: list[tuple[str, dict[str, Any]]] = []
+    ingest_targets: list[tuple[str, str]] = []
+
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        mock.get("/health").respond(200, json={"status": "ok"})
+        mock.get("/api/stores").respond(200, json={"stores": []})
+
+        def create_store(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            created_stores.append(body)
+            if body["kind"] == "router" and body["parent_id"] is None:
+                store_id = ROOT
+            elif body["kind"] == "router":
+                store_id = GROUP
+            else:
+                store_id = f"leaf-{len(created_stores)}"
+            return httpx.Response(
+                201, json={"id": store_id, "parent_id": body["parent_id"], "kind": body["kind"]}
+            )
+
+        mock.post("/api/stores").mock(side_effect=create_store)
+
+        def ingest(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            assert path.startswith("/api/stores/") and path.endswith("/documents")
+            target = path.split("/")[3]
+            body = json.loads(request.content)
+            ingest_targets.append((target, body.get("source_id") or ""))
+            return httpx.Response(
+                201, json={"status": "created", "id": f"doc-{len(ingest_targets)}"}
+            )
+
+        mock.post(url__regex=rf"{BASE}/api/stores/[^/]+/documents").mock(side_effect=ingest)
+
+        def patch_store(request: httpx.Request) -> httpx.Response:
+            store_id = request.url.path.rsplit("/", 1)[-1]
+            patched.append((store_id, json.loads(request.content)))
+            return httpx.Response(200, json={"id": store_id})
+
+        mock.patch(url__regex=rf"{BASE}/api/stores/[^/]+").mock(side_effect=patch_store)
+
+        ask_handler, ask_bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        delete = mock.delete(url__regex=rf"{BASE}/api/stores/{ROOT}\?recursive=true").respond(204)
+
+        rc = run.main(
+            _args(
+                data,
+                corpus,
+                out,
+                "--ingest",
+                "gold",
+                "--tree",
+                "--leaf-char-budget",
+                "30",
+            )
+        )
+    assert rc == 0
+    # root router -> group router -> leaves, all created under the right parents
+    assert created_stores[0] == {
+        "parent_id": None,
+        "kind": "router",
+        "name": "enterpriserag-questions",
+        "description": run.TREE_DESCRIPTION,
+    }
+    assert created_stores[1]["kind"] == "router"
+    assert created_stores[1]["parent_id"] == ROOT
+    assert created_stores[1]["name"] == "group-slack"
+    leaf_creates = [s for s in created_stores[2:] if s["kind"] == "leaf"]
+    assert len(leaf_creates) == 2  # budget 30 splits the two ~25-char documents
+    assert all(s["parent_id"] == GROUP for s in leaf_creates)
+    assert [s["name"] for s in leaf_creates] == ["leaf-slack-0000", "leaf-slack-0001"]
+    # documents were posted to the leaves, never to the root
+    targets = {t for t, _ in ingest_targets}
+    assert ROOT not in targets and len(targets) == 2
+    assert {dsid for _, dsid in ingest_targets} == set(gold)
+    # leaf descriptions come from sampled titles so routing scores against content
+    assert len(patched) == 2
+    assert all("slack documents:" in body["description"] for _, body in patched)
+    # asks route from the root router
+    assert ask_bodies and all(b["root_id"] == ROOT for b in ask_bodies)
+    assert delete.call_count == 1
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["tree"] is True
+    assert meta["tree_summary"]["n_leaves"] == 2
+    assert meta["tree_summary"]["n_groups"] == 1
+
+
+def test_tree_mode_reuses_existing_root_and_refuses_kind_mismatch(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with (
+        pytest.raises(RuntimeError, match="is a leaf, not a tree root"),
+        respx.mock(base_url=BASE, assert_all_called=False) as mock,
+    ):
+        mock.get("/health").respond(200, json={"status": "ok"})
+        mock.get("/api/stores").respond(
+            200,
+            json={
+                "stores": [
+                    {
+                        "id": STORE,
+                        "parent_id": None,
+                        "kind": "leaf",
+                        "name": "enterpriserag-questions",
+                    }
+                ]
+            },
+        )
+        run.main(_args(data, corpus, tmp_path / "o", "--ingest", "gold", "--tree", "--reuse-store"))
+
+    # a router root is refused in single mode when it is actually a tree
+    with (
+        pytest.raises(RuntimeError, match="is a tree root"),
+        respx.mock(base_url=BASE, assert_all_called=False) as mock,
+    ):
+        mock.get("/health").respond(200, json={"status": "ok"})
+        mock.get("/api/stores").respond(
+            200,
+            json={
+                "stores": [
+                    {
+                        "id": ROOT,
+                        "parent_id": None,
+                        "kind": "router",
+                        "name": "enterpriserag-questions",
+                    }
+                ]
+            },
+        )
+        run.main(_args(data, corpus, tmp_path / "o2", "--ingest", "gold", "--reuse-store"))

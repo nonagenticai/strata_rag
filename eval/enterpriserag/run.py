@@ -52,7 +52,9 @@ from strata_client import (
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 STORE_DESCRIPTION = "EnterpriseRAG-Bench documents for benchmarking"
+TREE_DESCRIPTION = "EnterpriseRAG-Bench corpus tree"
 CHECKPOINT_FILE = "ingest_checkpoint.jsonl"
+DEFAULT_LEAF_CHAR_BUDGET = 3_500_000
 
 
 def store_name(data_file: Path) -> str:
@@ -141,6 +143,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "questions' expected_doc_ids (fast pipeline smoke, NOT a quality measurement)",
     )
     ap.add_argument(
+        "--tree",
+        action="store_true",
+        help="store the corpus as a multi-leaf tree: root router -> one router per source_type -> "
+        "leaves of roughly --leaf-char-budget chars, with root-routed asks (routing exercised)",
+    )
+    ap.add_argument(
+        "--leaf-char-budget",
+        type=int,
+        default=DEFAULT_LEAF_CHAR_BUDGET,
+        help="approximate character budget per leaf in --tree mode (default 3.5M chars, about the "
+        "default 1M-token leaf guard); only with --tree",
+    )
+    ap.add_argument(
         "--reuse-store",
         action="store_true",
         help="reuse an existing benchmark store (POSTs dedup; resume skips checkpointed dsids)",
@@ -190,6 +205,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--strategy needs generation; /api/query has no strategy field")
     if not args.no_score and args.erb_repo is None:
         ap.error("--erb-repo is required unless --no-score (or pass --no-score for a no-score run)")
+    if args.leaf_char_budget < 10:
+        ap.error("--leaf-char-budget must be >= 10")
     return args
 
 
@@ -238,6 +255,117 @@ def _load_checkpoint(path: Path) -> list[dict[str, str]]:
     return rows
 
 
+@dataclass
+class LeafStats:
+    name: str
+    group: str
+    leaf_id: str
+    titles: list[str] = field(default_factory=list)
+
+
+class TreeSharder:
+    """Deterministic streaming shard assignment for ``--tree``.
+
+    Documents are grouped by ERB source_type (one router per group) and packed sequentially into
+    leaves of roughly ``char_budget`` characters. Leaf names depend only on the corpus order, so a
+    resumed run re-derives the same leaf for every document without a separate shard manifest.
+    """
+
+    def __init__(self, client: StrataClient, root_id: str, char_budget: int) -> None:
+        self.client = client
+        self.root_id = root_id
+        self.char_budget = char_budget
+        self._groups: dict[str, str] = {}
+        self._leaves: dict[str, LeafStats] = {}
+        self._cursor: dict[str, list[int]] = {}
+        self._touched: dict[str, LeafStats] = {}
+        self.created_leaves = 0
+
+    @classmethod
+    async def build(cls, client: StrataClient, root_id: str, char_budget: int) -> TreeSharder:
+        sh = cls(client, root_id, char_budget)
+        stores = await client.list_stores()
+        group_by_id: dict[str, str] = {}
+        for store in stores:
+            if store.get("parent_id") == root_id and store.get("kind") == "router":
+                name = str(store.get("name") or "")
+                group = name.removeprefix("group-")
+                sh._groups[group] = str(store["id"])
+                group_by_id[str(store["id"])] = group
+        for store in stores:
+            if store.get("kind") != "leaf":
+                continue
+            group = group_by_id.get(str(store.get("parent_id")))
+            if group is not None:
+                name = str(store.get("name") or "")
+                sh._leaves[name] = LeafStats(name=name, group=group, leaf_id=str(store["id"]))
+        return sh
+
+    async def _group_id(self, group: str) -> str:
+        gid = self._groups.get(group)
+        if gid is None:
+            created = await self.client.create_store(
+                f"group-{group}",
+                kind="router",
+                parent_id=self.root_id,
+                description=f"{group} source documents",
+            )
+            gid = str(created["id"])
+            self._groups[group] = gid
+        return gid
+
+    async def leaf_for(self, doc: Document) -> str:
+        group = doc.source_type or "enterpriserag"
+        state = self._cursor.setdefault(group, [0, 0])
+        n = len(doc.text)
+        if state[1] > 0 and state[1] + n > self.char_budget:
+            state[0] += 1
+            state[1] = 0
+        index = state[0]
+        state[1] += n
+        name = f"leaf-{group}-{index:04d}"
+        leaf = self._leaves.get(name)
+        if leaf is None:
+            gid = await self._group_id(group)
+            created = await self.client.create_store(
+                name,
+                kind="leaf",
+                parent_id=gid,
+                description=f"{group} documents, part {index + 1}",
+            )
+            leaf = LeafStats(name=name, group=group, leaf_id=str(created["id"]))
+            self._leaves[name] = leaf
+            self.created_leaves += 1
+        self._touched[name] = leaf
+        if doc.title and len(leaf.titles) < 6:
+            title = " ".join(str(doc.title).split())[:90]
+            if title and title not in leaf.titles:
+                leaf.titles.append(title)
+        return leaf.leaf_id
+
+    async def finalize(self) -> None:
+        """Give each touched leaf a description built from sampled document titles.
+
+        The server re-embeds the description and rolls the new profile up to the ancestors, so
+        tree routing scores leaves against their actual content.
+        """
+        for leaf in self._touched.values():
+            if not leaf.titles:
+                continue
+            desc = f"{leaf.group} documents: " + "; ".join(leaf.titles)
+            await self.client.update_store(leaf.leaf_id, description=desc[:500])
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "root_id": self.root_id,
+            "leaf_char_budget": self.char_budget,
+            "n_groups": len(self._groups),
+            "n_leaves": len(self._leaves),
+            "created_leaves": self.created_leaves,
+            "leaf_names": sorted(self._leaves),
+        }
+
+
 async def ingest_documents(
     client: StrataClient,
     store_id: str,
@@ -247,6 +375,7 @@ async def ingest_documents(
     concurrency: int,
     resume_map: dict[str, str],
     checkpoint_fh: Any,
+    sharder: TreeSharder | None = None,
 ) -> IngestStats:
     """Bounded-concurrency streaming ingest with a resumable checkpoint line per document."""
     stats = IngestStats()
@@ -254,10 +383,10 @@ async def ingest_documents(
     seen: set[str] = set()
     pending: set[asyncio.Task[tuple[Document, dict[str, Any]]]] = set()
 
-    async def one(doc: Document) -> tuple[Document, dict[str, Any]]:
+    async def one(doc: Document, target_id: str) -> tuple[Document, dict[str, Any]]:
         async with sem:
             out = await client.ingest(
-                store_id,
+                target_id,
                 text=doc.text,
                 source=doc.source_type or "enterpriserag",
                 title=doc.title,
@@ -294,10 +423,11 @@ async def ingest_documents(
                     continue
                 seen.add(doc.dsid)
                 stats.n_unique_dsids += 1
+                target_id = await sharder.leaf_for(doc) if sharder else store_id
                 if doc.dsid in resume_map:
                     stats.resumed += 1
                     continue
-                pending.add(asyncio.create_task(one(doc)))
+                pending.add(asyncio.create_task(one(doc, target_id)))
             if pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
@@ -543,17 +673,44 @@ async def run_async(
                     f"store {name!r} ({existing['id']}) already exists; pass --reuse-store "
                     "or delete it (DELETE /api/stores/<id>) first"
                 )
-            if existing:
-                state.store_id = str(existing["id"])
-                log(f"reusing store {state.store_id}")
+            sharder: TreeSharder | None = None
+            if args.tree:
+                if existing and existing.get("kind") != "router":
+                    raise RuntimeError(
+                        f"store {name!r} ({existing['id']}) is a leaf, not a tree root; "
+                        "use a different --data stem or delete it first"
+                    )
+                if existing:
+                    state.store_id = str(existing["id"])
+                    log(f"reusing tree root {state.store_id}")
+                else:
+                    created = await client.create_store(
+                        name,
+                        kind="router",
+                        parent_id=None,
+                        description=TREE_DESCRIPTION,
+                    )
+                    state.store_id = str(created["id"])
+                    state.created_store = True
+                    log(f"created tree root {state.store_id}")
+                sharder = await TreeSharder.build(client, state.store_id, args.leaf_char_budget)
             else:
-                created = await client.create_leaf(name, STORE_DESCRIPTION)
-                state.store_id = str(created["id"])
-                state.created_store = True
-                log(f"created store {state.store_id} (parent {created.get('parent_id')})")
+                if existing and existing.get("kind") == "router":
+                    raise RuntimeError(
+                        f"store {name!r} ({existing['id']}) is a tree root; pass --tree to use it"
+                    )
+                if existing:
+                    state.store_id = str(existing["id"])
+                    log(f"reusing store {state.store_id}")
+                else:
+                    created = await client.create_leaf(name, STORE_DESCRIPTION)
+                    state.store_id = str(created["id"])
+                    state.created_store = True
+                    log(f"created store {state.store_id} (parent {created.get('parent_id')})")
             meta["store_id"] = state.store_id
             meta["store_name"] = name
             meta["store_reused"] = bool(existing)
+            meta["tree"] = args.tree
 
             checkpoint_path = args.out / CHECKPOINT_FILE
             resume_map: dict[str, str] = {}
@@ -593,7 +750,12 @@ async def run_async(
                     concurrency=args.concurrency,
                     resume_map=resume_map,
                     checkpoint_fh=ckpt,
+                    sharder=sharder,
                 )
+            if sharder is not None:
+                await sharder.finalize()
+                meta["tree_summary"] = sharder.summary()
+                log(f"tree: {sharder.summary()}")
             ingest_meta: dict[str, Any] = {
                 "mode": args.ingest,
                 "n_documents_seen": istats.n_documents_seen,
@@ -733,6 +895,7 @@ def main(argv: list[str] | None = None) -> int:
                     state.store_id,
                     token=args.token,
                     tenant=args.tenant,
+                    recursive=args.tree,
                 )
                 log(f"deleted store {state.store_id}" if gone else "store already gone")
             except Exception as e:

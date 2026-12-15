@@ -194,9 +194,27 @@ class StrataClient:
         _retrieval_knobs(body, beam, min_score, max_chunks_per_document, rerank_candidates)
         return (await self._req("POST", "/api/query", json=body)).json()
 
-    async def delete_store(self, store_id: str) -> bool:
+    async def update_store(
+        self,
+        store_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """PATCH a store's name/description (the server re-embeds desc_vec and rolls up)."""
+        body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if description is not None:
+            body["description"] = description
+        return (await self._req("PATCH", f"/api/stores/{store_id}", json=body)).json()
+
+    async def delete_store(self, store_id: str, *, recursive: bool = False) -> bool:
+        path = f"/api/stores/{store_id}"
+        if recursive:
+            path += "?recursive=true"
         try:
-            await self._req("DELETE", f"/api/stores/{store_id}")
+            await self._req("DELETE", path)
         except StrataApiError as e:
             if e.status == 404:
                 return False
@@ -230,16 +248,20 @@ def delete_store_sync(
     timeout_s: float = 60.0,
     token: str | None = None,
     tenant: str | None = None,
+    recursive: bool = False,
 ) -> bool:
     """Blocking delete for ``finally`` / KeyboardInterrupt paths, where the event loop is gone."""
+    path = f"/api/stores/{store_id}"
+    if recursive:
+        path += "?recursive=true"
     with httpx.Client(
         base_url=base_url.rstrip("/"), timeout=timeout_s, headers=_auth_headers(token, tenant)
     ) as http:
-        resp = http.delete(f"/api/stores/{store_id}")
+        resp = http.delete(path)
     if resp.status_code == 404:
         return False
     if resp.status_code >= 400:
-        raise StrataApiError("DELETE", f"/api/stores/{store_id}", resp.status_code, resp.text)
+        raise StrataApiError("DELETE", path, resp.status_code, resp.text)
     return True
 
 
