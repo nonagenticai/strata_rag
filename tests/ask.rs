@@ -1349,3 +1349,88 @@ async fn ask_scaffold_does_not_requery() {
         "the harbour document was never retrieved: {answer_user}"
     );
 }
+
+#[tokio::test]
+async fn ask_expands_each_retrieved_document_to_all_its_chunks() {
+    // One document of 120 whitespace tokens (~4 chunks at chunk_target 32); top_k 1 retrieves one
+    // chunk, and with ask_expand_documents on the prompt carries every chunk of that document.
+    let db = common::TestDb::start().await;
+    let mut cfg = common::test_config();
+    cfg.ask_expand_documents = true;
+    let engine = Engine::new(
+        db.pool.clone(),
+        strata_rag::inference::InferenceHandle::fake(),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        cfg,
+    );
+    let root = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: None,
+                kind: StoreKind::Router,
+                name: "library".to_string(),
+                description: "root".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let leaf = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "leaf".to_string(),
+                description: "leaf".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let body = (0..120)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    engine
+        .ingest(
+            tn(),
+            leaf,
+            "long.txt".to_string(),
+            Some("Long".into()),
+            &body,
+        )
+        .await
+        .unwrap();
+    let seen = Seen::default();
+    let base = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let engine = engine.with_chat(common::chat_at(&base, 5));
+    let req = AskRequest {
+        query: QueryRequest {
+            top_k: 1,
+            ..QueryRequest::new("word7")
+        },
+        max_tokens: 400,
+        instructions: None,
+        strategy: None,
+    };
+    let resp = engine.ask(tn(), &req).await.unwrap();
+    assert_eq!(resp.documents.len(), 1);
+    assert!(
+        resp.documents[0].chunk_ids.len() >= 3,
+        "all chunks of the retrieved document are sources: {:?}",
+        resp.documents[0].chunk_ids
+    );
+    assert_eq!(resp.results.len(), resp.documents[0].chunk_ids.len());
+    let user = seen.0.lock().unwrap()[0].1["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(user.contains("word0") && user.contains("word119"), "{user}");
+}

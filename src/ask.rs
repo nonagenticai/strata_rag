@@ -6,6 +6,7 @@
 //! it came from rather than the retrieval split. The returned answer resolves a marker to the
 //! document's URL when its source is one (see `with_source_urls`); the model never writes a URL.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use uuid::Uuid;
@@ -20,7 +21,7 @@ use crate::query::{
     QueryRequest, QueryResponse, QueryResult, RoutingInfo, StageProvider, StageProviders, Timings,
 };
 use crate::scaffold;
-use crate::search::elapsed_ms;
+use crate::search::{Scores, elapsed_ms};
 use crate::tenant::Tenant;
 
 pub const MAX_ANSWER_TOKENS: u32 = 8192;
@@ -143,6 +144,9 @@ pub struct PreparedAsk {
     pub(crate) instructions: Option<String>,
     /// The request's query fields, cloned in `prepare_ask`: the base of each multi-hop step query.
     pub(crate) query: QueryRequest,
+    /// Whether the answer prompt carries every chunk of each retrieved document
+    /// (`Config::ask_expand_documents`).
+    pub(crate) expand_documents: bool,
 }
 
 /// The retrieved chunks grouped by document: first-appearance order, each group in `ord` order.
@@ -554,6 +558,70 @@ fn stable_prefix_len(text: &str) -> usize {
 }
 
 impl Engine {
+    /// Adds every not-yet-included chunk of each document present in `results` (owner-scoped,
+    /// bounded by `ask_document_context_max_chars`), copying the document's store path, layer,
+    /// source labels and metadata from its ranked chunk. Existing ranked rows stay first and
+    /// unchanged; added rows carry empty scores. Documents with no ranked chunk are not added.
+    async fn expand_document_evidence(
+        &self,
+        tenant: Tenant,
+        mut results: Vec<QueryResult>,
+    ) -> Result<Vec<QueryResult>> {
+        let mut templates: HashMap<Uuid, QueryResult> = HashMap::new();
+        let mut document_ids: Vec<Uuid> = Vec::new();
+        let mut seen_documents: HashSet<Uuid> = HashSet::new();
+        let mut have: HashSet<(Uuid, i32)> = HashSet::new();
+        let mut chars: usize = 0;
+        for r in &results {
+            chars = chars.saturating_add(r.text.len());
+            have.insert((r.document_id, r.ord));
+            if seen_documents.insert(r.document_id) {
+                document_ids.push(r.document_id);
+                templates.insert(r.document_id, r.clone());
+            }
+        }
+        let owners = crate::db::search::Owners {
+            caller: tenant,
+            platform: self.cfg.platform_owner,
+        };
+        let fetched =
+            crate::db::search::fetch_document_chunks(&self.pool, owners, &document_ids).await?;
+        for c in fetched {
+            if !have.insert((c.document_id, c.ord)) {
+                continue;
+            }
+            let Some(t) = templates.get(&c.document_id) else {
+                continue;
+            };
+            if chars.saturating_add(c.text.len()) > self.cfg.ask_document_context_max_chars {
+                continue;
+            }
+            chars = chars.saturating_add(c.text.len());
+            results.push(QueryResult {
+                chunk_id: c.chunk_id,
+                document_id: c.document_id,
+                store_path: t.store_path.clone(),
+                layer: t.layer,
+                pack: t.pack.clone(),
+                ord: c.ord,
+                text: c.text,
+                page_start: c.page_start,
+                page_end: c.page_end,
+                source: c.source,
+                title: c.title,
+                scores: Scores {
+                    dense: None,
+                    lexical: None,
+                    rerank: None,
+                },
+                source_id: c.source_id,
+                source_run: c.source_run,
+                metadata: c.metadata,
+            });
+        }
+        Ok(results)
+    }
+
     /// Validation and retrieval for one ask, before generation: the split `/api/ask/stream`
     /// needs (its first frame is the retrieval, and it goes out before the first token). Every
     /// failure that can be a real HTTP status happens here, not mid-stream.
@@ -582,7 +650,10 @@ impl Engine {
             Some(raw) => scaffold::Strategy::parse(Some(raw))?,
             None => self.cfg.ask_strategy,
         };
-        let resp = self.query(tenant, &req.query).await?;
+        let mut resp = self.query(tenant, &req.query).await?;
+        if self.cfg.ask_expand_documents && !resp.results.is_empty() {
+            resp.results = self.expand_document_evidence(tenant, resp.results).await?;
+        }
         let documents = documents(&resp.results);
         let question = req.query.query.trim().to_string();
         let messages = build_prompt(&question, &resp.results, req.instructions.as_deref());
@@ -597,6 +668,7 @@ impl Engine {
             question,
             instructions: req.instructions.clone(),
             query: req.query.clone(),
+            expand_documents: self.cfg.ask_expand_documents,
         })
     }
 
@@ -678,6 +750,15 @@ impl Engine {
                     // their precedence order.
                     if merged.len() != original_len {
                         merged = rerank_merged(&prepared.inf, &prepared.question, merged).await;
+                        if prepared.expand_documents {
+                            match self.expand_document_evidence(tenant, merged).await {
+                                Ok(expanded) => merged = expanded,
+                                Err(e) => tracing::warn!(
+                                    error = %e,
+                                    "document evidence expansion failed; keeping the merged sources"
+                                ),
+                            }
+                        }
                         prepared.resp.results = merged;
                         prepared.documents = documents(&prepared.resp.results);
                         let layered = prepared
