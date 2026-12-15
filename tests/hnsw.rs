@@ -427,3 +427,34 @@ async fn a_small_leaf_set_takes_the_exact_path_and_returns_the_true_top_k() {
         assert!(none.is_empty());
     }
 }
+
+/// A leaf set whose total exceeds the threshold but whose every leaf fits it is still searched
+/// exactly: the leaves are bucketed (`exact_buckets`) and each bucket runs an exact scan. Here
+/// small=50 and big=1000 chunks with threshold=1000: the old summed rule took HNSW, the bucket
+/// rule reports `exact`.
+#[tokio::test]
+async fn a_leaf_set_with_every_leaf_under_the_threshold_is_exact_even_over_the_sum() {
+    let (engine, db) = test_engine().await;
+    let mut rng = Rng(0x5eed_0006);
+    let c = corpus(&engine, &mut rng).await;
+    let mut cfg = common::test_config();
+    cfg.exact_scan_max_chunks = 1000;
+    let bucketed = Engine::new(
+        db.pool.clone(),
+        strata_rag::inference::InferenceHandle::fake(),
+        std::sync::Arc::new(strata_rag::text::WhitespaceCounter),
+        cfg,
+    );
+    let req = strata_rag::query::QueryRequest {
+        leaf_ids: Some(vec![c.small, c.big]),
+        top_k: 5,
+        ..strata_rag::query::QueryRequest::new("anything about the sea")
+    };
+    let resp = bucketed.query(tn(), &req).await.unwrap();
+    assert_eq!(
+        resp.timings_by_model[0].path,
+        Some(DensePath::Exact),
+        "every leaf fits, so the set is exact-bucketed"
+    );
+    assert_eq!(resp.results.len(), 5);
+}
