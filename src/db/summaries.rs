@@ -11,8 +11,6 @@ use crate::db::search::Owners;
 use crate::error::Result;
 use crate::tenant::Tenant;
 
-const SUMMARY_COLS: &str = "ss.id, ss.store_id, ss.kind, ss.ord, ss.text, ss.embed_model";
-
 /// One stored summary passage as API callers see it (no embedding).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StoreSummary {
@@ -51,12 +49,11 @@ pub struct SummaryHit {
 /// `tenant`'s summaries for `store_id`, in deterministic kind/ord order. A store of another tenant
 /// yields no rows; the engine's store lookup is what turns an unknown id into 404.
 pub async fn list(pool: &PgPool, tenant: Tenant, store_id: Uuid) -> Result<Vec<StoreSummary>> {
-    let rows = sqlx::query(concat!(
-        "SELECT ",
-        SUMMARY_COLS,
-        " FROM store_summaries ss JOIN stores s ON s.id = ss.store_id \
-         WHERE ss.store_id = $1 AND s.tenant = $2 ORDER BY ss.kind, ss.ord, ss.id"
-    ))
+    let rows = sqlx::query(
+        "SELECT ss.id, ss.store_id, ss.kind, ss.ord, ss.text, ss.embed_model \
+         FROM store_summaries ss JOIN stores s ON s.id = ss.store_id \
+         WHERE ss.store_id = $1 AND s.tenant = $2 ORDER BY ss.kind, ss.ord, ss.id",
+    )
     .bind(store_id)
     .bind(tenant.id())
     .fetch_all(pool)
