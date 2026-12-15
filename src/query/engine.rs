@@ -220,6 +220,25 @@ fn dedup(ids: &[Uuid]) -> Vec<Uuid> {
     ids.iter().copied().filter(|id| seen.insert(*id)).collect()
 }
 
+/// Resolves the deployment's rerank budget for one query. Multi-leaf hierarchical routing widens
+/// it to `max(rerank_candidates, hierarchical_rerank_candidates)` (capped at
+/// `search::MAX_CANDIDATES`); single-leaf, `leaf_ids` and non-hierarchical searches keep
+/// `rerank_candidates`. A request's `rerank_candidates` can only lower the resolved budget.
+pub(super) fn effective_rerank_candidates(
+    configured: usize,
+    hierarchical_configured: usize,
+    requested: Option<usize>,
+    multi_leaf_hierarchical: bool,
+) -> usize {
+    let deployment = if multi_leaf_hierarchical {
+        configured.max(hierarchical_configured)
+    } else {
+        configured
+    }
+    .min(crate::search::MAX_CANDIDATES);
+    requested.map_or(deployment, |n| n.min(deployment))
+}
+
 /// The request's document filters, validated: `source_ids` a non-empty list (at most
 /// `MAX_FILTER_SOURCE_IDS`) of valid source ids, `metadata` a JSON object.
 pub(super) fn chunk_filter(req: &QueryRequest) -> Result<ChunkFilter> {
@@ -951,6 +970,19 @@ impl Engine {
                 q_vecs: q_vecs.as_slice(),
             })
             .collect();
+        // A routed multi-leaf hierarchical search spans many leaves (up to 256, ~50k documents in
+        // the full ERB corpus), so the 20-row leaf budget cannot reach the dense recall@50-100
+        // range; widen it to the hierarchical budget. `leaf_ids`, a single selected leaf and every
+        // non-hierarchical route keep the deployment's `rerank_candidates`.
+        let multi_leaf_hierarchical = matches!(&targets, Targets::Roots(_))
+            && req.route_mode == RouteMode::Hierarchical
+            && leaves.len() > 1;
+        let rerank_candidates = effective_rerank_candidates(
+            self.cfg.rerank_candidates,
+            self.cfg.hierarchical_rerank_candidates,
+            req.rerank_candidates,
+            multi_leaf_hierarchical,
+        );
         let (hits, st, searches) = if leaves.is_empty() {
             // An empty tree or a childless router routes no leaves: a valid empty result. A caller
             // naming an empty scope is rejected earlier (`validate`), and `search_groups_ef` now
@@ -966,10 +998,7 @@ impl Engine {
                 text,
                 req.top_k,
                 // per-request knobs only ever LOWER the deployment's value
-                req.rerank_candidates
-                    .map_or(self.cfg.rerank_candidates, |n| {
-                        n.min(self.cfg.rerank_candidates)
-                    }),
+                rerank_candidates,
                 req.max_chunks_per_document,
                 &filter,
                 req.ef_search

@@ -59,6 +59,7 @@ fn defaults_match_contract() {
     assert_eq!(c.chunk_target, 384);
     assert_eq!(c.chunk_overlap, 48);
     assert_eq!(c.rerank_candidates, 20);
+    assert_eq!(c.hierarchical_rerank_candidates, 100);
     assert_eq!(
         c.providers_file,
         PathBuf::from("/etc/strata/providers.toml")
@@ -137,6 +138,7 @@ fn overrides_are_parsed() {
         ("STRATA_CHUNK_TARGET", "128"),
         ("STRATA_CHUNK_OVERLAP", "16"),
         ("STRATA_RERANK_CANDIDATES", "16"),
+        ("STRATA_HIERARCHICAL_RERANK_CANDIDATES", "120"),
         ("STRATA_PROVIDERS_FILE", "/srv/providers.toml"),
         ("STRATA_PROVIDER_KEY", KEY_B64),
         ("STRATA_BULK_EMBED_BATCH", "8"),
@@ -162,6 +164,7 @@ fn overrides_are_parsed() {
     assert!((c.profile_alpha - 0.25).abs() < f32::EPSILON);
     assert_eq!((c.chunk_target, c.chunk_overlap), (128, 16));
     assert_eq!(c.rerank_candidates, 16);
+    assert_eq!(c.hierarchical_rerank_candidates, 120);
     assert_eq!((c.tenant_query_concurrency, c.tenant_jobs), (3, 2));
     assert_eq!(c.hierarchy_concurrency, 3);
     assert_eq!(c.providers_file, PathBuf::from("/srv/providers.toml"));
@@ -210,6 +213,8 @@ fn invalid_values_are_config_errors() {
         ("STRATA_LEAF_MAX_TOKENS", "0"),
         ("STRATA_BULK_EMBED_BATCH", "0"),
         ("STRATA_RERANK_CANDIDATES", "0"),
+        ("STRATA_HIERARCHICAL_RERANK_CANDIDATES", "0"),
+        ("STRATA_HIERARCHICAL_RERANK_CANDIDATES", "201"),
         ("STRATA_PROVIDER_BULK_CONCURRENCY", "0"),
         ("STRATA_PROVIDER_KEY", "c2hvcnQ="),
         ("STRATA_PROVIDER_KEY", "not base64!"),

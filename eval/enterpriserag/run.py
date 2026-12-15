@@ -109,7 +109,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--rerank-candidates",
         type=int,
         default=None,
-        help="rerank budget override; the server clamps it down to STRATA_RERANK_CANDIDATES",
+        help="rerank budget override; the server clamps it down to STRATA_RERANK_CANDIDATES "
+        "(or STRATA_HIERARCHICAL_RERANK_CANDIDATES on a multi-leaf hierarchical route)",
     )
     ap.add_argument(
         "--beam",

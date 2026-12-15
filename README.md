@@ -407,6 +407,7 @@ when full), reject a source whose leaf embed model differs from the tenant's res
 | `STRATA_PROVIDER_KEY` | Base64 of the 32-byte key sealing tenant provider keys. Secret. Required for `PUT /api/tenant/providers` and whenever a stored key exists. |
 | `STRATA_BULK_EMBED_BATCH` / `STRATA_PROVIDER_BULK_CONCURRENCY` | Texts per ingest embed request (default 32) / concurrent ingest embed requests per embed provider (default 2). |
 | `STRATA_HNSW_EF_SEARCH` | `hnsw.ef_search` for the dense search (default 100, 1–1000). See [Search index](#search-index). |
+| `STRATA_RERANK_CANDIDATES` / `STRATA_HIERARCHICAL_RERANK_CANDIDATES` | Fused rows fetched and cross-encoder-scored (default 20; floored at `top_k`, capped at `MAX_CANDIDATES` = 200; single-leaf, `leaf_ids` and non-hierarchical searches). Multi-leaf `route_mode: "hierarchical"` uses `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (hierarchical default 100, 1–200), and a rerank budget above 20 is split into provider calls of at most 20 passages. See [Hierarchical routing](#hierarchical-routing). |
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
 | `STRATA_ASK_STRATEGY` | The ask strategy a request that names none uses: `single` (default), `scaffold` or `multi_hop` (a planning completion, then the answer; see [Pages and citations](#pages-and-citations)). An unknown value is a startup error. |
@@ -521,6 +522,21 @@ rerank. The response's `routing` carries `summary_hits` (matched node summaries,
 `bridge` (ancestor summaries on the selected leaves' paths, up to 16); both are omitted when empty.
 `max_leaves` is ignored by non-hierarchical modes.
 
+A routed hierarchical query that selects **more than one leaf** widens the fused candidate pool and
+rerank budget to `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (default
+100, capped at `MAX_CANDIDATES` = 200): the dense and lexical lists each fetch that many rows, the
+pool is RRF-fused, and the cross-encoder scores up to that many fetched candidates before `top_k`
+is cut. This is the fix for the measured full-corpus EnterpriseRAG-Bench gap (511,794 documents,
+1,772 leaves, `max_leaves=256`, ~50k-document routed pool, `top_k=10`): summary routing reached
+the dense ceiling (0.704 document recall) while the 20-candidate path returned 0.447, because a
+gold document deeper in the dense/lexical recall@50–100 range never entered the rerank window.
+Every provider rerank call still carries at most 20 passages (`RERANK_BATCH_SIZE`), with at most
+two batches in flight per search, so the per-call latency/timeout envelope is unchanged and the
+rerank cost is bounded by `MAX_CANDIDATES`. A request's `rerank_candidates` still clamps down to
+the deployment budget. Single-leaf hierarchical routes, exact `leaf_ids` searches and all
+non-hierarchical routes keep `STRATA_RERANK_CANDIDATES` (default 20), so leaf-scoped and HotpotQA
+behaviour is unchanged.
+
 ### Query filters
 
 `/api/query` and `/api/ask` take optional document filters. Both are applied in SQL during the
@@ -537,7 +553,7 @@ deployment's configuration):
 | field | rule |
 |---|---|
 | `max_chunks_per_document` | at most this many chunks of any one document in the result (default 3; `0` = no cap) — diversity, so `top_k` is not several passages of one document |
-| `rerank_candidates` | cross-encoder budget, floored at `top_k` (every returned row is reranked) and capped at the deployment's `STRATA_RERANK_CANDIDATES` |
+| `rerank_candidates` | cross-encoder budget and fused candidate pool, floored at `top_k` (every returned row is reranked) and capped at the deployment budget: `STRATA_RERANK_CANDIDATES` (default 20), or `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (default 100) on a multi-leaf hierarchical route, hard cap `MAX_CANDIDATES` = 200 |
 | `ef_search` | `hnsw.ef_search` for this query, at most the deployment's `STRATA_HNSW_EF_SEARCH` |
 | `exact_scan_max_chunks` | exact-scan cutoff for this query, at most the deployment's `STRATA_EXACT_SCAN_MAX_CHUNKS` (`0` = always HNSW) |
 
@@ -854,6 +870,10 @@ renders preview text never shows a marker, and the deltas concatenate to exactly
 
 A caller may pass `instructions` (at most 16 KiB): the job's persona, prepended to the system
 message before strata's fixed citation rules. Omit it and the prompt is exactly the default one.
+The default system prompt requires citations on every statement, evidence-grounded abstention
+(including when sources only partly answer or discuss related information), synthesis across
+documents when no single source holds the complete answer, and checking every part of a
+multi-part, counting or comparison question.
 
 A caller may also pass `strategy` (`"single"`, the default, `"scaffold"` or `"multi_hop"`) to make
 the answer two-pass. With `"scaffold"`, one planning completion breaks the question into at most three

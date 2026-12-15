@@ -10,7 +10,8 @@ use crate::routing::{RouteMode, Tree};
 use crate::tenant::Tenant;
 
 use super::engine::{
-    PlatformStores, Readable, Targets, chunk_filter, readable_leaves, targets, validate,
+    PlatformStores, Readable, Targets, chunk_filter, effective_rerank_candidates, readable_leaves,
+    targets, validate,
 };
 use super::*;
 
@@ -73,6 +74,22 @@ fn query_request_defaults() {
     let n = QueryRequest::new("x");
     assert_eq!((n.top_k, n.beam, n.route_mode), (8, 3, RouteMode::Hybrid));
     assert!((n.min_score - 0.35).abs() < 1e-6);
+}
+
+#[test]
+fn multi_leaf_hierarchical_uses_the_wider_rerank_budget_only_when_routed() {
+    // Leaf / leaf_ids / hybrid searches keep the deployment's rerank_candidates.
+    assert_eq!(effective_rerank_candidates(20, 100, None, false), 20);
+    // A routed multi-leaf hierarchical search widens to the hierarchical budget.
+    assert_eq!(effective_rerank_candidates(20, 100, None, true), 100);
+    // The deployment's global rerank_candidates is a floor when it is set wider.
+    assert_eq!(effective_rerank_candidates(120, 100, None, true), 120);
+    // A request can only lower the resolved deployment budget, never raise it.
+    assert_eq!(effective_rerank_candidates(20, 100, Some(40), true), 40);
+    assert_eq!(effective_rerank_candidates(20, 100, Some(150), true), 100);
+    // The hard search ceiling still applies to both paths.
+    assert_eq!(effective_rerank_candidates(500, 100, None, false), 200);
+    assert_eq!(effective_rerank_candidates(500, 500, None, true), 200);
 }
 
 #[test]
