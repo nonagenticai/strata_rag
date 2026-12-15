@@ -135,12 +135,13 @@ async fn served_document_matches_the_hand_verified_operations() {
 }
 
 /// The public API hand-verified on this branch: every path template and the methods it serves
-/// (47 operations over 33 templates — the 46 pre-existing operations plus `GET /api/openapi.json`).
+/// (50 operations over 34 templates — the 49 pre-existing operations plus `GET /api/openapi.json`).
 /// Hardcoded on purpose (see [`served_document_matches_the_hand_verified_operations`]).
 fn golden_operations() -> BTreeMap<String, BTreeSet<String>> {
     const GOLDEN: &[(&str, &[&str])] = &[
         ("/api/stores", &["get", "post"]),
         ("/api/stores/{id}", &["delete", "get", "patch"]),
+        ("/api/stores/{id}/summaries", &["delete", "get", "put"]),
         ("/api/stores/{id}/documents", &["get", "post"]),
         ("/api/stores/{id}/documents/async", &["post"]),
         ("/api/stores/{id}/documents/jobs/{job}", &["get"]),
