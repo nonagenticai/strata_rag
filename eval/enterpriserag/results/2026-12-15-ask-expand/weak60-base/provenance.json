@@ -1,0 +1,50 @@
+{
+  "record": "ERB weak-category subset (60 q: completeness 20 + project_related 40), gold scope, official scorer, local-llm judge",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "5fe43e2",
+    "note": "#117 (5b7ccd8) flips the measured default to true; same behavior as env override used in this run"
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-5fe43e2",
+    "digest": "sha256:c6b93eb254591a5fef28001002ed78b7f97f9d7e3d075ab2f8722c0676f17199"
+  },
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, port-forward 18095, auth off, tenant 00000000-0000-7000-8000-0000000000b1",
+  "env_bench_only": "STRATA_ASK_EXPAND_DOCUMENTS=false; ask pass concurrency 8 (16:53:34-17:09:03 UTC), scoring re-run with --parallelism 8 --resume (killed serial scorer first)",
+  "questions": {
+    "source": "eval/enterpriserag/data/questions.jsonl filtered to completeness + project_related /tmp/strata-bench/weak60.jsonl",
+    "gold_docs": 284,
+    "gold_docs_missing": 0
+  },
+  "corpus": "gold scope: 284 gold documents from ~/data/erb/test.parquet (sha256 6b0747bf160af9427b12101537d53056ac592ada9831c1a98ae01fa50a8d2a9f)",
+  "run": {
+    "strategy_requested": null,
+    "effective_strategy": "multi_hop",
+    "top_k": 10,
+    "route_mode": "hybrid",
+    "max_tokens": 1024,
+    "rows": 60,
+    "errors": 0,
+    "rerank_candidates_env": 20
+  },
+  "score": {
+    "total_questions": 60,
+    "completed_questions": 60,
+    "skipped_rows": "N/A",
+    "num_corrected_questions": 0,
+    "average_correctness_pct": 70.0,
+    "average_completeness_pct": 66.44,
+    "combined_correctness_completeness_score": 52.2,
+    "average_recall_pct": 85.6,
+    "average_invalid_extra_docs": 3.68
+  },
+  "judge": {
+    "protocol": "anthropic shim judge_shim.py --port 18098 -> local-llm inference-router via in-cluster ir-proxy (IR_LICENSE_TOKEN secretRef) -> pgx",
+    "model": "local-llm",
+    "temperature": 0.0,
+    "erb_args": "--no-correction --skip-citation-stripping (parallelism 8)",
+    "controls": "erb-judge-controls.json (positive 4/4, negative 0/4, citation-only 0/4)"
+  },
+  "score_note": "official ERB scorer output from resumed parallel run; skipped_rows N/A (resume path)",
+  "finished_at": "2026-12-15T17:17:46.705811+00:00"
+}

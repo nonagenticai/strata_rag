@@ -1,0 +1,61 @@
+{
+  "started_at": "2026-12-15T20:16:17.226580+00:00",
+  "base_url": "http://127.0.0.1:18095",
+  "data": "/Users/georgedekker/Movies/nonagenticai/strata_rag/eval/enterpriserag/data/questions.jsonl",
+  "corpus": [
+    "/Users/georgedekker/data/erb/test.parquet"
+  ],
+  "ingest": "corpus",
+  "quality_measurement": true,
+  "top_k": 10,
+  "route_mode": "hierarchical",
+  "max_tokens": 1024,
+  "beam": null,
+  "min_score": null,
+  "max_chunks_per_document": null,
+  "rerank_candidates": null,
+  "max_leaves": 256,
+  "strategy_requested": "single",
+  "instructions": null,
+  "retrieval_only": false,
+  "concurrency": 2,
+  "batch_size": 1,
+  "limit": 0,
+  "n_questions_total": 500,
+  "n_questions_selected": 500,
+  "erb_repo": null,
+  "auth": {
+    "bearer": false,
+    "tenant": "00000000-0000-7000-8000-0000000000b1"
+  },
+  "health": {
+    "db": "ok",
+    "embed": "ok",
+    "rerank": "ok",
+    "chat": "ok",
+    "laya": "ok"
+  },
+  "store_id": "01a2798c-d01b-7746-8162-472cf1628159",
+  "store_name": "enterpriserag-questions",
+  "store_reused": true,
+  "tree": true,
+  "leaf_manifest": "/tmp/strata-bench/semantic-full.jsonl",
+  "ingest_stats": {
+    "mode": "corpus",
+    "n_documents_seen": 511961,
+    "n_unique_dsids": 511957,
+    "resumed": 511957,
+    "created": 0,
+    "existing": 0,
+    "n_documents_indexed": 511794,
+    "collision_docs": 162,
+    "collided_dsids": 325,
+    "seconds": 4.4,
+    "checkpoint_file": "/tmp/strata-bench/runs/full-erp-single/ingest_checkpoint.jsonl"
+  },
+  "n_rows": 500,
+  "n_errors": 0,
+  "n_resumed_questions": 495,
+  "strategy": "single",
+  "finished_at": "2026-12-15T20:21:02.505910+00:00"
+}

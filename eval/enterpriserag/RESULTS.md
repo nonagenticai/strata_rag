@@ -1,3 +1,65 @@
+# EnterpriseRAG-Bench — 2026-12-15 expansion + full corpus (image `sha-5fe43e2`, official scorer)
+
+Final image measured: `ghcr.io/nonagenticai/strata-rag:sha-5fe43e2`
+(`sha256:c6b93eb254591a5fef28001002ed78b7f97f9d7e3d075ab2f8722c0676f17199`); `#117` merged
+during the benchmark flips the measured expansion default on (`5b7ccd8`). Raw artifacts:
+`results/2026-12-15-ask-expand/` (`weak60-base/`, `weak60-expand/`, `full-500/`, `paired.json`).
+Judge: `local-llm` via `judge_shim.py` -> in-cluster `ir-proxy` (IR licence secretRef) ->
+inference-router; official ERB scorer `--no-correction --skip-citation-stripping --parallelism 8`.
+Judge controls (`2026-12-15/erb-judge-controls.json`): positive 4/4, negative 0/4, citation-only
+0/4 — pass. Self-graded caveat applies (not leaderboard-comparable).
+
+## Answer-quality arm — full-document evidence expansion (60-q weak subset, gold scope)
+
+60 questions (`completeness` 20 + `project_related` 40), 284 gold docs, 0 error rows, strategy
+`multi_hop`, top_k 10, hybrid, max_tokens 1024, rerank_candidates 20, concurrency 8 (base) / 4
+(expand arm).
+
+| metric | base (`expand=false`) | expansion (`expand=true`) | delta |
+|---|---:|---:|---:|
+| average correctness | 70.00 % | **86.67 %** | +16.67 |
+| average completeness | 66.44 % | **80.26 %** | +13.82 |
+| combined (Overall Score) | 52.20 | **74.12** | **+21.92** |
+| average document recall (gold scope) | 85.60 % | 87.81 % | +2.21 |
+| average invalid extra docs | 3.68 | 3.28 | -0.40 |
+
+Paired correctness: **12 W / 2 L / 46 T**, exact two-sided sign test **p = 0.0129**; completeness
+improved on 33/60 and worsened on 8/60. Clears the pre-registered bar (combined delta >= +5,
+p <= 0.05), and HotpotQA n=150 non-regression passed (below). Default flag flipped in `#117`.
+
+## Full-corpus run — all 511,962 docs, hierarchical repository search (500 questions)
+
+511,794 docs indexed into 1,772 semantic leaves (8 groups; 2,511,180 chunks; manifest
+`/tmp/strata-bench/semantic-full.jsonl`, sha256 `8d41ce78…`), 17,156 summary rows (topic-clustered
+title passages per leaf + router title summaries), leaf-exact search over up to 256 routed leaves
+(`route_mode=hierarchical`, `max_leaves=256`), `strategy=single`, expansion on, top_k 10,
+max_tokens 1024, rerank_candidates 20, concurrency 8, 0 error rows (5 transient DB statement
+timeouts re-asked at concurrency 2 and succeeded).
+
+| metric | full corpus (500 q) |
+|---|---:|
+| average correctness | 44.20 % |
+| average completeness | 48.71 % |
+| combined (Overall Score) | 41.29 |
+| average document recall | 44.71 % |
+| average invalid extra docs | 8.62 |
+| answered / skipped / errors | 500 / 0 / 0 |
+
+Per question type: basic 47.77 (n=175), semantic 28.80 (n=125), intra_document_reasoning 57.50
+(n=40), project_related 47.63 (n=40), constrained 55.67 (n=30), conflicting_info 62.38 (n=20),
+completeness 19.70 (n=20), miscellaneous 58.33 (n=20), high_level 0.00 (n=10), info_not_found
+0.00 (n=20). p50 e2e 84.4 s / p95 170.0 s (query p50 40.3 s, generation p50 37.5 s; bench had
+6-node CPU saturation from 256-leaf exact scans and provider contention).
+
+**Bottleneck measured:** routing itself is at the dense ceiling — ideal doc/chunk dense retrieval
+on the 511k corpus reaches recall@256 docs 0.704 / @512 0.769, and summary routing reproduces
+0.704 at max_leaves=256 (simulation over 500 question embeddings). The answer path reaches only
+0.447 doc recall because intra-leaf hybrid + rerank_candidates 20 does not promote gold docs from
+a ~50k-doc routed candidate pool; next lever is rerank/top_k budget or a cross-leaf rerank stage.
+Also high_level (needs multi-document synthesis) and info_not_found both scored 0.00.
+
+---
+
 # EnterpriseRAG-Bench — 2026-12-15 (image `0211bd9`, 60-question weak-category subset, official scorer)
 
 The 2026-12-15 session's measurement record. Final main is `ad95c8e`: it carries `#99`

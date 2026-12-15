@@ -1,0 +1,16 @@
+{
+  "n": 60,
+  "correct_base": 42,
+  "correct_expand": 52,
+  "W_L_T": [
+    2,
+    12,
+    46
+  ],
+  "sign_p_two_sided": 0.012939453125,
+  "combined_base": 52.2,
+  "combined_expand": 74.12,
+  "combined_delta": 21.92,
+  "per_question_completeness_improved": 33,
+  "per_question_completeness_worse": 8
+}

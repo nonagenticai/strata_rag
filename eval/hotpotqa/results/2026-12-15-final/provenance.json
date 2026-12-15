@@ -1,0 +1,53 @@
+{
+  "record": "HotpotQA n=150 decision set, leaf scope hybrid, expansion on, final image",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "5fe43e2"
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-5fe43e2",
+    "digest": "sha256:c6b93eb254591a5fef28001002ed78b7f97f9d7e3d075ab2f8722c0676f17199"
+  },
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, port-forward 18095, fresh tenant 00000000-0000-7000-8000-0000000000c1",
+  "env": "STRATA_ASK_STRATEGY=multi_hop, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_RERANK_CANDIDATES=20, provider rerank timeout 30s, DB statement timeout 180000",
+  "corpus": "n150 decision set 1,487 passages, fresh store 01a27add-8bd9-765f-a08c-ba396dacce8b, 0 collisions",
+  "run": {
+    "concurrency": 4,
+    "top_k": 10,
+    "route_mode": "hybrid",
+    "max_tokens": 800,
+    "rows": 150,
+    "errors": 0,
+    "started_at": "2026-12-15T18:01:09Z",
+    "finished_at": "2026-12-15T18:22:07Z"
+  },
+  "judge": {
+    "protocol": "router",
+    "url": "http://127.0.0.1:18099 (ir-proxy pod -> inference-router local-llm)",
+    "token_file": "~/.config/strata-rag/licenses.env",
+    "token_key": "VLLM_LICENSE_TOKEN",
+    "model": "local-llm",
+    "max_tokens": 900
+  },
+  "metrics": {
+    "recall_at_5": 0.9433,
+    "recall_at_10": 0.99,
+    "judge_correct": 0.9333,
+    "p50_e2e_ms": 24007,
+    "errors": 0
+  },
+  "comparison": {
+    "previous_2026-12-15": {
+      "recall_at_5": 0.9433,
+      "recall_at_10": 0.9833,
+      "judge_correct": 0.94,
+      "errors": 0
+    },
+    "paired_judge_W_L_T": [
+      2,
+      3,
+      145
+    ],
+    "note": "non-regression: -1/150 correctness, same recall@5, recall@10 +0.0067; sign test p=1.0"
+  }
+}
