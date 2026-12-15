@@ -1,0 +1,204 @@
+//! Store summary passages (migration 0031): searchable node-level summaries kept separately from
+//! the leaf chunk index. A store may own several passages; a replacement is written atomically
+//! under the store row lock by the engine (`crate::summaries`).
+
+use pgvector::Vector;
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgPool, Row};
+use uuid::Uuid;
+
+use crate::db::search::Owners;
+use crate::error::Result;
+use crate::tenant::Tenant;
+
+/// One stored summary passage as API callers see it (no embedding).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StoreSummary {
+    pub id: Uuid,
+    pub store_id: Uuid,
+    pub kind: String,
+    pub ord: i32,
+    pub text: String,
+    pub embed_model: String,
+}
+
+fn summary_row(row: &PgRow) -> Result<StoreSummary> {
+    Ok(StoreSummary {
+        id: row.try_get("id")?,
+        store_id: row.try_get("store_id")?,
+        kind: row.try_get("kind")?,
+        ord: row.try_get("ord")?,
+        text: row.try_get("text")?,
+        embed_model: row.try_get("embed_model")?,
+    })
+}
+
+/// A scored summary hit from query-time node retrieval.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SummaryHit {
+    pub id: Uuid,
+    pub store_id: Uuid,
+    pub kind: String,
+    pub ord: i32,
+    pub text: String,
+    pub embed_model: String,
+    /// Cosine similarity (`1 - distance`).
+    pub similarity: f32,
+}
+
+/// `tenant`'s summaries for `store_id`, in deterministic kind/ord order. A store of another tenant
+/// yields no rows; the engine's store lookup is what turns an unknown id into 404.
+pub async fn list(pool: &PgPool, tenant: Tenant, store_id: Uuid) -> Result<Vec<StoreSummary>> {
+    let rows = sqlx::query(
+        "SELECT ss.id, ss.store_id, ss.kind, ss.ord, ss.text, ss.embed_model \
+         FROM store_summaries ss JOIN stores s ON s.id = ss.store_id \
+         WHERE ss.store_id = $1 AND s.tenant = $2 ORDER BY ss.kind, ss.ord, ss.id",
+    )
+    .bind(store_id)
+    .bind(tenant.id())
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(summary_row).collect()
+}
+
+/// Replaces `kind`'s passages for a store the caller has already locked and authorised. `ord` is
+/// assigned 0..n-1 in the input order. The caller owns the transaction, so a failure leaves the
+/// previous passages untouched.
+#[allow(clippy::too_many_arguments)]
+pub async fn replace(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    store_id: Uuid,
+    kind: &str,
+    texts: &[String],
+    embeddings: &[Vec<f32>],
+    embed_model: &str,
+    source_digest: Option<&[u8]>,
+) -> Result<Vec<StoreSummary>> {
+    if texts.len() != embeddings.len() {
+        return Err(crate::error::StrataError::Model(format!(
+            "{} summaries for {} embeddings",
+            texts.len(),
+            embeddings.len()
+        )));
+    }
+    // Re-check the tenant in the same statement that deletes, and make a missing store a 404
+    // rather than an FK error.
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM stores WHERE id = $1 AND tenant = $2 FOR UPDATE")
+            .bind(store_id)
+            .bind(tenant.id())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if exists.is_none() {
+        return Err(crate::error::StrataError::NotFound(format!(
+            "store {store_id}"
+        )));
+    }
+    sqlx::query("DELETE FROM store_summaries WHERE store_id = $1 AND kind = $2")
+        .bind(store_id)
+        .bind(kind)
+        .execute(&mut *conn)
+        .await?;
+
+    let mut out = Vec::with_capacity(texts.len());
+    for (ord, (text, embedding)) in texts.iter().zip(embeddings).enumerate() {
+        let id = Uuid::now_v7();
+        let ord = i32::try_from(ord).unwrap_or(i32::MAX);
+        sqlx::query(
+            "INSERT INTO store_summaries \
+             (id, store_id, kind, ord, text, embedding, embed_model, source_digest) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(store_id)
+        .bind(kind)
+        .bind(ord)
+        .bind(text)
+        .bind(Vector::from(embedding.clone()))
+        .bind(embed_model)
+        .bind(source_digest)
+        .execute(&mut *conn)
+        .await?;
+        out.push(StoreSummary {
+            id,
+            store_id,
+            kind: kind.to_string(),
+            ord,
+            text: text.clone(),
+            embed_model: embed_model.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Deletes every summary passage of `kind` for a store the caller locked; returns the count.
+pub async fn delete(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    store_id: Uuid,
+    kind: &str,
+) -> Result<u64> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM stores WHERE id = $1 AND tenant = $2 FOR UPDATE")
+            .bind(store_id)
+            .bind(tenant.id())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if exists.is_none() {
+        return Err(crate::error::StrataError::NotFound(format!(
+            "store {store_id}"
+        )));
+    }
+    let res = sqlx::query("DELETE FROM store_summaries WHERE store_id = $1 AND kind = $2")
+        .bind(store_id)
+        .bind(kind)
+        .execute(&mut *conn)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+/// Exact top-`limit` summary passages for `store_ids` in `owners`' vector space. `store_ids` are
+/// already the authorised nodes of a search plan; the owner predicate is a second guard, exactly
+/// like `db::search::dense_search`'s leaf scope.
+pub async fn search(
+    pool: &PgPool,
+    owners: Owners,
+    store_ids: &[Uuid],
+    query: &[f32],
+    embed_model: &str,
+    limit: i64,
+) -> Result<Vec<SummaryHit>> {
+    if store_ids.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let owners = owners.ids();
+    let rows = sqlx::query(
+        "SELECT ss.id, ss.store_id, ss.kind, ss.ord, ss.text, ss.embed_model, \
+                1 - (ss.embedding <=> $1) AS similarity \
+         FROM store_summaries ss JOIN stores s ON s.id = ss.store_id \
+         WHERE ss.store_id = ANY($2) AND s.tenant = ANY($3) AND ss.embed_model = $4 \
+         ORDER BY ss.embedding <=> $1, ss.id LIMIT $5",
+    )
+    .bind(Vector::from(query.to_vec()))
+    .bind(store_ids)
+    .bind(owners)
+    .bind(embed_model)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let similarity: f64 = row.try_get("similarity")?;
+            Ok(SummaryHit {
+                id: row.try_get("id")?,
+                store_id: row.try_get("store_id")?,
+                kind: row.try_get("kind")?,
+                ord: row.try_get("ord")?,
+                text: row.try_get("text")?,
+                embed_model: row.try_get("embed_model")?,
+                similarity: similarity as f32,
+            })
+        })
+        .collect()
+}

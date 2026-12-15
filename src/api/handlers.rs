@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::ask::{AskRequest, AskResponse, StreamedAnswer};
 use crate::db::documents::{self, DocumentListItem, DocumentRow, decode_cursor, encode_cursor};
 use crate::db::stores::{self, NewStore, StoreKind};
+use crate::db::summaries::StoreSummary;
 use crate::engine::{Engine, HealthReport, StoreView, TenantPurge};
 use crate::error::{Result, StrataError};
 use crate::eval::{
@@ -63,6 +64,25 @@ pub struct UpdateStoreBody {
 #[derive(Debug, Serialize)]
 pub struct StoreList {
     pub stores: Vec<StoreView>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoreSummaryInput {
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PutStoreSummariesBody {
+    /// Replacement summary passages, in order; an empty list clears them.
+    pub summaries: Vec<StoreSummaryInput>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StoreSummariesView {
+    pub store_id: Uuid,
+    pub summaries: Vec<StoreSummary>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -316,6 +336,101 @@ pub async fn delete_store(
     let id = path_id(id)?;
     let params = query_params(params)?;
     engine.delete_store(tenant, id, params.recursive).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/summaries",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "store id")),
+    responses(
+        (status = 200, description = "The store's summary passages", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_store_summaries(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<StoreSummariesView>> {
+    let id = path_id(id)?;
+    let summaries = engine.list_store_summaries(tenant, id).await?;
+    Ok(Json(StoreSummariesView {
+        store_id: id,
+        summaries,
+    }))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/stores/{id}/summaries",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "store id")),
+    request_body = PutStoreSummariesBody,
+    responses(
+        (status = 200, description = "The replaced summary passages", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "store is in a published platform pack, or embed model mismatch", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid summary text or count", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn put_store_summaries(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    body: std::result::Result<Json<PutStoreSummariesBody>, JsonRejection>,
+) -> Result<Json<StoreSummariesView>> {
+    let id = path_id(id)?;
+    let b = json_body(body)?;
+    let texts = b.summaries.into_iter().map(|s| s.text).collect();
+    let summaries = engine.put_store_summaries(tenant, id, texts).await?;
+    Ok(Json(StoreSummariesView {
+        store_id: id,
+        summaries,
+    }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/stores/{id}/summaries",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "store id")),
+    responses(
+        (status = 204, description = "The store's summary passages were deleted"),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "store is in a published platform pack", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn delete_store_summaries(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<StatusCode> {
+    let id = path_id(id)?;
+    engine.delete_store_summaries(tenant, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
