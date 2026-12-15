@@ -1,0 +1,25 @@
+{
+  "record": "HotpotQA n=150 decision set on final main ad95c8e (server binary identical to 0211bd9: #99 coverage prompt/plan + revert of #102), leaf scope hybrid, judge rubric v2",
+  "repository": {"name": "nonagenticai/strata_rag", "main_sha": "ad95c8e"},
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-ad95c8e",
+    "note": "final main after reverting #102 (#104); same server binary as sha-0211bd9"
+  },
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, node mf1, port-forward, auth off, tenant 00000000-0000-7000-8000-0000000000b1",
+  "env": "STRATA_ASK_STRATEGY=multi_hop, providers.toml pinned chat local-llm via inference-router, thinking off, embed/rerank mlx-api-text:9131",
+  "corpus": "n=150 decision set (1,487 passages, 0 dedup collisions), leaf scope",
+  "judge": {
+    "protocol": "router",
+    "url": "local loopback forwarder pod -> inference-router /api/chat/completions (IR licence token held as a pod env var; never printed)",
+    "model_requested": "local-llm",
+    "served_models": ["local-llm"],
+    "served_providers": ["pgx-local"],
+    "temperature": 0.0,
+    "max_tokens": 900,
+    "retries": 2,
+    "rubric": "v2 (2026-12-14-u3 judge-controls: positive 50/50, negative 0/50, citation-only 0/50; same judge model and rubric)"
+  },
+  "concurrency": 2,
+  "error_rows": "main pass: 2 transient 503 generation_unavailable rows (5a834ed95542990548d0b1ca, 5ae4627d5542991a06ce9a4d); both re-run alone in a fresh store with the same configuration and spliced into results.jsonl/answers.jsonl (both judge 1.0). Final rows: 150, 0 errors; meta.json keeps the main pass n_errors=2.",
+  "cleanup": "store deleted by the harness; ephemeral bench stack deleted and verified gone; production untouched"
+}

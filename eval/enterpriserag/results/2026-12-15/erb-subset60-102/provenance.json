@@ -1,0 +1,72 @@
+{
+  "record": "EnterpriseRAG-Bench weak-category subset, negative arm: multi_hop step coverage (#102), official ERB scorer",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "405af51"
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-405af51",
+    "note": "#102 multi_hop step top_k 5 + max_chunks_per_document 1; reverted in #104"
+  },
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, node mf1, port-forward, auth off, tenant 00000000-0000-7000-8000-0000000000b1",
+  "env_bench_only": "STRATA_ASK_STRATEGY=multi_hop, STRATA_LEAF_MAX_TOKENS=10000000, bench providers.toml rerank timeout_ms 30000 (bench copy only), chat pinned local-llm, thinking off",
+  "questions": {
+    "source": "eval/enterpriserag/data/questions.jsonl rows filtered to completeness + project_related (60 questions), deterministic order",
+    "gold_docs": 284,
+    "gold_docs_missing": 0
+  },
+  "corpus": "gold scope: the 60 questions' 284 gold documents from ~/data/erb/test.parquet",
+  "run": {
+    "top_k": 10,
+    "route_mode": "hybrid",
+    "max_tokens": 1024,
+    "strategy_requested": null,
+    "effective_strategy": "multi_hop",
+    "concurrency": 4,
+    "rows": 60,
+    "errors": 0,
+    "started_at": "2026-12-15T05:49:29Z",
+    "finished_at": "2026-12-15T06:13:00Z"
+  },
+  "score": {
+    "average_correctness_pct": 65.0,
+    "average_completeness_pct": 63.05,
+    "combined_correctness_completeness_score": 50.57,
+    "average_recall_pct": 94.79,
+    "average_invalid_extra_docs": 6.87
+  },
+  "prior_record_same_subset": {
+    "source": "local erb_results.json from results/2026-12-14-u3 (d001ce2 image)",
+    "average_correctness_pct": 70.0,
+    "average_completeness_pct": 62.81,
+    "combined_correctness_completeness_score": 50.13,
+    "paired_correctness": "5W/5L/50T p=1.0",
+    "delta_combined": 2.46,
+    "note": "n/a for this arm"
+  },
+  "judge": {
+    "scorer": "EnterpriseRAG-Bench metrics_based_eval at commit d36685e273713975ee20299bbf1ab64165575b3c",
+    "model": "local-llm via inference-router (IR licence token held by an in-cluster loopback shim pod; never printed)",
+    "transport": "eval/enterpriserag/judge_shim.py, max_tokens clamped 2048, temperature 0.0, enable_thinking false",
+    "caveats": [
+      "The judge is local-llm \u2014 the model the system also answers with \u2014 so this is a self-graded, reproducible baseline, not comparable to ERB's GPT-5/Claude judge.",
+      "--no-correction and --skip-citation-stripping (harness defaults).",
+      "Gold-scope retrieval: only the 284 gold documents were ingested; recall/extra-docs are not leaderboard-comparable.",
+      "60-question targeted subset (the two weakest categories), not the full 500-question aggregate."
+    ],
+    "controls_2026_12_15": {
+      "n": 4,
+      "positive": "4/4",
+      "negative": "0/4",
+      "citation_only": "0/4",
+      "file": "../erb-judge-controls.json"
+    }
+  },
+  "cleanup": "stores deleted; ephemeral bench stack, judge-shim and chat-fwd pods deleted and verified gone",
+  "paired_vs_base": {
+    "correctness": "5W/8L/47T p=0.5811",
+    "delta_combined": -2.02,
+    "doc_recall": "0.857 -> 0.948",
+    "verdict": "negative; #102 reverted in #104"
+  }
+}

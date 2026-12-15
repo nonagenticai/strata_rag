@@ -1,3 +1,29 @@
+# Final main `ad95c8e` — 2026-12-15 (n=150 decision set, leaf/hybrid, judge rubric v2)
+
+Final main is `ad95c8e`: it carries `#99` (coverage prompt + missing-information plan steps) and
+reverts `#102` (`#104`; net-negative on the ERB subset). Its server binary is identical to
+`sha-0211bd9`; image measured: `ghcr.io/nonagenticai/strata-rag:sha-ad95c8e`. Ephemeral bench on
+mf1, concurrency 2, chat pinned `local-llm`; judge rubric v2 via a loopback forwarder pod to
+inference-router (`local-llm` / `pgx-local`). Raw rows/meta/provenance:
+`results/2026-12-15/`.
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | judge_correct | p50 |
+|---|---|---|---|---|---|---|---|
+| final main (`ad95c8e`, `multi_hop`) | 150 | 0 | 0.9433 | 0.9833 | 0.9338 | **0.940** (141/150) | 18,112 ms |
+
+Paired against the 2026-12-14 record (`results/2026-12-14-u3/n150-multihop`, image `d001ce2`,
+same questions and judge model/rubric): recall@5 0.9433 → 0.9433 (1 up / 1 down), recall@10
+0.9867 → 0.9833 (0 up / 1 down), judge 3W/2L/145T, exact sign test p = 1.0 — no material change
+on HotpotQA. Judge controls are the 2026-12-14 v2 controls (same judge model and rubric:
+positive 50/50, negative 0/50, citation-only 0/50); the 2026-12-15 ERB controls run on the same
+judge instrument also pass (4/4, 0/4, 0/4).
+
+Two transient 503 `generation_unavailable` rows in the main pass were re-run alone in a fresh
+store with the same configuration and spliced (both judge 1.0); final rows 150, 0 errors, and
+`meta.json` keeps the main pass `n_errors: 2`.
+
+---
+
 # multi_hop re-routing and merged rerank — 2026-12-14 (image `d001ce2`, n=150)
 
 `#97` makes every multi_hop plan step keep the request's targeting (a tree-scope step routes
