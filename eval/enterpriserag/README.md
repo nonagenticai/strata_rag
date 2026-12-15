@@ -149,10 +149,24 @@ uv run python score.py --erb-repo ~/src/EnterpriseRAG-Bench \
 
 Key flags: `--top-k 10`, `--route-mode hybrid`, `--max-tokens 1024`, `--strategy`,
 `--instructions`, `--max-chunks-per-document`, `--rerank-candidates`, `--beam`, `--min-score`,
-`--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--reuse-store`, `--keep-store`,
-`--resume`, `--retrieval-only`, `--no-score`, `--erb-args '...'`. The four retrieval knobs are
+`--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--tree`, `--leaf-char-budget`, `--reuse-store`, `--keep-store`,
+`--resume`, `--retrieval-only`, `--ingest-only`, `--no-score`, `--erb-args '...'`. `--ingest-only`
+stops after ingest and keeps the store for a later `--reuse-store` run. The four retrieval knobs are
 sent only when given and are recorded in `meta.json`; the server clamps them down to its
 deployment values.
+
+### Multi-leaf tree (`--tree`)
+
+The full 511,962-document corpus (~688 M tokens) exceeds the default 1 M-token leaf guard
+(`STRATA_LEAF_MAX_TOKENS`), so the leaderboard protocol needs many leaves. With `--tree` the
+harness creates a root router named `enterpriserag-<data stem>`, one `group-<source_type>` router
+per ERB source type, and `leaf-<source_type>-<NNNN>` leaves packed sequentially to roughly
+`--leaf-char-budget` characters (default 3.5 M, about 1 M tokens). Assignment is deterministic
+in corpus order, so `--resume --reuse-store` re-derives each document's leaf without a shard
+manifest. Each leaf's description is written from up to six sampled document titles after
+ingest (the server re-embeds it and rolls the profile up), and every ask/query targets the root
+router, so tree routing is exercised and `routing.leaves` is recorded per row. Cleanup deletes
+the root recursively. `meta.json` records `tree: true` and `tree_summary` (groups, leaves).
 
 `--ingest gold` is a pipeline smoke test: it ingests only the selected questions'
 `expected_doc_ids`, so document recall is trivially possible and the score is NOT comparable to
