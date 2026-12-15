@@ -64,6 +64,7 @@ pub async fn list(pool: &PgPool, tenant: Tenant, store_id: Uuid) -> Result<Vec<S
 /// Replaces `kind`'s passages for a store the caller has already locked and authorised. `ord` is
 /// assigned 0..n-1 in the input order. The caller owns the transaction, so a failure leaves the
 /// previous passages untouched.
+#[allow(clippy::too_many_arguments)]
 pub async fn replace(
     conn: &mut PgConnection,
     tenant: Tenant,
