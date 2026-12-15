@@ -123,6 +123,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="router minimum cosine for an admitted child; default: the server's 0.35",
     )
     ap.add_argument(
+        "--max-leaves",
+        type=int,
+        default=None,
+        help="leaf budget for --route-mode hierarchical (default: the server's 10)",
+    )
+    ap.add_argument(
         "--strategy",
         choices=ASK_STRATEGIES,
         default=None,
@@ -217,6 +223,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--beam must be 1..256")
     if args.min_score is not None and not 0.0 <= args.min_score <= 1.0:
         ap.error("--min-score must be 0..1")
+    if args.max_leaves is not None and not 1 <= args.max_leaves <= 256:
+        ap.error("--max-leaves must be 1..256")
     if args.instructions is not None:
         if args.retrieval_only:
             ap.error("--instructions needs generation; /api/query has no instructions field")
@@ -610,6 +618,7 @@ async def answer_one(
             "min_score": args.min_score,
             "max_chunks_per_document": args.max_chunks_per_document,
             "rerank_candidates": args.rerank_candidates,
+            "max_leaves": args.max_leaves,
         }
         if args.retrieval_only:
             resp = await client.query(
@@ -789,6 +798,7 @@ async def run_async(
         "min_score": args.min_score,
         "max_chunks_per_document": args.max_chunks_per_document,
         "rerank_candidates": args.rerank_candidates,
+        "max_leaves": args.max_leaves,
         # The strategy the request named (None = the server's configured default). The effective
         # strategy is read from every AskResponse.strategy and recorded below.
         "strategy_requested": args.strategy,

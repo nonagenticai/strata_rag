@@ -227,6 +227,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 top_k,
                 route_mode: mode.into(),
                 beam,
+                max_leaves: None,
                 min_score,
                 root_id: None,
                 root_ids: None,

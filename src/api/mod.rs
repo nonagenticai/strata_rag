@@ -121,6 +121,7 @@ fn timed_routes() -> OpenApiRouter<handlers::AppState> {
         .routes(routes!(
             handlers::get_store_summaries,
             handlers::put_store_summaries,
+            handlers::generate_store_summaries,
             handlers::delete_store_summaries
         ))
         .routes(routes!(

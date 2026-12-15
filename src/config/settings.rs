@@ -146,6 +146,13 @@ pub struct Config {
     /// `STRATA_ASK_STRATEGY` (default `single`): the ask strategy used when a request names none
     /// (`"single"` or `"scaffold"`); a request's own `strategy` overrides it.
     pub ask_strategy: crate::scaffold::Strategy,
+    /// `STRATA_ASK_EXPAND_DOCUMENTS` (default false): when true, `/api/ask` includes every chunk
+    /// of each retrieved document (bounded by `ask_document_context_max_chars`) in the answer
+    /// prompt, not only the matched chunks.
+    pub ask_expand_documents: bool,
+    /// `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default 160000): total characters of expanded
+    /// document chunks an ask may add.
+    pub ask_document_context_max_chars: usize,
 }
 
 impl fmt::Debug for Config {
@@ -195,6 +202,11 @@ impl fmt::Debug for Config {
             .field("platform_licenses", &self.platform_licenses)
             .field("platform_penalty", &self.platform_penalty)
             .field("ask_strategy", &self.ask_strategy)
+            .field("ask_expand_documents", &self.ask_expand_documents)
+            .field(
+                "ask_document_context_max_chars",
+                &self.ask_document_context_max_chars,
+            )
             .finish()
     }
 }
@@ -309,6 +321,12 @@ impl Config {
                     config_err(format!("STRATA_ASK_STRATEGY={raw:?} is invalid: {e}"))
                 })?,
             },
+            ask_expand_documents: parse(env, "STRATA_ASK_EXPAND_DOCUMENTS", "false")?,
+            ask_document_context_max_chars: parse(
+                env,
+                "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS",
+                "160000",
+            )?,
         };
         cfg.validate()?;
         Ok(cfg)

@@ -376,6 +376,7 @@ planner is wired to it in the next architecture unit.
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
 | `STRATA_ASK_STRATEGY` | The ask strategy a request that names none uses: `single` (default), `scaffold` or `multi_hop` (a planning completion, then the answer; see [Pages and citations](#pages-and-citations)). An unknown value is a startup error. |
+| `STRATA_ASK_EXPAND_DOCUMENTS` | Include every chunk of each retrieved document in the `/api/ask` prompt (default `false`), not only the matched chunks; bounded by `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default `160000`). |
 | `STRATA_TENANT_QUERY_CONCURRENCY` | Concurrent `POST /api/query`, `/api/ask` and `/api/ask/stream` requests one tenant may run in one process (default 8). The next one is `429 too_many_requests` with `Retry-After: 1`; another tenant is unaffected. The permit is held for the whole request, including the whole SSE stream, and freed when the client disconnects; a dropped stream cancels the local generation, and the provider stops when it sees the connection reset. |
 | `STRATA_TENANT_JOBS` | Background jobs (async ingest, `POST /api/stores/{id}/reembed`, `/reembed-copy`) one tenant may have running (default 4). The next submit is `429 too_many_requests` with `Retry-After: 1`. Counted in the database under a per-tenant lock, so the cap holds across replicas. |
 | `METERING_REDIS_URL` | billing's Redis (`redis://...`), and the metering switch: set = every process records cost events in `metering_outbox`, `strata serve` drains them to this Redis. Secret (may carry a password). Unset = no cost events. See [Metering](#metering). |
@@ -470,6 +471,20 @@ knowledge off: every `/api/platform/*` route is 404 and queries behave as before
 `CC0-1.0,PDDL-1.0,public-domain,CC-BY-4.0,CC-BY-SA-4.0,OGL-UK-3.0,ODC-BY-1.0`) is the licence
 allow-list for platform ingest; `STRATA_PLATFORM_PENALTY` (default 0.05, 0–1) is the default
 platform score penalty. The only cross-tenant read is a published pack (below).
+
+### Hierarchical routing
+
+A routed query (`root_id`, `root_ids`, or the tenant's only root) may set `route_mode:
+"hierarchical"` (default remains `"hybrid"`). The server embeds the question in each target's
+model, searches the store-summary passages of every authorized node under the root
+(`db::summaries::search`, exact and owner-scoped), selects up to `max_leaves` leaves (default 10,
+capped at `MAX_QUERY_STORES`) from leaf-summary scores, expands top router-summary hits to their
+descendant leaves when the leaf budget is not full, and falls back to the existing vector/laya
+route for a root whose tree has no summaries. Selected leaves then run the normal leaf-scoped
+chunk search (exact buckets for bounded leaves, see [Search index](#search-index)), fusion and
+rerank. The response's `routing` carries `summary_hits` (matched node summaries, up to 16) and
+`bridge` (ancestor summaries on the selected leaves' paths, up to 16); both are omitted when empty.
+`max_leaves` is ignored by non-hierarchical modes.
 
 ### Query filters
 

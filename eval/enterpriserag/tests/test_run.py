@@ -805,7 +805,45 @@ def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -
         mock.post("/api/ask").mock(side_effect=ask_handler)
         assert run.main(_args(data, corpus, tmp_path / "default", "--ingest", "gold")) == 0
     (body,) = bodies
-    assert not ({"beam", "min_score", "max_chunks_per_document", "rerank_candidates"} & body.keys())
+    assert not (
+        {"beam", "min_score", "max_chunks_per_document", "rerank_candidates", "max_leaves"}
+        & body.keys()
+    )
+
+
+def test_hierarchical_route_mode_and_max_leaves_are_sent_and_recorded(
+    tmp_path: Path,
+) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, bodies = _ask_responder(rows)
+        mock.post("/api/query").mock(side_effect=ask_handler)
+        assert (
+            run.main(
+                _args(
+                    data,
+                    corpus,
+                    tmp_path / "hier",
+                    "--ingest",
+                    "gold",
+                    "--route-mode",
+                    "hierarchical",
+                    "--max-leaves",
+                    "5",
+                    "--retrieval-only",
+                )
+            )
+            == 0
+        )
+    (body,) = bodies
+    assert body["route_mode"] == "hierarchical"
+    assert body["max_leaves"] == 5
+    meta = json.loads((tmp_path / "hier" / "meta.json").read_text())
+    assert meta["route_mode"] == "hierarchical" and meta["max_leaves"] == 5
 
 
 def test_parser_rejects_out_of_range_knobs() -> None:
@@ -817,6 +855,8 @@ def test_parser_rejects_out_of_range_knobs() -> None:
         ["--min-score", "1.1"],
         ["--max-chunks-per-document", "-1"],
         ["--rerank-candidates", "0"],
+        ["--max-leaves", "0"],
+        ["--max-leaves", "257"],
     ):
         with pytest.raises(SystemExit):
             run.parse_args([*base, *extra])

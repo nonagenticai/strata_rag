@@ -9,6 +9,8 @@ pub enum RouteMode {
     Laya,
     #[default]
     Hybrid,
+    /// Select leaves from searchable store-summary passages (multi-level); see `query::engine`.
+    Hierarchical,
 }
 
 #[derive(Debug, Clone, Copy)]

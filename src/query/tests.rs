@@ -302,6 +302,8 @@ fn routing_info_omits_absent_fallback() {
         leaves: vec![],
         laya_consulted: false,
         laya_fallback: None,
+        summary_hits: Vec::new(),
+        bridge: Vec::new(),
     };
     let v = serde_json::to_value(&info).unwrap();
     assert_eq!(

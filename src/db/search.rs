@@ -459,6 +459,32 @@ pub async fn fetch_chunks(
     Ok(rows)
 }
 
+/// Every chunk of `document_ids` in the same owner scope as [`fetch_chunks`], ordered by
+/// document id and `ord`. Used by `/api/ask` document-context expansion (`cfg.ask_expand_documents`).
+pub async fn fetch_document_chunks(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    document_ids: &[Uuid],
+) -> Result<Vec<ChunkText>> {
+    if document_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<ChunkText> = sqlx::query_as(
+        "SELECT c.id AS chunk_id, c.document_id, c.store_id, s.tenant AS owner, c.ord, c.text, \
+                c.page_start, c.page_end, d.source, d.title, d.source_id, d.source_run, \
+                d.metadata, d.topic_keys \
+         FROM chunks c JOIN documents d ON d.id = c.document_id \
+         JOIN stores s ON s.id = c.store_id \
+         WHERE c.document_id = ANY($1) AND s.tenant = ANY($2) \
+         ORDER BY c.document_id, c.ord",
+    )
+    .bind(document_ids)
+    .bind(owners.into().ids())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
