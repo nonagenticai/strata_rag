@@ -700,7 +700,7 @@ async fn search_pass(
 /// lexical lists to fuse.
 pub fn search_budget(rerank_candidates: usize, top_k: usize) -> (usize, usize) {
     let rerank_budget = rerank_candidates.max(top_k).min(MAX_CANDIDATES);
-    let candidate_pool = rerank_budget.max(CANDIDATES).min(MAX_CANDIDATES);
+    let candidate_pool = rerank_budget.clamp(CANDIDATES, MAX_CANDIDATES);
     (rerank_budget, candidate_pool)
 }
 
