@@ -458,14 +458,43 @@ pub(super) fn targets(r: &Readable, req: &QueryRequest) -> Result<Option<Targets
         if let Some(id) = ids.iter().find(|id| r.layer(**id).is_none()) {
             return Err(StrataError::NotFound(format!("store {id}")));
         }
-        return Ok(Some(Targets::Roots(ids)));
+        // An explicit list naming only the caller's own tree still layers in every granted
+        // platform pack when platform knowledge is on; a list naming a platform root stays
+        // exact (the caller is targeting packs directly).
+        if ids.iter().any(|id| r.layer(*id) == Some(Layer::Platform)) {
+            return Ok(Some(Targets::Roots(ids)));
+        }
+        return Ok(Some(Targets::Roots(with_platform_roots(r, ids))));
     }
     if let Some(id) = req.root_id
         && r.layer(id) == Some(Layer::Platform)
     {
         return Ok(Some(Targets::Roots(vec![id])));
     }
-    Ok(start_store(&r.own, req.root_id)?.map(|s| Targets::Roots(vec![s])))
+    let Some(own) = start_store(&r.own, req.root_id)? else {
+        let packs = pack_roots(r);
+        return Ok((!packs.is_empty()).then_some(Targets::Roots(packs)));
+    };
+    Ok(Some(Targets::Roots(with_platform_roots(r, vec![own]))))
+}
+
+/// Every readable platform pack's root, in pack order (key, then version).
+fn pack_roots(r: &Readable) -> Vec<Uuid> {
+    r.platform
+        .as_ref()
+        .map(|p| p.packs.iter().map(|pack| pack.root_id).collect())
+        .unwrap_or_default()
+}
+
+/// `roots` with every granted platform pack root appended (deduplicated). The caller's own roots
+/// stay first so `query_start` picks the caller's providers for rerank/chat.
+fn with_platform_roots(r: &Readable, mut roots: Vec<Uuid>) -> Vec<Uuid> {
+    for root in pack_roots(r) {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 /// The target stores that share one provider owner and embedding model, and the providers that
@@ -478,18 +507,13 @@ struct ModelGroup {
 
 impl Engine {
     /// The stores `tenant` may read for `req` (see [`Readable`]): its own tree, plus the granted
-    /// platform packs when platform knowledge is on and `req` names a store outside its tree (a
-    /// query naming only its own stores costs no platform lookup).
-    pub(crate) async fn readable(&self, tenant: Tenant, req: &QueryRequest) -> Result<Readable> {
+    /// platform packs whenever platform knowledge is on. The packs are resolved for every query
+    /// (not only when the request names a foreign store) so a plan can include both layers by
+    /// default; an explicit leaf set still searches exactly what it names.
+    pub(crate) async fn readable(&self, tenant: Tenant, _req: &QueryRequest) -> Result<Readable> {
         let own = self.cache.get(&self.pool, tenant).await?;
-        let names_foreign = req
-            .root_id
-            .iter()
-            .chain(req.root_ids.iter().flatten())
-            .chain(req.leaf_ids.iter().flatten())
-            .any(|id| !own.nodes.contains_key(id));
         let platform = match self.cfg.platform_owner {
-            Some(owner) if owner != tenant && names_foreign => {
+            Some(owner) if owner != tenant => {
                 // the platform owner's tree is cached and invalidated like any tenant's
                 let tree = self.cache.get(&self.pool, owner).await?;
                 let packs = crate::db::platform::readable_packs(&self.pool, owner, tenant).await?;
@@ -972,6 +996,11 @@ impl Engine {
                 };
                 ModelTimings {
                     embed_model: group.model.clone(),
+                    layer: if r.platform_owner() == Some(group.owner) {
+                        Layer::Platform
+                    } else {
+                        Layer::Tenant
+                    },
                     leaves: group_leaves[g].len(),
                     embed: embed_ms[g],
                     search: searched.map_or(0, |s| s.ms),

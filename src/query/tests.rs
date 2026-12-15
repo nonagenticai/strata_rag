@@ -266,10 +266,10 @@ fn readable_admits_granted_pack_subtrees_only() {
         targets(&r, &req(id(20))),
         Err(StrataError::NotFound(_))
     ));
-    // no store named: the caller's own tree only
+    // no store named: the caller's own tree plus every granted platform pack root
     assert_eq!(
         targets(&r, &QueryRequest::new("x")).unwrap(),
-        Some(Targets::Roots(vec![own_root]))
+        Some(Targets::Roots(vec![own_root, id(10)]))
     );
 }
 
