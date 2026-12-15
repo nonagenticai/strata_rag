@@ -261,3 +261,17 @@ def test_anthropic_message_shape() -> None:
     assert msg["type"] == "message"
     assert msg["content"] == [{"type": "text", "text": "hi"}]
     assert msg["stop_reason"] == "end_turn"
+
+
+def test_upstream_url_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ERB_JUDGE_UPSTREAM_URL", raising=False)
+    with pytest.raises(SystemExit):
+        judge_shim.parse_args(["--port", "18096"])
+    with pytest.raises(ShimConfigError, match="upstream URL"):
+        ShimConfig(upstream_url="")
+
+
+def test_upstream_url_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ERB_JUDGE_UPSTREAM_URL", "https://router.test/api/chat/completions")
+    args = judge_shim.parse_args(["--port", "18096"])
+    assert args.upstream_url == "https://router.test/api/chat/completions"

@@ -170,7 +170,7 @@ uv run python run.py --base-url http://127.0.0.1:18094 \
   --corpus ~/data/erb/test.parquet --ingest gold --concurrency 4 --no-score --out runs/full-gold
 
 # judge bridge + official scorer
-uv run python judge_shim.py --port 18096 --upstream-url https://api.nonagentic.ai/inference-router/api/chat/completions \
+uv run python judge_shim.py --port 18096 --upstream-url https://<internal-router-host>/api/chat/completions \
   --token-file ~/.config/strata-rag/licenses.env --token-key IR_LICENSE_TOKEN &
 LLM_PROVIDER=anthropic LLM_API_KEY=shim LLM_MODEL_NAME=local-llm CHEAP_LLM_MODEL_NAME=local-llm \
 ANTHROPIC_BASE_URL=http://127.0.0.1:18096 uv run python score.py \

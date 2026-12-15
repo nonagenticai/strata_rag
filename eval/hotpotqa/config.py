@@ -18,7 +18,9 @@ see ``src/config.rs`` ``parse_env_file``), so ``~/.config/strata-rag/licenses.en
 
 ``STRATA_BENCH_JUDGE_PROTOCOL`` picks the transport: ``router`` (default, KAG's
 ``/api/chat/completions`` on inference-router) or ``vllm`` (OpenAI ``/v1/chat/completions`` straight
-to vLLM, see ``judge_vllm.py``). ``STRATA_BENCH_JUDGE_URL`` defaults per protocol.
+to vLLM, see ``judge_vllm.py``). ``STRATA_BENCH_JUDGE_URL`` is required for ``router`` (the
+caller supplies the internal inference-router base; no default is checked in to this public
+repository) and defaults to the public vLLM edge for ``vllm``.
 """
 
 from __future__ import annotations
@@ -28,8 +30,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-DEFAULT_JUDGE_URL = "https://inference-router.internal"
-PUBLIC_JUDGE_URL = "https://inference-router.internal"
 # The same vLLM the router's local provider serves (``local-llm``), via the public edge
 # strata's own generator uses (``src/config.rs`` ``DEFAULT_VLLM_URL``). See ``judge_vllm.py``.
 DEFAULT_VLLM_JUDGE_URL = "https://api.nonagentic.ai/vllm"
@@ -123,8 +123,12 @@ def judge_protocol() -> str:
 
 
 def _default_judge_url(protocol: str) -> str:
-    fallback = DEFAULT_VLLM_JUDGE_URL if protocol == "vllm" else DEFAULT_JUDGE_URL
-    return os.environ.get("STRATA_BENCH_JUDGE_URL", "").strip() or fallback
+    url = os.environ.get("STRATA_BENCH_JUDGE_URL", "").strip()
+    if url:
+        return url
+    if protocol == "vllm":
+        return DEFAULT_VLLM_JUDGE_URL
+    return ""
 
 
 @dataclass
@@ -163,6 +167,16 @@ class BenchConfig:
             self.judge_base_url or _default_judge_url(self.judge_protocol)
         ).rstrip("/")
         self.verify_tls = _default_verify(self.judge_base_url)
+
+    def require_judge_url(self) -> str:
+        """The judge base URL, or a loud failure when the router URL was not supplied."""
+        if not self.judge_base_url:
+            raise ValueError(
+                "STRATA_BENCH_JUDGE_URL is required for the router judge: set it to the "
+                "internal inference-router base (no default is checked in to this public "
+                "repository)"
+            )
+        return self.judge_base_url
 
     def require_license_token(self) -> str:
         """The judge bearer, or a loud failure. The value is never printed."""
