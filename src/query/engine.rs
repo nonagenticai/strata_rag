@@ -7,13 +7,14 @@ use uuid::Uuid;
 use crate::db::platform::PlatformPack;
 use crate::db::search::{ChunkFilter, Owners};
 use crate::db::stores::StoreKind;
+use crate::db::summaries;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::{EXPAND_TIMEOUT, ExpansionInfo, expand};
 use crate::inference::InferenceHandle;
 use crate::ingest::{source_field, valid_topic_key};
 use crate::precedence::{DEFAULT_DEDUP_JACCARD, Layer, PrecedenceOpts};
-use crate::routing::{RouteParams, Tree, TreeNode, route_with_budget};
+use crate::routing::{RouteMode, RouteParams, Tree, TreeNode, route_with_budget};
 use crate::search::{DenseGroup, Precedence, SearchTimings, elapsed_ms, search_groups_ef};
 use crate::tenant::Tenant;
 
@@ -25,6 +26,70 @@ use super::{
     MAX_BEAM, MAX_FILTER_SOURCE_IDS, MAX_QUERY_CHARS, MAX_QUERY_STORES, MAX_QUERY_SUPERSEDES,
     MAX_TOP_K, RESOLVE_CONCURRENCY,
 };
+
+/// Default maximum leaves selected by `route_mode: "hierarchical"` when the request does not set
+/// `max_leaves`.
+const DEFAULT_HIERARCHICAL_MAX_LEAVES: usize = 10;
+/// Node-summary candidates read per root before leaf selection.
+const HIERARCHICAL_SUMMARY_LIMIT: i64 = 64;
+/// Ancestor/bridge summaries read for the selected leaves.
+const HIERARCHICAL_BRIDGE_LIMIT: i64 = 16;
+/// Maximum summary passages exposed in a response (matched + bridge separately).
+const HIERARCHICAL_CONTEXT_LIMIT: usize = 16;
+
+/// Every node at or below `root` in `tree`, root first; cycle-safe.
+fn subtree_node_ids(tree: &Tree, root: Uuid) -> Vec<Uuid> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) || !tree.nodes.contains_key(&id) {
+            continue;
+        }
+        out.push(id);
+        if let Some(kids) = tree.children.get(&id) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    out
+}
+
+/// The leaves at or below `node` (the node itself when it is a leaf), child order preserved.
+fn descendant_leaf_ids(tree: &Tree, node: Uuid) -> Vec<Uuid> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![node];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = tree.nodes.get(&id) else {
+            continue;
+        };
+        if n.kind == StoreKind::Leaf {
+            out.push(id);
+        } else if let Some(kids) = tree.children.get(&id) {
+            // push in reverse so the sorted child order is visited first
+            stack.extend(kids.iter().rev().copied());
+        }
+    }
+    out
+}
+
+/// Ancestors of `node` (parent, grandparent, ..., root), cycle-safe.
+fn ancestor_node_ids(tree: &Tree, node: Uuid) -> Vec<Uuid> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = tree.nodes.get(&node).and_then(|n| n.parent_id);
+    while let Some(id) = cur {
+        if !seen.insert(id) || !tree.nodes.contains_key(&id) {
+            break;
+        }
+        out.push(id);
+        cur = tree.nodes.get(&id).and_then(|n| n.parent_id);
+    }
+    out
+}
 
 pub(super) fn validate(req: &QueryRequest) -> Result<()> {
     if req.query.trim().is_empty() {
@@ -48,6 +113,13 @@ pub(super) fn validate(req: &QueryRequest) -> Result<()> {
         return Err(StrataError::InvalidInput(format!(
             "beam must be between 1 and {MAX_BEAM}, got {}",
             req.beam
+        )));
+    }
+    if let Some(n) = req.max_leaves
+        && !(1..=MAX_QUERY_STORES).contains(&n)
+    {
+        return Err(StrataError::InvalidInput(format!(
+            "max_leaves must be between 1 and {MAX_QUERY_STORES}, got {n}"
         )));
     }
     if !req.min_score.is_finite() {
@@ -479,6 +551,8 @@ impl Engine {
                         leaves: Vec::new(),
                         laya_consulted: false,
                         laya_fallback: None,
+                        summary_hits: Vec::new(),
+                        bridge: Vec::new(),
                     },
                     timings_ms: Timings {
                         total: elapsed_ms(t_total),
@@ -624,11 +698,17 @@ impl Engine {
         let mut group_leaves: Vec<Vec<Uuid>> = vec![Vec::new(); groups.len()];
         let mut leaves: Vec<Uuid> = Vec::new();
         let mut seen: HashSet<Uuid> = HashSet::new();
+        let owners = Owners {
+            caller: tenant,
+            platform: r.platform_owner(),
+        };
         let mut routing = RoutingInfo {
             mode_used: None,
             leaves: Vec::new(),
             laya_consulted: false,
             laya_fallback: None,
+            summary_hits: Vec::new(),
+            bridge: Vec::new(),
         };
         match &targets {
             Targets::Leaves(ids) => {
@@ -647,31 +727,161 @@ impl Engine {
                 };
                 let budget = std::time::Duration::from_millis(self.cfg.laya_query_budget_ms);
                 let r_ref: &Readable = &r;
-                let outcomes =
-                    futures_util::future::join_all(roots.iter().enumerate().map(|(i, root)| {
-                        // a platform root routes in the platform tree, below the root only: it
-                        // never leaves its pack
-                        route_with_budget(
-                            r_ref.tree_of(*root),
-                            *root,
-                            &q_vecs[group_of[i]][0],
-                            text,
-                            &params,
-                            self.laya.as_deref(),
-                            budget,
+                if req.route_mode == RouteMode::Hierarchical {
+                    routing.mode_used = Some(RouteMode::Hierarchical);
+                    let max_leaves = req
+                        .max_leaves
+                        .unwrap_or(DEFAULT_HIERARCHICAL_MAX_LEAVES)
+                        .min(MAX_QUERY_STORES);
+                    for (i, root) in roots.iter().enumerate() {
+                        let tree = r_ref.tree_of(*root);
+                        let group = group_of[i];
+                        let model = groups[group].model.as_str();
+                        let qv = &q_vecs[group][0];
+                        let node_ids = subtree_node_ids(tree, *root);
+                        let found = summaries::search(
+                            &self.pool,
+                            owners,
+                            &node_ids,
+                            qv,
+                            model,
+                            HIERARCHICAL_SUMMARY_LIMIT,
                         )
-                    }))
-                    .await;
-                routing.mode_used = Some(req.route_mode);
-                for (i, outcome) in outcomes.into_iter().enumerate() {
-                    routing.laya_consulted |= outcome.laya_consulted;
-                    if routing.laya_fallback.is_none() {
-                        routing.laya_fallback = outcome.laya_fallback;
+                        .await?;
+                        let mut leaf_scores: HashMap<Uuid, f32> = HashMap::new();
+                        let mut router_hits: Vec<(f32, Uuid)> = Vec::new();
+                        for hit in &found {
+                            let Some(node) = tree.nodes.get(&hit.store_id) else {
+                                continue;
+                            };
+                            if node.kind == StoreKind::Leaf {
+                                let entry =
+                                    leaf_scores.entry(hit.store_id).or_insert(f32::NEG_INFINITY);
+                                if hit.similarity > *entry {
+                                    *entry = hit.similarity;
+                                }
+                            } else {
+                                router_hits.push((hit.similarity, hit.store_id));
+                            }
+                        }
+                        for hit in found.iter().take(HIERARCHICAL_CONTEXT_LIMIT) {
+                            if routing.summary_hits.len() >= HIERARCHICAL_CONTEXT_LIMIT {
+                                break;
+                            }
+                            routing.summary_hits.push(hit.clone());
+                        }
+                        let mut ranked: Vec<(f32, Uuid)> = leaf_scores.into_iter().collect();
+                        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        let mut selected: Vec<Uuid> = ranked
+                            .into_iter()
+                            .take(max_leaves)
+                            .map(|(_, leaf)| leaf)
+                            .collect();
+                        if selected.len() < max_leaves && !router_hits.is_empty() {
+                            router_hits
+                                .sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                            'expand: for (_, rid) in router_hits {
+                                for lid in descendant_leaf_ids(tree, rid) {
+                                    if !selected.contains(&lid) {
+                                        selected.push(lid);
+                                        if selected.len() >= max_leaves {
+                                            break 'expand;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if selected.is_empty() {
+                            // No summary passages under this root: fall back to the existing
+                            // vector/laya route rather than returning no leaves.
+                            let outcome = route_with_budget(
+                                tree,
+                                *root,
+                                qv,
+                                text,
+                                &RouteParams {
+                                    mode: RouteMode::Hybrid,
+                                    beam: req.beam,
+                                    min_score: req.min_score,
+                                },
+                                self.laya.as_deref(),
+                                budget,
+                            )
+                            .await;
+                            routing.laya_consulted |= outcome.laya_consulted;
+                            if routing.laya_fallback.is_none() {
+                                routing.laya_fallback = outcome.laya_fallback;
+                            }
+                            for leaf in outcome.leaves {
+                                if seen.insert(leaf) {
+                                    group_leaves[group].push(leaf);
+                                    leaves.push(leaf);
+                                }
+                            }
+                            continue;
+                        }
+                        // Bridge context: summaries on the ancestor path of the selected leaves.
+                        let mut ancestors: HashSet<Uuid> = HashSet::new();
+                        for leaf in &selected {
+                            for a in ancestor_node_ids(tree, *leaf) {
+                                ancestors.insert(a);
+                            }
+                        }
+                        if !ancestors.is_empty()
+                            && routing.bridge.len() < HIERARCHICAL_CONTEXT_LIMIT
+                        {
+                            let anc: Vec<Uuid> = ancestors.into_iter().collect();
+                            let bh = summaries::search(
+                                &self.pool,
+                                owners,
+                                &anc,
+                                qv,
+                                model,
+                                HIERARCHICAL_BRIDGE_LIMIT,
+                            )
+                            .await?;
+                            for h in bh {
+                                if routing.bridge.len() >= HIERARCHICAL_CONTEXT_LIMIT {
+                                    break;
+                                }
+                                routing.bridge.push(h);
+                            }
+                        }
+                        for leaf in selected {
+                            if seen.insert(leaf) {
+                                group_leaves[group].push(leaf);
+                                leaves.push(leaf);
+                            }
+                        }
                     }
-                    for leaf in outcome.leaves {
-                        if seen.insert(leaf) {
-                            group_leaves[group_of[i]].push(leaf);
-                            leaves.push(leaf);
+                } else {
+                    let outcomes = futures_util::future::join_all(roots.iter().enumerate().map(
+                        |(i, root)| {
+                            // a platform root routes in the platform tree, below the root only: it
+                            // never leaves its pack
+                            route_with_budget(
+                                r_ref.tree_of(*root),
+                                *root,
+                                &q_vecs[group_of[i]][0],
+                                text,
+                                &params,
+                                self.laya.as_deref(),
+                                budget,
+                            )
+                        },
+                    ))
+                    .await;
+                    routing.mode_used = Some(req.route_mode);
+                    for (i, outcome) in outcomes.into_iter().enumerate() {
+                        routing.laya_consulted |= outcome.laya_consulted;
+                        if routing.laya_fallback.is_none() {
+                            routing.laya_fallback = outcome.laya_fallback;
+                        }
+                        for leaf in outcome.leaves {
+                            if seen.insert(leaf) {
+                                group_leaves[group_of[i]].push(leaf);
+                                leaves.push(leaf);
+                            }
                         }
                     }
                 }
@@ -682,10 +892,6 @@ impl Engine {
         // Precedence (spec platform-knowledge §6), only when platform leaves are searched: the
         // shadow set is the stored `supersedes` of the caller's documents in its searched leaves
         // plus the request's.
-        let owners = Owners {
-            caller: tenant,
-            platform: r.platform_owner(),
-        };
         let precedence = if leaves.iter().any(|l| r.layer(*l) == Some(Layer::Platform)) {
             let own_leaves: Vec<Uuid> = leaves
                 .iter()

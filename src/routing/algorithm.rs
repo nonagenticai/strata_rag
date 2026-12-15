@@ -189,6 +189,7 @@ fn wants_laya(scored: &[(Uuid, f32)], p: &RouteParams) -> bool {
         RouteMode::Embed => false,
         RouteMode::Laya => true,
         RouteMode::Hybrid => is_ambiguous(scored, p.beam, p.min_score),
+        RouteMode::Hierarchical => is_ambiguous(scored, p.beam, p.min_score),
     }
 }
 

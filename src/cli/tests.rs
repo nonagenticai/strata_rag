@@ -609,6 +609,8 @@ fn render_query_prints_rerank_or_dash() {
             leaves: vec![Uuid::from_u128(4)],
             laya_consulted: true,
             laya_fallback: Some("timeout".to_string()),
+            summary_hits: Vec::new(),
+            bridge: Vec::new(),
         },
         timings_ms: Timings {
             embed: 1,

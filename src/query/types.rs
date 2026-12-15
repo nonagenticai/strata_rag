@@ -32,6 +32,9 @@ pub struct QueryRequest {
     pub route_mode: RouteMode,
     #[serde(default = "d_beam")]
     pub beam: usize,
+    /// Leaf budget for `route_mode: "hierarchical"` (default 10, capped at `MAX_QUERY_STORES`).
+    #[serde(default)]
+    pub max_leaves: Option<usize>,
     #[serde(default = "d_min_score")]
     pub min_score: f32,
     /// Route from this store (one tree). At most one of `root_id` / `root_ids` / `leaf_ids`; none
@@ -90,6 +93,7 @@ impl QueryRequest {
             top_k: d_top_k(),
             route_mode: RouteMode::default(),
             beam: d_beam(),
+            max_leaves: None,
             min_score: d_min_score(),
             root_id: None,
             root_ids: None,
@@ -143,6 +147,12 @@ pub struct RoutingInfo {
     pub laya_consulted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub laya_fallback: Option<String>,
+    /// Matched node-summary passages from `route_mode: "hierarchical"` (empty otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_hits: Vec<SummaryHit>,
+    /// Ancestor/bridge summaries collected for the selected leaves (empty otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bridge: Vec<SummaryHit>,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
