@@ -19,6 +19,7 @@ All notable changes to this project are documented here. The format follows
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "scaffold"` (default `STRATA_ASK_STRATEGY`, `single`): a planning completion lists and grounds the reasoning steps from the sources, then the answer completion receives them as non-citable notes. A planning failure falls back to the single-pass answer and is reported in `scaffold.fallback`; the response gains `scaffold` and `timings_ms.plan`.
 
 ### Changed
+- `multi_hop` step queries request 5 hits with `max_chunks_per_document = 1`, so each focused step covers distinct documents instead of several passages of the same document (the answer already carries the original query's passages).
 - `multi_hop` (#97): each plan step keeps the request's targeting and routes again from the root (a tree-scope step can reach a leaf the first route missed), the merged evidence is reranked against the original question so step-found documents compete for the returned ranking (platform rows keep precedence), and the response's routing record lists every leaf the steps used.
 
 - CI and preflight pin the same `ci-workflows` commit, Dependabot manages the benchmark's `uv` lock, and the changes after the 0.2.0 tag are recorded here (#59).
