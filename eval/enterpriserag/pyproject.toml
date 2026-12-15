@@ -8,6 +8,7 @@ dependencies = ["httpx>=0.28"]
 [project.optional-dependencies]
 # Parquet is one of the three corpus layouts; the zip and ERB-clone layouts need no extra.
 corpus = ["pyarrow>=18.0"]
+semantic = ["numpy>=2.0", "pyarrow>=18.0"]
 
 [dependency-groups]
 dev = ["pytest>=8.3", "respx>=0.22", "ruff>=0.8", "basedpyright>=1.22"]
