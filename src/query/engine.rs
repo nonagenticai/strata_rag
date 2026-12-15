@@ -30,8 +30,11 @@ use super::{
 /// Default maximum leaves selected by `route_mode: "hierarchical"` when the request does not set
 /// `max_leaves`.
 const DEFAULT_HIERARCHICAL_MAX_LEAVES: usize = 10;
-/// Node-summary candidates read per root before leaf selection.
-const HIERARCHICAL_SUMMARY_LIMIT: i64 = 64;
+/// Node-summary candidates read per root before leaf selection. Each leaf may hold up to 32
+/// summary passages (generated or title lists), so a larger candidate window keeps enough distinct
+/// leaves eligible for the caller's `max_leaves` instead of letting one leaf's passages crowd out
+/// the rest.
+const HIERARCHICAL_SUMMARY_LIMIT: i64 = 512;
 /// Ancestor/bridge summaries read for the selected leaves.
 const HIERARCHICAL_BRIDGE_LIMIT: i64 = 16;
 /// Maximum summary passages exposed in a response (matched + bridge separately).
