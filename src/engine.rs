@@ -693,6 +693,7 @@ impl Engine {
         model: &str,
     ) -> Result<StoreRow> {
         let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         // a root needs no check: a second root of the same name is 409 duplicate_name (unique
         // per tenant, 0005)
         {
@@ -810,6 +811,7 @@ impl Engine {
         (name_inherited, description_inherited): (bool, bool),
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, id).await?;
         crate::db::platform::assert_writable(&mut *tx, id).await?;
         if (name_inherited && locked.name != expect.name)
@@ -851,6 +853,7 @@ impl Engine {
             });
         }
         let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         // counted before the delete: after it the rows are gone with the cascade
         let (stores, documents, chunks): (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM stores WHERE tenant = $1), \
@@ -903,6 +906,7 @@ impl Engine {
 
     async fn delete_store_tx(&self, tenant: Tenant, id: Uuid, recursive: bool) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
         // the caller's store (404 otherwise) before the pack guard, so a 409 never reveals another
         // tenant's store; a published pack is frozen, a draft or retired pack goes with its root
         stores::get_store(&mut tx, tenant, id).await?;
