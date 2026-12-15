@@ -835,6 +835,10 @@ renders preview text never shows a marker, and the deltas concatenate to exactly
 
 A caller may pass `instructions` (at most 16 KiB): the job's persona, prepended to the system
 message before strata's fixed citation rules. Omit it and the prompt is exactly the default one.
+The default system prompt requires citations on every statement, evidence-grounded abstention
+(including when sources only partly answer or discuss related information), synthesis across
+documents when no single source holds the complete answer, and checking every part of a
+multi-part, counting or comparison question.
 
 A caller may also pass `strategy` (`"single"`, the default, `"scaffold"` or `"multi_hop"`) to make
 the answer two-pass. With `"scaffold"`, one planning completion breaks the question into at most three

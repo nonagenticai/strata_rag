@@ -213,6 +213,23 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
     assert_eq!(body["temperature"], 0.2);
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["messages"][1]["role"], "user");
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    for rule in [
+        "say that you do not know",
+        "clearly state which part is missing or not fully answerable",
+        "never present it as if it answered the question",
+        "When the sources do contain the answer, answer directly",
+        "combine facts from multiple documents into one direct, synthesized answer",
+        "Do not stop after the first matching source",
+        "identify each part you need to answer",
+        "check every source for each part",
+        "explicitly state any part the sources do not cover",
+    ] {
+        assert!(
+            system.contains(rule),
+            "the default ask prompt lacks {rule:?}: {system}"
+        );
+    }
     let user = body["messages"][1]["content"].as_str().unwrap();
     assert!(
         user.contains(&format!(
@@ -894,6 +911,12 @@ async fn ask_scaffold_plans_then_answers() {
     assert!(
         block.contains("[1] (library / physics)") && block.contains("[2] (library / physics)"),
         "{block}"
+    );
+    let answer_system = calls[1].1["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        answer_system.contains("clearly state which part is missing")
+            && answer_system.contains("combine facts from multiple documents"),
+        "the answer pass keeps the evidence-grounding rules: {answer_system}"
     );
     let answer_user = calls[1].1["messages"][1]["content"].as_str().unwrap();
     assert!(
