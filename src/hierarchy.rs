@@ -529,26 +529,16 @@ impl Engine {
         source: Uuid,
         job: Uuid,
     ) -> Result<HierarchyJob> {
-        let permit = self
-            .hierarchy_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                StrataError::TooManyRequests(format!(
-                    "{} hierarchy builds are already running; retry when one finishes",
-                    self.cfg.hierarchy_concurrency
-                ))
-            })?;
-        let mut tx = self.pool.begin().await?;
-        self.check_tenant_jobs(&mut tx, tenant).await?;
+        // Check the job's scope and state before taking a concurrency permit: a running or done
+        // job is a 409, not a misleading 429 while a finishing supervisor still holds its slot.
         let state: Option<String> = sqlx::query_scalar(
             "SELECT state FROM hierarchy_jobs \
-             WHERE id = $1 AND tenant = $2 AND source_store = $3 FOR UPDATE",
+             WHERE id = $1 AND tenant = $2 AND source_store = $3",
         )
         .bind(job)
         .bind(tenant.id())
         .bind(source)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.pool)
         .await?;
         let Some(state) = state else {
             return Err(StrataError::NotFound(format!("hierarchy job {job}")));
@@ -572,6 +562,36 @@ impl Engine {
                     "hierarchy job {job} has unknown state {other}"
                 )));
             }
+        }
+        let permit = self
+            .hierarchy_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                StrataError::TooManyRequests(format!(
+                    "{} hierarchy builds are already running; retry when one finishes",
+                    self.cfg.hierarchy_concurrency
+                ))
+            })?;
+        let mut tx = self.pool.begin().await?;
+        self.check_tenant_jobs(&mut tx, tenant).await?;
+        let locked_state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM hierarchy_jobs \
+             WHERE id = $1 AND tenant = $2 AND source_store = $3 FOR UPDATE",
+        )
+        .bind(job)
+        .bind(tenant.id())
+        .bind(source)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(locked_state) = locked_state else {
+            return Err(StrataError::NotFound(format!("hierarchy job {job}")));
+        };
+        if locked_state != "failed" {
+            return Err(StrataError::Conflict {
+                message: format!("hierarchy job {job} is {locked_state}, not resumable"),
+                retryable: false,
+            });
         }
         let updated = sqlx::query(
             "UPDATE hierarchy_jobs \
@@ -678,7 +698,7 @@ impl Engine {
         self: Arc<Self>,
         tenant: Tenant,
         job: Uuid,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         let beat = {
             let pool = self.pool.clone();
@@ -709,6 +729,9 @@ impl Engine {
         };
         let outcome = work.await;
         beat.abort();
+        // Release the process slot before the terminal state is written, so a resume that observes
+        // the job failed (or a next build) never races the supervisor's tail for the permit.
+        drop(permit);
         let failed = match outcome {
             Ok(Ok(root)) => {
                 tracing::info!(%tenant, %job, %root, "hierarchy build done");
