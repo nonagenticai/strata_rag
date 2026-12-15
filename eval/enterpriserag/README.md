@@ -148,8 +148,11 @@ uv run python score.py --erb-repo ~/src/EnterpriseRAG-Bench \
 ```
 
 Key flags: `--top-k 10`, `--route-mode hybrid`, `--max-tokens 1024`, `--strategy`,
-`--instructions`, `--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--reuse-store`,
-`--keep-store`, `--resume`, `--retrieval-only`, `--no-score`, `--erb-args '...'`.
+`--instructions`, `--max-chunks-per-document`, `--rerank-candidates`, `--beam`, `--min-score`,
+`--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--reuse-store`, `--keep-store`,
+`--resume`, `--retrieval-only`, `--no-score`, `--erb-args '...'`. The four retrieval knobs are
+sent only when given and are recorded in `meta.json`; the server clamps them down to its
+deployment values.
 
 `--ingest gold` is a pipeline smoke test: it ingests only the selected questions'
 `expected_doc_ids`, so document recall is trivially possible and the score is NOT comparable to
@@ -177,10 +180,26 @@ refuses to start if the store already exists unless `--reuse-store`.
   timings (`latency_ms_e2e`, `latency_ms_query`, `latency_ms_generate`, `timings_ms`),
   `n_results`, `n_documents_retrieved`, `n_gold`, `n_gold_retrieved`, `doc_recall` (null when no
   gold docs), `invalid_extra_docs` (null when no gold docs), `answer_chars`, `n_citations`,
-  routing counts. Failed questions are preserved as rows with `error`; never dropped.
+  routing counts. Failed questions are preserved as rows with `error`; never dropped. After
+  scoring, each row also carries ERB's per-question numeric scores (`erb_answer_correct`,
+  `erb_completeness_pct`, `erb_combined` = completeness if correct else 0, plus recall/extra
+  when present) — no judge text.
 - `meta.json` — config, store id/name, ingest stats (created/existing/resumed/collisions/seconds),
   gold-doc coverage for `--ingest gold`, counts, scoring summary.
-- `score.json` — ERB scorer aggregate and question_type_stats (written by `score.py`).
+- `score.json` — ERB scorer aggregate and question_type_stats (written by `score.py`), plus a
+  text-free `question_scores` projection per question.
+
+### Judge controls
+
+Before trusting a score, run the judge controls (same positive/negative/citation-only shape as
+the HotpotQA harness, through ERB's own scorer):
+
+```bash
+uv run python judge_controls.py --erb-repo ~/src/EnterpriseRAG-Bench --out runs/controls --repeat
+```
+
+Bounds: positive ≥ n−2 correct, negative ≤ 2, citation-only 0; `--repeat` rescores the positive
+arm and reports per-question agreement (judge drift). Exit 3 if positive or negative fails.
 
 ## Scoring without an external provider key
 

@@ -258,3 +258,41 @@ def test_resolve_python_prefers_env_then_repo_venv(
         updated_questions_file=tmp_path / "u.jsonl",
     )
     assert cmd[0] == "/custom/python"
+
+
+def test_extract_question_scores_keeps_only_numeric_text_free_fields() -> None:
+    rows = score.extract_question_scores(
+        {
+            "questions": [
+                {
+                    "question_id": "qst_0002",
+                    "question_type": "basic",
+                    "answer_correct": True,
+                    "correctness_reasoning": "secret judge text",
+                    "completeness_pct": 90.0,
+                    "document_recall_pct": None,
+                    "invalid_extra_docs": 1,
+                    "corrected": False,
+                },
+                {
+                    "question_id": "qst_0001",
+                    "question_type": "semantic",
+                    "answer_correct": False,
+                    "correctness_reasoning": "more secret text",
+                    "completeness_pct": 40.0,
+                },
+                {"no_id": True},
+            ]
+        }
+    )
+    assert [r["question_id"] for r in rows] == ["qst_0001", "qst_0002"]
+    assert rows[0] == {
+        "question_id": "qst_0001",
+        "question_type": "semantic",
+        "answer_correct": False,
+        "completeness_pct": 40.0,
+    }
+    assert rows[1]["invalid_extra_docs"] == 1
+    assert "document_recall_pct" not in rows[1]
+    assert "secret" not in json.dumps(rows)
+    assert "correctness_reasoning" not in json.dumps(rows)

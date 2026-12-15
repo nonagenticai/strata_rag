@@ -708,3 +708,143 @@ def test_instructions_and_strategy_are_sent_only_when_given(tmp_path: Path) -> N
     assert row["strategy"] == "multi_hop"
     # questions file is loadable through the same validation
     assert [q.question_id for q in load_questions(data)] == [rows[0]["question_id"]]
+
+
+def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert (
+            run.main(
+                _args(
+                    data,
+                    corpus,
+                    tmp_path / "knobs",
+                    "--ingest",
+                    "gold",
+                    "--beam",
+                    "4",
+                    "--min-score",
+                    "0.2",
+                    "--max-chunks-per-document",
+                    "1",
+                    "--rerank-candidates",
+                    "6",
+                )
+            )
+            == 0
+        )
+    (body,) = bodies
+    assert body["beam"] == 4
+    assert body["min_score"] == 0.2
+    assert body["max_chunks_per_document"] == 1
+    assert body["rerank_candidates"] == 6
+    meta = json.loads((tmp_path / "knobs" / "meta.json").read_text())
+    assert meta["beam"] == 4 and meta["min_score"] == 0.2
+    assert meta["max_chunks_per_document"] == 1 and meta["rerank_candidates"] == 6
+
+    # Absent flags send no knob keys at all.
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, corpus, tmp_path / "default", "--ingest", "gold")) == 0
+    (body,) = bodies
+    assert not ({"beam", "min_score", "max_chunks_per_document", "rerank_candidates"} & body.keys())
+
+
+def test_parser_rejects_out_of_range_knobs() -> None:
+    base = ["--corpus", "x.zip", "--no-score", "--out", "o"]
+    for extra in (
+        ["--beam", "0"],
+        ["--beam", "257"],
+        ["--min-score", "-0.1"],
+        ["--min-score", "1.1"],
+        ["--max-chunks-per-document", "-1"],
+        ["--rerank-candidates", "0"],
+    ):
+        with pytest.raises(SystemExit):
+            run.parse_args([*base, *extra])
+
+
+def test_scoring_annotates_results_with_text_free_erb_question_scores(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, [d for r in rows for d in r["expected_doc_ids"]])
+    out = tmp_path / "out"
+    erb = tmp_path / "erb"
+    scorer = erb / "src" / "scripts" / "answer_evaluation" / "metrics_based_eval.py"
+    scorer.parent.mkdir(parents=True)
+    scorer.write_text("# fake\n")
+
+    def fake_score_run(**kw: Any) -> dict[str, Any]:
+        return {
+            "results_file": str(kw["out_dir"] / "erb_results.json"),
+            "command": ["python", "-m", "metrics"],
+            "aggregate_stats": {},
+            "question_type_stats": {},
+            "question_scores": [
+                {
+                    "question_id": rows[0]["question_id"],
+                    "answer_correct": True,
+                    "completeness_pct": 100.0,
+                    "document_recall_pct": 100.0,
+                    "invalid_extra_docs": 0,
+                },
+                {
+                    "question_id": rows[1]["question_id"],
+                    "answer_correct": False,
+                    "completeness_pct": 50.0,
+                    "document_recall_pct": 50.0,
+                    "invalid_extra_docs": 2,
+                },
+            ],
+        }
+
+    import score
+
+    monkeypatch.setattr(score, "score_run", fake_score_run)  # type: ignore[attr-defined]
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, _ = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert (
+            run.main(
+                [
+                    "--base-url",
+                    BASE,
+                    "--data",
+                    str(data),
+                    "--corpus",
+                    str(corpus),
+                    "--out",
+                    str(out),
+                    "--ingest",
+                    "gold",
+                    "--erb-repo",
+                    str(erb),
+                ]
+            )
+            == 0
+        )
+    results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    by_id = {r["question_id"]: r for r in results}
+    r0 = by_id[rows[0]["question_id"]]
+    assert r0["erb_answer_correct"] is True
+    assert r0["erb_completeness_pct"] == 100.0
+    assert r0["erb_combined"] == 100.0
+    r1 = by_id[rows[1]["question_id"]]
+    assert r1["erb_answer_correct"] is False
+    assert r1["erb_completeness_pct"] == 50.0
+    assert r1["erb_combined"] == 0.0
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["scoring"]["annotated_rows"] == 2
