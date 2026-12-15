@@ -38,7 +38,9 @@ const SYSTEM_PROMPT: &str = "You answer questions using only the numbered source
 Each source is one document and may hold several passages. \
 Cite the source of every statement with its number in square brackets, like [1] or [2]. \
 If the sources do not contain the answer, say that you do not know. Do not use outside knowledge. \
-Answer in complete sentences that state the answer itself; a citation marker on its own is not an answer.";
+Answer in complete sentences that state the answer itself; a citation marker on its own is not an answer. \
+When the question asks for several facts, for all or every item, or for information spread across sources, \
+check all the sources and include every relevant item or fact you find, citing the source of each.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
 /// platform-knowledge §6.4).
@@ -826,6 +828,11 @@ mod tests {
             msgs[0]
                 .content
                 .contains("a citation marker on its own is not an answer")
+        );
+        assert!(
+            msgs[0]
+                .content
+                .contains("include every relevant item or fact you find")
         );
         assert_eq!(msgs[1].role, "user");
         assert_eq!(
