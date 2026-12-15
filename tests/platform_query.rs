@@ -258,7 +258,7 @@ async fn a_tenant_searches_its_leaf_and_a_platform_leaf_with_both_layers_labelle
             "{body}: {rs:?}"
         );
     }
-    // without a named store only the tenant's own tree is searched
+    // without a named store the caller's tree and the granted pack are both searched
     let rs = results(
         &app,
         TENANT,
@@ -266,7 +266,12 @@ async fn a_tenant_searches_its_leaf_and_a_platform_leaf_with_both_layers_labelle
     )
     .await;
     assert!(!rs.is_empty());
-    assert!(rs.iter().all(|r| r["layer"] == "tenant"), "{rs:?}");
+    assert!(rs.iter().any(|r| r["layer"] == "tenant"), "{rs:?}");
+    assert!(
+        rs.iter()
+            .any(|r| r["layer"] == "platform" && r["pack"] == "base@1"),
+        "{rs:?}"
+    );
 }
 
 #[tokio::test]
