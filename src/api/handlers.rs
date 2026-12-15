@@ -425,6 +425,40 @@ pub async fn delete_store_summaries(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /api/stores/{id}/summaries/generate`: replaces the store's summary passages with
+/// deterministic extractive passages derived from the store's own content (representative leaf
+/// chunks, or a router's children labels), embedded with the store's resolved embed model.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/summaries/generate",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "store id")),
+    responses(
+        (status = 200, description = "The generated summary passages", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "store is in a published platform pack, or embed model mismatch", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn generate_store_summaries(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<StoreSummariesView>> {
+    let id = path_id(id)?;
+    let summaries = engine.generate_store_summaries(tenant, id).await?;
+    Ok(Json(StoreSummariesView {
+        store_id: id,
+        summaries,
+    }))
+}
+
 /// A parsed ingest body: the text plus its provenance. `POST .../documents` and its `/async` twin
 /// share this parser, so both accept exactly the same request.
 pub(crate) struct IngestBody {

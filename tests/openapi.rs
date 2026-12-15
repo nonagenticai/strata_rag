@@ -142,6 +142,7 @@ fn golden_operations() -> BTreeMap<String, BTreeSet<String>> {
         ("/api/stores", &["get", "post"]),
         ("/api/stores/{id}", &["delete", "get", "patch"]),
         ("/api/stores/{id}/summaries", &["delete", "get", "put"]),
+        ("/api/stores/{id}/summaries/generate", &["post"]),
         ("/api/stores/{id}/documents", &["get", "post"]),
         ("/api/stores/{id}/documents/async", &["post"]),
         ("/api/stores/{id}/documents/jobs/{job}", &["get"]),

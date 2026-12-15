@@ -209,3 +209,71 @@ async fn summaries_reject_empty_text_and_are_tenant_scoped() {
         .expect("infallible");
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn generate_summaries_derives_leaf_and_router_passages() {
+    let (engine, _db) = common::test_engine().await;
+    let engine = Arc::new(engine);
+    let leaf = leaf(&engine).await;
+    let root = engine
+        .get_store(tn(), leaf)
+        .await
+        .expect("store")
+        .parent_id
+        .expect("leaf has a parent");
+    for (i, text) in [
+        "ocean currents and marine biology",
+        "violin concertos and chamber music",
+        "mountain geology and glacial erosion",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        engine
+            .ingest(
+                tn(),
+                leaf,
+                format!("doc-{i}.txt"),
+                Some(format!("Title {i}")),
+                text,
+            )
+            .await
+            .expect("ingest");
+    }
+    let app = app_of(Arc::clone(&engine));
+    let leaf_uri = format!("/api/stores/{leaf}/summaries/generate");
+    let resp = app
+        .clone()
+        .oneshot(common::with_tenant(empty_req("POST", &leaf_uri)))
+        .await
+        .expect("infallible");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    let items = v["summaries"].as_array().expect("summaries");
+    assert!(!items.is_empty() && items.len() <= 4, "{v}");
+    for item in items {
+        let text = item["text"].as_str().expect("text");
+        assert!(text.starts_with("Title "), "{text}");
+    }
+
+    let root_uri = format!("/api/stores/{root}/summaries/generate");
+    let resp = app
+        .clone()
+        .oneshot(common::with_tenant(empty_req("POST", &root_uri)))
+        .await
+        .expect("infallible");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    let items = v["summaries"].as_array().expect("summaries");
+    assert_eq!(items.len(), 1);
+    assert!(items[0]["text"].as_str().unwrap().contains("leaf:"));
+
+    // Another tenant cannot generate summaries for this store.
+    let mut req = empty_req("POST", &leaf_uri);
+    req.headers_mut().insert(
+        "x-tenant-id",
+        axum::http::HeaderValue::from_static(common::OTHER_TENANT),
+    );
+    let resp = app.oneshot(req).await.expect("infallible");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
