@@ -186,16 +186,17 @@ fn take_batches(batches: &Arc<Mutex<Vec<usize>>>) -> Vec<usize> {
     std::mem::take(&mut *batches.lock().unwrap())
 }
 
-/// Two leaves, 30 one-chunk documents: 29 strong matches for `quasar beacon` and one weak
+/// Two leaves, 60 one-chunk documents: 59 strong matches for `quasar beacon` and one weak
 /// `goldstar` document that RRF ranks last. Multi-leaf hierarchical routing gets the wider
-/// `hierarchical_rerank_candidates` budget, fetches and reranks the gold document, and returns it
-/// first; the exact `leaf_ids` path and a single-leaf route keep the base budget.
+/// `hierarchical_rerank_candidates` budget (also widening the candidate pool past the 50-row
+/// default), fetches and reranks the gold document, and returns it first; the exact `leaf_ids`
+/// path and a single-leaf route keep the base budget.
 async fn budget_tree() -> (Engine, common::TestDb, Arc<Mutex<Vec<usize>>>, Uuid, Uuid) {
     let db = common::TestDb::start().await;
     let batches = Arc::new(Mutex::new(Vec::new()));
     let mut cfg = test_config();
     cfg.rerank_candidates = 4;
-    cfg.hierarchical_rerank_candidates = 45;
+    cfg.hierarchical_rerank_candidates = 60;
     let engine = Engine::new(
         db.pool.clone(),
         InferenceHandle::in_process(
@@ -252,10 +253,10 @@ async fn budget_tree() -> (Engine, common::TestDb, Arc<Mutex<Vec<usize>>>, Uuid,
             .await
             .unwrap();
     }
-    for i in 0..30 {
+    for i in 0..60 {
         let leaf = if i % 2 == 0 { first } else { second };
-        let text = if i == 29 {
-            // No query terms: the gold document is dense-only at the bottom of the 30-chunk list,
+        let text = if i == 59 {
+            // No query terms: the gold document is dense-only at the bottom of the 60-chunk list,
             // below the base rerank window but inside the wider hierarchical pool.
             "goldstar notes on archive survey record southern ridge material".to_string()
         } else {
@@ -290,15 +291,23 @@ async fn multi_leaf_hierarchical_reranks_a_wider_pool_in_bounded_batches() {
     let calls = take_batches(&batches);
     assert_eq!(
         calls.iter().sum::<usize>(),
-        30,
-        "the wider hierarchical budget fetches and reranks every candidate, not the base 4/5: \
-         {calls:?}"
+        60,
+        "the wider hierarchical budget fetches and reranks every candidate, not the base 4/5, and \
+         widens the dense/lexical pool past 50: {calls:?}"
     );
     assert!(
         calls.iter().all(|&n| n <= RERANK_BATCH_SIZE),
         "each provider call is bounded to {RERANK_BATCH_SIZE} passages: {calls:?}"
     );
-    assert_eq!(calls.len(), 2, "30 candidates batch as 20 + 10: {calls:?}");
+    assert_eq!(
+        calls
+            .iter()
+            .copied()
+            .filter(|&n| n == RERANK_BATCH_SIZE)
+            .count(),
+        3,
+        "60 candidates batch as 20 + 20 + 20: {calls:?}"
+    );
     assert_eq!(resp.results.len(), 5);
     assert!(
         resp.results[0].text.contains("goldstar"),
