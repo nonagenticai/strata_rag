@@ -28,8 +28,9 @@ pub const MAX_ANSWER_TOKENS: u32 = 8192;
 /// Most documents the multi-hop step queries may leave the answer with, original sources included.
 const MULTI_HOP_MAX_DOCUMENTS: usize = 20;
 
-/// Hits requested per multi-hop step: focused, not a second full result set.
-const MULTI_HOP_STEP_TOP_K: usize = 3;
+/// Hits requested per multi-hop step: focused, not a second full result set, but enough chunks
+/// to reach several new documents per step.
+const MULTI_HOP_STEP_TOP_K: usize = 5;
 
 /// Most `instructions` one ask may carry: a job's persona, not a second corpus.
 pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
@@ -647,6 +648,9 @@ impl Engine {
                         let mut sub = prepared.query.clone();
                         sub.query = step.question.clone();
                         sub.top_k = MULTI_HOP_STEP_TOP_K;
+                        // A focused step widens the answer's document coverage: one best chunk
+                        // per document, not several passages of one document.
+                        sub.max_chunks_per_document = 1;
                         sub.expand = false;
                         // The request's own targeting stays: a root-scoped step routes again from
                         // the root, so a leaf the first route missed can still be reached.
