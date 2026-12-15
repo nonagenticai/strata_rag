@@ -609,9 +609,13 @@ of `[a-z0-9_-]`, e.g. `industry/retail`).
   the curator may then delete its root (which drops the pack row; a draft's root likewise).
 - **Exclusions**: a tenant excluded from a prefix (`industry/retail`) loses that key and every
   key below it, segment-wise, in all versions.
-- **Reads**: a default query searches only the caller's own tree; platform content is searched
-  when the caller names a readable pack's stores in `root_ids` / `leaf_ids` (leaf ids from
-  `GET /api/platform/packs/{key}/{version}/stores`).
+- **Reads**: with platform knowledge on, a query targeting the caller's tree (an implicit root,
+  `root_id`, or `root_ids` of the caller's own roots) searches the caller's tree **and** every
+  granted readable pack's root in one plan; an explicit `leaf_ids` set searches exactly the
+  leaves it names. Pack stores can also be named directly in `root_ids` / `leaf_ids` (leaf ids
+  from `GET /api/platform/packs/{key}/{version}/stores`). `timings_by_model` reports each
+  owner/model group with its `layer`; groups fuse at candidate level by RRF and never compare
+  scores across models.
 - **Precedence (tenant wins)**: shadowing by `supersedes` (the caller's searched documents plus the
   request), then `platform_penalty` / `platform_min_score` after rerank, then dropping a platform
   hit that near-duplicates a kept tenant hit (word-5-shingle Jaccard ≥ 0.8).

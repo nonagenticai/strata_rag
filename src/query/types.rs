@@ -173,6 +173,9 @@ pub struct Timings {
 pub struct ModelTimings {
     /// `stores.embed_model` of these leaves (`"{model}@{dims}"`).
     pub embed_model: String,
+    /// Which layer this model group belongs to (`tenant` or `platform`); groups fuse at
+    /// candidate level by rank (RRF), never by comparing similarities across models/owners.
+    pub layer: Layer,
     pub leaves: usize,
     /// The question's embedding in this model (expansion variants not included).
     pub embed: u64,

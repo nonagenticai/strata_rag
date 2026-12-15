@@ -452,7 +452,7 @@ async fn a_platform_near_duplicate_of_a_tenant_hit_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_tenant_only_query_is_unchanged_by_platform_knowledge() {
+async fn a_tenant_query_layers_in_granted_packs_while_explicit_leaves_stay_exact() {
     let (app, db, _) = app(false).await;
     let w = world(&app).await;
     let off = Engine::new(
@@ -467,41 +467,110 @@ async fn a_tenant_only_query_is_unchanged_by_platform_knowledge() {
         Arc::new(WhitespaceCounter),
         common::platform_config(),
     );
-    for req in [
-        QueryRequest {
-            leaf_ids: Some(vec![w.tenant_leaf]),
-            ..QueryRequest::new("annual leave days")
-        },
+    let view = |r: &strata_rag::query::QueryResponse| {
+        r.results
+            .iter()
+            .map(|h| {
+                (
+                    h.chunk_id,
+                    h.store_path.clone(),
+                    h.layer,
+                    h.pack.clone(),
+                    h.scores.rerank.map(f32::to_bits),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // An explicit leaf set is exact: platform knowledge being on adds nothing to it.
+    let explicit = QueryRequest {
+        leaf_ids: Some(vec![w.tenant_leaf]),
+        ..QueryRequest::new("annual leave days")
+    };
+    let a = off.query(common::tn(), &explicit).await.unwrap();
+    let b = on.query(common::tn(), &explicit).await.unwrap();
+    assert!(!a.results.is_empty());
+    assert_eq!(view(&a), view(&b));
+    assert!(
+        b.results
+            .iter()
+            .all(|h| h.layer == Layer::Tenant && h.pack.is_none())
+    );
+    assert_eq!(a.routing.leaves, b.routing.leaves);
+
+    // Targeting the caller's tree (implicit root, root_id, root_ids of own roots) adds every
+    // granted platform pack: both layers answer, and the packet results are labelled.
+    for targeted in [
         QueryRequest {
             min_score: -1.0,
             ..QueryRequest::new("annual leave days")
         },
+        QueryRequest {
+            root_id: Some(w.tenant_root),
+            min_score: -1.0,
+            ..QueryRequest::new("annual leave days")
+        },
+        QueryRequest {
+            root_ids: Some(vec![w.tenant_root]),
+            min_score: -1.0,
+            ..QueryRequest::new("annual leave days")
+        },
     ] {
-        let a = off.query(common::tn(), &req).await.unwrap();
-        let b = on.query(common::tn(), &req).await.unwrap();
-        let view = |r: &strata_rag::query::QueryResponse| {
-            r.results
-                .iter()
-                .map(|h| {
-                    (
-                        h.chunk_id,
-                        h.store_path.clone(),
-                        h.layer,
-                        h.pack.clone(),
-                        h.scores.rerank.map(f32::to_bits),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        assert!(!a.results.is_empty());
-        assert_eq!(view(&a), view(&b));
+        let a = off.query(common::tn(), &targeted).await.unwrap();
+        let b = on.query(common::tn(), &targeted).await.unwrap();
+        assert!(a.results.iter().all(|h| h.layer == Layer::Tenant));
         assert!(
             b.results
                 .iter()
-                .all(|h| h.layer == Layer::Tenant && h.pack.is_none())
+                .any(|h| h.layer == Layer::Platform && h.pack.as_deref() == Some("base@1")),
+            "platform pack participates: {:?}",
+            b.results
         );
-        assert_eq!(a.routing.leaves, b.routing.leaves);
+        assert!(b.results.iter().any(|h| h.layer == Layer::Tenant));
+        let layers: Vec<Layer> = b.timings_by_model.iter().map(|m| m.layer).collect();
+        assert!(
+            layers.contains(&Layer::Tenant) && layers.contains(&Layer::Platform),
+            "one model group per layer: {layers:?}"
+        );
+        assert!(
+            a.timings_by_model.iter().all(|m| m.layer == Layer::Tenant),
+            "platform off has only tenant groups"
+        );
     }
+
+    // Naming a platform leaf explicitly stays exact as well.
+    let platform_only = QueryRequest {
+        leaf_ids: Some(vec![w.platform_leaf]),
+        ..QueryRequest::new("annual leave days")
+    };
+    let rs = on.query(common::tn(), &platform_only).await.unwrap();
+    assert!(!rs.results.is_empty());
+    assert!(
+        rs.results
+            .iter()
+            .all(|h| h.layer == Layer::Platform && h.pack.as_deref() == Some("base@1"))
+    );
+
+    // An exclusion removes the pack from the automatic layered query too.
+    let (s, _) = call(
+        &app,
+        TENANT,
+        "PUT",
+        "/api/platform/exclusions",
+        Some(json!({"key_prefix": "base", "reason": "layered-query test"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let rs = results(
+        &app,
+        TENANT,
+        json!({"query": "annual leave days", "root_id": w.tenant_root, "min_score": -1.0}),
+    )
+    .await;
+    assert!(
+        rs.iter().all(|r| r["layer"] == "tenant"),
+        "excluded pack must not join automatically: {rs:?}"
+    );
 }
 
 #[tokio::test]

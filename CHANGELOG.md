@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Layered/multi-model query plan: when platform knowledge is on, a query targeting the caller's own tree searches every granted readable platform pack alongside it (explicit `leaf_ids` stays exact; an explicit platform root stays pack-scoped), with tenant-over-platform precedence/dedupe unchanged, candidate-level RRF across owner/model groups, and `timings_by_model[].layer` telemetry.
 - `route_mode: "hierarchical"` (`/api/query`, `/api/ask`): selects leaves from searchable store-summary passages across the tree (`max_leaves`, default 10), exposes matched `summary_hits` and ancestor `bridge` context, and falls back to the existing hybrid route for trees without summaries; the EnterpriseRAG-Bench harness accepts `--route-mode hierarchical` and `--max-leaves`.
 - `/api/ask` document-context expansion (`STRATA_ASK_EXPAND_DOCUMENTS`, default off): with it on, every chunk of each retrieved document is added to the answer prompt (bounded by `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS`, default 160000 characters), with ranked hits first and added rows carrying empty scores.
 - `POST /api/stores/{id}/summaries/generate`: deterministic extractive summary passages for a store (diverse representative leaf chunks or a router's child labels), embedded and replaced through the same atomic lifecycle as `PUT /api/stores/{id}/summaries`.
