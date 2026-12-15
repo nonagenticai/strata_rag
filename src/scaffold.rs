@@ -26,7 +26,8 @@ pub const PLAN_TIMEOUT: Duration = Duration::from_secs(120);
 const PLAN_PROMPT: &str = "You are a careful research assistant. Given numbered sources and a \
 question, plan the reasoning steps needed to answer it. Break the question into the minimal \
 ordered steps (at most 3). For each step, answer it strictly from the sources, naming the source \
-number; if a step cannot be answered from the sources, set its answer to null. Do not answer the \
+number; if a step cannot be answered from the sources, still state the exact sub-question needed as \
+a specific search query (it will be looked up) and set its answer to null. Do not answer the \
 question itself as a final answer. Output strict JSON with this shape and no prose outside it: \
 {\"steps\":[{\"question\":\"...\",\"answer\":\"...\" or null}]}";
 
@@ -346,6 +347,7 @@ mod tests {
         );
         assert!(m[0].content.contains("minimal ordered steps (at most 3)"));
         assert!(m[0].content.contains("naming the source number"));
+        assert!(m[0].content.contains("state the exact sub-question needed"));
         assert_eq!(m[1].role, "user");
         assert_eq!(m[1].content, body);
     }
