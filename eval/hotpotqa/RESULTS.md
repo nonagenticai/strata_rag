@@ -1,3 +1,30 @@
+# multi_hop re-routing and merged rerank — 2026-12-14 (image `d001ce2`, n=150)
+
+`#97` makes every multi_hop plan step keep the request's targeting (a tree-scope step routes
+again and can reach a leaf the first route missed) and reranks the merged evidence against the
+original question so step-found documents compete for the returned ranking. Image
+`ghcr.io/nonagenticai/strata-rag:sha-d001ce2` (`sha256:e5cdec76…`, the production pod digest);
+ephemeral bench on mf1, concurrency 2, providers pinned chat to `local-llm`, judge rubric v2.
+Raw rows/meta/provenance: `results/2026-12-14-u3/`.
+
+Judge controls (v2, `judge-controls.json`): positive 50/50 (bound ≥48), negative 0/50 (bound ≤2), citation-only 0/50 (bound ≤0) — all pass.
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | F1 | cover_em | judge_correct | abstain | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| live default (`multi_hop`) | 150 | 0 | 0.9433 | 0.9867 | 0.936 | 0.967 | 0.120 | 0.867 | **0.9333** (140/150) | 0.000 | 17,375 ms | 23,846 ms |
+| `--strategy single` control | 150 | 0 | 0.9233 | 0.9467 | 0.915 | 0.967 | 0.110 | 0.780 | 0.8733 (131/150) | 0.007 | 5,805 ms | 16,589 ms |
+
+Paired:
+- against the 2026-12-14-live `multi_hop` record (same questions and judge): recall@5 +0.020
+  (7 questions up, 1 down), recall@10 +0.040 (12 up, 0 down); judge 4W/3L/143T, p = 1.0 (no
+  judge verdict change beyond noise);
+- live default vs same-image single control: 12W/3L/135T, exact sign test p = 0.035.
+
+One transient 503 row in the main pass was re-run alone in a fresh store with the same
+configuration and spliced (final rows 150, 0 errors; `meta.json` keeps the main pass
+`n_errors: 1`). Latency p50/p95 are at concurrency 2, not comparable to the concurrency-1
+record.
+
 # Live-default record — 2026-12-14 (merged image, `multi_hop` default, judge v2)
 
 This is the post-merge record: `STRATA_ASK_STRATEGY=multi_hop` is the live default, both eval

@@ -1,3 +1,76 @@
+# EnterpriseRAG-Bench — 2026-12-14 (image `d001ce2`, 500 questions, gold scope, official scorer)
+
+The 2026-12-14 re-run on `#97` (multi_hop step re-routing + merged-evidence rerank): the same
+500 questions, 722-doc gold store and official `metrics_based_eval` scorer as the record below.
+Image `ghcr.io/nonagenticai/strata-rag:sha-d001ce2` (`sha256:e5cdec76…`, the production pod
+digest). Raw artifacts: `results/2026-12-14-u3/` (`score.json`, `results.jsonl`, `meta.json`,
+`provenance.json`). Judge: `local-llm` via `judge_shim.py`, same caveats as below (self-graded,
+not leaderboard-comparable; `--no-correction --skip-citation-stripping`).
+
+## Result (500/500 answered, 0 error rows, strategy `multi_hop` on every row)
+
+| metric | 2026-12-14 (#94 image) | this run (#97 image) | delta |
+|---|---:|---:|---:|
+| average correctness | 83.80 % | **85.20 %** | +1.40 |
+| average completeness | 85.28 % | **86.65 %** | +1.37 |
+| combined (Overall Score) | 79.55 | **81.05** | +1.50 |
+| average document recall (gold scope) | 95.99 % | 96.45 % | +0.46 |
+| average invalid extra docs (gold scope) | 8.15 | 8.02 | −0.13 |
+
+Per question type (this run):
+
+| question type | n | correctness % | completeness % | combined | recall % |
+|---|---:|---:|---:|---:|---:|
+| basic | 175 | 89.14 | 91.31 | 88.53 | 98.29 |
+| semantic | 125 | 85.60 | 86.70 | 82.40 | 96.00 |
+| intra_document_reasoning | 40 | 77.50 | 88.54 | 75.83 | 100.00 |
+| project_related | 40 | 82.50 | 67.99 | 58.40 | 92.15 |
+| constrained | 30 | 83.33 | 92.48 | 81.50 | 100.00 |
+| conflicting_info | 20 | 100.00 | 93.95 | 93.95 | 100.00 |
+| completeness | 20 | 45.00 | 52.44 | 33.60 | 72.16 |
+| miscellaneous | 20 | 100.00 | 94.58 | 94.58 | 100.00 |
+| high_level | 10 | 50.00 | 65.17 | 47.50 | 0.00 |
+| info_not_found | 20 | 100.00 | 100.00 | 100.00 | 0.00 |
+
+The aggregate gain is unpaired across dates (the previous record committed aggregates only);
+the only service change between the two images is `#97`. The weakest categories remain
+`completeness` (45 % correct) and `high_level` (50 %). Latency at concurrency 5, ms: e2e p50
+57,424 / p95 108,431; query p50 5,145; generation p50 16,017 (not comparable to the
+concurrency-4 record below).
+
+## Run notes
+
+- Main pass 2026-12-14 21:51:04 → 23:41:08 UTC, concurrency 5, 500 rows, 3 transient HTTP 503
+  `generation_unavailable` rows (`qst_0197`, `qst_0369`, `qst_0365`). Resumed 23:41:50 →
+  23:43:37 UTC with `--reuse-store --resume` (497 skipped, 3 re-asked, 0 errors).
+  `meta.json` describes the resume pass.
+- Bench-only settings: `STRATA_LEAF_MAX_TOKENS=10000000`, rerank `timeout_ms` 30 s in the bench
+  providers copy, `STRATA_ASK_STRATEGY=multi_hop`.
+
+## Full-corpus note (measured 2026-12-14)
+
+Ingest throughput was measured on the same shared embedding service: app CPU, Postgres CPU,
+bulk concurrency (2 → 8) and leaf locking are not the ceiling — a 200-doc sample stays at
+0.93–1.01 docs/s across all of them. The embedding call itself scales linearly with text
+(~10k chars/s ≈ 2.5k tokens/s; 400 chars 0.13 s, 8k 0.83 s, 32k 2.89 s) and concurrent calls
+scale only ~1.5–2×, so the ~688 M-token corpus is ~60+ h of embedding compute plus multi-leaf
+sharding. That is outside this repository (the serving engine) and remains the blocker for a
+full-corpus run.
+
+## Coverage-instruction arm (measured, not landed)
+
+A 140-question stratified subset (completeness 20, project_related 40, high_level 10,
+conflicting_info 20, basic 25, semantic 25; 372 gold docs; `strategy: single` on both arms,
+image `#94`) scored with the official scorer:
+
+| arm | correctness % | completeness % | combined | recall % |
+|---|---:|---:|---:|---:|
+| baseline | 70.00 | 72.87 | 62.38 | 88.96 |
+| completeness instruction (`--instructions`) | 72.86 | 72.27 | 63.61 | 88.96 |
+
+Paired correctness 6W/2L/132T, exact sign test p = 0.29; combined +1.23 (pre-registered bar:
+combined ≥ +2 points and p ≤ 0.05). Not landed; the `lane/coverage-answers` branch is the record.
+
 # EnterpriseRAG-Bench — 2026-12-14 (500 questions, gold scope, official scorer)
 
 The first scored run of the EnterpriseRAG-Bench harness (`eval/enterpriserag`), on the merged

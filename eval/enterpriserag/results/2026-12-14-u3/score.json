@@ -1,0 +1,119 @@
+{
+  "erb_repo": "/Users/georgedekker/src/EnterpriseRAG-Bench",
+  "command": [
+    "/Users/georgedekker/src/EnterpriseRAG-Bench/.venv/bin/python",
+    "-m",
+    "src.scripts.answer_evaluation.metrics_based_eval",
+    "--answers-file",
+    "/private/tmp/strata-bench/runs/erb-500-final/answers.jsonl",
+    "--questions-file",
+    "/Users/georgedekker/Movies/nonagenticai/strata_rag/eval/enterpriserag/data/questions.jsonl",
+    "--results-file",
+    "/private/tmp/strata-bench/runs/erb-500-final/erb_results.json",
+    "--updated-questions-file",
+    "/private/tmp/strata-bench/runs/erb-500-final/questions_updated.jsonl",
+    "--no-correction",
+    "--skip-citation-stripping",
+    "--parallelism",
+    "4"
+  ],
+  "results_file": "/private/tmp/strata-bench/runs/erb-500-final/erb_results.json",
+  "aggregate_stats": {
+    "total_questions": 500,
+    "completed_questions": 500,
+    "skipped_rows": 0,
+    "num_corrected_questions": 0,
+    "average_correctness_pct": 85.2,
+    "average_completeness_pct": 86.65,
+    "combined_correctness_completeness_score": 81.05,
+    "average_recall_pct": 96.45,
+    "average_invalid_extra_docs": 8.02
+  },
+  "question_type_stats": {
+    "basic": {
+      "count": 175,
+      "average_correctness_pct": 89.14,
+      "average_completeness_pct": 91.31,
+      "combined_correctness_completeness_score": 88.53,
+      "average_recall_pct": 98.29,
+      "average_invalid_extra_docs": 7.94
+    },
+    "semantic": {
+      "count": 125,
+      "average_correctness_pct": 85.6,
+      "average_completeness_pct": 86.7,
+      "combined_correctness_completeness_score": 82.4,
+      "average_recall_pct": 96.0,
+      "average_invalid_extra_docs": 9.76
+    },
+    "intra_document_reasoning": {
+      "count": 40,
+      "average_correctness_pct": 77.5,
+      "average_completeness_pct": 88.54,
+      "combined_correctness_completeness_score": 75.83,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 8.38
+    },
+    "project_related": {
+      "count": 40,
+      "average_correctness_pct": 82.5,
+      "average_completeness_pct": 67.99,
+      "combined_correctness_completeness_score": 58.4,
+      "average_recall_pct": 92.15,
+      "average_invalid_extra_docs": 3.8
+    },
+    "constrained": {
+      "count": 30,
+      "average_correctness_pct": 83.33,
+      "average_completeness_pct": 92.48,
+      "combined_correctness_completeness_score": 81.5,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 8.77
+    },
+    "conflicting_info": {
+      "count": 20,
+      "average_correctness_pct": 100.0,
+      "average_completeness_pct": 93.95,
+      "combined_correctness_completeness_score": 93.95,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 5.3
+    },
+    "completeness": {
+      "count": 20,
+      "average_correctness_pct": 45.0,
+      "average_completeness_pct": 52.44,
+      "combined_correctness_completeness_score": 33.6,
+      "average_recall_pct": 72.16,
+      "average_invalid_extra_docs": 6.15
+    },
+    "miscellaneous": {
+      "count": 20,
+      "average_correctness_pct": 100.0,
+      "average_completeness_pct": 94.58,
+      "combined_correctness_completeness_score": 94.58,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 9.05
+    },
+    "high_level": {
+      "count": 10,
+      "average_correctness_pct": 50.0,
+      "average_completeness_pct": 65.17,
+      "combined_correctness_completeness_score": 47.5,
+      "average_recall_pct": 0.0,
+      "average_invalid_extra_docs": 0.0
+    },
+    "info_not_found": {
+      "count": 20,
+      "average_correctness_pct": 100.0,
+      "average_completeness_pct": 100.0,
+      "combined_correctness_completeness_score": 100.0,
+      "average_recall_pct": 0.0,
+      "average_invalid_extra_docs": 0.0
+    }
+  },
+  "n_questions": 500,
+  "finished_at": "2026-12-15T00:05:51.561542+00:00",
+  "no_correction": true,
+  "skip_citation_stripping": true,
+  "score_file": "/private/tmp/strata-bench/runs/erb-500-final/score.json"
+}

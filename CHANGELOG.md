@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Benchmark records on the `d001ce2` image (#97): HotpotQA n=150 `multi_hop` recall@5 0.9433 / recall@10 0.9867 / judge 0.9333 (vs 0.9233 / 0.9467 / 0.9267 on the `#94` record; recall paired 7 up/1 down and 12 up/0 down, judge 4W/3L p=1.0); EnterpriseRAG-Bench 500 gold-scope combined 79.55 → 81.05, correctness 83.80 → 85.20, completeness 85.28 → 86.65 (unpaired, same self-graded judge); see `eval/hotpotqa/RESULTS.md` and `eval/enterpriserag/RESULTS.md`.
 - HotpotQA live-default record 2026-12-14 (image `sha-f2bc6a3`, judge v2): n=150 paired live default vs single 17W/5L/128T, p=0.0169 (judge 0.9267 vs 0.8467); n=50 matrix under `multi_hop` (leaf 0.980 recall@5, tree/embed 0.940, tree/hybrid 0.930); 0 errors in all 7 cells; see `eval/hotpotqa/RESULTS.md`.
 - EnterpriseRAG-Bench 2026-12-14 record: the first official-scorer run (500 questions, gold scope, `multi_hop` live default, `local-llm` judge via `judge_shim.py`): combined correctness×completeness 79.55, correctness 83.80 %, completeness 85.28 %, 500/500 scored; full-corpus ingest is blocked by the 1 M-token leaf guard and a measured 1.0–1.4 docs/s ingest rate (~4–6 days) and is recorded in `eval/enterpriserag/RESULTS.md`.
 - `eval/enterpriserag/judge_shim.py`, a loopback Anthropic-Messages bridge that lets ERB's official scorer run against the estate's OpenAI-vLLM endpoint (no external provider key; `local-llm` judge), clamping ERB's hardcoded `max_tokens` 64000.
@@ -16,6 +17,7 @@ All notable changes to this project are documented here. The format follows
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "scaffold"` (default `STRATA_ASK_STRATEGY`, `single`): a planning completion lists and grounds the reasoning steps from the sources, then the answer completion receives them as non-citable notes. A planning failure falls back to the single-pass answer and is reported in `scaffold.fallback`; the response gains `scaffold` and `timings_ms.plan`.
 
 ### Changed
+- `multi_hop` (#97): each plan step keeps the request's targeting and routes again from the root (a tree-scope step can reach a leaf the first route missed), the merged evidence is reranked against the original question so step-found documents compete for the returned ranking (platform rows keep precedence), and the response's routing record lists every leaf the steps used.
 
 - CI and preflight pin the same `ci-workflows` commit, Dependabot manages the benchmark's `uv` lock, and the changes after the 0.2.0 tag are recorded here (#59).
 - Dependency updates: `redis` 1.8.3 → 1.8.4 (#60), and the HotpotQA `uv` group with 4 updates (#63).
