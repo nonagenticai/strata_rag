@@ -25,10 +25,11 @@ pub const PLAN_TIMEOUT: Duration = Duration::from_secs(120);
 
 const PLAN_PROMPT: &str = "You are a careful research assistant. Given numbered sources and a \
 question, plan the reasoning steps needed to answer it. Break the question into the minimal \
-ordered steps (at most 3). For each step, answer it strictly from the sources, naming the source \
-number; if a step cannot be answered from the sources, still state the exact sub-question needed as \
-a specific search query (it will be looked up) and set its answer to null. Do not answer the \
-question itself as a final answer. Output strict JSON with this shape and no prose outside it: \
+ordered steps (at most 3) that together cover every part of it. For each step, answer it strictly \
+from the sources, naming the source number and citing every source it relies on; if a step cannot \
+be answered from the sources, still state the exact sub-question needed as a specific search query \
+(it will be looked up) and set its answer to null. Do not answer the question itself as a final \
+answer. Output strict JSON with this shape and no prose outside it: \
 {\"steps\":[{\"question\":\"...\",\"answer\":\"...\" or null}]}";
 
 /// Which ask strategy a request selected.
@@ -346,7 +347,9 @@ mod tests {
                 .contains(r#"{"steps":[{"question":"...","answer":"..." or null}]}"#)
         );
         assert!(m[0].content.contains("minimal ordered steps (at most 3)"));
+        assert!(m[0].content.contains("together cover every part of it"));
         assert!(m[0].content.contains("naming the source number"));
+        assert!(m[0].content.contains("citing every source it relies on"));
         assert!(m[0].content.contains("state the exact sub-question needed"));
         assert_eq!(m[1].role, "user");
         assert_eq!(m[1].content, body);
