@@ -29,6 +29,7 @@ pub mod routing;
 pub mod scaffold;
 pub mod search;
 pub mod store_providers;
+pub mod summaries;
 pub mod tenant;
 pub mod tenant_eval;
 pub mod text;

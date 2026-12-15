@@ -14,6 +14,7 @@ pub mod platform;
 pub mod providers;
 pub mod search;
 pub mod stores;
+pub mod summaries;
 
 /// Pool sizing and recycling (`STRATA_DB_*`, see `crate::config::Config::pool_settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
