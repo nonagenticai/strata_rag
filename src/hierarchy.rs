@@ -1939,13 +1939,13 @@ fn kmeans_groups(vectors: &[Vec<f32>], members: &[usize], k: usize, seed: u64) -
                 *acc += f64::from(x);
             }
         }
-        for ci in 0..k {
-            if counts[ci] == 0 {
+        for ((sum, count), slot) in sums.into_iter().zip(counts).zip(centroids.iter_mut()) {
+            if count == 0 {
                 continue;
             }
-            let mut centroid: Vec<f32> = sums[ci].iter().map(|&x| x as f32).collect();
+            let mut centroid: Vec<f32> = sum.iter().map(|&x| x as f32).collect();
             l2_normalize(&mut centroid);
-            centroids[ci] = centroid;
+            *slot = centroid;
         }
         let converged = new_labels == labels;
         labels = new_labels;
@@ -2106,7 +2106,10 @@ mod tests {
         let (docs, vectors): (Vec<DocMeta>, Vec<Vec<f32>>) = [0_u128, 1, 2, 3, 4, 5]
             .iter()
             .enumerate()
-            .map(|(i, &id)| doc(id, &[&format!("w{}", i % 3)], 4, 1))
+            .map(|(i, &id)| {
+                let word = format!("w{}", i % 3);
+                doc(id, &[word.as_str()], 4, 1)
+            })
             .unzip();
         let members: Vec<usize> = (0..docs.len()).collect();
         let a = kmeans_groups(&vectors, &members, 2, 7);
@@ -2120,7 +2123,10 @@ mod tests {
     #[test]
     fn plan_enforces_both_leaf_budgets_and_is_deterministic() {
         let items: Vec<(DocMeta, Vec<f32>)> = (0_u128..9)
-            .map(|id| doc(id, &[&format!("topic{}", id % 3)], 5, 2))
+            .map(|id| {
+                let word = format!("topic{}", id % 3);
+                doc(id, &[word.as_str()], 5, 2)
+            })
             .collect();
         let (docs, vectors): (Vec<DocMeta>, Vec<Vec<f32>>) = items.into_iter().unzip();
         let plan = build_plan(&docs, &vectors, 10, 2, 2, 7).unwrap();

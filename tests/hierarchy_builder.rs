@@ -376,6 +376,7 @@ async fn builds_deterministic_tree_copies_vectors_generates_summaries_and_swaps_
 #[tokio::test]
 async fn enforces_budgets_and_rejects_documents_over_budget() {
     let (engine, _db) = test_engine().await;
+    let engine = Arc::new(engine);
     let src = source_tree(&engine, "budget").await;
     // Chunk budget 1 with one-chunk docs forces one document per leaf.
     let started = engine
@@ -508,6 +509,7 @@ async fn enforces_budgets_and_rejects_documents_over_budget() {
 #[tokio::test]
 async fn tenant_and_platform_boundaries_are_enforced() {
     let (engine, _db) = test_engine().await;
+    let engine = Arc::new(engine);
     let src = source_tree(&engine, "tenant-tree").await;
     // Another tenant's tree with its own document.
     let other_root = engine
@@ -824,6 +826,7 @@ async fn source_change_after_checkpoint_prevents_resume_and_writes_nothing() {
 #[tokio::test]
 async fn delete_source_flag_removes_the_old_tree_in_the_swap_transaction() {
     let (engine, _db) = test_engine().await;
+    let engine = Arc::new(engine);
     let src = source_tree(&engine, "replace-me").await;
     let started = engine
         .start_hierarchy(
