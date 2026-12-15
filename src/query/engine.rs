@@ -770,12 +770,12 @@ impl Engine {
                             }
                             routing.summary_hits.push(hit.clone());
                         }
-                        let mut ranked: Vec<(f32, Uuid)> = leaf_scores.into_iter().collect();
-                        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        let mut ranked: Vec<(Uuid, f32)> = leaf_scores.into_iter().collect();
+                        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                         let mut selected: Vec<Uuid> = ranked
                             .into_iter()
                             .take(max_leaves)
-                            .map(|(_, leaf)| leaf)
+                            .map(|(leaf, _)| leaf)
                             .collect();
                         if selected.len() < max_leaves && !router_hits.is_empty() {
                             router_hits

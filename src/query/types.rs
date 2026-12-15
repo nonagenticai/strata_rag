@@ -1,5 +1,6 @@
 use uuid::Uuid;
 
+use crate::db::summaries::SummaryHit;
 use crate::expand::ExpansionInfo;
 use crate::inference::InferenceHandle;
 use crate::metering::ProviderMeta;
