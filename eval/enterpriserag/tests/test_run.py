@@ -1100,3 +1100,65 @@ def test_ingest_only_skips_asks_scoring_and_cleanup(tmp_path: Path) -> None:
     assert meta["n_rows"] == 0
     assert meta["ingest_stats"]["created"] == 2
     assert not (out / "results.jsonl").exists()
+
+
+def test_leaf_manifest_assigns_documents_and_validates_rows(tmp_path: Path) -> None:
+    from corpus import Document
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.created: list[dict[str, Any]] = []
+            self.patched: list[tuple[str, str]] = []
+
+        async def list_stores(self) -> list[dict[str, Any]]:
+            return []
+
+        async def create_store(
+            self, name: str, *, kind: str, parent_id: str | None = None, description: str = ""
+        ) -> dict[str, Any]:
+            self.created.append(
+                {"name": name, "kind": kind, "parent_id": parent_id, "description": description}
+            )
+            return {"id": f"id-{name}"}
+
+        async def update_store(
+            self, store_id: str, *, name: str | None = None, description: str | None = None
+        ) -> dict[str, Any]:
+            self.patched.append((store_id, description or ""))
+            return {"id": store_id}
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(
+        json.dumps({"dsid": "d1", "router": "g0", "leaf": "leaf-g0-0000"})
+        + "\n"
+        + json.dumps({"dsid": "d2", "router": "g1", "leaf": "leaf-g1-0000"})
+        + "\n"
+    )
+
+    async def scenario() -> None:
+        client = FakeClient()
+        sharder = await run.TreeSharder.build(client, "root-id", 10, manifest)
+        d1 = Document(dsid="d1", source_type="slack", title="First title", text="hello")
+        d2 = Document(dsid="d2", source_type="email", title="Second title", text="world")
+        leaf1 = await sharder.leaf_for(d1)
+        leaf1_again = await sharder.leaf_for(d1)
+        leaf2 = await sharder.leaf_for(d2)
+        await sharder.finalize()
+        assert leaf1 == leaf1_again == "id-leaf-g0-0000"
+        assert leaf2 == "id-leaf-g1-0000"
+        names = [c["name"] for c in client.created]
+        assert names == ["group-g0", "leaf-g0-0000", "group-g1", "leaf-g1-0000"]
+        assert any("First title" in desc for _, desc in client.patched)
+        assert sharder.summary()["n_leaves"] == 2
+        assert sharder.summary()["manifest_docs"] == 2
+
+    import asyncio
+
+    asyncio.run(scenario())
+
+    import asyncio as _asyncio
+
+    bad = manifest.with_name("bad")
+    bad.write_text('{"dsid":"x"}\n')
+    with pytest.raises(RuntimeError, match="needs dsid, router, leaf"):
+        _asyncio.run(run.TreeSharder.build(FakeClient(), "root-id", 10, bad))
