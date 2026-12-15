@@ -69,6 +69,8 @@ pub struct Engine {
     /// copy holds one permit for its whole life; a request beyond the cap is refused with a
     /// retryable 429 instead of piling another job onto the pool and the CPU.
     pub reembed_slots: Arc<tokio::sync::Semaphore>,
+    /// Concurrent semantic hierarchy builds this process runs (`STRATA_HIERARCHY_CONCURRENCY`).
+    pub(crate) hierarchy_slots: Arc<tokio::sync::Semaphore>,
     /// Concurrent query/ask requests PER TENANT (`STRATA_TENANT_QUERY_CONCURRENCY`): one tenant
     /// at its cap gets a retryable 429 and never delays another tenant.
     pub(crate) query_slots: QuerySlots,
@@ -537,6 +539,7 @@ impl Engine {
             query_cache: crate::query_cache::QueryEmbedCache::new(cfg.query_embed_cache),
             ingest_slots: Arc::new(tokio::sync::Semaphore::new(cfg.ingest_concurrency)),
             reembed_slots: Arc::new(tokio::sync::Semaphore::new(cfg.reembed_copy_concurrency)),
+            hierarchy_slots: Arc::new(tokio::sync::Semaphore::new(cfg.hierarchy_concurrency)),
             query_slots: QuerySlots::new(cfg.tenant_query_concurrency),
             cfg,
             eval_slots: EvalSlots::default(),
@@ -866,6 +869,10 @@ impl Engine {
         .fetch_one(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM reembed_copy_jobs WHERE tenant = $1")
+            .bind(tenant.id())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM hierarchy_jobs WHERE tenant = $1")
             .bind(tenant.id())
             .execute(&mut *tx)
             .await?;

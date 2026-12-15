@@ -25,6 +25,7 @@ use crate::eval::{
     EvalMode, EvalOptions, ModeReport, TreeSpec, evaluate_with, foreign_stores, parse_questions,
     resolve_tree_path, verdict_passes,
 };
+use crate::hierarchy::{HierarchyBuildRequest, HierarchyJob};
 use crate::ingest::{
     BatchDocument, IngestOutcome, IngestRequest, KnowledgeTag, Provenance, PruneReport,
     PruneRequest, SourceTag, source_field,
@@ -83,6 +84,29 @@ pub struct PutStoreSummariesBody {
 pub struct StoreSummariesView {
     pub store_id: Uuid,
     pub summaries: Vec<StoreSummary>,
+}
+
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HierarchyBuildBody {
+    /// Optional subset of the source root's leaves to copy; every id must be one of its leaves.
+    #[serde(default)]
+    pub leaf_ids: Option<Vec<Uuid>>,
+    /// Leaf token budget; defaults to, and may not exceed, STRATA_LEAF_MAX_TOKENS.
+    #[serde(default)]
+    pub leaf_max_tokens: Option<i64>,
+    /// Maximum chunks per generated leaf (default 5000).
+    #[serde(default)]
+    pub leaf_max_chunks: Option<i64>,
+    /// Maximum children per generated router (default 8, 2..=64).
+    #[serde(default)]
+    pub router_fanout: Option<i32>,
+    /// Deterministic clustering seed (default 7).
+    #[serde(default)]
+    pub seed: Option<i64>,
+    /// Delete the source tree in the swap transaction (default false: retained archived).
+    #[serde(default)]
+    pub delete_source: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1445,6 +1469,125 @@ pub struct ReembedCopyBody {
     /// source's embed model, else 409 `embed_model_mismatch`). Default false.
     #[serde(default)]
     pub copy_vectors: bool,
+}
+
+/// `POST /api/stores/{id}/hierarchy`: start a deterministic semantic hierarchy build of the
+/// store's tree (or the named leaf subset) in the background — 202 with the job.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/hierarchy",
+    tag = "hierarchy",
+    params(("id" = Uuid, Path, description = "source root store id")),
+    request_body = HierarchyBuildBody,
+    responses(
+        (status = 202, description = "The hierarchy build job was started", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "source store or a named leaf not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "a build of this source is already running, a leaf is in another embed model (`embed_model_mismatch`), or the source is a published platform pack (`pack_published`)", body = super::openapi::ApiError),
+        (status = 413, description = "request body exceeds 16 MiB", body = super::openapi::ApiError),
+        (status = 422, description = "invalid options, non-root source, bad leaf set, no documents, or a document over the leaf budget", body = super::openapi::ApiError),
+        (status = 429, description = "the hierarchy build concurrency cap or the tenant job cap is full", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn start_hierarchy(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    body: std::result::Result<Json<HierarchyBuildBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<HierarchyJob>)> {
+    let id = path_id(id)?;
+    let b = json_body(body)?;
+    let job = engine
+        .start_hierarchy(
+            tenant,
+            id,
+            HierarchyBuildRequest {
+                leaf_ids: b.leaf_ids,
+                leaf_max_tokens: b.leaf_max_tokens,
+                leaf_max_chunks: b.leaf_max_chunks,
+                router_fanout: b.router_fanout,
+                seed: b.seed,
+                delete_source: b.delete_source,
+            },
+        )
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// `GET /api/stores/{id}/hierarchy/{job}`: the hierarchy build job for this tenant and source.
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/hierarchy/{job}",
+    tag = "hierarchy",
+    params(
+        ("id" = Uuid, Path, description = "source store id"),
+        ("job" = Uuid, Path, description = "hierarchy build job id")
+    ),
+    responses(
+        (status = 200, description = "The job: state, phase, progress, target_root?, error?", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "job not found for this tenant and source", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_hierarchy_job(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    ids: std::result::Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<HierarchyJob>> {
+    let (id, job) = ids
+        .map(|Path(p)| p)
+        .map_err(|e| StrataError::InvalidInput(format!("invalid id in path: {}", e.body_text())))?;
+    Ok(Json(engine.hierarchy_job(tenant, id, job).await?))
+}
+
+/// `POST /api/stores/{id}/hierarchy/{job}/resume`: resume a failed hierarchy build from its
+/// persisted phase checkpoint — 202 with the running job.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/hierarchy/{job}/resume",
+    tag = "hierarchy",
+    params(
+        ("id" = Uuid, Path, description = "source store id"),
+        ("job" = Uuid, Path, description = "hierarchy build job id")
+    ),
+    responses(
+        (status = 202, description = "The hierarchy build job was resumed", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "job not found for this tenant and source", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "the job is running or already done", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 429, description = "the hierarchy build concurrency cap or the tenant job cap is full", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn resume_hierarchy_job(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    ids: std::result::Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<(StatusCode, Json<HierarchyJob>)> {
+    let (id, job) = ids
+        .map(|Path(p)| p)
+        .map_err(|e| StrataError::InvalidInput(format!("invalid id in path: {}", e.body_text())))?;
+    let job = engine.resume_hierarchy_job(tenant, id, job).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 /// `POST /api/stores/{id}/reembed-copy {target_store, copy_vectors?}` → 202 with the `running`

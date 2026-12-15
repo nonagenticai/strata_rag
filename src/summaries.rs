@@ -170,49 +170,11 @@ impl Engine {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
-        let k = GENERATED_SUMMARIES.min(samples.len());
-        // farthest-point sampling: start at the chunk closest to the leaf mean, then always add
-        // the chunk least similar to everything already chosen (deterministic, ties by index)
-        let mut chosen: Vec<usize> = Vec::with_capacity(k);
         let center: Vec<f32> = store
             .content_vec
             .clone()
             .unwrap_or_else(|| samples[0].embedding.clone());
-        let first = samples
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (dot(&center, &s.embedding), i))
-            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-            .map(|(_, i)| i)
-            .unwrap_or(0);
-        chosen.push(first);
-        while chosen.len() < k {
-            let best = samples
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !chosen.contains(i))
-                .map(|(i, s)| {
-                    let max_sim = chosen
-                        .iter()
-                        .map(|&j| dot(&s.embedding, &samples[j].embedding))
-                        .fold(f32::NEG_INFINITY, f32::max);
-                    (max_sim, i)
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            match best {
-                Some((_, i)) => chosen.push(i),
-                None => break,
-            }
-        }
-        let mut texts: Vec<String> = Vec::with_capacity(chosen.len());
-        for i in chosen {
-            let s = &samples[i];
-            let text = summary_text(s.title.as_deref(), &s.text);
-            if !text.is_empty() && !texts.contains(&text) {
-                texts.push(text);
-            }
-        }
-        Ok(texts)
+        Ok(leaf_summary_texts(&samples, &center))
     }
 
     async fn generate_router_summary_texts(
@@ -221,36 +183,7 @@ impl Engine {
         store_id: Uuid,
     ) -> Result<Vec<String>> {
         let children = summaries::child_descriptions(&self.pool, tenant, store_id).await?;
-        if children.is_empty() {
-            return Ok(Vec::new());
-        }
-        let labels: Vec<String> = children
-            .iter()
-            .map(|(name, description)| {
-                let d = description.split_whitespace().collect::<Vec<_>>().join(" ");
-                if d.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{name}: {d}")
-                }
-            })
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        if labels.is_empty() {
-            return Ok(Vec::new());
-        }
-        let k = GENERATED_SUMMARIES.min(labels.len());
-        let mut texts = Vec::with_capacity(k);
-        for group in 0..k {
-            let start = group * labels.len() / k;
-            let end = (group + 1) * labels.len() / k;
-            let joined = labels[start..end].join("; ");
-            let text = truncate_summary(&joined);
-            if !text.is_empty() && !texts.contains(&text) {
-                texts.push(text);
-            }
-        }
-        Ok(texts)
+        Ok(router_summary_texts(&child_labels(&children)))
     }
 
     /// Deletes the store's summary passages; returns how many were removed.
@@ -266,6 +199,91 @@ impl Engine {
         tx.commit().await?;
         Ok(deleted)
     }
+}
+
+/// Deterministic farthest-point selection of up to [`GENERATED_SUMMARIES`] sample passages,
+/// starting at the chunk closest to `center` and then always taking the chunk least similar to
+/// everything already chosen (ties by index). Shared by `generate_store_summaries` and the
+/// semantic hierarchy builder so both produce the same passage texts for the same samples.
+pub(crate) fn leaf_summary_texts(
+    samples: &[summaries::ChunkSample],
+    center: &[f32],
+) -> Vec<String> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let k = GENERATED_SUMMARIES.min(samples.len());
+    let mut chosen: Vec<usize> = Vec::with_capacity(k);
+    let first = samples
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (dot(center, &s.embedding), i))
+        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+        .map(|(_, i)| i)
+        .unwrap_or(0);
+    chosen.push(first);
+    while chosen.len() < k {
+        let best = samples
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !chosen.contains(i))
+            .map(|(i, s)| {
+                let max_sim = chosen
+                    .iter()
+                    .map(|&j| dot(&s.embedding, &samples[j].embedding))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                (max_sim, i)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        match best {
+            Some((_, i)) => chosen.push(i),
+            None => break,
+        }
+    }
+    let mut texts: Vec<String> = Vec::with_capacity(chosen.len());
+    for i in chosen {
+        let s = &samples[i];
+        let text = summary_text(s.title.as_deref(), &s.text);
+        if !text.is_empty() && !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+/// `name: description` labels for a router's children, whitespace-collapsed and in input order.
+pub(crate) fn child_labels(children: &[(String, String)]) -> Vec<String> {
+    children
+        .iter()
+        .map(|(name, description)| {
+            let d = description.split_whitespace().collect::<Vec<_>>().join(" ");
+            if d.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}: {d}")
+            }
+        })
+        .filter(|l| !l.trim().is_empty())
+        .collect()
+}
+
+/// Router summary passages: the child labels split into at most [`GENERATED_SUMMARIES`] groups.
+pub(crate) fn router_summary_texts(labels: &[String]) -> Vec<String> {
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let k = GENERATED_SUMMARIES.min(labels.len());
+    let mut texts = Vec::with_capacity(k);
+    for group in 0..k {
+        let start = group * labels.len() / k;
+        let end = (group + 1) * labels.len() / k;
+        let joined = labels[start..end].join("; ");
+        let text = truncate_summary(&joined);
+        if !text.is_empty() && !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts
 }
 
 /// Dot product (embeddings are unit-length from the embed providers; no normalisation needed
