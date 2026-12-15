@@ -134,6 +134,7 @@ fn timed_routes() -> OpenApiRouter<handlers::AppState> {
         .routes(routes!(handlers::start_reembed))
         .routes(routes!(handlers::get_reembed))
         .routes(routes!(handlers::ingest_document, handlers::list_documents))
+        .routes(routes!(handlers::ingest_documents_batch))
         .routes(routes!(handlers::ingest_document_async))
         .routes(routes!(handlers::get_ingest_job))
         .routes(routes!(

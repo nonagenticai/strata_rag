@@ -10,6 +10,8 @@ Contract relied on (the same endpoints eval/hotpotqa uses):
   benchmark sets ``source_id = dsid``; a retrieval result carries that back as
   ``results[].source_id``. When a dedup collision returns another dsid's document id, the
   inverse ``document_id -> dsids`` index recovers every dsid that shares the document.
+* ``POST /api/stores/{id}/documents/batch`` ``{documents: [{text, source, title, source_id}]}``
+  -> ``{documents: [{status: created|existing, id, ...}]}`` (one outcome per document, in order).
 * ``POST /api/ask`` ``{query, top_k, route_mode, root_id, max_tokens, strategy?, instructions?}``
   -> ``{answer, citations, results, routing, timings_ms}``.
 * ``POST /api/query`` the same retrieval without generation.
@@ -143,6 +145,17 @@ class StrataClient:
         if source_id is not None:
             body["source_id"] = source_id
         return (await self._req("POST", f"/api/stores/{store_id}/documents", json=body)).json()
+
+    async def ingest_batch(
+        self,
+        store_id: str,
+        documents: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Ingest several documents in one request; one outcome per document, in order."""
+        resp = await self._req(
+            "POST", f"/api/stores/{store_id}/documents/batch", json={"documents": list(documents)}
+        )
+        return list(resp.json().get("documents") or [])
 
     async def ask(
         self,
