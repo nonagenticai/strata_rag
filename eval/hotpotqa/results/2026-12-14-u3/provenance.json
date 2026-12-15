@@ -1,0 +1,16 @@
+{
+  "record": "HotpotQA n=150 on image d001ce2 (#97 multi_hop step re-routing + evidence rerank), judge v2",
+  "repository": {"name": "nonagenticai/strata_rag", "main_sha": "d001ce2"},
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-d001ce2",
+    "digest": "sha256:e5cdec766e836a40ea2d4a6c800029da59ed7d4f3acac50d3e6a77752ba11d11",
+    "live_deployment": "same image digest serving the production pod"
+  },
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, node mf1, port-forward, auth off, tenant 00000000-0000-7000-8000-0000000000b1",
+  "env": "STRATA_ASK_STRATEGY=multi_hop, providers.toml pinned chat local-llm via inference-router, thinking off, embed/rerank mlx-api-text:9131",
+  "corpus": "n=150 decision set (1,487 passages, 0 dedup collisions), leaf scope; single control and multi_hop each in their own store",
+  "judge": "router protocol, local-llm, temperature 0, max_tokens 900, 2 retries, rubric v2",
+  "concurrency": 2,
+  "error_rows": "main pass: 1 transient 503 generation_unavailable (5a879adb5542996e4f30887f); re-run alone in a fresh store with the same configuration and spliced. Final rows: 150, 0 errors. meta.json keeps the main pass n_errors=1.",
+  "cleanup": "ephemeral stack deleted and verified gone; production untouched (image d001ce2 is the deployed image)"
+}
