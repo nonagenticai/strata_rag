@@ -1,0 +1,166 @@
+{
+  "record": "EnterpriseRAG-Bench full corpus (511,962 docs) 500 questions, hierarchical route over semantic tree, official ERB scorer, local-llm judge",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "5fe43e2",
+    "note": "#117 (5b7ccd8) merged during benchmark and flips the default expansion flag to true; benchmark ran on sha-5fe43e2 with STRATA_ASK_EXPAND_DOCUMENTS=true (identical behavior)"
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-5fe43e2",
+    "digest": "sha256:c6b93eb254591a5fef28001002ed78b7f97f9d7e3d075ab2f8722c0676f17199"
+  },
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, port-forward 18095 (removed after run), bench providers.toml, auth off, tenant 00000000-0000-7000-8000-0000000000b1",
+  "corpus": {
+    "file": "~/data/erb/test.parquet",
+    "sha256": "6b0747bf160af9427b12101537d53056ac592ada9831c1a98ae01fa50a8d2a9f",
+    "manifest": "/tmp/strata-bench/semantic-full.jsonl",
+    "manifest_sha256": "8d41ce7800ca015631ab2f9041e4dfa232c450c140bd9dd94e181bda68a78fa4",
+    "n_documents_seen": 511961,
+    "n_unique_dsids": 511957,
+    "n_documents_indexed": 511794,
+    "collision_docs": 162,
+    "collided_dsids": 325,
+    "skipped_empty": 1
+  },
+  "tree": {
+    "root_id": "01a2798c-d01b-7746-8162-472cf1628159",
+    "store_name": "enterpriserag-questions",
+    "leaves": 1772,
+    "groups": 8,
+    "chunks": 2511180,
+    "estimated_tokens": 704282681,
+    "summaries": "17,156 summary rows across 1,781 nodes (1,772 leaves + 9 routers); leaves carry up to 32 topic-clustered title passages covering all titles (title_cluster_summaries.py, deterministic TF-IDF spherical k-means, 17,133 leaf passages); routers carry 4-passage title summaries",
+    "hnsw": "global chunks_embedding_hnsw dropped for bulk load (leaf-exact path); chunks_tsv_idx and chunks_tsv_english_idx GIN indexes rebuilt"
+  },
+  "run": {
+    "route_mode": "hierarchical",
+    "max_leaves": 256,
+    "strategy_requested": "single",
+    "effective_strategy": "single",
+    "top_k": 10,
+    "max_tokens": 1024,
+    "rerank_candidates_env": 20,
+    "expand_documents": true,
+    "concurrency": 8,
+    "note": "main pass 18:33:28-20:16:07 UTC concurrency 8 (229 answered before a concurrency-16 pipeline experiment was reverted after 16 pool timeouts; resumed at 19:17:42 with concurrency 8, 495 non-error rows, 5 DB statement-timeout rows retried 20:16:17-20:21:02 at concurrency 2 and all 5 succeeded); all rows use identical retrieval/answer config",
+    "rows": 500,
+    "errors": 0,
+    "started_at": "2026-12-15T18:33:28Z",
+    "finished_at": "2026-12-15T20:21:02Z"
+  },
+  "env_bench_only": "STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_ASK_STRATEGY=multi_hop (overridden by request strategy single), STRATA_RERANK_CANDIDATES=20, STRATA_REQUEST_TIMEOUT_MS=300000, STRATA_PROVIDER_BULK_CONCURRENCY=32, STRATA_DB_STATEMENT_TIMEOUT_MS=180000, STRATA_TENANT_QUERY_CONCURRENCY=8 (restored)",
+  "answer_metrics": {
+    "doc_recall_mean": 0.4471,
+    "doc_recall_n": 470,
+    "e2e_ms_p50": 84426,
+    "e2e_ms_p95": 169959,
+    "query_ms_p50": 40304,
+    "generate_ms_p50": 37512
+  },
+  "score": {
+    "total_questions": 500,
+    "completed_questions": 500,
+    "skipped_rows": 0,
+    "num_corrected_questions": 0,
+    "average_correctness_pct": 44.2,
+    "average_completeness_pct": 48.71,
+    "combined_correctness_completeness_score": 41.29,
+    "average_recall_pct": 44.71,
+    "average_invalid_extra_docs": 8.62
+  },
+  "question_type_stats": {
+    "basic": {
+      "count": 175,
+      "average_correctness_pct": 48.57,
+      "average_completeness_pct": 52.92,
+      "combined_correctness_completeness_score": 47.77,
+      "average_recall_pct": 46.86,
+      "average_invalid_extra_docs": 8.86
+    },
+    "semantic": {
+      "count": 125,
+      "average_correctness_pct": 32.0,
+      "average_completeness_pct": 36.28,
+      "combined_correctness_completeness_score": 28.8,
+      "average_recall_pct": 24.0,
+      "average_invalid_extra_docs": 9.5
+    },
+    "intra_document_reasoning": {
+      "count": 40,
+      "average_correctness_pct": 57.5,
+      "average_completeness_pct": 59.38,
+      "combined_correctness_completeness_score": 57.5,
+      "average_recall_pct": 57.5,
+      "average_invalid_extra_docs": 8.75
+    },
+    "project_related": {
+      "count": 40,
+      "average_correctness_pct": 62.5,
+      "average_completeness_pct": 65.74,
+      "combined_correctness_completeness_score": 47.63,
+      "average_recall_pct": 39.94,
+      "average_invalid_extra_docs": 6.3
+    },
+    "constrained": {
+      "count": 30,
+      "average_correctness_pct": 56.67,
+      "average_completeness_pct": 74.7,
+      "combined_correctness_completeness_score": 55.67,
+      "average_recall_pct": 78.33,
+      "average_invalid_extra_docs": 7.63
+    },
+    "conflicting_info": {
+      "count": 20,
+      "average_correctness_pct": 65.0,
+      "average_completeness_pct": 71.56,
+      "combined_correctness_completeness_score": 62.38,
+      "average_recall_pct": 55.0,
+      "average_invalid_extra_docs": 7.6
+    },
+    "completeness": {
+      "count": 20,
+      "average_correctness_pct": 30.0,
+      "average_completeness_pct": 25.79,
+      "combined_correctness_completeness_score": 19.7,
+      "average_recall_pct": 28.32,
+      "average_invalid_extra_docs": 8.1
+    },
+    "miscellaneous": {
+      "count": 20,
+      "average_correctness_pct": 60.0,
+      "average_completeness_pct": 68.33,
+      "combined_correctness_completeness_score": 58.33,
+      "average_recall_pct": 95.0,
+      "average_invalid_extra_docs": 8.4
+    },
+    "high_level": {
+      "count": 10,
+      "average_correctness_pct": 0.0,
+      "average_completeness_pct": 0.0,
+      "combined_correctness_completeness_score": 0.0,
+      "average_recall_pct": 0.0,
+      "average_invalid_extra_docs": 0.0
+    },
+    "info_not_found": {
+      "count": 20,
+      "average_correctness_pct": 0.0,
+      "average_completeness_pct": 0.0,
+      "combined_correctness_completeness_score": 0.0,
+      "average_recall_pct": 0.0,
+      "average_invalid_extra_docs": 0.0
+    }
+  },
+  "judge": {
+    "protocol": "anthropic shim judge_shim.py --port 18098 -> local-llm inference-router via in-cluster ir-proxy (IR_LICENSE_TOKEN secretRef) -> pgx production local-llm",
+    "model": "local-llm",
+    "temperature": 0.0,
+    "erb_args": "--no-correction --skip-citation-stripping (parallelism 8)",
+    "controls": "erb-judge-controls.json (positive 4/4, negative 0/4, citation-only 0/4)",
+    "caveat": "self-graded local-llm; not leaderboard-comparable"
+  },
+  "diagnostics": {
+    "routing_sim": "500 question embeddings x 17,156 summary vectors: leaf-routing document recall at max_leaves 16/32/64/128/256 = 0.427/0.501/0.568/0.660/0.704",
+    "dense_ceiling": "ideal doc-centroid/chunk dense retrieval top-N documents on the 511,794-doc corpus: recall@10=0.459, @50=0.607, @100=0.659, @256=0.704, @512=0.769 (mean over 470 questions with gold docs)",
+    "gap": "full-corpus answer path achieves doc recall 0.447 (intra-leaf hybrid + rerank candidates 20) vs ~0.70 leaf-routing ceiling; next lever is rerank/top_k budget or hierarchical rerank across selected leaves, not clustering (clustering recall matches dense ceiling)"
+  }
+}

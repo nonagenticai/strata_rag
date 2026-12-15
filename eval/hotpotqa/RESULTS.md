@@ -1,3 +1,22 @@
+# Final expansion default — 2026-12-15 (image `sha-5fe43e2`, n=150 decision set, leaf/hybrid, expansion on)
+
+Final image `ghcr.io/nonagenticai/strata-rag:sha-5fe43e2` (`#117` merged during the run flips
+`STRATA_ASK_EXPAND_DOCUMENTS` default to true; run used the env override on the same binary),
+fresh tenant, concurrency 4, chat `multi_hop` (`local-llm`), document-context expansion on,
+judge via router (`local-llm`/`pgx-local`, rubric v2). Raw rows/meta/provenance:
+`results/2026-12-15-final/`.
+
+| cell | n | err | recall@5 | recall@10 | judge_correct | p50 e2e |
+|---|---|---|---|---|---|---|
+| expansion on (`sha-5fe43e2`, `multi_hop`) | 150 | 0 | 0.9433 | 0.9900 | **0.9333** (140/150) | 24,007 ms |
+
+Paired against the pre-#117 2026-12-15 record (`results/2026-12-15`, image `ad95c8e`, same
+questions/judge): judge 2 W / 3 L / 145 T, exact sign test p = 1.0; recall@5 0.9433 -> 0.9433,
+recall@10 0.9833 -> 0.9900 (+1 question). Non-regression confirmed (delta -0.0067 judge, within
+noise); 0 error rows.
+
+---
+
 # Final main `ad95c8e` — 2026-12-15 (n=150 decision set, leaf/hybrid, judge rubric v2)
 
 Final main is `ad95c8e`: it carries `#99` (coverage prompt + missing-information plan steps) and
