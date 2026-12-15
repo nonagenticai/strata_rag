@@ -472,6 +472,20 @@ knowledge off: every `/api/platform/*` route is 404 and queries behave as before
 allow-list for platform ingest; `STRATA_PLATFORM_PENALTY` (default 0.05, 0–1) is the default
 platform score penalty. The only cross-tenant read is a published pack (below).
 
+### Hierarchical routing
+
+A routed query (`root_id`, `root_ids`, or the tenant's only root) may set `route_mode:
+"hierarchical"` (default remains `"hybrid"`). The server embeds the question in each target's
+model, searches the store-summary passages of every authorized node under the root
+(`db::summaries::search`, exact and owner-scoped), selects up to `max_leaves` leaves (default 10,
+capped at `MAX_QUERY_STORES`) from leaf-summary scores, expands top router-summary hits to their
+descendant leaves when the leaf budget is not full, and falls back to the existing vector/laya
+route for a root whose tree has no summaries. Selected leaves then run the normal leaf-scoped
+chunk search (exact buckets for bounded leaves, see [Search index](#search-index)), fusion and
+rerank. The response's `routing` carries `summary_hits` (matched node summaries, up to 16) and
+`bridge` (ancestor summaries on the selected leaves' paths, up to 16); both are omitted when empty.
+`max_leaves` is ignored by non-hierarchical modes.
+
 ### Query filters
 
 `/api/query` and `/api/ask` take optional document filters. Both are applied in SQL during the

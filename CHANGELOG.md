@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `route_mode: "hierarchical"` (`/api/query`, `/api/ask`): selects leaves from searchable store-summary passages across the tree (`max_leaves`, default 10), exposes matched `summary_hits` and ancestor `bridge` context, and falls back to the existing hybrid route for trees without summaries; the EnterpriseRAG-Bench harness accepts `--route-mode hierarchical` and `--max-leaves`.
 - `/api/ask` document-context expansion (`STRATA_ASK_EXPAND_DOCUMENTS`, default off): with it on, every chunk of each retrieved document is added to the answer prompt (bounded by `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS`, default 160000 characters), with ranked hits first and added rows carrying empty scores.
 - `POST /api/stores/{id}/summaries/generate`: deterministic extractive summary passages for a store (diverse representative leaf chunks or a router's child labels), embedded and replaced through the same atomic lifecycle as `PUT /api/stores/{id}/summaries`.
 - `POST /api/stores/{id}/documents/batch`: ingest 1..=128 documents into one leaf in a single request — batched embed calls (duplicate content embedded once), one write transaction and one ancestor roll-up, per-document `created`/`existing` outcomes; every write transaction now takes a per-tenant advisory lock, so concurrent tree ingests cannot deadlock. The EnterpriseRAG-Bench harness takes `--batch-size`.

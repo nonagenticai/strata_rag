@@ -147,7 +147,7 @@ uv run python score.py --erb-repo ~/src/EnterpriseRAG-Bench \
   --answers runs/full/answers.jsonl --out runs/full/score.json
 ```
 
-Key flags: `--batch-size N` (documents per `POST /documents/batch` request, default 1 = the single-document endpoint), `--top-k 10`, `--route-mode hybrid`, `--max-tokens 1024`, `--strategy`,
+Key flags: `--batch-size N` (documents per `POST /documents/batch` request, default 1 = the single-document endpoint), `--top-k 10`, `--route-mode hybrid` (or `hierarchical` with `--max-leaves N`), `--max-tokens 1024`, `--strategy`,
 `--instructions`, `--max-chunks-per-document`, `--rerank-candidates`, `--beam`, `--min-score`,
 `--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--tree`, `--leaf-char-budget`, `--reuse-store`, `--keep-store`,
 `--resume`, `--retrieval-only`, `--ingest-only`, `--no-score`, `--erb-args '...'`. `--ingest-only`
