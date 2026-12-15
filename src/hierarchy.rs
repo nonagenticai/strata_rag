@@ -633,7 +633,7 @@ impl Engine {
 
     fn resolve_hierarchy_options(&self, request: &HierarchyBuildRequest) -> Result<BuildOptions> {
         let leaf_max_tokens = request.leaf_max_tokens.unwrap_or(self.cfg.leaf_max_tokens);
-        if leaf_max_tokens < 1 || leaf_max_tokens > self.cfg.leaf_max_tokens {
+        if !(1..=self.cfg.leaf_max_tokens).contains(&leaf_max_tokens) {
             return Err(StrataError::InvalidInput(format!(
                 "leaf_max_tokens must be between 1 and {} (STRATA_LEAF_MAX_TOKENS), got \
                  {leaf_max_tokens}",
@@ -1648,8 +1648,8 @@ fn build_plan(
         .iter()
         .map(|d| d.chunk_count)
         .fold(0_i64, i64::saturating_add);
-    let k_tokens = total_tokens.div_ceil(leaf_max_tokens).max(1);
-    let k_chunks = total_chunks.div_ceil(leaf_max_chunks).max(1);
+    let k_tokens = total_tokens / leaf_max_tokens + i64::from(total_tokens % leaf_max_tokens != 0);
+    let k_chunks = total_chunks / leaf_max_chunks + i64::from(total_chunks % leaf_max_chunks != 0);
     let k = usize::try_from(k_tokens.max(k_chunks))
         .unwrap_or(usize::MAX)
         .clamp(1, n);
