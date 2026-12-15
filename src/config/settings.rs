@@ -81,9 +81,10 @@ pub struct Config {
     /// `hnsw.ef_search` for the dense searches (`STRATA_HNSW_EF_SEARCH`, default 100, 1..=1000):
     /// candidates per HNSW scan step; higher = better recall, slower scan.
     pub hnsw_ef_search: u32,
-    /// Leaf sets of at most this many chunks are searched exactly, without the HNSW index
-    /// (`STRATA_EXACT_SCAN_MAX_CHUNKS`, default 5000, at most 1000000; 0 = always HNSW). See
-    /// `db::search::choose_dense_path`.
+    /// A leaf set whose every leaf holds at most this many chunks is searched exactly (in
+    /// threshold-bounded buckets), without the HNSW index (`STRATA_EXACT_SCAN_MAX_CHUNKS`,
+    /// default 5000, at most 1000000; 0 = always HNSW). A leaf over the threshold uses HNSW. See
+    /// `db::search::exact_buckets`.
     pub exact_scan_max_chunks: u64,
     /// Fuse an English-stemmed lexical list as a third RRF list (`STRATA_LEXICAL_STEM`, default
     /// false): "cranes" then matches "crane". English-only; migration 0027 added the stored
