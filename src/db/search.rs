@@ -1,7 +1,8 @@
 //! Leaf-scoped chunk search queries. The dense search runs one of two paths (`DensePath`): the
-//! HNSW index on `chunks.embedding` (migration 0009, spec §8.3), or, for a leaf set of at most
-//! `STRATA_EXACT_SCAN_MAX_CHUNKS` chunks, an exact scan with index scans off (bitmap on the
-//! `store_id` btree, then a sort), see `choose_dense_path`.
+//! HNSW index on `chunks.embedding` (migration 0009, spec §8.3), or exact scans with index scans
+//! off (bitmap on the `store_id` btree, then a sort) for leaf sets whose every leaf fits
+//! `STRATA_EXACT_SCAN_MAX_CHUNKS`; such sets are split into threshold-bounded buckets by
+//! `exact_buckets` and merged by similarity.
 
 use pgvector::Vector;
 use serde_json::{Map, Value};
@@ -148,8 +149,9 @@ pub const DEFAULT_EF_SEARCH: u32 = 100;
 pub const MIN_EF_SEARCH: u32 = 1;
 pub const MAX_EF_SEARCH: u32 = 1000;
 
-/// `STRATA_EXACT_SCAN_MAX_CHUNKS` when unset: leaf sets of at most this many chunks are searched
-/// exactly. The scale harness (`scripts/scale_harness/out/tables.md`) measured, at ~1M chunks dim 256,
+/// `STRATA_EXACT_SCAN_MAX_CHUNKS` when unset: a leaf at most this large is exact-scanned; a leaf
+/// set whose every leaf fits is split into exact buckets even when the sum exceeds the threshold.
+/// The scale harness (`scripts/scale_harness/out/tables.md`) measured, at ~1M chunks dim 256,
 /// the HNSW path on a 61-chunk tenant leaf set at recall@10 0.66–0.71 with 75–82% short results (the
 /// planner estimates the `ARRAY(subquery)` leaf filter at ~5,040 rows whatever its real size, so it
 /// always takes the index, and the filtered iterative scan runs out of memory budget first). At the
@@ -178,8 +180,9 @@ impl DensePath {
     }
 }
 
-/// Exact when the leaf set holds at most `exact_max_chunks` chunks; `exact_max_chunks = 0`
-/// disables the exact path (always HNSW).
+/// Exact when the leaf set holds at most `exact_max_chunks` chunks (the legacy single-set rule;
+/// `search_pass` now buckets a set whose every leaf fits). `exact_max_chunks = 0` disables the
+/// exact path (always HNSW).
 pub fn choose_dense_path(chunks: i64, exact_max_chunks: u64) -> DensePath {
     if exact_max_chunks > 0 && u64::try_from(chunks).is_ok_and(|n| n <= exact_max_chunks) {
         DensePath::Exact
@@ -207,6 +210,58 @@ pub async fn leaf_set_chunks(
     .fetch_one(pool)
     .await?;
     Ok(n)
+}
+
+/// Per-leaf `content_chunks` for `owners`' `leaves` (migration 0020 keeps the counts exact).
+/// Unauthorised or missing leaves are absent, exactly like [`leaf_set_chunks`] counting them 0.
+pub async fn leaf_chunk_counts(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+) -> Result<Vec<(Uuid, i64)>> {
+    if leaves.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT id, content_chunks FROM stores WHERE id = ANY($1) AND tenant = ANY($2)",
+    )
+    .bind(leaves)
+    .bind(owners)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Splits `counts` into exact-scan buckets, each holding at most `exact_max_chunks` chunks.
+/// `None` when `exact_max_chunks` is 0 or any leaf alone exceeds the threshold: the caller then
+/// keeps the HNSW path for the whole group. A leaf with no chunks contributes no bucket.
+pub fn exact_buckets(counts: &[(Uuid, i64)], exact_max_chunks: u64) -> Option<Vec<Vec<Uuid>>> {
+    if exact_max_chunks == 0 {
+        return None;
+    }
+    let mut buckets: Vec<Vec<Uuid>> = Vec::new();
+    let mut cur: Vec<Uuid> = Vec::new();
+    let mut cur_chunks = 0u64;
+    for (id, chunks) in counts {
+        let n = u64::try_from(*chunks).unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        if n > exact_max_chunks {
+            return None;
+        }
+        if !cur.is_empty() && cur_chunks.saturating_add(n) > exact_max_chunks {
+            buckets.push(std::mem::take(&mut cur));
+            cur_chunks = 0;
+        }
+        cur.push(*id);
+        cur_chunks = cur_chunks.saturating_add(n);
+    }
+    if !cur.is_empty() {
+        buckets.push(cur);
+    }
+    Some(buckets)
 }
 
 /// For the rest of the current transaction: the planner may not use index scans, so the dense
@@ -402,4 +457,34 @@ pub async fn fetch_chunks(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(n: usize) -> Vec<Uuid> {
+        (0..n).map(|_| Uuid::now_v7()).collect()
+    }
+
+    #[test]
+    fn exact_buckets_splits_by_the_threshold_and_rejects_an_oversized_leaf() {
+        let ids = ids(4);
+        let counts = vec![(ids[0], 1), (ids[1], 1), (ids[2], 1), (ids[3], 0)];
+        assert_eq!(
+            exact_buckets(&counts, 2),
+            Some(vec![vec![ids[0], ids[1]], vec![ids[2]]])
+        );
+        assert_eq!(
+            exact_buckets(&counts, 3),
+            Some(vec![vec![ids[0], ids[1], ids[2]]])
+        );
+        assert_eq!(exact_buckets(&counts, 0), None);
+        assert_eq!(
+            exact_buckets(&[(ids[0], 2)], 1),
+            None,
+            "a 2-chunk leaf is too large"
+        );
+        assert_eq!(exact_buckets(&[], 10), Some(vec![]));
+    }
 }

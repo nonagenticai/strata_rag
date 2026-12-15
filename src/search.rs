@@ -1,5 +1,5 @@
-//! Leaf search: dense (HNSW, or exact for a leaf set of at most `STRATA_EXACT_SCAN_MAX_CHUNKS`
-//! chunks) + Postgres full-text, fused by RRF, an optional per-document diversity cap, then
+//! Leaf search: dense (HNSW, or exact buckets when every selected leaf fits
+//! `STRATA_EXACT_SCAN_MAX_CHUNKS`) + Postgres full-text, fused by RRF, an optional per-document diversity cap, then
 //! cross-encoder rerank of at least `top_k` fused rows — every returned row carries a rerank score
 //! (spec §6.3–6.4, stitching note 9). With platform packs among the leaves, tenant-over-platform
 //! precedence (`crate::precedence`) is applied around the rerank (`Precedence`).
@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
-    choose_dense_path, dense_search_path, fetch_chunks, leaf_set_chunks, lexical_search,
-    lexical_stem_search,
+    choose_dense_path, dense_search_path, exact_buckets, fetch_chunks, leaf_chunk_counts,
+    leaf_set_chunks, lexical_search, lexical_stem_search,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -535,25 +535,76 @@ async fn search_pass(
     let dense_fut =
         futures_util::future::try_join_all(groups.iter().enumerate().map(|(i, g)| async move {
             let t = Instant::now();
-            let path = match paths {
-                Some(p) => p[i],
+            let (lists, path) = match paths {
+                Some(p) => {
+                    let path = p[i];
+                    let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
+                        dense_search_path(pool, owners, g.leaves, v, limit, filter, ef_search, path)
+                    }))
+                    .await?;
+                    (lists, path)
+                }
                 None => {
-                    let path = if exact_max_chunks == 0 {
-                        DensePath::Hnsw // no count needed
+                    // A leaf set made only of bounded leaves is exact-scanned in buckets, even
+                    // when the sum of its leaves exceeds the threshold. One global filtered HNSW
+                    // query over the same leaves loses recall on small sets; each bucket is a
+                    // small exact scan and the candidate lists merge by similarity.
+                    let buckets = if exact_max_chunks == 0 {
+                        None
                     } else {
-                        choose_dense_path(
-                            leaf_set_chunks(pool, owners, g.leaves).await?,
-                            exact_max_chunks,
-                        )
+                        let counts = leaf_chunk_counts(pool, owners, g.leaves).await?;
+                        exact_buckets(&counts, exact_max_chunks)
                     };
-                    crate::metrics::record_dense_path(path);
-                    path
+                    if let Some(buckets) = buckets {
+                        crate::metrics::record_dense_path(DensePath::Exact);
+                        let mut all = Vec::with_capacity(g.q_vecs.len());
+                        for v in g.q_vecs {
+                            let mut best: HashMap<Uuid, f32> = HashMap::new();
+                            for bucket in buckets.iter().filter(|b| !b.is_empty()) {
+                                let rows = dense_search_path(
+                                    pool,
+                                    owners,
+                                    bucket,
+                                    v,
+                                    limit,
+                                    filter,
+                                    ef_search,
+                                    DensePath::Exact,
+                                )
+                                .await?;
+                                for (id, sim) in rows {
+                                    let entry = best.entry(id).or_insert(f32::NEG_INFINITY);
+                                    if sim > *entry {
+                                        *entry = sim;
+                                    }
+                                }
+                            }
+                            let mut list: Vec<(Uuid, f32)> = best.into_iter().collect();
+                            list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                            list.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                            all.push(list);
+                        }
+                        (all, DensePath::Exact)
+                    } else {
+                        let path = if exact_max_chunks == 0 {
+                            DensePath::Hnsw // no count needed
+                        } else {
+                            choose_dense_path(
+                                leaf_set_chunks(pool, owners, g.leaves).await?,
+                                exact_max_chunks,
+                            )
+                        };
+                        crate::metrics::record_dense_path(path);
+                        let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
+                            dense_search_path(
+                                pool, owners, g.leaves, v, limit, filter, ef_search, path,
+                            )
+                        }))
+                        .await?;
+                        (lists, path)
+                    }
                 }
             };
-            let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
-                dense_search_path(pool, owners, g.leaves, v, limit, filter, ef_search, path)
-            }))
-            .await?;
             Ok::<_, StrataError>((
                 lists,
                 GroupSearch {
