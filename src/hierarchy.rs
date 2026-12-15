@@ -142,7 +142,7 @@ struct BuildOptions {
     delete_source: bool,
 }
 
-const JOB_COLS: &str = "id, source_store, state, phase, leaf_ids, leaf_max_tokens, \
+const JOB_COLS: &str = "id, source_store, source_name, state, phase, leaf_ids, leaf_max_tokens, \
                         leaf_max_chunks, router_fanout, seed, delete_source, embed_model, \
                         source_digest, target_root, documents_total, documents_done, nodes_total, \
                         nodes_done, error, started_at, finished_at";
@@ -151,6 +151,7 @@ const JOB_COLS: &str = "id, source_store, state, phase, leaf_ids, leaf_max_token
 struct JobRow {
     id: Uuid,
     source_store: Uuid,
+    source_name: String,
     state: String,
     phase: String,
     leaf_ids: Vec<Uuid>,
@@ -175,6 +176,7 @@ fn job_from_row(row: &PgRow) -> Result<JobRow> {
     Ok(JobRow {
         id: row.try_get("id")?,
         source_store: row.try_get("source_store")?,
+        source_name: row.try_get("source_name")?,
         state: row.try_get("state")?,
         phase: row.try_get("phase")?,
         leaf_ids: row.try_get("leaf_ids")?,
@@ -473,13 +475,16 @@ impl Engine {
         self.check_tenant_jobs(&mut tx, tenant).await?;
         sqlx::query(
             "INSERT INTO hierarchy_jobs \
-             (id, tenant, source_store, state, phase, leaf_ids, leaf_max_tokens, leaf_max_chunks, \
-              router_fanout, seed, delete_source, embed_model, source_digest, documents_total) \
-             VALUES ($1, $2, $3, 'running', 'vectorize', $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             (id, tenant, source_store, source_name, state, phase, leaf_ids, leaf_max_tokens, \
+              leaf_max_chunks, router_fanout, seed, delete_source, embed_model, source_digest, \
+              documents_total) \
+             VALUES ($1, $2, $3, $4, 'running', 'vectorize', $5, $6, $7, $8, $9, $10, $11, $12, \
+                     $13)",
         )
         .bind(job)
         .bind(tenant.id())
         .bind(source)
+        .bind(&src.name)
         .bind(leaf_ids.as_slice())
         .bind(options.leaf_max_tokens)
         .bind(options.leaf_max_chunks)
@@ -1049,7 +1054,16 @@ impl Engine {
             let batch: Vec<usize> = missing.drain(..take).collect();
             let texts: Vec<String> = batch
                 .iter()
-                .map(|&i| desc_text(&nodes[i].name, &nodes[i].description))
+                .map(|&i| {
+                    let node = &nodes[i];
+                    if node.parent_key.is_none() {
+                        // The new root takes the source root's name at the swap; embed that final
+                        // name, not the plan's temporary key.
+                        desc_text(&job_row.source_name, &node.description)
+                    } else {
+                        desc_text(&node.name, &node.description)
+                    }
+                })
                 .collect();
             let vecs = inf.embed(texts).await?;
             if vecs.len() != batch.len() {
@@ -1115,8 +1129,10 @@ impl Engine {
                     let stride = (node.chunk_count / SAMPLE_CHUNKS).max(1);
                     let sample_rows = sqlx::query(
                         "SELECT s.text, s.title, s.embedding FROM ( \
-                           SELECT c.id AS cid, c.text, d.title, c.embedding, \
-                                  row_number() OVER (ORDER BY c.id) AS rn \
+                           SELECT c.text, d.title, c.embedding, \
+                                  row_number() OVER ( \
+                                    ORDER BY encode(d.content_hash, 'hex'), c.ord \
+                                  ) AS rn \
                            FROM hierarchy_job_docs jd \
                            JOIN chunks c ON c.document_id = jd.document_id \
                            JOIN documents d ON d.id = c.document_id \
@@ -1291,7 +1307,7 @@ impl Engine {
             }
             Err(e) => return Err(e),
         };
-        if source_row.parent_id.is_some() {
+        if source_row.parent_id.is_some() || source_row.name != job_row.source_name {
             return Err(changed_meanwhile(job_row.source_store));
         }
         crate::db::platform::assert_writable(&mut *tx, job_row.source_store).await?;
@@ -1486,7 +1502,7 @@ impl Engine {
                     "INSERT INTO chunks \
                      (id, document_id, store_id, ord, text, token_count, page_start, page_end, \
                       embedding) \
-                     SELECT gen_random_uuid(), $1, $2, ord, text, token_count, page_start, \
+                     SELECT uuidv7(), $1, $2, ord, text, token_count, page_start, \
                             page_end, embedding \
                      FROM chunks WHERE document_id = $3 ORDER BY ord",
                 )

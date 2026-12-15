@@ -18,6 +18,7 @@ CREATE TABLE hierarchy_jobs (
   id              uuid        PRIMARY KEY,
   tenant          uuid        NOT NULL,
   source_store    uuid        NOT NULL,
+  source_name     text        NOT NULL,
   state           text        NOT NULL CHECK (state IN ('running', 'done', 'failed')),
   phase           text        NOT NULL DEFAULT 'vectorize'
                               CHECK (phase IN ('vectorize', 'cluster', 'summaries', 'finalize', 'done')),

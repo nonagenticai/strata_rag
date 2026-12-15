@@ -287,6 +287,18 @@ async fn builds_deterministic_tree_copies_vectors_generates_summaries_and_swaps_
     let new_view = engine.get_store(tn(), new_root).await.expect("new root");
     assert_eq!(new_view.name, "library");
     assert_eq!(new_view.kind, StoreKind::Router);
+    // The root's description vector embeds its final (swapped) name, not a temporary build key.
+    let root_row = sqlx::query("SELECT description, desc_vec FROM stores WHERE id = $1")
+        .bind(new_root)
+        .fetch_one(&engine.pool)
+        .await
+        .expect("root row");
+    let root_description: String = root_row.get("description");
+    let root_desc_vec: Vector = root_row.get("desc_vec");
+    let mut expected = FakeEmbedder
+        .embed(&[strata_rag::engine::desc_text("library", &root_description)])
+        .expect("embed");
+    assert_eq!(root_desc_vec.to_vec(), expected.remove(0));
     let old_view = engine.get_store(tn(), src.root).await.expect("old root");
     assert!(
         old_view.name.starts_with("library (previous "),
