@@ -26,7 +26,7 @@ from typing import Any
 
 import httpx
 
-ROUTE_MODES = ("embed", "laya", "hybrid")
+ROUTE_MODES = ("embed", "laya", "hybrid", "hierarchical")
 ASK_STRATEGIES = ("single", "scaffold", "multi_hop")
 
 
@@ -156,6 +156,7 @@ class StrataClient:
         min_score: float | None = None,
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
+        max_leaves: int | None = None,
         instructions: str | None = None,
         strategy: str | None = None,
     ) -> dict[str, Any]:
@@ -166,7 +167,9 @@ class StrataClient:
             "root_id": root_id,
             "max_tokens": max_tokens,
         }
-        _retrieval_knobs(body, beam, min_score, max_chunks_per_document, rerank_candidates)
+        _retrieval_knobs(
+            body, beam, min_score, max_chunks_per_document, rerank_candidates, max_leaves
+        )
         if instructions is not None:
             body["instructions"] = instructions
         if strategy is not None:
@@ -184,6 +187,7 @@ class StrataClient:
         min_score: float | None = None,
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
+        max_leaves: int | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "query": question,
@@ -191,7 +195,9 @@ class StrataClient:
             "route_mode": route_mode,
             "root_id": root_id,
         }
-        _retrieval_knobs(body, beam, min_score, max_chunks_per_document, rerank_candidates)
+        _retrieval_knobs(
+            body, beam, min_score, max_chunks_per_document, rerank_candidates, max_leaves
+        )
         return (await self._req("POST", "/api/query", json=body)).json()
 
     async def update_store(
@@ -228,6 +234,7 @@ def _retrieval_knobs(
     min_score: float | None,
     max_chunks_per_document: int | None,
     rerank_candidates: int | None,
+    max_leaves: int | None = None,
 ) -> None:
     """Add the optional query knobs. Omitted means the server's deployment default; the server
     clamps them downwards, so these can only tighten."""
@@ -239,6 +246,8 @@ def _retrieval_knobs(
         body["max_chunks_per_document"] = max_chunks_per_document
     if rerank_candidates is not None:
         body["rerank_candidates"] = rerank_candidates
+    if max_leaves is not None:
+        body["max_leaves"] = max_leaves
 
 
 def delete_store_sync(
