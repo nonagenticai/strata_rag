@@ -1,0 +1,537 @@
+{
+  "erb_repo": "/Users/georgedekker/src/EnterpriseRAG-Bench",
+  "command": [
+    "/Users/georgedekker/src/EnterpriseRAG-Bench/.venv/bin/python",
+    "-m",
+    "src.scripts.answer_evaluation.metrics_based_eval",
+    "--answers-file",
+    "/private/tmp/strata-bench/runs/arm60-102/answers.jsonl",
+    "--questions-file",
+    "/private/tmp/strata-bench/erb-subset-60.jsonl",
+    "--results-file",
+    "/private/tmp/strata-bench/runs/arm60-102/erb_results.json",
+    "--updated-questions-file",
+    "/private/tmp/strata-bench/runs/arm60-102/questions_updated.jsonl",
+    "--no-correction",
+    "--skip-citation-stripping",
+    "--parallelism",
+    "8"
+  ],
+  "results_file": "/private/tmp/strata-bench/runs/arm60-102/erb_results.json",
+  "aggregate_stats": {
+    "total_questions": 60,
+    "completed_questions": 60,
+    "skipped_rows": 0,
+    "num_corrected_questions": 0,
+    "average_correctness_pct": 65.0,
+    "average_completeness_pct": 63.05,
+    "combined_correctness_completeness_score": 50.57,
+    "average_recall_pct": 94.79,
+    "average_invalid_extra_docs": 6.87
+  },
+  "question_type_stats": {
+    "project_related": {
+      "count": 40,
+      "average_correctness_pct": 70.0,
+      "average_completeness_pct": 67.74,
+      "combined_correctness_completeness_score": 53.51,
+      "average_recall_pct": 98.09,
+      "average_invalid_extra_docs": 6.42
+    },
+    "completeness": {
+      "count": 20,
+      "average_correctness_pct": 55.0,
+      "average_completeness_pct": 53.67,
+      "combined_correctness_completeness_score": 44.69,
+      "average_recall_pct": 88.17,
+      "average_invalid_extra_docs": 7.75
+    }
+  },
+  "question_scores": [
+    {
+      "question_id": "qst_0341",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 80.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 14
+    },
+    {
+      "question_id": "qst_0342",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 80.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 4
+    },
+    {
+      "question_id": "qst_0343",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 75.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0344",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 40.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 7
+    },
+    {
+      "question_id": "qst_0345",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 62.5,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 12
+    },
+    {
+      "question_id": "qst_0346",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 85.71,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0347",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 7
+    },
+    {
+      "question_id": "qst_0348",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0349",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 7
+    },
+    {
+      "question_id": "qst_0350",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0351",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 54.55,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0352",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 93.33,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 7
+    },
+    {
+      "question_id": "qst_0353",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0354",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 66.67,
+      "document_recall_pct": 87.5,
+      "invalid_extra_docs": 6
+    },
+    {
+      "question_id": "qst_0355",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 71.43,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0356",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 75.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0357",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 3
+    },
+    {
+      "question_id": "qst_0358",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 40.0,
+      "document_recall_pct": 75.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0359",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 50.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 2
+    },
+    {
+      "question_id": "qst_0360",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0361",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 90.91,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 4
+    },
+    {
+      "question_id": "qst_0362",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 53.85,
+      "document_recall_pct": 88.89,
+      "invalid_extra_docs": 4
+    },
+    {
+      "question_id": "qst_0363",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 72.73,
+      "document_recall_pct": 83.33,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0364",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 50.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 5
+    },
+    {
+      "question_id": "qst_0365",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 38.46,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 2
+    },
+    {
+      "question_id": "qst_0366",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 42.86,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 1
+    },
+    {
+      "question_id": "qst_0367",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 41.18,
+      "document_recall_pct": 88.89,
+      "invalid_extra_docs": 4
+    },
+    {
+      "question_id": "qst_0368",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 80.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0369",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 77.78,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 5
+    },
+    {
+      "question_id": "qst_0370",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 58.33,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 7
+    },
+    {
+      "question_id": "qst_0371",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 90.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 7
+    },
+    {
+      "question_id": "qst_0372",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 69.23,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 3
+    },
+    {
+      "question_id": "qst_0373",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 90.91,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 5
+    },
+    {
+      "question_id": "qst_0374",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 53.85,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 6
+    },
+    {
+      "question_id": "qst_0375",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 69.23,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0376",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 69.23,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0377",
+      "question_type": "project_related",
+      "answer_correct": true,
+      "completeness_pct": 26.67,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 1
+    },
+    {
+      "question_id": "qst_0378",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 0.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 4
+    },
+    {
+      "question_id": "qst_0379",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 0.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 2
+    },
+    {
+      "question_id": "qst_0380",
+      "question_type": "project_related",
+      "answer_correct": false,
+      "completeness_pct": 60.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 2
+    },
+    {
+      "question_id": "qst_0431",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 0.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0432",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 0.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 1
+    },
+    {
+      "question_id": "qst_0433",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 75.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0434",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 0.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 7
+    },
+    {
+      "question_id": "qst_0435",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 9
+    },
+    {
+      "question_id": "qst_0436",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 50.0,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0437",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 50.0,
+      "document_recall_pct": 77.78,
+      "invalid_extra_docs": 4
+    },
+    {
+      "question_id": "qst_0438",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 66.67,
+      "invalid_extra_docs": 8
+    },
+    {
+      "question_id": "qst_0439",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 0.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 13
+    },
+    {
+      "question_id": "qst_0440",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 42.86,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 11
+    },
+    {
+      "question_id": "qst_0441",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 46.67,
+      "document_recall_pct": 83.33,
+      "invalid_extra_docs": 6
+    },
+    {
+      "question_id": "qst_0442",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 47.83,
+      "document_recall_pct": 87.5,
+      "invalid_extra_docs": 9
+    },
+    {
+      "question_id": "qst_0443",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 5
+    },
+    {
+      "question_id": "qst_0444",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 11.63,
+      "document_recall_pct": 66.67,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0445",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 67.5,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 6
+    },
+    {
+      "question_id": "qst_0446",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 75.0,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 3
+    },
+    {
+      "question_id": "qst_0447",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 81.82,
+      "document_recall_pct": 100.0,
+      "invalid_extra_docs": 9
+    },
+    {
+      "question_id": "qst_0448",
+      "question_type": "completeness",
+      "answer_correct": true,
+      "completeness_pct": 100.0,
+      "document_recall_pct": 85.71,
+      "invalid_extra_docs": 10
+    },
+    {
+      "question_id": "qst_0449",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 75.0,
+      "document_recall_pct": 83.33,
+      "invalid_extra_docs": 6
+    },
+    {
+      "question_id": "qst_0450",
+      "question_type": "completeness",
+      "answer_correct": false,
+      "completeness_pct": 0.0,
+      "document_recall_pct": 62.5,
+      "invalid_extra_docs": 12
+    }
+  ],
+  "n_questions": 60,
+  "finished_at": "2026-12-15T06:43:00.861121+00:00",
+  "no_correction": true,
+  "skip_citation_stripping": true,
+  "score_file": "/private/tmp/strata-bench/runs/arm60-102/score.json"
+}

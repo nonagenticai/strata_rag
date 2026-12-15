@@ -1,3 +1,116 @@
+# EnterpriseRAG-Bench — 2026-12-15 (image `0211bd9`, 60-question weak-category subset, official scorer)
+
+The 2026-12-15 session's measurement record. Final main is `ad95c8e`: it carries `#99`
+(coverage prompt + missing-information plan steps) and reverts `#102` (`#104`), whose net effect
+on answer quality was negative (recorded below). The server binary of `ad95c8e` is identical to
+`sha-0211bd9`, the image measured here. Raw artifacts: `results/2026-12-15/`
+(`erb-subset60-base/`, `erb-subset60-102/`, `erb-judge-controls.json`).
+
+Judge controls (4 questions, official scorer through `judge_shim.py`, local-llm): positive 4/4
+(bound ≥2), negative 0/4 (bound ≤2), citation-only 0/4 (bound ≤0) — all pass.
+
+## Subset result — completeness + project_related (60 questions, 284 gold docs)
+
+The subset is the 20 `completeness` and 40 `project_related` rows of the committed 500-question
+fixture (the two weakest categories), ingested as their 284 gold documents (`--ingest gold`),
+asked with `strategy: multi_hop`, top_k 10, hybrid, max_tokens 1024, concurrency 4, 0 error rows.
+The previous record's per-question results (`results/2026-12-14-u3`, image `d001ce2`) were
+recomputed on the same 60 questions for the paired comparison:
+
+| metric (60 questions) | 2026-12-14 (`d001ce2`) | 2026-12-15 (`0211bd9`, #99) | delta |
+|---|---:|---:|---:|
+| average correctness | 70.00 % | 70.00 % | 0.00 |
+| average completeness | 62.81 % | **64.44 %** | +1.63 |
+| combined (Overall Score) | 50.13 | **52.59** | +2.46 |
+| average document recall (gold scope) | 85.49 % | 85.70 % | +0.21 |
+| average invalid extra docs (gold scope) | 4.58 | 3.78 | −0.80 |
+| `completeness` category: correctness / completeness / combined | 45.0 / 52.4 / 33.6 | **50.0 / 57.6 / 38.3** | +5.0 / +5.2 / +4.7 |
+| `project_related` category: correctness / completeness / combined | 82.5 / 68.0 / 58.4 | 80.0 / 67.9 / 59.7 | −2.5 / −0.1 / +1.3 |
+
+Paired correctness against the prior record: 5 W / 5 L / 50 T, exact sign test p = 1.0 (60
+questions is a small sample; the completeness-category gain is 3 W / 2 L). The judge is the same
+self-graded `local-llm` instrument (`--no-correction --skip-citation-stripping`); gold-scope
+recall/extra-docs are not leaderboard-comparable. Cross-date caveats apply; judge controls pass.
+
+## Negative arm — `#102` multi_hop step document coverage (reverted in `#104`)
+
+`#102` changed multi-hop step queries to `top_k = 5, max_chunks_per_document = 1`. Measured on
+the same 60 questions, same image family (`sha-405af51` vs `sha-0211bd9` parent):
+
+| metric | base (`0211bd9`) | #102 (`405af51`) | delta |
+|---|---:|---:|---:|
+| document recall (per row mean) | 0.857 | **0.948** | +0.091 |
+| mean documents retrieved | 7.80 | 11.45 | +3.65 |
+| average correctness | 70.00 % | 65.00 % | −5.00 |
+| average completeness | 64.44 % | 63.05 % | −1.39 |
+| combined | 52.59 | 50.57 | −2.02 |
+| `project_related` correctness | 80.0 % | 70.0 % | −10.0 |
+| `completeness` combined | 38.3 | 44.7 | +6.4 |
+
+Paired correctness 5 W / 8 L / 47 T, p = 0.58. More documents in the answer context improved
+document recall and the completeness category but confused `project_related` answers (wrong
+specifics chosen from added passages), so the change was reverted in `#104` and recorded here.
+Raw artifacts: `results/2026-12-15/erb-subset60-102/`.
+
+## U0 — full-corpus measurement (2026-12-15) and why it stays un-run
+
+The full 511,962-document corpus is 2,464,987,973 characters. The 722 unique gold documents (one
+corpus row is a duplicate dsid; the harness keeps the first occurrence and skips the second) are
+4,730,141 characters / 1,320,325 tokens (3.58 chars/token), projecting the corpus to ~688 M tokens (~55 h at the measured embedding
+ceiling, longer with chunk overlap).
+
+Embedding-service throughput sweep (`mlx-api-text` bge-m3, 354-token texts, held fixed):
+
+| batch | concurrency | tokens/s |
+|---:|---:|---:|
+| 1 | 1 | 3,045 |
+| 4 | 1 | 3,291 |
+| 8 | 1 | 3,373 |
+| 32 | 1 | 3,453 |
+| 64 | 1 | 3,466 |
+| 1 | 4 | 3,422 |
+| 1 | 8 | 3,408 |
+| 32 | 2 | 3,481 |
+| 32 | 4 | 3,489 |
+
+Throughput saturates at ~3.45 k tokens/s regardless of batch size (1–64) and concurrency (1–8):
+the ceiling is the embedding service, not the request shape or client. At that ceiling the
+~688 M tokens need **~55 h raw / ~63 h with chunk overlap** — a multi-day ingest that is still
+the blocker for a full-corpus ERB run, and is outside this repository.
+
+App-side ingest profile (tiny ~70-token documents, so embedding does not dominate): 1 leaf
+p50 215 ms; 50 leaves 229 ms; 200 leaves 190 ms; concurrency 8: 1 leaf 11.6 docs/s, 20 leaves
+19.7 docs/s. A 200-leaf router adds no measurable scan penalty; the leaf row lock is the only
+serialization (removed by multi-leaf sharding). Real per-document ingest of the 722 gold documents took 559.1 s (1.29 docs/s): 2,361 doc-tokens/s,
+68 % of the 3,450-token/s ceiling (the 2026-12-14 run at 525.1 s gives 2,515 doc-tokens/s, 73 %;
+chunk overlap adds ~10–15 % more embed tokens). Cross-document batching/rollup changes (U1/U2)
+could therefore cut ingest wall time by up to ~30 % (e.g. ~75 h → ~55 h), but cannot move the
+service ceiling that dominates; they were not landed because the embedding service remains the
+blocker.
+
+ERB retrieval-only doc-recall sweep on the 60 weak-category questions (gold store, single-pass
+`/api/query`, no generation; concurrency 2, retries on transient rerank 503):
+
+| top_k | max_chunks_per_document | completeness recall (full) | project_related recall (full) | all-60 mean |
+|---:|---:|---:|---:|---:|
+| 10 (baseline) | 3 (default) | 0.621 (4/20) | 0.859 (24/40) | 0.780 |
+| 10 | 1 | 0.645 (4/20) | 0.934 (28/40) | 0.838 |
+| 10 | 2 | 0.630 (4/20) | 0.896 (27/40) | 0.807 |
+| 20 | 1 | **0.686** (4/20) | **1.000** (40/40) | **0.895** |
+| 20 | 2 | 0.666 (4/20) | 0.956 (33/40) | 0.859 |
+
+Distinct documents (not more chunks) raise gold-document recall; the generation step does not
+convert that into correctness when the context grows (see the `#102` arm), so the knob sweep is
+recorded and not adopted as a default.
+
+Multi-leaf tree sharding for the full corpus landed in `#101` (`--tree`: root router →
+source-type routers → char-budgeted leaves, title-based descriptions, leaf-aware resume,
+root-routed asks, recursive cleanup). A full-corpus ingest was not started because the measured
+embedding wall (~63 h) exceeds any session window; the harness is ready to run it where the
+embedding capacity exists.
+
+---
+
 # EnterpriseRAG-Bench — 2026-12-14 (image `d001ce2`, 500 questions, gold scope, official scorer)
 
 The 2026-12-14 re-run on `#97` (multi_hop step re-routing + merged-evidence rerank): the same

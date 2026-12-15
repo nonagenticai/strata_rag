@@ -1,0 +1,42 @@
+U0 measurements 2026-12-15 (transcribed from session logs; raw logs: /tmp/strata-bench/u0-*.log, u0-erb-base.log)
+
+== embed throughput sweep (mlx-api-text bge-m3; 354-token texts) ==
+tokens_per_text=354
+batch=1 conc=1 texts=16 wall_ms=1860 tokens=5664 tok_per_s=3045
+batch=2 conc=1 texts=16 wall_ms=1806 tokens=5664 tok_per_s=3136
+batch=4 conc=1 texts=16 wall_ms=1721 tokens=5664 tok_per_s=3291
+batch=8 conc=1 texts=24 wall_ms=2519 tokens=8496 tok_per_s=3373
+batch=16 conc=1 texts=32 wall_ms=3301 tokens=11328 tok_per_s=3432
+batch=32 conc=1 texts=64 wall_ms=6562 tokens=22656 tok_per_s=3453
+batch=64 conc=1 texts=64 wall_ms=6536 tokens=22656 tok_per_s=3466
+batch=1 conc=4 texts=16 wall_ms=1655 tokens=5664 tok_per_s=3422
+batch=1 conc=8 texts=16 wall_ms=1662 tokens=5664 tok_per_s=3408
+batch=32 conc=2 texts=64 wall_ms=6509 tokens=22656 tok_per_s=3481
+batch=32 conc=4 texts=128 wall_ms=12988 tokens=45312 tok_per_s=3489
+
+== app ingest overhead profile (tiny ~70-token docs) ==
+seq-1leaf: leaves=1 docs=20 conc=1 wall=4.34s docs/s=4.6 p50=215ms p95=288ms
+seq-50leaf: leaves=50 docs=50 conc=1 wall=12.50s docs/s=4.0 p50=229ms p95=413ms
+seq-200leaf: leaves=200 docs=200 conc=1 wall=42.22s docs/s=4.7 p50=190ms p95=327ms
+c8-1leaf: leaves=1 docs=40 conc=8 wall=3.46s docs/s=11.6 p50=534ms p95=1628ms
+c8-20leaf: leaves=20 docs=40 conc=8 wall=2.03s docs/s=19.7 p50=341ms p95=564ms
+
+== ERB gold-store ingestion (u0-erb-base) ==
+[enterpriserag 04:35:18] ingest: {'mode': 'gold', 'n_documents_seen': 723, 'n_unique_dsids': 722, 'resumed': 0, 'created': 722, 'existing': 0, 'n_documents_indexed': 722, 'collision_docs': 0, 'collided_dsids': 0, 'seconds': 559.1, 'checkpoint_file': '/tmp/strata-bench/runs/u0-erb-base/ingest_checkpoint.jsonl', 'gold_docs_expected': 722, 'gold_docs_found': 722, 'gold_docs_missing': 0}
+
+== retrieval sweep (60 weak-category questions) ==
+== baseline top_k=10 mcpd=None rerank=None errors=0 doc_recall_all=0.78 p50=5166ms p95=7487ms
+   completeness                 mean=0.621 full=4/20
+   project_related              mean=0.859 full=24/40
+== k20-mcpd1 top_k=20 mcpd=1 rerank=None errors=0 doc_recall_all=0.895 p50=7474ms p95=15266ms
+   completeness                 mean=0.686 full=4/20
+   project_related              mean=1.0 full=40/40
+== k20-mcpd2 top_k=20 mcpd=2 rerank=None errors=0 doc_recall_all=0.859 p50=9598ms p95=11692ms
+   completeness                 mean=0.666 full=4/20
+   project_related              mean=0.956 full=33/40
+== k10-mcpd1 top_k=10 mcpd=1 rerank=None errors=0 doc_recall_all=0.838 p50=8244ms p95=12271ms
+   completeness                 mean=0.645 full=4/20
+   project_related              mean=0.934 full=28/40
+== k10-mcpd2 top_k=10 mcpd=2 rerank=None errors=0 doc_recall_all=0.807 p50=6841ms p95=12129ms
+   completeness                 mean=0.63 full=4/20
+   project_related              mean=0.896 full=27/40
