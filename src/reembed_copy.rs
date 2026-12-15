@@ -157,7 +157,12 @@ async fn target_is_empty(conn: &mut sqlx::PgConnection, target: &StoreRow) -> Re
             .bind(target.id)
             .fetch_one(&mut *conn)
             .await?;
-    Ok(!docs)
+    let summaries: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM store_summaries WHERE store_id = $1)")
+            .bind(target.id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(!docs && !summaries)
 }
 
 fn not_empty(target: Uuid) -> StrataError {
@@ -531,6 +536,77 @@ impl Engine {
             }
         }
 
+        // store summaries: a deleted one is mirrored by not being copied, a new one is embedded
+        // (or its source vector reused when copy_vectors is set)
+        type SummaryTuple = (
+            Uuid,
+            Uuid,
+            String,
+            i32,
+            String,
+            Option<Vec<u8>>,
+            Option<pgvector::Vector>,
+        );
+        let summary_rows: Vec<SummaryTuple> = sqlx::query_as(
+            "SELECT id, store_id, kind, ord, text, source_digest, \
+                    CASE WHEN $2 THEN embedding END AS embedding \
+             FROM store_summaries WHERE store_id = ANY($1) ORDER BY id",
+        )
+        .bind(member_ids.as_slice())
+        .bind(state.copy_vectors)
+        .fetch_all(&self.pool)
+        .await?;
+        let present_summaries: std::collections::HashSet<Uuid> =
+            summary_rows.iter().map(|r| r.0).collect();
+        state
+            .summaries
+            .retain(|id, _| present_summaries.contains(id));
+        let new_summaries: Vec<&SummaryTuple> = summary_rows
+            .iter()
+            .filter(|r| !state.summaries.contains_key(&r.0))
+            .collect();
+        if !new_summaries.is_empty() {
+            let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(new_summaries.len());
+            if state.copy_vectors {
+                for r in &new_summaries {
+                    let Some(v) = r.6.as_ref() else {
+                        return Err(StrataError::Model(format!(
+                            "summary {} of store {} has no stored vector to copy",
+                            r.0, r.1
+                        )));
+                    };
+                    vecs.push(v.to_vec());
+                }
+            } else {
+                for part in new_summaries.chunks(DEFAULT_REEMBED_BATCH) {
+                    vecs.extend(
+                        inf.embed(part.iter().map(|r| r.4.clone()).collect())
+                            .await?,
+                    );
+                }
+            }
+            if vecs.len() != new_summaries.len() {
+                return Err(StrataError::Model(format!(
+                    "{} embeddings for {} store summaries",
+                    vecs.len(),
+                    new_summaries.len()
+                )));
+            }
+            for (r, v) in new_summaries.into_iter().zip(vecs) {
+                state.summaries.insert(
+                    r.0,
+                    SummaryCopy {
+                        store_id: r.1,
+                        kind: r.2.clone(),
+                        ord: r.3,
+                        text: r.4.clone(),
+                        source_digest: r.5.clone(),
+                        vec: v,
+                    },
+                );
+            }
+        }
+
         // documents: a deleted one is mirrored by not being copied, a new one is embedded
         let present: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM documents WHERE store_id = ANY($1)")
@@ -766,6 +842,29 @@ impl Engine {
         if docs.iter().any(|d| !state.docs.contains_key(&d.id)) {
             return Ok(None);
         }
+        // every summary embedded as it is now (deleted ones are not mirrored)
+        type SummaryCheck = (Uuid, Uuid, String, i32, String);
+        let current_summaries: Vec<SummaryCheck> = sqlx::query_as(
+            "SELECT id, store_id, kind, ord, text FROM store_summaries \
+             WHERE store_id = ANY($1) ORDER BY id",
+        )
+        .bind(member_ids.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, store_id, kind, ord, text) in &current_summaries {
+            let Some(s) = state.summaries.get(id) else {
+                return Ok(None);
+            };
+            if s.store_id != *store_id
+                || s.kind.as_str() != kind.as_str()
+                || s.ord != *ord
+                || s.text.as_str() != text.as_str()
+            {
+                return Ok(None);
+            }
+        }
+        let present_summary_ids: std::collections::HashSet<Uuid> =
+            current_summaries.iter().map(|r| r.0).collect();
 
         // converged: write the mirror, parents first
         let mut mirror: HashMap<Uuid, Uuid> = HashMap::from([(source, target)]);
@@ -821,6 +920,28 @@ impl Engine {
             documents::insert_chunks(&mut tx, new_doc, leaf, &copy.chunks, &copy.vecs).await?;
             written += copy.chunks.len();
         }
+        for id in present_summary_ids {
+            let s = &state.summaries[&id];
+            let new_store = mirror
+                .get(&s.store_id)
+                .copied()
+                .ok_or_else(|| changed_meanwhile(format!("store {}", s.store_id)))?;
+            sqlx::query(
+                "INSERT INTO store_summaries \
+                 (id, store_id, kind, ord, text, embedding, embed_model, source_digest) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(new_store)
+            .bind(&s.kind)
+            .bind(s.ord)
+            .bind(&s.text)
+            .bind(pgvector::Vector::from(s.vec.clone()))
+            .bind(model)
+            .bind(s.source_digest.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
         // rollups deepest first: a router aggregates its children's fresh content_vecs
         created.sort_by_key(|(id, depth)| (std::cmp::Reverse(*depth), *id));
         for (id, _) in &created {
@@ -853,6 +974,17 @@ impl Engine {
     }
 }
 
+/// One source store summary and the vector it will carry in the target's model.
+#[derive(Clone)]
+struct SummaryCopy {
+    store_id: Uuid,
+    kind: String,
+    ord: i32,
+    text: String,
+    source_digest: Option<Vec<u8>>,
+    vec: Vec<f32>,
+}
+
 /// What the passes have embedded so far, by the target's providers.
 #[derive(Default)]
 struct CopyState {
@@ -862,6 +994,8 @@ struct CopyState {
     descs: HashMap<Uuid, (String, Vec<f32>)>,
     /// Source document → its chunks and their vectors.
     docs: HashMap<Uuid, DocCopy>,
+    /// Source summary id → its text and target-model vector.
+    summaries: HashMap<Uuid, SummaryCopy>,
 }
 
 impl CopyState {

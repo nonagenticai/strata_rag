@@ -335,6 +335,24 @@ not decrypt). A process finding stored keys without
 `STRATA_PROVIDER_KEY` refuses to start. `/health` probes the dev defaults only (`unconfigured` in
 production), never a tenant's registration.
 
+### Store summaries
+
+A store node (router or leaf) may carry ordered searchable summary passages, kept apart from its
+leaf chunks (`store_summaries`, migration 0031): multiple short passages per node avoid the
+dilution of one mean/profile vector, and the small node index is exact-searchable across levels
+(see `docs/architecture/tree-store-layout.md`).
+
+| route | effect |
+|---|---|
+| `PUT /api/stores/{id}/summaries` | Body `{"summaries":[{"text":"..."}]}` replaces the store's summary passages atomically (at most 32, each ≤4096 bytes; empty list clears). Texts are trimmed and embedded with the store's resolved embed provider/model; the write re-checks the store, provider lineage and published-platform-pack writability under the store lock. |
+| `GET /api/stores/{id}/summaries` | `{store_id, summaries: [{id, store_id, kind, ord, text, embed_model}]}` in kind/ord order. |
+| `DELETE /api/stores/{id}/summaries` | Clears the store's summary passages (`204`). |
+
+`reembed` re-embeds store summaries into the new model in the same transaction; `reembed-copy`
+copies them to the mirror (re-embedding, or reusing vectors when `copy_vectors` is set). Summary
+search is exact (`db::summaries::search`) and owner-scoped like chunk search; the multi-level query
+planner is wired to it in the next architecture unit.
+
 ### Environment
 
 | Variable | Notes |

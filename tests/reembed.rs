@@ -410,3 +410,40 @@ async fn a_reembed_larger_than_one_batch_rewrites_every_chunk() {
     let resp = engine.query(tn(), &query("tide3w42")).await.unwrap();
     assert!(!resp.results.is_empty());
 }
+
+/// Store summary passages are node-level vectors; `reembed_tree` rewrites them into the new model
+/// in the same transaction, so a multi-level query never mixes vector spaces.
+#[tokio::test]
+async fn a_reembed_rewrites_store_summaries_into_the_new_model() {
+    let (mut engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    let text = "root summary about the sea and the abyss";
+    engine
+        .put_store_summaries(tn(), t.root, vec![text.to_string()])
+        .await
+        .unwrap();
+    let before: Vec<(Uuid, String, Vector)> =
+        sqlx::query_as("SELECT id, embed_model, embedding FROM store_summaries")
+            .fetch_all(&engine.pool)
+            .await
+            .unwrap();
+    assert_eq!(before.len(), 1);
+    assert_ne!(before[0].1, MODEL_B);
+
+    switch_to_b(&mut engine);
+    engine.reembed_tree(tn(), t.root, 16).await.unwrap();
+
+    let after: Vec<(Uuid, String, String, Vector)> =
+        sqlx::query_as("SELECT id, text, embed_model, embedding FROM store_summaries")
+            .fetch_all(&engine.pool)
+            .await
+            .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0, before[0].0, "the summary row id is kept");
+    assert_eq!(after[0].1, text);
+    assert_eq!(after[0].2, MODEL_B);
+    assert!(
+        close(&after[0].3.to_vec(), &model_b(text)),
+        "the summary has model B's vector"
+    );
+}
