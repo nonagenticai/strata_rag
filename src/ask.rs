@@ -38,10 +38,19 @@ pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
 const SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
 Each source is one document and may hold several passages. \
 Cite the source of every statement with its number in square brackets, like [1] or [2]. \
-If the sources do not contain the answer, say that you do not know. Do not use outside knowledge. \
+Do not use outside knowledge. \
+If the sources do not contain the answer, say that you do not know. \
+If they answer only part of the question, contain related but not requested information, or do not explicitly state a requested fact, \
+clearly state which part is missing or not fully answerable from the sources; \
+you may give the related information after that caveat, but never present it as if it answered the question. \
+When the sources do contain the answer, answer directly and do not add an abstention caveat. \
 Answer in complete sentences that state the answer itself; a citation marker on its own is not an answer. \
 When the question asks for several facts, for all or every item, or for information spread across sources, \
-check all the sources and include every relevant item or fact you find, citing the source of each.";
+check all the sources and include every relevant item or fact you find, citing the source of each. \
+Do not stop after the first matching source: combine facts from multiple documents into one direct, synthesized answer when no single source holds the complete answer. \
+For questions with several parts, or that ask how many, which most, or to compare across sources, \
+identify each part you need to answer, check every source for each part, count or list the supporting evidence before concluding, \
+and explicitly state any part the sources do not cover.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
 /// platform-knowledge §6.4).
@@ -919,6 +928,35 @@ mod tests {
         assert_eq!(
             msgs[1].content,
             "Sources:\n\n[1] (library / physics)\nquantum photons\n\n[2] (library / music)\nviolin melody\n\nQuestion: what is light?"
+        );
+    }
+
+    #[test]
+    fn build_prompt_requires_grounded_abstention_cross_source_synthesis_and_coverage() {
+        let rs = vec![result("a fact", &["x"])];
+        let msgs = build_prompt("q?", &rs, None);
+        let system = &msgs[0].content;
+        for rule in [
+            "Cite the source of every statement with its number in square brackets",
+            "say that you do not know",
+            "clearly state which part is missing or not fully answerable",
+            "never present it as if it answered the question",
+            "When the sources do contain the answer, answer directly",
+            "combine facts from multiple documents into one direct, synthesized answer",
+            "Do not stop after the first matching source",
+            "identify each part you need to answer",
+            "check every source for each part",
+            "explicitly state any part the sources do not cover",
+        ] {
+            assert!(
+                system.contains(rule),
+                "system prompt lacks {rule:?}: {system}"
+            );
+        }
+        // The format contract stays intact: one numbered source per document, question last.
+        assert_eq!(
+            msgs[1].content,
+            "Sources:\n\n[1] (x)\na fact\n\nQuestion: q?"
         );
     }
 
