@@ -1,0 +1,30 @@
+{
+  "record": "EnterpriseRAG-Bench 500 questions, gold scope, image d001ce2 (#97 multi_hop re-route + merged rerank), official ERB scorer, judge v2 local-llm via judge_shim",
+  "repository": {"name": "nonagenticai/strata_rag", "main_sha": "d001ce2"},
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-d001ce2",
+    "digest": "sha256:e5cdec766e836a40ea2d4a6c800029da59ed7d4f3acac50d3e6a77752ba11d11",
+    "live_deployment": "same image digest serving the production pod"
+  },
+  "instance": "ephemeral pg-bench (4 CPU / 8 GiB) + strata-bench (2 CPU / 2 GiB), namespace strata-rag, node mf1, port-forward, auth off, tenant 00000000-0000-7000-8000-0000000000b1",
+  "env_bench_only": "STRATA_ASK_STRATEGY=multi_hop, STRATA_LEAF_MAX_TOKENS=10000000 (the 722 gold docs total ~1.32M tokens), bench providers.toml rerank timeout_ms 30000 (bench copy only), chat pinned local-llm, thinking off",
+  "corpus": "gold scope: 722 gold documents (723 parquet rows, one duplicate dsid), 0 missing; 500/500 questions asked with strategy multi_hop (recorded per row)",
+  "run": {
+    "main_pass": "2026-12-14T21:51:04Z .. 23:41:08Z, concurrency 5, 500 rows, 3 transient errors (HTTP 503 generation_unavailable: qst_0197, qst_0369, qst_0365)",
+    "resume": "2026-12-14T23:41:50Z .. 23:43:37Z, concurrency 4, --reuse-store --resume, 497 skipped, 3 re-asked, 0 errors; meta.json describes this pass (n_errors 0)",
+    "latency_main": "e2e p50 57,424 ms / p95 108,431 ms; query p50 5,145 ms; generation p50 16,017 ms (concurrency 5)"
+  },
+  "judge": {
+    "scorer": "EnterpriseRAG-Bench metrics_based_eval at commit d36685e273713975ee20299bbf1ab64165575b3c",
+    "command": "python -m src.scripts.answer_evaluation.metrics_based_eval --answers-file answers.jsonl --questions-file questions.jsonl --results-file erb_results.json --updated-questions-file questions_updated.jsonl --no-correction --skip-citation-stripping --parallelism 4",
+    "model": "local-llm via inference-router (bearer = strata-rag deployment IR_LICENSE_TOKEN; the licences.env token returns 403)",
+    "transport": "eval/enterpriserag/judge_shim.py (loopback Anthropic-Messages bridge; max_tokens clamped 2048, temperature 0.0, enable_thinking false)",
+    "caveats": [
+      "The judge is local-llm — the model the system also answers with — so this is a self-graded, reproducible baseline, not comparable to ERB's GPT-5/Claude judge.",
+      "--no-correction and --skip-citation-stripping (harness defaults).",
+      "Gold-scope retrieval: only the 722 gold documents were ingested; average_recall_pct (96.45) and average_invalid_extra_docs (8.02) are not leaderboard-comparable.",
+      "The ERB scorer emits average_recall_pct 0.0 for the 30 questions without gold documents, pulling the aggregate recall down."
+    ]
+  },
+  "cleanup": "store deleted; ephemeral bench stack deleted and verified gone; temporary licence file and judge shim stopped"
+}

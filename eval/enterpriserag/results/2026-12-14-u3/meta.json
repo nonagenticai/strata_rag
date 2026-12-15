@@ -1,0 +1,56 @@
+{
+  "started_at": "2026-12-14T23:41:50.561118+00:00",
+  "base_url": "http://127.0.0.1:18093",
+  "data": "/Users/georgedekker/Movies/nonagenticai/strata_rag/eval/enterpriserag/data/questions.jsonl",
+  "corpus": [
+    "/Users/georgedekker/data/erb/test.parquet"
+  ],
+  "ingest": "gold",
+  "quality_measurement": false,
+  "top_k": 10,
+  "route_mode": "hybrid",
+  "max_tokens": 1024,
+  "strategy_requested": null,
+  "instructions": null,
+  "retrieval_only": false,
+  "concurrency": 4,
+  "limit": 0,
+  "n_questions_total": 500,
+  "n_questions_selected": 500,
+  "erb_repo": null,
+  "auth": {
+    "bearer": false,
+    "tenant": "00000000-0000-7000-8000-0000000000b1"
+  },
+  "health": {
+    "db": "ok",
+    "embed": "ok",
+    "rerank": "ok",
+    "chat": "ok",
+    "laya": "ok"
+  },
+  "store_id": "01a27689-afa8-7316-9cc4-c78f90d9f7ff",
+  "store_name": "enterpriserag-questions",
+  "store_reused": true,
+  "ingest_stats": {
+    "mode": "gold",
+    "n_documents_seen": 723,
+    "n_unique_dsids": 722,
+    "resumed": 722,
+    "created": 0,
+    "existing": 0,
+    "n_documents_indexed": 722,
+    "collision_docs": 0,
+    "collided_dsids": 0,
+    "seconds": 2.5,
+    "checkpoint_file": "/tmp/strata-bench/runs/erb-500-final/ingest_checkpoint.jsonl",
+    "gold_docs_expected": 722,
+    "gold_docs_found": 722,
+    "gold_docs_missing": 0
+  },
+  "n_rows": 500,
+  "n_errors": 0,
+  "n_resumed_questions": 497,
+  "strategy": "multi_hop",
+  "finished_at": "2026-12-14T23:43:37.869197+00:00"
+}
