@@ -715,12 +715,12 @@ async fn rerank_batched(
     if passages.len() <= RERANK_BATCH_SIZE {
         return inf.rerank(query.to_string(), passages.to_vec()).await;
     }
-    let batches: Vec<&[String]> = passages.chunks(RERANK_BATCH_SIZE).collect();
     let mut scores = Vec::with_capacity(passages.len());
-    for group in batches.chunks(RERANK_BATCH_CONCURRENCY) {
+    let wave = RERANK_BATCH_SIZE * RERANK_BATCH_CONCURRENCY;
+    for group in passages.chunks(wave) {
         let parts = futures_util::future::try_join_all(
             group
-                .iter()
+                .chunks(RERANK_BATCH_SIZE)
                 .map(|batch| inf.rerank(query.to_string(), batch.to_vec())),
         )
         .await?;
