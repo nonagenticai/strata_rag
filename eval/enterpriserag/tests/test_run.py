@@ -312,6 +312,28 @@ def test_corpus_ingest_sends_every_document(tmp_path: Path) -> None:
     assert meta["ingest_stats"]["n_unique_dsids"] == 2
 
 
+
+def test_corpus_ingest_skips_document_that_normalises_to_empty(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    gold = rows[0]["expected_doc_ids"]
+    zip_path = tmp_path / "corpus.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for i, dsid in enumerate(gold):
+            zf.writestr(f"{dsid}__slack_doc_{i}.txt", f"Title {dsid}\n\nBody for {dsid}")
+        zf.writestr("dsid_empty__slack_doc_9.txt", "   \n\t\n\x00\ufeff  \n")
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        ingest = _ingest_recorder(mock)
+        ask_handler, _ = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, zip_path, out, "--ingest", "corpus")) == 0
+    assert {b["source_id"] for b in ingest} == set(gold)
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["ingest_stats"]["n_unique_dsids"] == len(gold)
+    assert meta["ingest_stats"]["n_documents_seen"] == len(gold)
+
 def test_collision_falls_back_to_document_id_inverse(tmp_path: Path) -> None:
     row = _first_rows(1)[0]
     gold_dsid = row["expected_doc_ids"][0]
