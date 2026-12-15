@@ -28,8 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-DEFAULT_JUDGE_URL = "https://api.nonagentic.ai/inference-router"
-PUBLIC_JUDGE_URL = "https://api.nonagentic.ai/inference-router"
+DEFAULT_JUDGE_URL = "https://inference-router.internal"
+PUBLIC_JUDGE_URL = "https://inference-router.internal"
 # The same vLLM the router's local provider serves (``local-llm``), via the public edge
 # strata's own generator uses (``src/config.rs`` ``DEFAULT_VLLM_URL``). See ``judge_vllm.py``.
 DEFAULT_VLLM_JUDGE_URL = "https://api.nonagentic.ai/vllm"

@@ -50,8 +50,8 @@ that `/api/ask` can generate. It also needs a judge licence token.
 cd eval/hotpotqa
 uv sync
 
-# judge via the public edge
-export STRATA_BENCH_JUDGE_URL=https://api.nonagentic.ai/inference-router
+# judge via the internal router
+export STRATA_BENCH_JUDGE_URL=https://inference-router.internal
 export STRATA_BENCH_JUDGE_TOKEN_FILE=~/.config/strata-rag/licenses.env   # strata's format
 export STRATA_BENCH_JUDGE_TOKEN_KEY=VLLM_LICENSE_TOKEN                   # key inside the file
 

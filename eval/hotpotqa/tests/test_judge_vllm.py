@@ -37,7 +37,7 @@ def _cfg(monkeypatch: pytest.MonkeyPatch, token_file: Path, protocol: str | None
 def test_router_stays_the_default(monkeypatch: pytest.MonkeyPatch, token_file: Path) -> None:
     cfg = _cfg(monkeypatch, token_file, None)
     assert cfg.judge_protocol == "router"
-    assert cfg.judge_base_url == "https://api.nonagentic.ai/inference-router"
+    assert cfg.judge_base_url == "https://inference-router.internal"
     judge, http = make_judge(cfg)
     assert type(judge) is Judge
     asyncio.run(http.aclose())
