@@ -359,7 +359,7 @@ planner is wired to it in the next architecture unit.
 |---|---|
 | `STRATA_DATABASE_URL` | Postgres with pgvector. Default `postgres://strata_rag:strata_rag@127.0.0.1:5440/strata_rag`, which is the local `strata-rag-db` container from `docker-compose.yml`. A production DB follows one service, one DB, one user (`strata_rag` on a Postgres you provision; the pgvector extension must be available there). |
 | `STRATA_DB_MAX_CONNECTIONS` / `STRATA_DB_IDLE_TIMEOUT_S` / `STRATA_DB_MAX_LIFETIME_S` | Postgres pool: connections per process (default 16; the pgbouncer `pool_size` must cover this × (replicas + surge)), seconds an idle connection is kept (default 120; keep it below pgbouncer `server_idle_timeout` 240 and postgres `idle_session_timeout` 600, or the server closes it first and the next query fails with EOF), seconds before any connection is recycled (default 1800, ≥ the idle timeout). |
-| `STRATA_EXACT_SCAN_MAX_CHUNKS` | Leaf sets of at most this many chunks (the sum of their `stores.content_chunks`) are searched exactly instead of through the HNSW index (default 5000, 0–1000000; 0 = always HNSW). See [Search index](#search-index). |
+| `STRATA_EXACT_SCAN_MAX_CHUNKS` | Leaf sets whose every leaf is at most this many chunks are searched exactly in buckets (default 5000, 0–1000000; 0 = always HNSW). A leaf over the threshold uses HNSW. See [Search index](#search-index). |
 | `STRATA_TOKENIZER_PATH` | Local bge-m3 `tokenizer.json` to use instead of the hf-hub cache/download. Unset (native default) = hf-hub; set in the image. A missing or unreadable file fails startup naming this variable. |
 | `STRATA_BIND` | Default `127.0.0.1:8092`. Use the host's LAN IP for access from other hosts. |
 | `STRATA_METRICS_BIND` | Optional second listener serving only `GET /metrics` (no auth, no API routes; every other path is 404), e.g. `0.0.0.0:8093`, so Prometheus can scrape without reaching the (mTLS) API port. Unset or empty (default) = disabled; must differ from `STRATA_BIND`. `/metrics` stays on the API port too. |
@@ -642,12 +642,14 @@ afterwards.
 That alone fails small leaf sets on a big shared index: the planner estimates the leaf filter at
 ~5,040 rows whatever its real size, so it always takes the index, and the filtered iterative scan
 stops on its memory budget first. At ~1M chunks a 61-chunk tenant leaf set got recall@10 0.66–0.71
-and 75–82% short results (`scripts/scale_harness/out/tables.md`). So each embedding model's leaf set is
-first counted (sum of `stores.content_chunks`, kept exact by migration 0020's triggers); at most
-`STRATA_EXACT_SCAN_MAX_CHUNKS` (default 5000) runs the same statement with `SET LOCAL
-enable_indexscan = off`, i.e. exactly (bitmap on `chunks_store_idx` + sort; recall 1.0, p95 ~6 ms in
-the harness), and larger sets keep the HNSW path. `timings_by_model[].path` says which path each
-model took (`"exact"` / `"hnsw"`), and `strata_dense_search_groups_total{path}` counts them.
+and 75–82% short results (`scripts/scale_harness/out/tables.md`). So a leaf set whose every leaf holds at most
+`STRATA_EXACT_SCAN_MAX_CHUNKS` (default 5000) is searched exactly even when the leaves together
+exceed the threshold: the selected leaves are packed into exact-scan buckets (each at most the
+threshold, read from `stores.content_chunks`, kept exact by migration 0020's triggers), each bucket
+runs the same statement with `SET LOCAL enable_indexscan = off` (bitmap on `chunks_store_idx` +
+sort; recall 1.0, p95 ~6 ms in the harness), and the bucket candidate lists merge by similarity. A
+leaf over the threshold keeps the HNSW path for the group. `timings_by_model[].path` says which
+path each model took (`"exact"` / `"hnsw"`), and `strata_dense_search_groups_total{path}` counts them.
 
 The lexical list is Postgres full-text over `chunks.tsv`, a `simple`-config tsvector (migration
 0001): exact lexemes, URLs/hosts kept whole, matches in any language, but `cranes` does not match
