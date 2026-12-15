@@ -156,6 +156,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "default 1M-token leaf guard); only with --tree",
     )
     ap.add_argument(
+        "--leaf-manifest",
+        type=Path,
+        default=None,
+        help="JSONL {dsid, router, leaf} semantic assignment (from semantic_shards.py); with "
+        "--tree, "
+        "creates routers/leaves from the manifest instead of source_type char-budget sharding",
+    )
+    ap.add_argument(
         "--reuse-store",
         action="store_true",
         help="reuse an existing benchmark store (POSTs dedup; resume skips checkpointed dsids)",
@@ -212,6 +220,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--erb-repo is required unless --no-score (or pass --no-score for a no-score run)")
     if args.leaf_char_budget < 10:
         ap.error("--leaf-char-budget must be >= 10")
+    if args.leaf_manifest is not None and not args.tree:
+        ap.error("--leaf-manifest requires --tree")
     return args
 
 
@@ -276,19 +286,60 @@ class TreeSharder:
     resumed run re-derives the same leaf for every document without a separate shard manifest.
     """
 
-    def __init__(self, client: StrataClient, root_id: str, char_budget: int) -> None:
+    def __init__(
+        self,
+        client: StrataClient,
+        root_id: str,
+        char_budget: int,
+        manifest: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
         self.client = client
         self.root_id = root_id
         self.char_budget = char_budget
+        self.manifest = manifest
         self._groups: dict[str, str] = {}
         self._leaves: dict[str, LeafStats] = {}
         self._cursor: dict[str, list[int]] = {}
         self._touched: dict[str, LeafStats] = {}
+        self._touched_groups: dict[str, list[str]] = {}
         self.created_leaves = 0
 
     @classmethod
-    async def build(cls, client: StrataClient, root_id: str, char_budget: int) -> TreeSharder:
-        sh = cls(client, root_id, char_budget)
+    async def build(
+        cls,
+        client: StrataClient,
+        root_id: str,
+        char_budget: int,
+        manifest_path: Path | None = None,
+    ) -> TreeSharder:
+        manifest: dict[str, tuple[str, str]] | None = None
+        if manifest_path is not None:
+            manifest = {}
+            with manifest_path.open(encoding="utf-8") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError as e:
+                        raise RuntimeError(f"{manifest_path}:{lineno}: invalid JSON: {e}") from e
+                    dsid, router, leaf = rec.get("dsid"), rec.get("router"), rec.get("leaf")
+                    if not (
+                        isinstance(dsid, str)
+                        and dsid
+                        and isinstance(router, str)
+                        and router
+                        and isinstance(leaf, str)
+                        and leaf
+                    ):
+                        raise RuntimeError(
+                            f"{manifest_path}:{lineno}: manifest row needs dsid, router, leaf"
+                        )
+                    manifest[dsid] = (router, leaf)
+            if not manifest:
+                raise RuntimeError(f"{manifest_path}: empty leaf manifest")
+        sh = cls(client, root_id, char_budget, manifest)
         stores = await client.list_stores()
         group_by_id: dict[str, str] = {}
         for store in stores:
@@ -320,6 +371,32 @@ class TreeSharder:
         return gid
 
     async def leaf_for(self, doc: Document) -> str:
+        if self.manifest is not None:
+            assigned = self.manifest.get(doc.dsid)
+            if assigned is None:
+                raise RuntimeError(f"document {doc.dsid} is not in the leaf manifest")
+            group, name = assigned
+            leaf = self._leaves.get(name)
+            if leaf is None:
+                gid = await self._group_id(group)
+                created = await self.client.create_store(
+                    name,
+                    kind="leaf",
+                    parent_id=gid,
+                    description=f"semantic cluster {name}",
+                )
+                leaf = LeafStats(name=name, group=group, leaf_id=str(created["id"]))
+                self._leaves[name] = leaf
+                self.created_leaves += 1
+            self._touched[name] = leaf
+            group_titles = self._touched_groups.setdefault(group, [])
+            if doc.title:
+                title = " ".join(str(doc.title).split())[:90]
+                if title and title not in leaf.titles and len(leaf.titles) < 6:
+                    leaf.titles.append(title)
+                if title and title not in group_titles and len(group_titles) < 8:
+                    group_titles.append(title)
+            return leaf.leaf_id
         group = doc.source_type or "enterpriserag"
         state = self._cursor.setdefault(group, [0, 0])
         n = len(doc.text)
@@ -359,9 +436,15 @@ class TreeSharder:
                 continue
             desc = f"{leaf.group} documents: " + "; ".join(leaf.titles)
             await self.client.update_store(leaf.leaf_id, description=desc[:500])
+        for group, titles in self._touched_groups.items():
+            gid = self._groups.get(group)
+            if gid and titles:
+                await self.client.update_store(
+                    gid, description=("semantic group: " + "; ".join(titles))[:500]
+                )
 
     def summary(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "root_id": self.root_id,
             "leaf_char_budget": self.char_budget,
             "n_groups": len(self._groups),
@@ -369,6 +452,10 @@ class TreeSharder:
             "created_leaves": self.created_leaves,
             "leaf_names": sorted(self._leaves),
         }
+        if self.manifest is not None:
+            out["manifest"] = True
+            out["manifest_docs"] = len(self.manifest)
+        return out
 
 
 async def ingest_documents(
@@ -698,7 +785,12 @@ async def run_async(
                     state.store_id = str(created["id"])
                     state.created_store = True
                     log(f"created tree root {state.store_id}")
-                sharder = await TreeSharder.build(client, state.store_id, args.leaf_char_budget)
+                sharder = await TreeSharder.build(
+                    client,
+                    state.store_id,
+                    args.leaf_char_budget,
+                    args.leaf_manifest,
+                )
             else:
                 if existing and existing.get("kind") == "router":
                     raise RuntimeError(
@@ -716,6 +808,7 @@ async def run_async(
             meta["store_name"] = name
             meta["store_reused"] = bool(existing)
             meta["tree"] = args.tree
+            meta["leaf_manifest"] = str(args.leaf_manifest) if args.leaf_manifest else None
 
             checkpoint_path = args.out / CHECKPOINT_FILE
             resume_map: dict[str, str] = {}
