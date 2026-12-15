@@ -139,6 +139,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="ask-only: instructions prepended to the server's system prompt",
     )
+    ap.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="documents per POST /documents/batch request (1 = the single-document endpoint)",
+    )
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0, help="ask only the first N questions")
     ap.add_argument(
@@ -197,6 +203,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--max-tokens must be >= 1")
     if args.concurrency < 1:
         ap.error("--concurrency must be >= 1")
+    if not 1 <= args.batch_size <= 128:
+        ap.error("--batch-size must be 1..128")
     if args.limit < 0:
         ap.error("--limit must be >= 0")
     if args.max_chunks_per_document is not None and args.max_chunks_per_document < 0:
@@ -389,12 +397,18 @@ async def ingest_documents(
     resume_map: dict[str, str],
     checkpoint_fh: Any,
     sharder: TreeSharder | None = None,
+    batch_size: int = 1,
 ) -> IngestStats:
-    """Bounded-concurrency streaming ingest with a resumable checkpoint line per document."""
+    """Bounded-concurrency streaming ingest with a resumable checkpoint line per document.
+
+    ``batch_size > 1`` groups the documents assigned to one leaf into
+    ``POST /documents/batch`` requests (up to ``concurrency`` in flight).
+    """
     stats = IngestStats()
     sem = asyncio.Semaphore(concurrency)
     seen: set[str] = set()
-    pending: set[asyncio.Task[tuple[Document, dict[str, Any]]]] = set()
+    pending: set[asyncio.Task[Any]] = set()
+    buffers: dict[str, list[tuple[Document, str]]] = {}
 
     async def one(doc: Document, target_id: str) -> tuple[Document, dict[str, Any]]:
         async with sem:
@@ -407,8 +421,23 @@ async def ingest_documents(
             )
             return doc, out
 
-    it: Iterator[Document] = iter(documents)
-    exhausted = False
+    async def one_batch(batch: list[tuple[Document, str]]) -> list[tuple[Document, dict[str, Any]]]:
+        async with sem:
+            payload = [
+                {
+                    "text": doc.text,
+                    "source": doc.source_type or "enterpriserag",
+                    "title": doc.title,
+                    "source_id": doc.dsid,
+                }
+                for doc, _ in batch
+            ]
+            outcomes = await client.ingest_batch(batch[0][1], payload)
+            if len(outcomes) != len(batch):
+                raise RuntimeError(
+                    f"batch ingest returned {len(outcomes)} outcomes for {len(batch)} documents"
+                )
+            return [(doc, out) for (doc, _), out in zip(batch, outcomes, strict=True)]
 
     def record(doc: Document, out: dict[str, Any]) -> None:
         document_id = str(out.get("id") or "")
@@ -423,8 +452,14 @@ async def ingest_documents(
         checkpoint_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         checkpoint_fh.flush()
 
+    def dispatch(target_id: str) -> None:
+        batch = buffers.pop(target_id)
+        pending.add(asyncio.create_task(one_batch(batch)))
+
+    it: Iterator[Document] = iter(documents)
+    exhausted = False
     try:
-        while not exhausted or pending:
+        while not exhausted or pending or buffers:
             while not exhausted and len(pending) < max(concurrency * 2, 1):
                 try:
                     doc = next(it)
@@ -440,12 +475,25 @@ async def ingest_documents(
                 if doc.dsid in resume_map:
                     stats.resumed += 1
                     continue
-                pending.add(asyncio.create_task(one(doc, target_id)))
+                if batch_size > 1:
+                    buf = buffers.setdefault(target_id, [])
+                    buf.append((doc, target_id))
+                    if len(buf) >= batch_size:
+                        dispatch(target_id)
+                else:
+                    pending.add(asyncio.create_task(one(doc, target_id)))
+            if exhausted and batch_size > 1 and buffers:
+                for target_id in list(buffers):
+                    dispatch(target_id)
             if pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
-                    doc, out = task.result()
-                    record(doc, out)
+                    if batch_size > 1:
+                        for doc, out in task.result():
+                            record(doc, out)
+                    else:
+                        doc, out = task.result()
+                        record(doc, out)
     except BaseException:
         for task in pending:
             task.cancel()
@@ -670,6 +718,7 @@ async def run_async(
         "instructions": args.instructions,
         "retrieval_only": args.retrieval_only,
         "concurrency": args.concurrency,
+        "batch_size": args.batch_size,
         "limit": args.limit,
         "n_questions_total": len(questions),
         "n_questions_selected": len(selected),
@@ -766,6 +815,7 @@ async def run_async(
                     resume_map=resume_map,
                     checkpoint_fh=ckpt,
                     sharder=sharder,
+                    batch_size=args.batch_size,
                 )
             if sharder is not None:
                 await sharder.finalize()
