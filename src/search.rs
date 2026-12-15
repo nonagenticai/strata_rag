@@ -21,21 +21,32 @@ use crate::tenant::Tenant;
 
 pub const RRF_K: f32 = 60.0;
 pub const CANDIDATES: usize = 50;
+/// Hard ceiling on the fused candidate pool and rerank budget of one search. `CANDIDATES` stays
+/// the default pool (and `MAX_TOP_K`); a wider deployment budget (multi-leaf hierarchical routing)
+/// may grow the pool up to this bound.
+pub const MAX_CANDIDATES: usize = 200;
+/// Most passages one rerank provider call carries. A rerank budget larger than this is split into
+/// batches of at most this many passages, so each provider call keeps the latency / timeout
+/// envelope of the default 20-passage search while the total candidate budget grows.
+pub const RERANK_BATCH_SIZE: usize = 20;
+/// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
+/// take every query slot of the provider).
+const RERANK_BATCH_CONCURRENCY: usize = 2;
 /// Floor for the number of search passes `search_groups_ef` runs when the per-document cap starves
 /// `top_k`. The budget grows with the rows the cap can still starve (`fill_pass_budget`), and each
-/// retry fetches a doubling window, so a document larger than the whole `CANDIDATES` pool no longer
-/// exhausts a fixed 4 x 50 budget.
+/// retry fetches a doubling window, so a document larger than the whole candidate pool no longer
+/// exhausts a fixed 4 x `CANDIDATES` budget.
 const MAX_FILL_PASSES: usize = 4;
 /// Ceiling on one fill pass' fetched rows per list. Each starved retry doubles the previous pass'
-/// window (starting at `CANDIDATES`), capped here so pathological input cannot turn the fill loop
-/// into an unbounded scan.
+/// window (starting at the candidate pool), capped here so pathological input cannot turn the fill
+/// loop into an unbounded scan.
 const MAX_FILL_FETCH: usize = CANDIDATES * 32;
 /// Ceiling on the fill passes, independent of `top_k`: bounds the retries on pathological input.
 /// The `MAX_FILL_TOTAL` row budget normally stops the loop first.
 const MAX_FILL_PASS_CEILING: usize = 12;
 /// Ceiling on the cumulative per-list SQL `LIMIT` one search may request across all its fill
-/// passes (`SUM(fill_limit)`). Each retry doubles its window, so with `CANDIDATES = 50` the ladder
-/// is 50 + 100 + 200 + 400 + 800 = 1,550 over at most five passes. Without this bound a tenant
+/// passes (`SUM(fill_limit)`). Each retry doubles its window, so with the default 50-row pool the
+/// ladder is 50 + 100 + 200 + 400 + 800 = 1,550 over at most five passes. Without this bound a tenant
 /// could ingest one huge repetitive document and force `MAX_FILL_PASS_CEILING` passes at
 /// `MAX_FILL_FETCH` rows each — up to 12 × 1,600 = 19,200 rows scanned per list on a capped query.
 /// The budget is what stops the loop when the cap keeps starving `top_k`: a document larger than
@@ -145,14 +156,16 @@ pub fn rrf_weighted(lists: &[Vec<Uuid>], weights: &[f32], k: f32) -> Result<Vec<
     Ok(fused)
 }
 
-/// Dense top `CANDIDATES` per query vector + lexical top `CANDIDATES` over `leaves`
-/// (concurrently), fused by RRF and cut to `CANDIDATES`. `lexical_stem` adds an English-stemmed
-/// lexical list (`STRATA_LEXICAL_STEM`; see `search_groups_ef`). `q_vecs[0]` is the question itself; any
+/// Dense top `candidate_pool` per query vector + lexical top `candidate_pool` over `leaves`
+/// (concurrently), fused by RRF and cut to `candidate_pool` (`max(CANDIDATES, rerank_budget)`,
+/// capped at `MAX_CANDIDATES`). `lexical_stem` adds an English-stemmed lexical list
+/// (`STRATA_LEXICAL_STEM`; see `search_groups_ef`). `q_vecs[0]` is the question itself; any
 /// further vectors are expansion variants (see `expand`), and then the question's dense list
 /// carries `expand::ORIGINAL_QUERY_WEIGHT`. `scores.dense` is the best similarity over all vectors.
-/// At least `max(rerank_candidates, top_k)` fused rows are reranked (capped at `CANDIDATES`), so
-/// every returned row carries a rerank score (rerank desc, ties in RRF order), then truncated to
-/// `top_k`. No diversity cap on this path (an eval measures the raw ranking). An empty leaf slice
+/// At least `max(rerank_candidates, top_k)` fused rows are reranked (capped at `MAX_CANDIDATES`,
+/// in provider calls of at most `RERANK_BATCH_SIZE` passages), so every returned row carries a
+/// rerank score (rerank desc, ties in RRF order), then truncated to `top_k`. No diversity cap on
+/// this path (an eval measures the raw ranking). An empty leaf slice
 /// (or no query vectors) is a no-op: `Ok(empty)`, no SQL — this is the eval contract, where a tree
 /// with no leaves measures as zero hits before the engine's router guard could reject it. (A
 /// caller that passes the same empty scope to `search_groups_ef` directly still gets
@@ -273,7 +286,8 @@ fn fill_pass_budget(top_k: usize, max_per_document: usize) -> usize {
 /// happens, further passes re-query excluding the chunk ids each completed pass fetched and append
 /// their fused order after the previous pass'. Each retry doubles its fetch window up to
 /// `MAX_FILL_FETCH`, but the per-list `LIMIT` summed across every pass is capped at
-/// `MAX_FILL_TOTAL` (1,550 rows: 50 + 100 + 200 + 400 + 800 over at most five passes), so the
+/// `MAX_FILL_TOTAL` (1,550 rows; with the default 50-row pool that is
+/// 50 + 100 + 200 + 400 + 800 over at most five passes), so the
 /// pass-count ceiling can never turn a tenant's one huge repetitive document into ~19,200 rows of
 /// dense/lexical scan per list. A document larger than that budget still starves `top_k`; the
 /// search returns the rows it found within the budget and never errors. With
@@ -317,16 +331,17 @@ pub async fn search_groups_ef(
     }
     let t_search = Instant::now();
     // Every returned row must carry a rerank score (an unreranked row ranks below every reranked
-    // one), so the budget is at least `top_k`. A per-document cap can drop rows, so the FETCH
-    // budget of a pass grows with it (cheap SQL) while the rerank budget stays bounded by
-    // CANDIDATES.
-    let rerank_budget = rerank_candidates.max(top_k).min(CANDIDATES);
-    // With a diversity cap the fetch spans the whole candidate budget: a document that floods the
+    // one), so the budget is at least `top_k`. A wider budget also widens the dense/lexical
+    // candidate pool and the fetched fused pool up to MAX_CANDIDATES: a 256-leaf hierarchical
+    // route spans ~50k documents, and a 20-passage rerank window over a 50-pool cannot promote a
+    // gold document that sits deeper in the dense/lexical lists.
+    let (rerank_budget, candidate_pool) = search_budget(rerank_candidates, top_k);
+    // With a diversity cap the fetch spans the whole candidate pool: a document that floods the
     // fused list must not starve top_k of the other documents.
     let fetch_budget = if max_per_document == 0 {
         rerank_budget
     } else {
-        CANDIDATES
+        candidate_pool
     };
     // The per-document cap is applied AFTER a pass' fetch, so one document's chunks can fill the
     // whole fused pool and leave fewer than `top_k` rows. When that happens (and only then), run
@@ -344,7 +359,7 @@ pub async fn search_groups_ef(
     } else {
         fill_pass_budget(top_k, max_per_document)
     };
-    let mut fill_limit = CANDIDATES;
+    let mut fill_limit = candidate_pool;
     // Cumulative per-list rows this search has asked for, summed across passes. `MAX_FILL_TOTAL`
     // bounds the TOTAL work, not just the pass count: a tenant who ingests one huge repetitive
     // document can keep the cap starving `top_k`, and without this the doubling window would
@@ -359,8 +374,9 @@ pub async fn search_groups_ef(
     let mut pass_no: usize = 0;
     loop {
         // Stop before a pass would exceed the cumulative row budget and clamp the last pass to
-        // what remains, so the ladder always lands on 50/100/200/400/800 (1,550 total). The first
-        // pass always runs (`CANDIDATES < MAX_FILL_TOTAL`). A document larger than the budget
+        // what remains; with the default 50-row pool the ladder lands on
+        // 50/100/200/400/800 (1,550 total). The first pass always runs
+        // (`candidate_pool <= MAX_CANDIDATES < MAX_FILL_TOTAL`). A document larger than the budget
         // still starves `top_k`: the search returns what it did find, never an error.
         let remaining = MAX_FILL_TOTAL.saturating_sub(fill_total);
         if remaining == 0 {
@@ -468,7 +484,7 @@ pub async fn search_groups_ef(
         .iter()
         .map(|c| c.chunk.text.clone())
         .collect();
-    let scores = inf.rerank(q_text.to_string(), passages).await?;
+    let scores = rerank_batched(inf, q_text, &passages).await?;
     if scores.len() != n_rerank {
         return Err(StrataError::Model(format!(
             "reranker returned {} scores for {} passages",
@@ -677,6 +693,44 @@ async fn search_pass(
     })
 }
 
+/// The rerank budget and candidate pool of one search: `(rerank_budget, candidate_pool)`.
+/// `rerank_budget` is floored at `top_k` (every returned row is reranked) and capped at
+/// `MAX_CANDIDATES`. `candidate_pool` keeps the default `CANDIDATES` floor and grows with a wider
+/// rerank budget, capped at `MAX_CANDIDATES`, so a wider budget also fetches deeper dense and
+/// lexical lists to fuse.
+pub fn search_budget(rerank_candidates: usize, top_k: usize) -> (usize, usize) {
+    let rerank_budget = rerank_candidates.max(top_k).min(MAX_CANDIDATES);
+    let candidate_pool = rerank_budget.clamp(CANDIDATES, MAX_CANDIDATES);
+    (rerank_budget, candidate_pool)
+}
+
+/// Scores every passage, splitting a budget wider than `RERANK_BATCH_SIZE` into bounded provider
+/// calls (at most `RERANK_BATCH_CONCURRENCY` in flight, input order preserved). A budget within
+/// one batch is exactly the single pre-existing `inf.rerank` call.
+async fn rerank_batched(
+    inf: &InferenceHandle,
+    query: &str,
+    passages: &[String],
+) -> Result<Vec<f32>> {
+    if passages.len() <= RERANK_BATCH_SIZE {
+        return inf.rerank(query.to_string(), passages.to_vec()).await;
+    }
+    let mut scores = Vec::with_capacity(passages.len());
+    let wave = RERANK_BATCH_SIZE * RERANK_BATCH_CONCURRENCY;
+    for group in passages.chunks(wave) {
+        let parts = futures_util::future::try_join_all(
+            group
+                .chunks(RERANK_BATCH_SIZE)
+                .map(|batch| inf.rerank(query.to_string(), batch.to_vec())),
+        )
+        .await?;
+        for part in parts {
+            scores.extend(part);
+        }
+    }
+    Ok(scores)
+}
+
 /// `precedence::apply` (which cuts to `top_k` itself, so the near-duplicate dedup only counts
 /// tenant hits that are kept) when there is a precedence and at least one platform row; else
 /// `hits` cut to `top_k` (a tenant-only search keeps exactly its pre-platform order).
@@ -772,6 +826,17 @@ mod tests {
     fn rrf_of_nothing_is_empty() {
         assert!(rrf(&[], 60.0).is_empty());
         assert!(rrf(&[vec![], vec![]], 60.0).is_empty());
+    }
+
+    #[test]
+    fn search_budget_keeps_the_default_pool_and_widens_with_the_rerank_budget() {
+        // A default budget keeps today's 50-candidate pool and 20 rerank calls.
+        assert_eq!(search_budget(20, 10), (20, CANDIDATES));
+        // top_k floors the rerank budget and never shrinks the candidate pool.
+        assert_eq!(search_budget(4, 10), (10, CANDIDATES));
+        // A wider budget widens the pool to match it, bounded at MAX_CANDIDATES.
+        assert_eq!(search_budget(100, 10), (100, 100));
+        assert_eq!(search_budget(500, 10), (MAX_CANDIDATES, MAX_CANDIDATES));
     }
 
     /// The eval entry point keeps its previous contract: an empty leaf scope is an `Ok` empty

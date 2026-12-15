@@ -77,7 +77,9 @@ pub struct QueryRequest {
     pub max_chunks_per_document: usize,
     /// Optional overrides of the deployment's retrieval knobs, each clamped DOWN to the deployment
     /// value (`min`): a request can make a search cheaper, never wider than the deployment allows.
-    /// `rerank_candidates` is additionally floored at `top_k` (every returned row is reranked).
+    /// `rerank_candidates` is additionally floored at `top_k` (every returned row is reranked); for
+    /// multi-leaf `route_mode: "hierarchical"` routing the deployment value is
+    /// `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)`.
     #[serde(default)]
     pub rerank_candidates: Option<usize>,
     #[serde(default)]
