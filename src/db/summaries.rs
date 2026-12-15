@@ -202,3 +202,62 @@ pub async fn search(
         })
         .collect()
 }
+
+/// One sampled chunk of a leaf: its text, document title and embedding.
+#[derive(Debug, Clone)]
+pub struct ChunkSample {
+    pub text: String,
+    pub title: Option<String>,
+    pub embedding: Vec<f32>,
+}
+
+/// Up to `limit` chunks spread across `store_id` by row stride (`stride` = max(1, chunk_count /
+/// limit)): deterministic and cheap even for a leaf with thousands of chunks.
+pub async fn sample_leaf_chunks(
+    pool: &PgPool,
+    tenant: Tenant,
+    store_id: Uuid,
+    stride: i64,
+    limit: i64,
+) -> Result<Vec<ChunkSample>> {
+    let rows = sqlx::query(
+        "SELECT s.text, s.title, s.embedding FROM ( \
+             SELECT c.text, d.title, c.embedding, row_number() OVER (ORDER BY c.id) AS rn \
+             FROM chunks c JOIN documents d ON d.id = c.document_id \
+             JOIN stores st ON st.id = c.store_id \
+             WHERE c.store_id = $1 AND st.tenant = $2 \
+         ) s WHERE (s.rn - 1) % $3 = 0 ORDER BY s.rn LIMIT $4",
+    )
+    .bind(store_id)
+    .bind(tenant.id())
+    .bind(stride.max(1))
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let embedding: Vector = row.try_get("embedding")?;
+            Ok(ChunkSample {
+                text: row.try_get("text")?,
+                title: row.try_get("title")?,
+                embedding: embedding.to_vec(),
+            })
+        })
+        .collect()
+}
+
+/// `tenant`'s direct children of router `store_id` as (name, description), id order.
+pub async fn child_descriptions(
+    pool: &PgPool,
+    tenant: Tenant,
+    store_id: Uuid,
+) -> Result<Vec<(String, String)>> {
+    let rows = sqlx::query_as(
+        "SELECT name, description FROM stores WHERE parent_id = $1 AND tenant = $2 ORDER BY id",
+    )
+    .bind(store_id)
+    .bind(tenant.id())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

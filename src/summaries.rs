@@ -8,6 +8,7 @@
 use uuid::Uuid;
 
 use crate::db::stores;
+use crate::db::stores::StoreKind;
 use crate::db::summaries::{self, StoreSummary};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
@@ -19,6 +20,10 @@ pub const SUMMARY_KIND: &str = "summary";
 pub const MAX_STORE_SUMMARIES: usize = 32;
 /// Largest single passage, in bytes (UTF-8). Keeps an embed request bounded.
 pub const MAX_SUMMARY_BYTES: usize = 4096;
+/// Passages `generate_store_summaries` produces per store.
+pub const GENERATED_SUMMARIES: usize = 4;
+/// Most leaf chunks sampled for deterministic passage selection.
+const SAMPLE_CHUNKS: i64 = 64;
 
 /// Trim and validate one passage.
 fn clean_text(text: &str) -> Result<String> {
@@ -132,6 +137,122 @@ impl Engine {
         Ok(rows)
     }
 
+    /// Replaces the store's summary passages with deterministic extractive passages derived from
+    /// its own content: for a leaf, up to [`GENERATED_SUMMARIES`] diverse representative chunks
+    /// (farthest-point selection over an evenly strided chunk sample, each `title: text`); for a
+    /// router, its children's `name: description` labels grouped into at most that many passages.
+    /// Embeddings and the atomic replace run through [`Self::put_store_summaries`].
+    pub async fn generate_store_summaries(
+        &self,
+        tenant: Tenant,
+        store_id: Uuid,
+    ) -> Result<Vec<StoreSummary>> {
+        let store = {
+            let mut conn = self.pool.acquire().await?;
+            stores::get_store(&mut conn, tenant, store_id).await?
+        };
+        let texts = match store.kind {
+            StoreKind::Leaf => self.generate_leaf_summary_texts(tenant, &store).await?,
+            StoreKind::Router => self.generate_router_summary_texts(tenant, store_id).await?,
+        };
+        self.put_store_summaries(tenant, store_id, texts).await
+    }
+
+    async fn generate_leaf_summary_texts(
+        &self,
+        tenant: Tenant,
+        store: &stores::StoreRow,
+    ) -> Result<Vec<String>> {
+        let stride = (store.chunk_count / SAMPLE_CHUNKS).max(1);
+        let samples =
+            summaries::sample_leaf_chunks(&self.pool, tenant, store.id, stride, SAMPLE_CHUNKS)
+                .await?;
+        if samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        let k = GENERATED_SUMMARIES.min(samples.len());
+        // farthest-point sampling: start at the chunk closest to the leaf mean, then always add
+        // the chunk least similar to everything already chosen (deterministic, ties by index)
+        let mut chosen: Vec<usize> = Vec::with_capacity(k);
+        let center: Vec<f32> = store
+            .content_vec
+            .clone()
+            .unwrap_or_else(|| samples[0].embedding.clone());
+        let first = samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (dot(&center, &s.embedding), i))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+            .map(|(_, i)| i)
+            .unwrap_or(0);
+        chosen.push(first);
+        while chosen.len() < k {
+            let best = samples
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !chosen.contains(i))
+                .map(|(i, s)| {
+                    let max_sim = chosen
+                        .iter()
+                        .map(|&j| dot(&s.embedding, &samples[j].embedding))
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    (max_sim, i)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            match best {
+                Some((_, i)) => chosen.push(i),
+                None => break,
+            }
+        }
+        let mut texts: Vec<String> = Vec::with_capacity(chosen.len());
+        for i in chosen {
+            let s = &samples[i];
+            let text = summary_text(s.title.as_deref(), &s.text);
+            if !text.is_empty() && !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        Ok(texts)
+    }
+
+    async fn generate_router_summary_texts(
+        &self,
+        tenant: Tenant,
+        store_id: Uuid,
+    ) -> Result<Vec<String>> {
+        let children = summaries::child_descriptions(&self.pool, tenant, store_id).await?;
+        if children.is_empty() {
+            return Ok(Vec::new());
+        }
+        let labels: Vec<String> = children
+            .iter()
+            .map(|(name, description)| {
+                let d = description.split_whitespace().collect::<Vec<_>>().join(" ");
+                if d.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}: {d}")
+                }
+            })
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let k = GENERATED_SUMMARIES.min(labels.len());
+        let mut texts = Vec::with_capacity(k);
+        for group in 0..k {
+            let start = group * labels.len() / k;
+            let end = (group + 1) * labels.len() / k;
+            let joined = labels[start..end].join("; ");
+            let text = truncate_summary(&joined);
+            if !text.is_empty() && !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        Ok(texts)
+    }
+
     /// Deletes the store's summary passages; returns how many were removed.
     pub async fn delete_store_summaries(&self, tenant: Tenant, store_id: Uuid) -> Result<u64> {
         crate::db::retry_once(|| self.delete_store_summaries_tx(tenant, store_id)).await
@@ -145,6 +266,38 @@ impl Engine {
         tx.commit().await?;
         Ok(deleted)
     }
+}
+
+/// Dot product (embeddings are unit-length from the embed providers; no normalisation needed
+/// beyond what the vectors carry).
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// `title: text` with whitespace collapsed and the whole bounded to `MAX_SUMMARY_BYTES`.
+fn summary_text(title: Option<&str>, text: &str) -> String {
+    let body = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = title
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let joined = if title.is_empty() {
+        body
+    } else {
+        format!("{title}: {body}")
+    };
+    truncate_summary(&joined)
+}
+
+/// Truncates `s` to at most `MAX_SUMMARY_BYTES` bytes on a char boundary.
+fn truncate_summary(s: &str) -> String {
+    if s.len() <= MAX_SUMMARY_BYTES {
+        return s.trim().to_string();
+    }
+    let mut end = MAX_SUMMARY_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim().to_string()
 }
 
 #[cfg(test)]
