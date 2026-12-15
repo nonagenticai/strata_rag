@@ -28,10 +28,20 @@ pub struct Config {
     pub chunk_target: usize,
     pub chunk_overlap: usize,
     /// `STRATA_RERANK_CANDIDATES`: how many fused rows the cross-encoder scores (default 20;
-    /// floored at `top_k`, capped at the 50-row candidate pool). Measured 2026-12-11 on HotpotQA
+    /// floored at `top_k`, capped at `search::MAX_CANDIDATES`). Measured 2026-12-11 on HotpotQA
     /// n=50: recall@5 0.96 at 10 → 0.98 at 20, no further gain at 50 while query p50 went
-    /// 0.9 s → 4.7 s; 20 is the knee.
+    /// 0.9 s → 4.7 s; 20 is the knee for single-leaf/leaf-scoped searches.
     pub rerank_candidates: usize,
+    /// `STRATA_HIERARCHICAL_RERANK_CANDIDATES`: the rerank and candidate-pool budget for
+    /// multi-leaf hierarchical routing (default 100, 1..=`search::MAX_CANDIDATES`). The effective
+    /// budget is `max(rerank_candidates, hierarchical_rerank_candidates)` capped at
+    /// `search::MAX_CANDIDATES`. Full-corpus EnterpriseRAG-Bench measured 0.447 doc recall with
+    /// the 20-row default over up to 256 routed leaves (~50k docs) while summary routing reached
+    /// the dense ceiling (~0.704); the wider pool lets the cross-encoder see the dense/lexical
+    /// recall@50–100 range. A multi-leaf route splits the rerank into calls of at most
+    /// `search::RERANK_BATCH_SIZE` passages. Single-leaf, `leaf_ids` and non-hierarchical paths
+    /// keep `rerank_candidates`.
+    pub hierarchical_rerank_candidates: usize,
     /// `STRATA_PROVIDERS_FILE`: the deployment's `providers.toml`.
     pub providers_file: PathBuf,
     /// The loaded `providers_file`: set by [`Config::from_env`] (which has the env its `env:` key
@@ -166,6 +176,10 @@ impl fmt::Debug for Config {
             .field("chunk_target", &self.chunk_target)
             .field("chunk_overlap", &self.chunk_overlap)
             .field("rerank_candidates", &self.rerank_candidates)
+            .field(
+                "hierarchical_rerank_candidates",
+                &self.hierarchical_rerank_candidates,
+            )
             .field("providers_file", &self.providers_file)
             .field("deployment", &self.deployment)
             .field("provider_key", &self.provider_key)
@@ -245,6 +259,11 @@ impl Config {
             chunk_target: parse(env, "STRATA_CHUNK_TARGET", "384")?,
             chunk_overlap: parse(env, "STRATA_CHUNK_OVERLAP", "48")?,
             rerank_candidates: parse(env, "STRATA_RERANK_CANDIDATES", "20")?,
+            hierarchical_rerank_candidates: parse(
+                env,
+                "STRATA_HIERARCHICAL_RERANK_CANDIDATES",
+                "100",
+            )?,
             providers_file: PathBuf::from(
                 get(env, "STRATA_PROVIDERS_FILE")
                     .unwrap_or(crate::providers::deployment::DEFAULT_PROVIDERS_FILE),
@@ -352,6 +371,15 @@ impl Config {
             return Err(config_err(
                 "STRATA_RERANK_CANDIDATES must be >= 1".to_string(),
             ));
+        }
+        if self.hierarchical_rerank_candidates == 0
+            || self.hierarchical_rerank_candidates > crate::search::MAX_CANDIDATES
+        {
+            return Err(config_err(format!(
+                "STRATA_HIERARCHICAL_RERANK_CANDIDATES must be within [1, {}], got {}",
+                crate::search::MAX_CANDIDATES,
+                self.hierarchical_rerank_candidates
+            )));
         }
         if self.leaf_max_tokens < 1 {
             return Err(config_err(
