@@ -7,7 +7,7 @@ hierarchy builder), image `ghcr.io/nonagenticai/strata-rag:sha-3bbb95c`
 (`hotpotqa-n150`), 1,487 passages ingested in 162.5 s, 0 collisions. Concurrency 4, top_k 10,
 hybrid leaf scope, max_tokens 800, strategy `multi_hop`, doc-context expansion on (default
 `STRATA_ASK_EXPAND_DOCUMENTS=true`; harness query-expansion flag not requested, as in the prior
-record), rerank_candidates 20, judge via router (`local-llm`/`pgx-local`, rubric v2; 0 judge
+record), rerank_candidates 20, judge via router (`local-llm`, rubric v2; 0 judge
 failures). Run 03:02:40–03:21:58 UTC. Raw rows/meta/provenance:
 `results/2026-12-15-rerun/` (`results.jsonl`, `meta.json`, `provenance.json`).
 
@@ -20,7 +20,7 @@ Paired against the prior 2026-12-15-final record (`sha-5fe43e2`, same questions/
 question); recall@10 1 W / 2 L / 147 T (0.9900 → 0.9867, net −1). Non-regression confirmed; 0
 errors, 0 expansion fallbacks, every row reports `multi_hop`. Judge controls: prior v2 controls
 (positive 50/50, negative 0/50, citation-only 0/50) plus fresh ERB judge-shim controls this
-session (positive 4/4, negative 0/4, citation-only 0/4) passed. Router tenant `…88ce` was
+session (positive 4/4, negative 0/4, citation-only 0/4) passed. The inference-router tenant was
 topped up with a 1,000,000,000-token manual monthly stacking budget after the original 50M cap.
 
 ---

@@ -15,9 +15,9 @@
     "digest": "sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74",
     "pod_image_id": "ghcr.io/nonagenticai/strata-rag@sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74"
   },
-  "instance": "ephemeral pg-bench + strata-bench in namespace strata-rag on k3s master strato-server (pg-bench Deployment/PVC pg-bench-data/PV pg-bench-data-pv, strata-bench Deployment node strato-server, ir-proxy pod node mf1); production deployment/strata-rag untouched; port-forward master 18095 -> deployment/strata-bench:8092 -> local m4 127.0.0.1:18095",
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, port-forward 18095, bench providers.toml, auth off, tenant 00000000-0000-7000-8000-0000000000d1, production deployment/strata-rag untouched",
   "env": "STRATA_ASK_STRATEGY=multi_hop, STRATA_REQUEST_TIMEOUT_MS=300000, STRATA_PROVIDER_BULK_CONCURRENCY=32, STRATA_BULK_EMBED_BATCH=32, STRATA_RERANK_CANDIDATES=20, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000, STRATA_DB_STATEMENT_TIMEOUT_MS=180000, STRATA_TENANT_QUERY_CONCURRENCY unset -> default 8, STRATA_HIERARCHICAL_RERANK_CANDIDATES unset -> default 100 (multi-leaf hierarchical only)",
-  "providers": "bench providers.toml: embed BAAI/bge-m3@1024 via master 0.0.0.0:18010 -> pgx emb_shim :8011 -> vLLM pooling :8010 (timeout 300000ms, concurrency 32); rerank BAAI/bge-reranker-v2-m3 via mlx-api-text.internal:9131 (v1/cohere, timeout 30000ms, concurrency 8); chat local-llm routed via inference-router (/api, timeout 240000ms, concurrency 8, thinking false, temperature 0.2); laya configured; auth off (STRATA_API_TOKENS empty); loopback bind 127.0.0.1:8092 forwarded master 18095 -> pod, local m4 tunnel 127.0.0.1:18095",
+  "providers": "bench providers.toml: embed BAAI/bge-m3@1024 via internal embedding endpoint (timeout 300000ms, concurrency 32); rerank BAAI/bge-reranker-v2-m3 via internal rerank endpoint (v1/cohere, timeout 30000ms, concurrency 8); chat local-llm routed via internal inference-router (/api, timeout 240000ms, concurrency 8, thinking false, temperature 0.2); laya configured; auth off (STRATA_API_TOKENS empty); loopback bind 127.0.0.1:8092, port-forward 18095",
   "corpus": {
     "data": "eval/hotpotqa/data/n150.jsonl",
     "data_sha256": "0056862d2bc99b0a2b9bb0ab92b4c10957efc875552b79f1f04698f4d2b77b15",
@@ -68,7 +68,7 @@
   },
   "judge": {
     "protocol": "router",
-    "url": "http://127.0.0.1:18099 (m4 tunnel -> master 18151 -> pod/ir-proxy:8080 -> inference-router /api/chat/completions)",
+    "url": "http://127.0.0.1:18099 (local port-forward -> internal inference-router /api/chat/completions)",
     "token_file": "~/.config/strata-rag/licenses.env",
     "token_key": "VLLM_LICENSE_TOKEN (value never printed)",
     "model": "local-llm",
@@ -80,10 +80,10 @@
       "local-llm"
     ],
     "served_providers": [
-      "pgx-local"
+      "local-provider"
     ],
     "controls_note": "Judge controls v2 recorded in results/2026-12-14-live/judge-controls.json (positive 50/50, negative 0/50, citation-only 0/50) on same router/local-llm instrument; fresh ERB judge_shim controls run this session passed positive 4/4, negative 0/4, citation-only 0/4 (see ../../enterpriserag/results/2026-12-15-rerun/erb-judge-controls.json) and a live shim probe returned OK",
-    "router_budget_note": "inference-router tenant c1dd9902-5595-5fed-88ed-08ce9c0388ce topped up with a 1,000,000,000-token manual monthly stacking budget because the original 50M monthly cap was exhausted; verified live chat completion through ir-proxy before runs",
+    "router_budget_note": "inference-router tenant was topped up with a 1,000,000,000-token manual monthly stacking budget because the original 50M monthly cap was exhausted; verified live chat completion through the judge bridge before runs",
     "caveat": "self-graded local-llm judge"
   },
   "metrics": {
@@ -165,6 +165,6 @@
   },
   "artifacts": {
     "results_jsonl_sha256": "18ce768531996907b3b4c6859225036502aa7ca4f4ec7bcd2525553b5dee88e3",
-    "meta_json_sha256": "d849ea687875bcfbeb7853fd5f7587d1edf246399bece8ba1dbd7d2ca149b8a2"
+    "meta_json_sha256": "77d7aa0e3a239a3adec996d67e8e27172decc3b2d7a3aa9bcca89e97aad12447"
   }
 }

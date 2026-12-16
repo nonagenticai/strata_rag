@@ -1,7 +1,7 @@
 {
   "at": "2026-12-15T22:49:14.530499+00:00",
-  "erb_repo": "/Users/georgedekker/src/EnterpriseRAG-Bench",
-  "questions_file": "/Users/georgedekker/Movies/nonagenticai/strata_rag/.worktrees/bench-rerun-2026-12-15/eval/enterpriserag/data/questions.jsonl",
+  "erb_repo": "EnterpriseRAG-Bench checkout",
+  "questions_file": "eval/enterpriserag/data/questions.jsonl",
   "n_questions": 4,
   "summary": {
     "positive": {

@@ -1,23 +1,23 @@
 {
-  "erb_repo": "/Users/georgedekker/src/EnterpriseRAG-Bench",
+  "erb_repo": "EnterpriseRAG-Bench checkout",
   "command": [
-    "/Users/georgedekker/src/EnterpriseRAG-Bench/.venv/bin/python",
+    "EnterpriseRAG-Bench checkout/.venv/bin/python",
     "-m",
     "src.scripts.answer_evaluation.metrics_based_eval",
     "--answers-file",
-    "/private/tmp/bench-rerun/full500/answers.jsonl",
+    "/tmp/bench-rerun/full500/answers.jsonl",
     "--questions-file",
-    "/Users/georgedekker/Movies/nonagenticai/strata_rag/eval/enterpriserag/data/questions.jsonl",
+    "eval/enterpriserag/data/questions.jsonl",
     "--results-file",
-    "/private/tmp/bench-rerun/full500/erb_results.json",
+    "/tmp/bench-rerun/full500/erb_results.json",
     "--updated-questions-file",
-    "/private/tmp/bench-rerun/full500/questions_updated.jsonl",
+    "/tmp/bench-rerun/full500/questions_updated.jsonl",
     "--no-correction",
     "--skip-citation-stripping",
     "--parallelism",
     "8"
   ],
-  "results_file": "/private/tmp/bench-rerun/full500/erb_results.json",
+  "results_file": "/tmp/bench-rerun/full500/erb_results.json",
   "aggregate_stats": {
     "total_questions": 500,
     "completed_questions": 500,
@@ -4057,5 +4057,5 @@
   "finished_at": "2026-12-16T06:50:18.691374+00:00",
   "no_correction": true,
   "skip_citation_stripping": true,
-  "score_file": "/private/tmp/bench-rerun/full500/score.json"
+  "score_file": "/tmp/bench-rerun/full500/score.json"
 }

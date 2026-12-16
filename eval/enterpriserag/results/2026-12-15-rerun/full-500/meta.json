@@ -3,7 +3,7 @@
   "base_url": "http://127.0.0.1:18095",
   "data": "data/questions.jsonl",
   "corpus": [
-    "/Users/georgedekker/data/erb/test.parquet"
+    "~/data/erb/test.parquet"
   ],
   "ingest": "corpus",
   "quality_measurement": true,

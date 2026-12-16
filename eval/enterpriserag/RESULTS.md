@@ -4,16 +4,16 @@ Merged main `3bbb95c` (`#119` answer prompts, `#120` hierarchical rerank widenin
 hierarchy builder), image `ghcr.io/nonagenticai/strata-rag:sha-3bbb95c`
 (`sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74`). Raw artifacts:
 `results/2026-12-15-rerun/` (`weak60/`, `full-500/`, `erb-judge-controls.json`). Judge:
-`local-llm` via `judge_shim.py` (127.0.0.1:18098) -> `127.0.0.1:18099` -> in-cluster `ir-proxy`
--> inference-router; official ERB scorer `--no-correction --skip-citation-stripping
+`local-llm` via local `judge_shim.py` (127.0.0.1:18098) -> local port-forward
+127.0.0.1:18099 -> internal inference-router; official ERB scorer `--no-correction --skip-citation-stripping
 --parallelism 8`. Judge controls: positive 4/4, negative 0/4, citation-only 0/4 — pass.
-Self-graded caveat applies (not leaderboard-comparable). Inference-router tenant `…88ce` was
+Self-graded caveat applies (not leaderboard-comparable). The inference-router tenant was
 topped up with a 1,000,000,000-token manual monthly stacking budget after the original 50M
 monthly cap was exhausted.
 
 ## Full corpus — all 500 questions, hierarchical tree (511,794 docs, 1,772 leaves)
 
-Corpus: `/Users/georgedekker/data/erb/test.parquet` (sha256 `6b0747bf…`), restored root
+Corpus: `~/data/erb/test.parquet` (sha256 `6b0747bf…`), restored root
 `01a2798c-d01b-7746-8162-472cf1628159` (`enterpriserag-questions`, tenant `…00b1`) with 9 routers,
 1,772 leaves, 511,794 documents, 2,511,180 chunks, 17,156 `store_summaries`. No re-ingest: the
 manifest (511,957 rows, sha256 `592cdda0…`) and checkpoint (511,957 rows, sha256 `1e0dca3f…`)

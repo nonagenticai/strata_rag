@@ -24,7 +24,7 @@
     "judge_retries": 2,
     "judge_call_budget_s": 300.0,
     "verify_tls": true,
-    "token_file": "/Users/georgedekker/.config/strata-rag/licenses.env",
+    "token_file": "~/.config/strata-rag/licenses.env",
     "token_key": "VLLM_LICENSE_TOKEN"
   },
   "auth": {
@@ -62,7 +62,7 @@
       "local-llm"
     ],
     "served_providers": [
-      "pgx-local"
+      "local-provider"
     ],
     "last_error": null
   },

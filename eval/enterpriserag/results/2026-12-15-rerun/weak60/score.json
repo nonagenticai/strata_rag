@@ -1,23 +1,23 @@
 {
-  "erb_repo": "/Users/georgedekker/src/EnterpriseRAG-Bench",
+  "erb_repo": "EnterpriseRAG-Bench checkout",
   "command": [
-    "/Users/georgedekker/src/EnterpriseRAG-Bench/.venv/bin/python",
+    "EnterpriseRAG-Bench checkout/.venv/bin/python",
     "-m",
     "src.scripts.answer_evaluation.metrics_based_eval",
     "--answers-file",
-    "/private/tmp/bench-rerun/weak60run/answers.jsonl",
+    "/tmp/bench-rerun/weak60run/answers.jsonl",
     "--questions-file",
-    "/private/tmp/bench-rerun/weak60.jsonl",
+    "/tmp/bench-rerun/weak60.jsonl",
     "--results-file",
-    "/private/tmp/bench-rerun/weak60run/erb_results.json",
+    "/tmp/bench-rerun/weak60run/erb_results.json",
     "--updated-questions-file",
-    "/private/tmp/bench-rerun/weak60run/questions_updated.jsonl",
+    "/tmp/bench-rerun/weak60run/questions_updated.jsonl",
     "--no-correction",
     "--skip-citation-stripping",
     "--parallelism",
     "8"
   ],
-  "results_file": "/private/tmp/bench-rerun/weak60run/erb_results.json",
+  "results_file": "/tmp/bench-rerun/weak60run/erb_results.json",
   "aggregate_stats": {
     "total_questions": 60,
     "completed_questions": 60,
@@ -533,5 +533,5 @@
   "finished_at": "2026-12-16T03:01:19.313638+00:00",
   "no_correction": true,
   "skip_citation_stripping": true,
-  "score_file": "/private/tmp/bench-rerun/weak60run/score.json"
+  "score_file": "/tmp/bench-rerun/weak60run/score.json"
 }

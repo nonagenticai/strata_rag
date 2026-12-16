@@ -17,9 +17,9 @@
     "published_at": "2026-12-15T22:51:18Z",
     "note": "exact merged-main image; pod imageID after swap matched ghcr.io/nonagenticai/strata-rag@sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74; new #121 migration 0032_hierarchy_jobs applied and /api/stores/{id}/hierarchy routes present in openapi; #120 defaults STRATA_HIERARCHICAL_RERANK_CANDIDATES=100 left unset"
   },
-  "instance": "ephemeral pg-bench + strata-bench in namespace strata-rag on k3s master strato-server (pg-bench Deployment/PVC pg-bench-data/PV pg-bench-data-pv, strata-bench Deployment node strato-server, ir-proxy pod node mf1); production deployment/strata-rag untouched; port-forward master 18095 -> deployment/strata-bench:8092 -> local m4 127.0.0.1:18095; auth off",
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, port-forward 18095, bench providers.toml, auth off, tenant 00000000-0000-7000-8000-0000000000b1, production deployment/strata-rag untouched",
   "env_bench": "STRATA_ASK_STRATEGY=multi_hop, STRATA_REQUEST_TIMEOUT_MS=300000, STRATA_PROVIDER_BULK_CONCURRENCY=32, STRATA_BULK_EMBED_BATCH=32, STRATA_RERANK_CANDIDATES=20, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000, STRATA_DB_STATEMENT_TIMEOUT_MS=180000, STRATA_TENANT_QUERY_CONCURRENCY unset -> default 8, STRATA_HIERARCHICAL_RERANK_CANDIDATES unset -> default 100 (effective budget 100 on multi-leaf hierarchical routes, split into batches of 20 with at most 2 batches in flight per query)",
-  "providers": "bench providers.toml: embed BAAI/bge-m3@1024 via master 0.0.0.0:18010 -> pgx emb_shim :8011 -> vLLM pooling :8010 (timeout 300000ms, concurrency 32); rerank BAAI/bge-reranker-v2-m3 via mlx-api-text.internal:9131 (v1/cohere, timeout 30000ms, concurrency 8); chat local-llm routed via inference-router (/api, timeout 240000ms, concurrency 8, thinking false, temperature 0.2); laya configured; loopback bind 127.0.0.1:8092",
+  "providers": "bench providers.toml: embed BAAI/bge-m3@1024 via internal embedding endpoint (timeout 300000ms, concurrency 32); rerank BAAI/bge-reranker-v2-m3 via internal rerank endpoint (v1/cohere, timeout 30000ms, concurrency 8); chat local-llm routed via internal inference-router (/api, timeout 240000ms, concurrency 8, thinking false, temperature 0.2); laya configured; auth off (STRATA_API_TOKENS empty); loopback bind 127.0.0.1:8092, port-forward 18095",
   "questions": {
     "file": "eval/enterpriserag/data/questions.jsonl",
     "sha256": "f9524b9157cd43aae36b99333a124738804306ea6d07f332d49faa6d3d147905",
@@ -27,7 +27,7 @@
     "question_ids_match_prior_full_500": true
   },
   "corpus": {
-    "file": "/Users/georgedekker/data/erb/test.parquet",
+    "file": "~/data/erb/test.parquet",
     "sha256": "6b0747bf160af9427b12101537d53056ac592ada9831c1a98ae01fa50a8d2a9f",
     "manifest_reconstructed": "/tmp/bench-rerun/semantic-full.jsonl",
     "manifest_sha256": "592cdda0bf28a5fe6c868b1e6d8bdf6aa506990ad4fb46e7af8ed59a1edce84a",
@@ -265,19 +265,19 @@
     },
     "scoring_window_utc": "2026-12-16T06:28:02Z-2026-12-16T06:50:18Z",
     "scoring_duration_s": 1336,
-    "score_json_sha256": "4f6efab34aac26a6aeaecdab154426a2b803ae2b7b535179b3d1f5211cbe2e17",
+    "score_json_sha256": "587b1350f62a134da45250a369a40bbae626855b4cab169c96b4ecbd8baf54e3",
     "command": [
-      "/Users/georgedekker/src/EnterpriseRAG-Bench/.venv/bin/python",
+      "EnterpriseRAG-Bench checkout/.venv/bin/python",
       "-m",
       "src.scripts.answer_evaluation.metrics_based_eval",
       "--answers-file",
-      "/private/tmp/bench-rerun/full500/answers.jsonl",
+      "/tmp/bench-rerun/full500/answers.jsonl",
       "--questions-file",
-      "/Users/georgedekker/Movies/nonagenticai/strata_rag/eval/enterpriserag/data/questions.jsonl",
+      "eval/enterpriserag/data/questions.jsonl",
       "--results-file",
-      "/private/tmp/bench-rerun/full500/erb_results.json",
+      "/tmp/bench-rerun/full500/erb_results.json",
       "--updated-questions-file",
-      "/private/tmp/bench-rerun/full500/questions_updated.jsonl",
+      "/tmp/bench-rerun/full500/questions_updated.jsonl",
       "--no-correction",
       "--skip-citation-stripping",
       "--parallelism",
@@ -286,7 +286,7 @@
   },
   "judge": {
     "scorer": "EnterpriseRAG-Bench metrics_based_eval at commit d36685e273713975ee20299bbf1ab64165575b3c",
-    "transport": "eval/enterpriserag/judge_shim.py on 127.0.0.1:18098 -> http://127.0.0.1:18099/chat/completions (m4 tunnel -> master 18151 -> pod/ir-proxy:8080 -> inference-router /api/chat/completions)",
+    "transport": "eval/enterpriserag/judge_shim.py on 127.0.0.1:18098 -> http://127.0.0.1:18099/chat/completions (local port-forward -> internal inference-router /api/chat/completions)",
     "model": "local-llm",
     "temperature": 0.0,
     "max_tokens_clamp": 2048,
@@ -301,7 +301,7 @@
       "citation_only": "0/4 (bound <=0) pass",
       "unscored": 0
     },
-    "router_budget_note": "inference-router tenant c1dd9902-5595-5fed-88ed-08ce9c0388ce topped up with a 1,000,000,000-token manual monthly stacking budget because the original 50M monthly cap was exhausted; verified live chat completion through ir-proxy before runs",
+    "router_budget_note": "inference-router tenant was topped up with a 1,000,000,000-token manual monthly stacking budget because the original 50M monthly cap was exhausted; verified live chat completion through the judge bridge before runs",
     "caveat": "self-graded local-llm judge; not leaderboard-comparable"
   },
   "comparisons": {
@@ -458,7 +458,7 @@
   },
   "artifacts": {
     "results_jsonl_sha256": "92f27aa97c6b57fe6fa713ffc219c1c792984605c00750b2e41fb90d7082e6d7",
-    "meta_json_sha256": "73427789bc18e10f52e31347804cec0d3d3161b5f20bbbfbea23fd203cbdac5c",
-    "score_json_sha256": "4f6efab34aac26a6aeaecdab154426a2b803ae2b7b535179b3d1f5211cbe2e17"
+    "meta_json_sha256": "c73de6c71b56972ac2506d67c74472819cb3d93055d210d57d647966faa36ae3",
+    "score_json_sha256": "587b1350f62a134da45250a369a40bbae626855b4cab169c96b4ecbd8baf54e3"
   }
 }
