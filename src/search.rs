@@ -637,24 +637,27 @@ async fn search_pass(
             let (lists, path) = match paths {
                 Some(p) => {
                     let path = p[i];
-                    let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
-                        if path == DensePath::Hnsw && use_global && filter.is_empty() {
-                            dense_global_search(
-                                pool,
-                                owners,
-                                g.leaves,
-                                v,
-                                limit,
-                                ef_search,
-                                overfetch_factor,
-                            )
-                        } else {
-                            dense_search_path(
-                                pool, owners, g.leaves, v, limit, filter, ef_search, path,
-                            )
-                        }
-                    }))
-                    .await?;
+                    let lists =
+                        futures_util::future::try_join_all(g.q_vecs.iter().map(|v| async move {
+                            if path == DensePath::Hnsw && use_global && filter.is_empty() {
+                                dense_global_search(
+                                    pool,
+                                    owners,
+                                    g.leaves,
+                                    v,
+                                    limit,
+                                    ef_search,
+                                    overfetch_factor,
+                                )
+                                .await
+                            } else {
+                                dense_search_path(
+                                    pool, owners, g.leaves, v, limit, filter, ef_search, path,
+                                )
+                                .await
+                            }
+                        }))
+                        .await?;
                     (lists, path)
                 }
                 None => {
@@ -713,23 +716,27 @@ async fn search_pass(
                             )
                         };
                         crate::metrics::record_dense_path(path);
-                        let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
-                            if path == DensePath::Hnsw && use_global && filter.is_empty() {
-                                dense_global_search(
-                                    pool,
-                                    owners,
-                                    g.leaves,
-                                    v,
-                                    limit,
-                                    ef_search,
-                                    overfetch_factor,
-                                )
-                            } else {
-                                dense_search_path(
-                                    pool, owners, g.leaves, v, limit, filter, ef_search, path,
-                                )
-                            }
-                        }))
+                        let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(
+                            |v| async move {
+                                if path == DensePath::Hnsw && use_global && filter.is_empty() {
+                                    dense_global_search(
+                                        pool,
+                                        owners,
+                                        g.leaves,
+                                        v,
+                                        limit,
+                                        ef_search,
+                                        overfetch_factor,
+                                    )
+                                    .await
+                                } else {
+                                    dense_search_path(
+                                        pool, owners, g.leaves, v, limit, filter, ef_search, path,
+                                    )
+                                    .await
+                                }
+                            },
+                        ))
                         .await?;
                         (lists, path)
                     }

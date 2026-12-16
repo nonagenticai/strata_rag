@@ -408,6 +408,7 @@ when full), reject a source whose leaf embed model differs from the tenant's res
 | `STRATA_BULK_EMBED_BATCH` / `STRATA_PROVIDER_BULK_CONCURRENCY` | Texts per ingest embed request (default 32) / concurrent ingest embed requests per embed provider (default 2). |
 | `STRATA_HNSW_EF_SEARCH` | `hnsw.ef_search` for the dense search (default 100, 1–1000). See [Search index](#search-index). |
 | `STRATA_RERANK_CANDIDATES` / `STRATA_HIERARCHICAL_RERANK_CANDIDATES` | Fused rows fetched and cross-encoder-scored (default 20; floored at `top_k`, capped at `MAX_CANDIDATES` = 1000; single-leaf, `leaf_ids` and non-hierarchical searches). Multi-leaf `route_mode: "hierarchical"` or `"flat"` uses `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (hierarchical default 100, 1–1000), and a rerank budget above 20 is split into provider calls of at most 20 passages. See [Hierarchical routing](#hierarchical-routing). |
+| `STRATA_GRAPH_AUGMENT` | Query-time graph augmentation default when a request omits `graph` (default `false`; `graph: true` on the request enables it per query). Requires a built graph (`POST /api/stores/{id}/graph`). |
 | `STRATA_CANDIDATE_POOL` | Fused candidate-pool budget (default 50, 1–`MAX_CANDIDATES` = 1000). With `max_chunks_per_document: 1` a wide pool retrieves at document level: hundreds of distinct candidate documents are fused by RRF, and the best `rerank_candidates` are cross-encoder-scored. A request's `candidate_pool` clamps down to this value. |
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
@@ -548,6 +549,30 @@ rerank cost is bounded by `MAX_CANDIDATES`. A request's `rerank_candidates` stil
 the deployment budget. Single-leaf hierarchical routes, exact `leaf_ids` searches and all
 non-hierarchical routes keep `STRATA_RERANK_CANDIDATES` (default 20), so leaf-scoped and HotpotQA
 behaviour is unchanged.
+
+### Knowledge graph
+
+The service can build a lightweight entity graph in plain PostgreSQL (no graph-database extension,
+migrations `0034_store_graph.sql` and `0035_entity_relations.sql`):
+
+- `entities` — canonical entities per tenant (title entity, identifier tokens, capitalized phrases;
+  deterministic extraction, no LLM), with `doc_freq`, `idf`, `community_id`, `degree`, `pagerank`;
+- `document_entities` — which entities a document mentions;
+- `entity_relations` — typed **directed** edges `source_entity_id -> target_entity_id` with a
+  normalized verb/qualifier (`relation`, e.g. `leads`, `works_with`, `managed`) and a strength
+  (`strength > 0`), extracted deterministically from sentence-level verb patterns (passive voice
+  flips the direction);
+- `graph_jobs` — resumable background build (entity extraction checkpointed by document id, then
+  co-occurrence analytics: Leiden communities via `leiden-rs`, weighted PageRank and degree on a
+  bounded `petgraph` graph).
+
+Start, inspect and resume builds with `POST /api/stores/{id}/graph`,
+`GET /api/stores/{id}/graph/{job}` and `POST /api/stores/{id}/graph/{job}/resume` (or
+`strata graph --tenant <id> --store <name> --wait`). Queries and asks accept `graph: true` (or the
+deployment default `STRATA_GRAPH_AUGMENT=true`): the top retrieved documents are used as seeds,
+non-hub entities of those documents find co-occurrence bridge documents in the searched leaves,
+and those bridge chunks are reranked against the question and merged into the result (fail-soft,
+tenant-scoped, document filters respected, skipped on mixed tenant/platform layers).
 
 ### Query filters
 
