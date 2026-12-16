@@ -113,6 +113,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(or STRATA_HIERARCHICAL_RERANK_CANDIDATES on a multi-leaf hierarchical route)",
     )
     ap.add_argument(
+        "--candidate-pool",
+        type=int,
+        default=None,
+        help="fused candidate-pool override (clamped down to the server's STRATA_CANDIDATE_POOL)",
+    )
+    ap.add_argument(
+        "--expand",
+        action="store_true",
+        help="query expansion (HyDE + rewrites) on /api/query and /api/ask",
+    )
+    ap.add_argument(
         "--beam",
         type=int,
         default=None,
@@ -221,6 +232,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--max-chunks-per-document must be >= 0")
     if args.rerank_candidates is not None and args.rerank_candidates < 1:
         ap.error("--rerank-candidates must be >= 1")
+    if args.candidate_pool is not None and args.candidate_pool < 1:
+        ap.error("--candidate-pool must be >= 1")
     if args.beam is not None and not 1 <= args.beam <= 256:
         ap.error("--beam must be 1..256")
     if args.min_score is not None and not 0.0 <= args.min_score <= 1.0:
@@ -632,6 +645,8 @@ async def answer_one(
             "min_score": args.min_score,
             "max_chunks_per_document": args.max_chunks_per_document,
             "rerank_candidates": args.rerank_candidates,
+            "candidate_pool": args.candidate_pool,
+            "expand": args.expand,
             "max_leaves": args.max_leaves,
         }
         if args.retrieval_only:
@@ -812,6 +827,8 @@ async def run_async(
         "min_score": args.min_score,
         "max_chunks_per_document": args.max_chunks_per_document,
         "rerank_candidates": args.rerank_candidates,
+        "candidate_pool": args.candidate_pool,
+        "expand": args.expand,
         "max_leaves": args.max_leaves,
         # The strategy the request named (None = the server's configured default). The effective
         # strategy is read from every AskResponse.strategy and recorded below.

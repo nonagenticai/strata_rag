@@ -104,6 +104,15 @@ def row_for(
     gold = set(q.expected_doc_ids)
     hits = [d for d in docs if d in gold]
     n_gold = len(gold)
+    # Per-document best rerank score, aligned with `docs` order, for offline cutoff calibration.
+    scores: dict[str, float] = {}
+    for r in results:
+        sid = r.get("source_id")
+        rerank = (r.get("scores") or {}).get("rerank")
+        if isinstance(sid, str) and isinstance(rerank, (int, float)):
+            scores[sid] = max(scores.get(sid, float("-inf")), float(rerank))
+    doc_rerank = [round(scores[d], 4) if d in scores else None for d in docs]
+    gold_flags = [d in gold for d in docs]
     timing = resp.get("timings_ms") or {}
     routing = resp.get("routing") or {}
     row: dict[str, Any] = {
@@ -121,6 +130,8 @@ def row_for(
         "search_ms": timing.get("search"),
         "rerank_ms": timing.get("rerank"),
         "leaves_used": len(routing.get("leaves") or []),
+        "doc_rerank": doc_rerank,
+        "doc_gold": gold_flags,
         "error": error,
     }
     for k in (1, 5, 10, 20, 30, 50):

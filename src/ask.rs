@@ -31,6 +31,10 @@ const MULTI_HOP_MAX_DOCUMENTS: usize = 20;
 
 /// Hits requested per multi-hop step: focused, not a second full result set.
 const MULTI_HOP_STEP_TOP_K: usize = 3;
+/// A multi-hop step query is a focused lookup, not a second full search: its rerank and candidate
+/// pool budgets are capped (the server clamps request values down to the deployment's).
+const MULTI_HOP_STEP_RERANK_CANDIDATES: usize = 20;
+const MULTI_HOP_STEP_CANDIDATE_POOL: usize = 200;
 
 /// Most `instructions` one ask may carry: a job's persona, not a second corpus.
 pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
@@ -841,6 +845,8 @@ impl Engine {
                         sub.query = step.question.clone();
                         sub.top_k = MULTI_HOP_STEP_TOP_K;
                         sub.expand = false;
+                        sub.rerank_candidates = Some(MULTI_HOP_STEP_RERANK_CANDIDATES);
+                        sub.candidate_pool = Some(MULTI_HOP_STEP_CANDIDATE_POOL);
                         // The request's own targeting stays: a root-scoped step routes again from
                         // the root, so a leaf the first route missed can still be reached.
                         match self.query(tenant, &sub).await {
