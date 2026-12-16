@@ -33,7 +33,7 @@ pub // Global ANN path (flat / near-table leaf sets): the unfiltered inner scan 
 // + full sort instead of the vector index; the unfiltered scan avoids that trap. The caller only
 // uses this path when the searched leaves hold most of the table, so the overfetch is small.
 const DENSE_GLOBAL_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, store_id, embedding <=> $1 AS dist FROM chunks ORDER BY embedding <=> $1 LIMIT $3) SELECT c.id, 1 - c.dist AS sim FROM cand c JOIN stores s ON s.id = c.store_id WHERE c.store_id = ANY($2) AND s.tenant = ANY($4) ORDER BY c.dist, c.id LIMIT $5";
-const DENSE_SQL: &str = "WITH r AS MATERIALIZED (SELECT id, embedding <=> $1 AS dist FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) ORDER BY embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
+pub const DENSE_SQL: &str = "WITH r AS MATERIALIZED (SELECT id, embedding <=> $1 AS dist FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) ORDER BY embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
 // OR-of-terms query (NOT websearch_to_tsquery, which ANDs every word: the PoC measured a
 // median of 0 lexical candidates on natural-language questions with it). Each lexeme is
 // quote_literal'd and the whole cast to tsquery, never re-parsed by to_tsquery: 'simple' keeps
