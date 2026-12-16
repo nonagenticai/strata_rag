@@ -1,3 +1,30 @@
+# Merged main `3bbb95c` rerun — 2026-12-15/16 (image `sha-3bbb95c`, n=150 decision set, leaf/hybrid, document-context expansion default)
+
+Merged main `3bbb95c` (`#119` answer prompts, `#120` hierarchical rerank widening, `#121` A2
+hierarchy builder), image `ghcr.io/nonagenticai/strata-rag:sha-3bbb95c`
+(`sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74`). Fresh tenant
+`00000000-0000-7000-8000-0000000000d1` (empty), fresh store `01a27ccd-57ed-762b-ad4c-fed98d31dcd3`
+(`hotpotqa-n150`), 1,487 passages ingested in 162.5 s, 0 collisions. Concurrency 4, top_k 10,
+hybrid leaf scope, max_tokens 800, strategy `multi_hop`, doc-context expansion on (default
+`STRATA_ASK_EXPAND_DOCUMENTS=true`; harness query-expansion flag not requested, as in the prior
+record), rerank_candidates 20, judge via router (`local-llm`/`pgx-local`, rubric v2; 0 judge
+failures). Run 03:02:40–03:21:58 UTC. Raw rows/meta/provenance:
+`results/2026-12-15-rerun/` (`results.jsonl`, `meta.json`, `provenance.json`).
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | F1 | cover_em | judge_correct | abstain | p50 e2e | p95 e2e |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| merged main (`sha-3bbb95c`, `multi_hop`) | 150 | 0 | 0.9467 | 0.9867 | 0.9355 | 0.9671 | 0.1188 | 0.8667 | **0.9333** (140/150) | 0.000 | 23,602 ms | 32,635 ms |
+
+Paired against the prior 2026-12-15-final record (`sha-5fe43e2`, same questions/judge): judge
+4 W / 4 L / 142 T, exact sign test p = 1.0; recall@5 1 W / 0 L / 149 T (0.9433 → 0.9467, +1
+question); recall@10 1 W / 2 L / 147 T (0.9900 → 0.9867, net −1). Non-regression confirmed; 0
+errors, 0 expansion fallbacks, every row reports `multi_hop`. Judge controls: prior v2 controls
+(positive 50/50, negative 0/50, citation-only 0/50) plus fresh ERB judge-shim controls this
+session (positive 4/4, negative 0/4, citation-only 0/4) passed. Router tenant `…88ce` was
+topped up with a 1,000,000,000-token manual monthly stacking budget after the original 50M cap.
+
+---
+
 # Final expansion default — 2026-12-15 (image `sha-5fe43e2`, n=150 decision set, leaf/hybrid, expansion on)
 
 Final image `ghcr.io/nonagenticai/strata-rag:sha-5fe43e2` (`#117` merged during the run flips

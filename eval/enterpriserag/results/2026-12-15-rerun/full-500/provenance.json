@@ -1,0 +1,464 @@
+{
+  "record": "EnterpriseRAG-Bench full corpus (511,794 docs indexed, 1,772 semantic leaves) 500 questions, hierarchical route over semantic tree, official ERB scorer, local-llm judge, merged main rerun 2026-12-15/16 UTC",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "3bbb95c",
+    "main_full_sha": "3bbb95cd8719c8d46193db6611cd8c7e288c867e",
+    "changes_after_prior_record": [
+      "#119 answer prompts (c7be204)",
+      "#120 hierarchical rerank widening (59894a8)",
+      "#121 hierarchy builder A2 (3bbb95c)"
+    ]
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-3bbb95c",
+    "digest": "sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74",
+    "main_ci_run": 49666624982,
+    "published_at": "2026-12-15T22:51:18Z",
+    "note": "exact merged-main image; pod imageID after swap matched ghcr.io/nonagenticai/strata-rag@sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74; new #121 migration 0032_hierarchy_jobs applied and /api/stores/{id}/hierarchy routes present in openapi; #120 defaults STRATA_HIERARCHICAL_RERANK_CANDIDATES=100 left unset"
+  },
+  "instance": "ephemeral pg-bench + strata-bench in namespace strata-rag on k3s master strato-server (pg-bench Deployment/PVC pg-bench-data/PV pg-bench-data-pv, strata-bench Deployment node strato-server, ir-proxy pod node mf1); production deployment/strata-rag untouched; port-forward master 18095 -> deployment/strata-bench:8092 -> local m4 127.0.0.1:18095; auth off",
+  "env_bench": "STRATA_ASK_STRATEGY=multi_hop, STRATA_REQUEST_TIMEOUT_MS=300000, STRATA_PROVIDER_BULK_CONCURRENCY=32, STRATA_BULK_EMBED_BATCH=32, STRATA_RERANK_CANDIDATES=20, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000, STRATA_DB_STATEMENT_TIMEOUT_MS=180000, STRATA_TENANT_QUERY_CONCURRENCY unset -> default 8, STRATA_HIERARCHICAL_RERANK_CANDIDATES unset -> default 100 (effective budget 100 on multi-leaf hierarchical routes, split into batches of 20 with at most 2 batches in flight per query)",
+  "providers": "bench providers.toml: embed BAAI/bge-m3@1024 via master 0.0.0.0:18010 -> pgx emb_shim :8011 -> vLLM pooling :8010 (timeout 300000ms, concurrency 32); rerank BAAI/bge-reranker-v2-m3 via mlx-api-text.internal:9131 (v1/cohere, timeout 30000ms, concurrency 8); chat local-llm routed via inference-router (/api, timeout 240000ms, concurrency 8, thinking false, temperature 0.2); laya configured; loopback bind 127.0.0.1:8092",
+  "questions": {
+    "file": "eval/enterpriserag/data/questions.jsonl",
+    "sha256": "f9524b9157cd43aae36b99333a124738804306ea6d07f332d49faa6d3d147905",
+    "n_questions": 500,
+    "question_ids_match_prior_full_500": true
+  },
+  "corpus": {
+    "file": "/Users/georgedekker/data/erb/test.parquet",
+    "sha256": "6b0747bf160af9427b12101537d53056ac592ada9831c1a98ae01fa50a8d2a9f",
+    "manifest_reconstructed": "/tmp/bench-rerun/semantic-full.jsonl",
+    "manifest_sha256": "592cdda0bf28a5fe6c868b1e6d8bdf6aa506990ad4fb46e7af8ed59a1edce84a",
+    "manifest_rows": 511957,
+    "manifest_note": "reconstructed from restored DB documents/store hierarchy (documents.source_id -> leaf -> parent router); 163 content-dedup collided dsids not stored as source_id were matched to their duplicate stored document by Rust-normalized SHA-256 content_hash and assigned the same leaf; the 1 empty-after-normalization dsid omitted",
+    "checkpoint_reconstructed": "/tmp/bench-rerun/full500/ingest_checkpoint.jsonl",
+    "checkpoint_sha256": "1e0dca3f3a8d121b734abe7ab0acfe18afc4dffd2ee317b168a97d2ef8f24331",
+    "checkpoint_rows": 511957,
+    "n_documents_seen": 511961,
+    "n_unique_dsids": 511957,
+    "resumed": 511957,
+    "n_documents_indexed": 511794,
+    "collision_docs": 162,
+    "collided_dsids": 325,
+    "skipped_empty": 1,
+    "db_counts_verified": {
+      "routers": 9,
+      "leaves": 1772,
+      "documents": 511794,
+      "chunks": 2511180,
+      "store_summaries": 17156
+    }
+  },
+  "tree": {
+    "root_id": "01a2798c-d01b-7746-8162-472cf1628159",
+    "store_name": "enterpriserag-questions",
+    "labels": [
+      "g0",
+      "g1",
+      "g2",
+      "g3",
+      "g4",
+      "g5",
+      "g6",
+      "g7"
+    ],
+    "leaves": 1772,
+    "chunks": 2511180,
+    "summaries": 17156
+  },
+  "run": {
+    "route_mode": "hierarchical",
+    "max_leaves": 256,
+    "strategy_requested": "single",
+    "effective_strategy": "single",
+    "top_k": 10,
+    "max_tokens": 1024,
+    "rerank_candidates_env": 20,
+    "hierarchical_rerank_candidates_effective": 100,
+    "expand_documents": true,
+    "concurrency_plan": "initial concurrency 8 aborted (rerank 503 busy); main concurrency 4, then concurrency 2 for a subset, concurrency 4 for resume, concurrency 2 for the final two-row error retry; all final rows used identical retrieval/answer configuration (only concurrency varies; rerank batching/queue timeout caused the retries)",
+    "passes": [
+      {
+        "pass": "conc8-aborted",
+        "window_utc": "2026-12-16T03:24:02Z-03:29:13Z",
+        "concurrency": 8,
+        "ingest_resume_s": 224.7,
+        "rows": 6,
+        "errors": 6,
+        "error_cause": "HTTP 502 upstream_unavailable / rerank 503 busy (8 asks x 2 concurrent rerank batches exceeds shared reranker queue)",
+        "log": "/tmp/bench-rerun/full500-conc8.log"
+      },
+      {
+        "pass": "main-conc4",
+        "window_utc": "2026-12-16T03:30:22Z-05:20:05Z",
+        "concurrency": 4,
+        "ingest_resume_s": 221.0,
+        "rows_completed": 353,
+        "non_error_rows": 340,
+        "errors": 13,
+        "error_cause": "rerank retryable timeout (30s provider) and 503 generation_unavailable bursts; all retried via --resume",
+        "log": "/tmp/bench-rerun/full500-conc4.log"
+      },
+      {
+        "pass": "subset-conc2",
+        "window_utc": "2026-12-16T05:20:19Z-05:28:46Z",
+        "concurrency": 2,
+        "rows_at_stop": 347,
+        "errors": 0,
+        "note": "stopped to resume remaining rows faster; 3 earlier error rows retried successfully and 4 new rows added",
+        "snapshot": "/tmp/bench-rerun/full500-conc2-partial-results.jsonl"
+      },
+      {
+        "pass": "resume-conc4",
+        "window_utc": "2026-12-16T05:28:45Z-06:23:12Z",
+        "concurrency": 4,
+        "n_resumed_questions": 347,
+        "rows": 500,
+        "errors": 2,
+        "remaining_error_rows": [
+          "qst_0465",
+          "qst_0466"
+        ],
+        "ingest_resume_s": 221.9,
+        "meta": "/tmp/bench-rerun/full500/meta-before-retry.json",
+        "log": "/tmp/bench-rerun/full500-pass3.log",
+        "note": "log filename is historical; contains this pass"
+      },
+      {
+        "pass": "retry-conc2",
+        "window_utc": "2026-12-16T06:23:16Z-06:27:49Z",
+        "concurrency": 2,
+        "n_resumed_questions": 498,
+        "rows": 500,
+        "errors": 0,
+        "retried_question_ids": [
+          "qst_0465",
+          "qst_0466"
+        ],
+        "ingest_resume_s": 230.6,
+        "meta": "final meta.json"
+      }
+    ],
+    "rows": 500,
+    "errors": 0,
+    "skipped": 0,
+    "started_at_first_question_pass": "2026-12-16T03:27:50Z",
+    "finished_at": "2026-12-16T06:27:49.898422+00:00",
+    "ask_elapsed_s": 10799,
+    "meta_note": "committed meta.json is the final harness retry pass (498 resumed, 2 retried, 0 errors); full pass history is recorded above",
+    "answer_metrics": {
+      "doc_recall_mean": 0.4921,
+      "doc_recall_n": 470,
+      "e2e_ms_mean": 74009.8,
+      "e2e_ms_p50": 69370.7,
+      "e2e_ms_p95": 123771.1,
+      "query_ms_p50": 45480.0,
+      "query_ms_p95": 76106.0,
+      "generate_ms_p50": 21589.5,
+      "generate_ms_p95": 62336.0,
+      "timings_ms_p50": {
+        "embed": 89.0,
+        "route": 251.0,
+        "search": 20708.5,
+        "rerank": 22881.5,
+        "total": 45480.0,
+        "generate": 21589.5
+      },
+      "leaves_used_mean": 194.4
+    }
+  },
+  "score": {
+    "aggregate_stats": {
+      "total_questions": 500,
+      "completed_questions": 500,
+      "skipped_rows": 0,
+      "num_corrected_questions": 0,
+      "average_correctness_pct": 54.8,
+      "average_completeness_pct": 61.28,
+      "combined_correctness_completeness_score": 52.26,
+      "average_recall_pct": 49.21,
+      "average_invalid_extra_docs": 8.53
+    },
+    "question_type_stats": {
+      "basic": {
+        "count": 175,
+        "average_correctness_pct": 53.71,
+        "average_completeness_pct": 60.01,
+        "combined_correctness_completeness_score": 53.5,
+        "average_recall_pct": 53.14,
+        "average_invalid_extra_docs": 8.74
+      },
+      "semantic": {
+        "count": 125,
+        "average_correctness_pct": 38.4,
+        "average_completeness_pct": 43.58,
+        "combined_correctness_completeness_score": 35.58,
+        "average_recall_pct": 31.2,
+        "average_invalid_extra_docs": 9.33
+      },
+      "intra_document_reasoning": {
+        "count": 40,
+        "average_correctness_pct": 60.0,
+        "average_completeness_pct": 62.44,
+        "combined_correctness_completeness_score": 60.0,
+        "average_recall_pct": 60.0,
+        "average_invalid_extra_docs": 8.55
+      },
+      "project_related": {
+        "count": 40,
+        "average_correctness_pct": 52.5,
+        "average_completeness_pct": 67.41,
+        "combined_correctness_completeness_score": 41.54,
+        "average_recall_pct": 42.93,
+        "average_invalid_extra_docs": 6.53
+      },
+      "constrained": {
+        "count": 30,
+        "average_correctness_pct": 66.67,
+        "average_completeness_pct": 83.46,
+        "combined_correctness_completeness_score": 65.09,
+        "average_recall_pct": 71.67,
+        "average_invalid_extra_docs": 7.73
+      },
+      "conflicting_info": {
+        "count": 20,
+        "average_correctness_pct": 70.0,
+        "average_completeness_pct": 78.59,
+        "combined_correctness_completeness_score": 68.66,
+        "average_recall_pct": 60.0,
+        "average_invalid_extra_docs": 7.35
+      },
+      "completeness": {
+        "count": 20,
+        "average_correctness_pct": 45.0,
+        "average_completeness_pct": 43.29,
+        "combined_correctness_completeness_score": 35.02,
+        "average_recall_pct": 28.11,
+        "average_invalid_extra_docs": 8.1
+      },
+      "miscellaneous": {
+        "count": 20,
+        "average_correctness_pct": 90.0,
+        "average_completeness_pct": 85.0,
+        "combined_correctness_completeness_score": 82.5,
+        "average_recall_pct": 95.0,
+        "average_invalid_extra_docs": 8.45
+      },
+      "high_level": {
+        "count": 10,
+        "average_correctness_pct": 60.0,
+        "average_completeness_pct": 85.5,
+        "combined_correctness_completeness_score": 58.0,
+        "average_recall_pct": 0.0,
+        "average_invalid_extra_docs": 0.0
+      },
+      "info_not_found": {
+        "count": 20,
+        "average_correctness_pct": 100.0,
+        "average_completeness_pct": 100.0,
+        "combined_correctness_completeness_score": 100.0,
+        "average_recall_pct": 0.0,
+        "average_invalid_extra_docs": 0.0
+      }
+    },
+    "scoring_window_utc": "2026-12-16T06:28:02Z-2026-12-16T06:50:18Z",
+    "scoring_duration_s": 1336,
+    "score_json_sha256": "4f6efab34aac26a6aeaecdab154426a2b803ae2b7b535179b3d1f5211cbe2e17",
+    "command": [
+      "/Users/georgedekker/src/EnterpriseRAG-Bench/.venv/bin/python",
+      "-m",
+      "src.scripts.answer_evaluation.metrics_based_eval",
+      "--answers-file",
+      "/private/tmp/bench-rerun/full500/answers.jsonl",
+      "--questions-file",
+      "/Users/georgedekker/Movies/nonagenticai/strata_rag/eval/enterpriserag/data/questions.jsonl",
+      "--results-file",
+      "/private/tmp/bench-rerun/full500/erb_results.json",
+      "--updated-questions-file",
+      "/private/tmp/bench-rerun/full500/questions_updated.jsonl",
+      "--no-correction",
+      "--skip-citation-stripping",
+      "--parallelism",
+      "8"
+    ]
+  },
+  "judge": {
+    "scorer": "EnterpriseRAG-Bench metrics_based_eval at commit d36685e273713975ee20299bbf1ab64165575b3c",
+    "transport": "eval/enterpriserag/judge_shim.py on 127.0.0.1:18098 -> http://127.0.0.1:18099/chat/completions (m4 tunnel -> master 18151 -> pod/ir-proxy:8080 -> inference-router /api/chat/completions)",
+    "model": "local-llm",
+    "temperature": 0.0,
+    "max_tokens_clamp": 2048,
+    "token_file": "~/.config/strata-rag/licenses.env key VLLM_LICENSE_TOKEN (value never printed)",
+    "erb_args": "--no-correction --skip-citation-stripping --parallelism 8",
+    "controls": {
+      "file": "erb-judge-controls.json",
+      "at": "2026-12-15T22:49:14.530499+00:00",
+      "n": 4,
+      "positive": "4/4 (bound >=2) pass",
+      "negative": "0/4 (bound <=2) pass",
+      "citation_only": "0/4 (bound <=0) pass",
+      "unscored": 0
+    },
+    "router_budget_note": "inference-router tenant c1dd9902-5595-5fed-88ed-08ce9c0388ce topped up with a 1,000,000,000-token manual monthly stacking budget because the original 50M monthly cap was exhausted; verified live chat completion through ir-proxy before runs",
+    "caveat": "self-graded local-llm judge; not leaderboard-comparable"
+  },
+  "comparisons": {
+    "prior_2026_12_15_full_corpus": {
+      "dir": "../../2026-12-15-ask-expand/full-500",
+      "image": "sha-5fe43e2",
+      "aggregate_stats": {
+        "total_questions": 500,
+        "completed_questions": 500,
+        "skipped_rows": 0,
+        "num_corrected_questions": 0,
+        "average_correctness_pct": 44.2,
+        "average_completeness_pct": 48.71,
+        "combined_correctness_completeness_score": 41.29,
+        "average_recall_pct": 44.71,
+        "average_invalid_extra_docs": 8.62
+      },
+      "question_type_stats": {
+        "basic": {
+          "count": 175,
+          "average_correctness_pct": 48.57,
+          "average_completeness_pct": 52.92,
+          "combined_correctness_completeness_score": 47.77,
+          "average_recall_pct": 46.86,
+          "average_invalid_extra_docs": 8.86
+        },
+        "semantic": {
+          "count": 125,
+          "average_correctness_pct": 32.0,
+          "average_completeness_pct": 36.28,
+          "combined_correctness_completeness_score": 28.8,
+          "average_recall_pct": 24.0,
+          "average_invalid_extra_docs": 9.5
+        },
+        "intra_document_reasoning": {
+          "count": 40,
+          "average_correctness_pct": 57.5,
+          "average_completeness_pct": 59.38,
+          "combined_correctness_completeness_score": 57.5,
+          "average_recall_pct": 57.5,
+          "average_invalid_extra_docs": 8.75
+        },
+        "project_related": {
+          "count": 40,
+          "average_correctness_pct": 62.5,
+          "average_completeness_pct": 65.74,
+          "combined_correctness_completeness_score": 47.63,
+          "average_recall_pct": 39.94,
+          "average_invalid_extra_docs": 6.3
+        },
+        "constrained": {
+          "count": 30,
+          "average_correctness_pct": 56.67,
+          "average_completeness_pct": 74.7,
+          "combined_correctness_completeness_score": 55.67,
+          "average_recall_pct": 78.33,
+          "average_invalid_extra_docs": 7.63
+        },
+        "conflicting_info": {
+          "count": 20,
+          "average_correctness_pct": 65.0,
+          "average_completeness_pct": 71.56,
+          "combined_correctness_completeness_score": 62.38,
+          "average_recall_pct": 55.0,
+          "average_invalid_extra_docs": 7.6
+        },
+        "completeness": {
+          "count": 20,
+          "average_correctness_pct": 30.0,
+          "average_completeness_pct": 25.79,
+          "combined_correctness_completeness_score": 19.7,
+          "average_recall_pct": 28.32,
+          "average_invalid_extra_docs": 8.1
+        },
+        "miscellaneous": {
+          "count": 20,
+          "average_correctness_pct": 60.0,
+          "average_completeness_pct": 68.33,
+          "combined_correctness_completeness_score": 58.33,
+          "average_recall_pct": 95.0,
+          "average_invalid_extra_docs": 8.4
+        },
+        "high_level": {
+          "count": 10,
+          "average_correctness_pct": 0.0,
+          "average_completeness_pct": 0.0,
+          "combined_correctness_completeness_score": 0.0,
+          "average_recall_pct": 0.0,
+          "average_invalid_extra_docs": 0.0
+        },
+        "info_not_found": {
+          "count": 20,
+          "average_correctness_pct": 0.0,
+          "average_completeness_pct": 0.0,
+          "combined_correctness_completeness_score": 0.0,
+          "average_recall_pct": 0.0,
+          "average_invalid_extra_docs": 0.0
+        }
+      }
+    },
+    "delta_vs_prior": {
+      "average_correctness_pct": 10.6,
+      "average_completeness_pct": 12.57,
+      "combined_correctness_completeness_score": 10.97,
+      "average_recall_pct": 4.5,
+      "average_invalid_extra_docs": -0.09,
+      "per_type_combined_delta": {
+        "basic": 5.73,
+        "semantic": 6.78,
+        "intra_document_reasoning": 2.5,
+        "project_related": -6.09,
+        "constrained": 9.42,
+        "conflicting_info": 6.28,
+        "completeness": 15.32,
+        "miscellaneous": 24.17,
+        "high_level": 58.0,
+        "info_not_found": 100.0
+      }
+    },
+    "paired_correctness": {
+      "W": 71,
+      "L": 18,
+      "T": 411,
+      "n": 500,
+      "exact_sign_p_two_sided": 1.296874986918779e-08
+    },
+    "paired_recall": {
+      "W": 40,
+      "L": 15,
+      "T": 415,
+      "n": 470,
+      "exact_sign_p_two_sided": 0.0010158471941252856
+    },
+    "paired_completeness": {
+      "improved": 127,
+      "worse": 52,
+      "tied": 321,
+      "n": 500
+    },
+    "note": "large improvements across most categories from #119 prompts and #120 widened hierarchical rerank/top-100 candidate pool; project_related regression -6.09 combined; paired correctness 71W/18L/411T p=1.30e-08, paired recall 40W/15L/415T p=0.001"
+  },
+  "validation": {
+    "results_rows": 500,
+    "unique_question_ids": 500,
+    "error_rows": 0,
+    "question_ids_match_fixture": true,
+    "strategy_all_rows": "single",
+    "route_mode_all_rows": "hierarchical",
+    "score_completed_questions": 500,
+    "score_total_questions": 500,
+    "score_question_scores": 500,
+    "score_skipped_rows": 0,
+    "score_num_corrected_questions": 0
+  },
+  "artifacts": {
+    "results_jsonl_sha256": "92f27aa97c6b57fe6fa713ffc219c1c792984605c00750b2e41fb90d7082e6d7",
+    "meta_json_sha256": "73427789bc18e10f52e31347804cec0d3d3161b5f20bbbfbea23fd203cbdac5c",
+    "score_json_sha256": "4f6efab34aac26a6aeaecdab154426a2b803ae2b7b535179b3d1f5211cbe2e17"
+  }
+}
