@@ -213,7 +213,8 @@ async fn builds_entities_stats_and_analytics_with_tenant_isolation() {
         "title weight {title_weight}"
     );
 
-    let glacier: Option<(Uuid, i64, Option<i64>, Option<i32>, Option<f32>)> = sqlx::query_as(
+    type GlacierRow = (Uuid, i64, Option<i64>, Option<i32>, Option<f32>);
+    let glacier: Option<GlacierRow> = sqlx::query_as(
         "SELECT id, doc_freq, community_id, degree, pagerank \
          FROM entities WHERE tenant = $1 AND norm = $2",
     )
