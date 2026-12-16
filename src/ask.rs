@@ -444,8 +444,7 @@ fn strip_citation_markers_for_span(text: &str) -> String {
 pub fn split_short_answer(text: &str) -> (String, Option<String>) {
     let mut found: Option<(usize, String)> = None;
     for (i, line) in text.lines().enumerate() {
-        let trimmed = line
-            .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '>' | '*' | '_' | '#' | '-'));
+        let trimmed = line.trim_start_matches([' ', '\t', '>', '*', '_', '#', '-']);
         let label = "short answer:";
         if trimmed.len() >= label.len()
             && trimmed.is_char_boundary(label.len())
@@ -458,16 +457,8 @@ pub fn split_short_answer(text: &str) -> (String, Option<String>) {
         return (text.to_string(), None);
     };
     let mut span = strip_citation_markers_for_span(&raw_span);
-    span = span
-        .trim()
-        .trim_matches(|c: char| matches!(c, '*' | '_' | '`'))
-        .trim()
-        .to_string();
-    let quoted = |c: char| matches!(c, '"' | '\'');
-    if span.chars().count() >= 2
-        && span.chars().next().is_some_and(quoted)
-        && span.chars().last().is_some_and(quoted)
-    {
+    span = span.trim().trim_matches(['*', '_', '`']).trim().to_string();
+    if span.chars().count() >= 2 && span.starts_with(['"', '\'']) && span.ends_with(['"', '\'']) {
         let start = span.chars().next().map_or(0, char::len_utf8);
         let end = span
             .len()
