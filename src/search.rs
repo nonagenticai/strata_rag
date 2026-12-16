@@ -998,8 +998,9 @@ mod tests {
         assert_eq!(search_budget(4, 10, CANDIDATES), (10, CANDIDATES));
         // A wider budget widens the pool to match it, bounded at MAX_CANDIDATES.
         assert_eq!(search_budget(100, 10, CANDIDATES), (100, 100));
+        assert_eq!(search_budget(500, 10, CANDIDATES), (500, 500));
         assert_eq!(
-            search_budget(500, 10, CANDIDATES),
+            search_budget(1500, 10, CANDIDATES),
             (MAX_CANDIDATES, MAX_CANDIDATES)
         );
         // A request may widen the candidate pool independently of the rerank budget.

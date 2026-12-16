@@ -88,8 +88,9 @@ fn multi_leaf_hierarchical_uses_the_wider_rerank_budget_only_when_routed() {
     assert_eq!(effective_rerank_candidates(20, 100, Some(40), true), 40);
     assert_eq!(effective_rerank_candidates(20, 100, Some(150), true), 100);
     // The hard search ceiling still applies to both paths.
-    assert_eq!(effective_rerank_candidates(500, 100, None, false), 200);
-    assert_eq!(effective_rerank_candidates(500, 500, None, true), 200);
+    assert_eq!(effective_rerank_candidates(1500, 100, None, false), 1000);
+    assert_eq!(effective_rerank_candidates(1500, 1500, None, true), 1000);
+    assert_eq!(effective_rerank_candidates(500, 500, None, true), 500);
 }
 
 #[test]
