@@ -1590,6 +1590,111 @@ pub async fn resume_hierarchy_job(
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
+/// `POST /api/stores/{id}/graph`: build the deterministic entity graph for the store's subtree
+/// (entities, document links, co-occurrence communities) in the background — 202 with the job.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/graph",
+    tag = "graph",
+    params(("id" = Uuid, Path, description = "store id (a leaf, or a root for its whole subtree)")),
+    responses(
+        (status = 202, description = "The graph build job was started", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 409, description = "a graph build of this store is already running", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 429, description = "the tenant job cap is full", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn start_graph(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<(StatusCode, Json<crate::graph::GraphJob>)> {
+    let id = path_id(id)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(engine.start_graph(tenant, id).await?),
+    ))
+}
+
+/// `GET /api/stores/{id}/graph/{job}`: a graph build job for this tenant and store.
+#[utoipa::path(
+    get,
+    path = "/api/stores/{id}/graph/{job}",
+    tag = "graph",
+    params(
+        ("id" = Uuid, Path, description = "store id"),
+        ("job" = Uuid, Path, description = "graph build job id")
+    ),
+    responses(
+        (status = 200, description = "The job: state, phase, progress, error?", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "job not found for this tenant and store", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_graph_job(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    ids: std::result::Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<crate::graph::GraphJob>> {
+    let (id, job) = ids
+        .map(|Path(p)| p)
+        .map_err(|e| StrataError::InvalidInput(format!("invalid id in path: {}", e.body_text())))?;
+    Ok(Json(engine.graph_job(tenant, id, job).await?))
+}
+
+/// `POST /api/stores/{id}/graph/{job}/resume`: resume a failed or interrupted graph build from its
+/// persisted document checkpoint.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/graph/{job}/resume",
+    tag = "graph",
+    params(
+        ("id" = Uuid, Path, description = "store id"),
+        ("job" = Uuid, Path, description = "graph build job id")
+    ),
+    responses(
+        (status = 202, description = "The graph build job was resumed", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "job not found for this tenant and store", body = super::openapi::ApiError),
+        (status = 409, description = "the job is running or already done", body = super::openapi::ApiError),
+        (status = 422, description = "invalid id in path", body = super::openapi::ApiError),
+        (status = 429, description = "the tenant job cap is full", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn resume_graph_job(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    ids: std::result::Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<(StatusCode, Json<crate::graph::GraphJob>)> {
+    let (id, job) = ids
+        .map(|Path(p)| p)
+        .map_err(|e| StrataError::InvalidInput(format!("invalid id in path: {}", e.body_text())))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(engine.resume_graph_job(tenant, id, job).await?),
+    ))
+}
+
 /// `POST /api/stores/{id}/reembed-copy {target_store, copy_vectors?}` → 202 with the `running`
 /// job: re-embeds every document of `id`'s subtree into the empty `target_store` with the
 /// target's providers (or, with `copy_vectors`, copies the source's vectors).

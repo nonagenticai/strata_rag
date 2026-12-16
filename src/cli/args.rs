@@ -98,6 +98,21 @@ pub enum Command {
         #[arg(long, default_value_t = 800)]
         max_tokens: u32,
     },
+    /// Build the deterministic entity graph (entities, document links, co-occurrence communities)
+    /// for a store's subtree.
+    Graph {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// The store whose subtree is indexed: uuid or name.
+        #[arg(long)]
+        store: String,
+        /// Wait for the job to finish instead of returning as soon as it starts.
+        #[arg(long)]
+        wait: bool,
+        /// Print the job as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Re-embed the tenant's whole tree with its current embed provider (after a provider
     /// switch, which leaves the tree refused with 409 embed_model_mismatch), in one transaction.
     Reembed {

@@ -4,6 +4,8 @@
 //! `STRATA_EXACT_SCAN_MAX_CHUNKS`; such sets are split into threshold-bounded buckets by
 //! `exact_buckets` and merged by similarity.
 
+use std::collections::HashMap;
+
 use pgvector::Vector;
 use serde_json::{Map, Value};
 use sqlx::types::Json;
@@ -25,6 +27,12 @@ use crate::tenant::Tenant;
 // so the scan keeps walking the graph until enough rows have passed the filters. `relaxed_order`
 // may return rows slightly out of distance order, so the outer query re-sorts them (the pgvector
 // documented pattern); the materialisation keeps the planner from merging the two sorts.
+pub // Global ANN path (flat / near-table leaf sets): the unfiltered inner scan is ordered by the vector
+// index (HNSW or IVFFlat) and the outer query applies leaf/owner scoping. A filtered inner scan
+// over thousands of leaves makes the planner estimate a tiny row count and pick a store-index scan
+// + full sort instead of the vector index; the unfiltered scan avoids that trap. The caller only
+// uses this path when the searched leaves hold most of the table, so the overfetch is small.
+const DENSE_GLOBAL_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, store_id, embedding <=> $1 AS dist FROM chunks ORDER BY embedding <=> $1 LIMIT $3) SELECT c.id, 1 - c.dist AS sim FROM cand c JOIN stores s ON s.id = c.store_id WHERE c.store_id = ANY($2) AND s.tenant = ANY($4) ORDER BY c.dist, c.id LIMIT $5";
 pub const DENSE_SQL: &str = "WITH r AS MATERIALIZED (SELECT id, embedding <=> $1 AS dist FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) ORDER BY embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
 // OR-of-terms query (NOT websearch_to_tsquery, which ANDs every word: the PoC measured a
 // median of 0 lexical candidates on natural-language questions with it). Each lexeme is
@@ -52,6 +60,33 @@ const LEXICAL_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, q) AS r FROM 
 // `tsv` list still runs and is fused alongside, so a stemmed match only ADDS candidates.
 const LEXICAL_STEM_SQL: &str = "SELECT id, ts_rank_cd(tsv_english, q) AS r FROM chunks, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' | '), '')::tsquery) AS t(q) WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv_english @@ q ORDER BY r DESC LIMIT $3";
 const LEXICAL_STEM_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' | '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+
+// AND-of-terms variants for large corpora: an OR tsquery over a natural-language question matches a
+// large share of a multi-million-chunk table, and `ts_rank_cd` must rank every match (measured
+// >120 s on the 2.5M-chunk ERB corpus). Requiring every content lexeme is index-fast and precise;
+// it is the lexical leg of a full-corpus search, while small leaf sets keep the OR list.
+const LEXICAL_AND_SQL: &str = "SELECT id, ts_rank_cd(tsv, q) AS r FROM chunks, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' & '), '')::tsquery) AS t(q) WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv @@ q ORDER BY r DESC LIMIT $3";
+const LEXICAL_FILTERED_AND_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' & '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_AND_SQL: &str = "SELECT id, ts_rank_cd(tsv_english, q) AS r FROM chunks, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' & '), '')::tsquery) AS t(q) WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv_english @@ q ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_FILTERED_AND_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' & '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+
+// AND-cascade lexical statements: `$1` is a caller-built `'lexeme' & 'lexeme'` tsquery string.
+// Large corpora use the cascade (see `lexical_cascade_search`) because an OR tsquery matches a
+// large share of the table and ranking every match takes minutes.
+const LEXICAL_CASCADE_SQL: &str = "SELECT id, ts_rank_cd(tsv, to_tsquery('simple', $1)) AS r FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv @@ to_tsquery('simple', $1) ORDER BY r DESC LIMIT $3";
+const LEXICAL_CASCADE_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, to_tsquery('simple', $1)) AS r FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ to_tsquery('simple', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_CASCADE_SQL: &str = "SELECT id, ts_rank_cd(tsv_english, to_tsquery('english', $1)) AS r FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv_english @@ to_tsquery('english', $1) ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_CASCADE_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, to_tsquery('english', $1)) AS r FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ to_tsquery('english', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+
+// Document-title lexical statements: the same search over `documents.title || documents.source`
+// (expression GIN index, migration 0033), returning document ids; the caller maps each hit to its
+// lowest-ord chunk. `TITLE_CASCADE_*` takes a caller-built AND tsquery, `TITLE_OR_*` builds the
+// OR tsquery from the raw question.
+const TITLE_OR_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), q) AS r FROM documents d, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ q ORDER BY r DESC LIMIT $3";
+const TITLE_OR_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), q) AS r FROM documents d, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY r DESC LIMIT $3";
+const TITLE_CASCADE_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', $1)) AS r FROM documents d WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', $1) ORDER BY r DESC LIMIT $3";
+const TITLE_CASCADE_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', $1)) AS r FROM documents d WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY r DESC LIMIT $3";
+
 // The chunk's document-level provenance rides along in the same query (no per-hit lookup), with
 // its store's owner and the document's `topic_keys` for precedence (`crate::precedence`).
 // Owner-scoped like the searches: another tenant's chunk ids return no rows.
@@ -328,6 +363,52 @@ pub async fn dense_search_ef(
     .await
 }
 
+/// Total chunks over every store (`stores.content_chunks` is trigger-maintained, migration 0020).
+/// Used to choose the global ANN path when the searched leaf set holds most of the table.
+pub async fn total_content_chunks(pool: &sqlx::PgPool) -> Result<i64> {
+    let n: i64 = sqlx::query_scalar("SELECT coalesce(sum(content_chunks), 0)::bigint FROM stores")
+        .fetch_one(pool)
+        .await?;
+    Ok(n)
+}
+
+/// Global ANN dense search for large leaf sets: an unfiltered inner ANN scan (the vector index is
+/// chosen by the planner) overfetched by `overfetch_factor` and a 2x margin, then leaf/owner-scoped
+/// in the outer query. `overfetch_factor` = ceil(total chunks / leaf chunks). Owner/leaf scoping
+/// stays in SQL, so only authorized leaves' chunks are ever returned.
+pub async fn dense_global_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    q: &[f32],
+    limit: i64,
+    ef_search: u32,
+    overfetch_factor: i64,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let factor = overfetch_factor.max(1);
+    let inner = limit
+        .saturating_mul(factor)
+        .saturating_mul(2)
+        .saturating_add(64)
+        .clamp(limit, 50_000);
+    let mut tx = pool.begin().await?;
+    set_hnsw_scan(&mut tx, ef_search).await?;
+    let rows: Vec<(Uuid, f64)> = sqlx::query_as::<_, (Uuid, f64)>(DENSE_GLOBAL_SQL)
+        .bind(Vector::from(q.to_vec()))
+        .bind(leaves)
+        .bind(inner)
+        .bind(owners)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|(id, sim)| (id, sim as f32)).collect())
+}
+
 /// `dense_search_ef` on the given path: the same statement and owner scoping either way; `path`
 /// only sets the transaction's planner settings (`set_hnsw_scan` / `set_exact_scan`). Runs in its
 /// own short transaction, the scope of the `SET LOCAL`s.
@@ -389,6 +470,40 @@ pub async fn lexical_search(
         sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_SQL)
     } else {
         sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_FILTERED_SQL)
+    };
+    let mut query = query
+        .bind(text)
+        .bind(leaves)
+        .bind(limit)
+        .bind(owners.into().ids());
+    if !filter.is_empty() {
+        query = query
+            .bind(filter.source_ids.as_deref())
+            .bind(filter.metadata.as_ref().map(Json))
+            .bind(filter.exclude_chunks.as_slice());
+    }
+    let rows: Vec<(Uuid, f32)> = query.fetch_all(pool).await?;
+    Ok(rows)
+}
+
+/// AND-of-terms lexical search (every non-stopword content lexeme required), the large-corpus
+/// variant of [`lexical_search`]: index-fast where the OR list is not. Same owner scoping,
+/// filters and limit.
+pub async fn lexical_all_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = if filter.is_empty() {
+        sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_AND_SQL)
+    } else {
+        sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_FILTERED_AND_SQL)
     };
     let mut query = query
         .bind(text)
@@ -483,6 +598,234 @@ pub async fn fetch_document_chunks(
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// AND-of-terms stemmed lexical search; the large-corpus variant of [`lexical_stem_search`].
+pub async fn lexical_stem_all_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = if filter.is_empty() {
+        sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_STEM_AND_SQL)
+    } else {
+        sqlx::query_as::<_, (Uuid, f32)>(LEXICAL_STEM_FILTERED_AND_SQL)
+    };
+    let mut query = query
+        .bind(text)
+        .bind(leaves)
+        .bind(limit)
+        .bind(owners.into().ids());
+    if !filter.is_empty() {
+        query = query
+            .bind(filter.source_ids.as_deref())
+            .bind(filter.metadata.as_ref().map(Json))
+            .bind(filter.exclude_chunks.as_slice());
+    }
+    let rows: Vec<(Uuid, f32)> = query.fetch_all(pool).await?;
+    Ok(rows)
+}
+
+/// Large-corpus lexical search: an AND cascade over the query's content lexemes.
+///
+/// The whole-query AND (all lexemes) is index-fast and precise; when it matches nothing the
+/// cascade drops to the longest / most identifier-like lexemes (a prefix of 6, 5, 4, 3, 2 terms)
+/// and stops at the first non-empty list. Every AND of 2+ terms is selective (measured 10-100 ms
+/// on the 2.5M-chunk ERB corpus, versus >120 s for the OR statement). `stemmed` uses the
+/// English-stemmed column and config. Returns `[]` when no prefix matches.
+pub async fn lexical_cascade_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+    stemmed: bool,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let lexeme_sql = if stemmed {
+        "SELECT DISTINCT l FROM unnest(tsvector_to_array(to_tsvector('english', $1))) AS l"
+    } else {
+        "SELECT DISTINCT l FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS l \
+         WHERE to_tsvector('english', l) <> ''::tsvector"
+    };
+    let mut lexemes: Vec<String> = sqlx::query_scalar(lexeme_sql)
+        .bind(text)
+        .fetch_all(pool)
+        .await?;
+    if lexemes.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Longest first, identifiers (with a digit) first among equal shapes: the most selective terms
+    // survive when a prefix is tried.
+    let key = |l: &str| -> (u8, usize) {
+        (
+            u8::from(l.chars().any(|c| c.is_ascii_digit())),
+            l.chars().count(),
+        )
+    };
+    lexemes.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.cmp(b)));
+    let n = lexemes.len();
+    let mut tries: Vec<usize> = Vec::new();
+    if n >= 2 {
+        tries.push(n);
+    }
+    for k in [6usize, 5, 4, 3, 2] {
+        if k < n && k >= 2 && !tries.contains(&k) {
+            tries.push(k);
+        }
+    }
+    let owners = owners.into().ids();
+    for k in tries {
+        let query = lexemes[..k]
+            .iter()
+            .map(|l| format!("'{}'", l.replace('\\', "").replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        let stmt = if stemmed {
+            if filter.is_empty() {
+                LEXICAL_STEM_CASCADE_SQL
+            } else {
+                LEXICAL_STEM_CASCADE_FILTERED_SQL
+            }
+        } else if filter.is_empty() {
+            LEXICAL_CASCADE_SQL
+        } else {
+            LEXICAL_CASCADE_FILTERED_SQL
+        };
+        let mut q = sqlx::query_as::<_, (Uuid, f32)>(stmt)
+            .bind(&query)
+            .bind(leaves)
+            .bind(limit)
+            .bind(&owners);
+        if !filter.is_empty() {
+            q = q
+                .bind(filter.source_ids.as_deref())
+                .bind(filter.metadata.as_ref().map(Json))
+                .bind(filter.exclude_chunks.as_slice());
+        }
+        let rows: Vec<(Uuid, f32)> = q.fetch_all(pool).await?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Document-title lexical search: the same OR list (small leaf sets) or AND cascade (large leaf
+/// sets) over `documents.title || documents.source` via the expression GIN index. Returns one
+/// result per matched document (its lowest-`ord` chunk), in title-rank order.
+pub async fn title_lexical_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+    cascade: bool,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let mut docs: Vec<(Uuid, f32)> = Vec::new();
+    if !cascade {
+        let stmt = if filter.is_empty() {
+            TITLE_OR_SQL
+        } else {
+            TITLE_OR_FILTERED_SQL
+        };
+        let mut q = sqlx::query_as::<_, (Uuid, f32)>(stmt)
+            .bind(text)
+            .bind(leaves)
+            .bind(limit)
+            .bind(&owners);
+        if !filter.is_empty() {
+            q = q
+                .bind(filter.source_ids.as_deref())
+                .bind(filter.metadata.as_ref().map(Json));
+        }
+        docs = q.fetch_all(pool).await?;
+    } else {
+        let lexemes: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT l FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS l \
+             WHERE to_tsvector('english', l) <> ''::tsvector",
+        )
+        .bind(text)
+        .fetch_all(pool)
+        .await?;
+        let key = |l: &str| -> (u8, usize) {
+            (
+                u8::from(l.chars().any(|c| c.is_ascii_digit())),
+                l.chars().count(),
+            )
+        };
+        let mut lexemes = lexemes;
+        lexemes.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.cmp(b)));
+        let n = lexemes.len();
+        let mut tries: Vec<usize> = Vec::new();
+        if n >= 2 {
+            tries.push(n);
+        }
+        for k in [6usize, 5, 4, 3, 2] {
+            if k < n && k >= 2 && !tries.contains(&k) {
+                tries.push(k);
+            }
+        }
+        for k in tries {
+            let query = lexemes[..k]
+                .iter()
+                .map(|l| format!("'{}'", l.replace('\\', "").replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(" & ");
+            let stmt = if filter.is_empty() {
+                TITLE_CASCADE_SQL
+            } else {
+                TITLE_CASCADE_FILTERED_SQL
+            };
+            let mut q = sqlx::query_as::<_, (Uuid, f32)>(stmt)
+                .bind(&query)
+                .bind(leaves)
+                .bind(limit)
+                .bind(&owners);
+            if !filter.is_empty() {
+                q = q
+                    .bind(filter.source_ids.as_deref())
+                    .bind(filter.metadata.as_ref().map(Json));
+            }
+            docs = q.fetch_all(pool).await?;
+            if !docs.is_empty() {
+                break;
+            }
+        }
+    }
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = docs.iter().map(|(id, _)| *id).collect();
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ON (document_id) id, document_id FROM chunks \
+         WHERE document_id = ANY($1) ORDER BY document_id, ord",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut chunk_of: HashMap<Uuid, Uuid> = rows.into_iter().map(|(c, d)| (d, c)).collect();
+    let mut out = Vec::new();
+    for (doc, score) in docs {
+        if let Some(chunk) = chunk_of.remove(&doc) {
+            out.push((chunk, score));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

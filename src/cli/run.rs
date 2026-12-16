@@ -238,8 +238,10 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 supersedes: None,
                 platform_penalty: None,
                 platform_min_score: None,
+                graph: false,
                 max_chunks_per_document: crate::query::d_max_chunks_per_document(),
                 rerank_candidates: None,
+                candidate_pool: None,
                 ef_search: None,
                 exact_scan_max_chunks: None,
             };
@@ -253,6 +255,44 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 print!("{}", render_query(&resp));
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Graph {
+            tenant: TenantArg { tenant },
+            store,
+            wait,
+            json,
+        } => {
+            let store_id = resolve_store_ref(&engine.store_tree(tenant).await?, &store)?;
+            let mut job = engine.start_graph(tenant, store_id).await?;
+            if wait {
+                while !matches!(job.state.as_str(), "done" | "failed" | "interrupted") {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    job = engine.graph_job(tenant, store_id, job.id).await?;
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&job).expect("GraphJob serialises")
+                );
+            } else {
+                println!(
+                    "graph job {} state={} phase={} docs={}/{} entities={} edges={} communities={}",
+                    job.id,
+                    job.state,
+                    job.phase,
+                    job.documents_done,
+                    job.documents_total,
+                    job.entities_total,
+                    job.edges_total,
+                    job.communities_total
+                );
+            }
+            Ok(if job.state == "failed" {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Command::Reembed {
             tenant: TenantArg { tenant },

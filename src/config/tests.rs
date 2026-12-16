@@ -60,6 +60,7 @@ fn defaults_match_contract() {
     assert_eq!(c.chunk_overlap, 48);
     assert_eq!(c.rerank_candidates, 20);
     assert_eq!(c.hierarchical_rerank_candidates, 100);
+    assert_eq!(c.candidate_pool, 50);
     assert_eq!(
         c.providers_file,
         PathBuf::from("/etc/strata/providers.toml")
@@ -214,7 +215,9 @@ fn invalid_values_are_config_errors() {
         ("STRATA_BULK_EMBED_BATCH", "0"),
         ("STRATA_RERANK_CANDIDATES", "0"),
         ("STRATA_HIERARCHICAL_RERANK_CANDIDATES", "0"),
-        ("STRATA_HIERARCHICAL_RERANK_CANDIDATES", "201"),
+        ("STRATA_HIERARCHICAL_RERANK_CANDIDATES", "1001"),
+        ("STRATA_CANDIDATE_POOL", "0"),
+        ("STRATA_CANDIDATE_POOL", "1001"),
         ("STRATA_PROVIDER_BULK_CONCURRENCY", "0"),
         ("STRATA_PROVIDER_KEY", "c2hvcnQ="),
         ("STRATA_PROVIDER_KEY", "not base64!"),

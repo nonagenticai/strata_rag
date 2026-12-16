@@ -306,10 +306,13 @@ async def score_one(
         answer = ""
         citations: list[Any] = []
         abstained, reason = None, None
+        short_answer = None
     else:
         answer = str(resp.get("answer") or "")
         citations = list(resp.get("citations") or [])
         abstained, reason = persisted(answer, len(citations))
+        raw_short = resp.get("short_answer")
+        short_answer = raw_short if isinstance(raw_short, str) and raw_short.strip() else None
     results = list(resp.get("results") or [])
     timings = resp.get("timings_ms") or {}
     gold = ex.gold_external_ids()
@@ -376,7 +379,14 @@ async def score_one(
         assert abstained is not None  # the non-retrieval branch always sets it
         try:
             row.update(
-                await qa.score(ex, answer, judge=judge, abstained=abstained, abstain_reason=reason)
+                await qa.score(
+                    ex,
+                    answer,
+                    judge=judge,
+                    abstained=abstained,
+                    abstain_reason=reason,
+                    short_answer=short_answer,
+                )
             )
         except Exception as e:
             row["error"] = f"score: {type(e).__name__}: {e}"[:500]

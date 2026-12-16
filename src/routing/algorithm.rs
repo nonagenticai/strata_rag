@@ -186,7 +186,7 @@ fn score_children(tree: &Tree, kids: &[Uuid], q: &[f32]) -> Vec<(Uuid, f32)> {
 /// Whether `mode` puts this router to laya at all.
 fn wants_laya(scored: &[(Uuid, f32)], p: &RouteParams) -> bool {
     match p.mode {
-        RouteMode::Embed => false,
+        RouteMode::Embed | RouteMode::Flat => false,
         RouteMode::Laya => true,
         RouteMode::Hybrid => is_ambiguous(scored, p.beam, p.min_score),
         RouteMode::Hierarchical => is_ambiguous(scored, p.beam, p.min_score),
@@ -271,6 +271,36 @@ pub async fn route_with_budget(
     oracle: Option<&dyn ChoiceOracle>,
     laya_budget: std::time::Duration,
 ) -> RouteOutcome {
+    // Flat: every leaf under `start`, no routing and no laya. Rank globally, read locally; the
+    // query engine's document-level stage is what keeps the result small.
+    if p.mode == RouteMode::Flat {
+        let mut leaves = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(node) = tree.nodes.get(&id) else {
+                continue;
+            };
+            if node.kind == StoreKind::Leaf {
+                leaves.push(id);
+                continue;
+            }
+            if let Some(kids) = tree.children.get(&id) {
+                for kid in kids.iter().rev() {
+                    stack.push(*kid);
+                }
+            }
+        }
+        return RouteOutcome {
+            mode_used: RouteMode::Flat,
+            leaves,
+            laya_consulted: false,
+            laya_fallback: None,
+        };
+    }
     let mut laya = LayaState {
         oracle,
         consulted: false,

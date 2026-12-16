@@ -28,7 +28,7 @@ from typing import Any
 
 import httpx
 
-ROUTE_MODES = ("embed", "laya", "hybrid", "hierarchical")
+ROUTE_MODES = ("embed", "laya", "hybrid", "hierarchical", "flat")
 ASK_STRATEGIES = ("single", "scaffold", "multi_hop")
 
 
@@ -169,6 +169,9 @@ class StrataClient:
         min_score: float | None = None,
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
+        candidate_pool: int | None = None,
+        expand: bool = False,
+        graph: bool = False,
         max_leaves: int | None = None,
         instructions: str | None = None,
         strategy: str | None = None,
@@ -181,8 +184,18 @@ class StrataClient:
             "max_tokens": max_tokens,
         }
         _retrieval_knobs(
-            body, beam, min_score, max_chunks_per_document, rerank_candidates, max_leaves
+            body,
+            beam,
+            min_score,
+            max_chunks_per_document,
+            rerank_candidates,
+            max_leaves,
+            candidate_pool,
         )
+        if expand:
+            body["expand"] = True
+        if graph:
+            body["graph"] = True
         if instructions is not None:
             body["instructions"] = instructions
         if strategy is not None:
@@ -200,6 +213,9 @@ class StrataClient:
         min_score: float | None = None,
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
+        candidate_pool: int | None = None,
+        expand: bool = False,
+        graph: bool = False,
         max_leaves: int | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -209,8 +225,18 @@ class StrataClient:
             "root_id": root_id,
         }
         _retrieval_knobs(
-            body, beam, min_score, max_chunks_per_document, rerank_candidates, max_leaves
+            body,
+            beam,
+            min_score,
+            max_chunks_per_document,
+            rerank_candidates,
+            max_leaves,
+            candidate_pool,
         )
+        if expand:
+            body["expand"] = True
+        if graph:
+            body["graph"] = True
         return (await self._req("POST", "/api/query", json=body)).json()
 
     async def update_store(
@@ -248,6 +274,7 @@ def _retrieval_knobs(
     max_chunks_per_document: int | None,
     rerank_candidates: int | None,
     max_leaves: int | None = None,
+    candidate_pool: int | None = None,
 ) -> None:
     """Add the optional query knobs. Omitted means the server's deployment default; the server
     clamps them downwards, so these can only tighten."""
@@ -261,6 +288,8 @@ def _retrieval_knobs(
         body["rerank_candidates"] = rerank_candidates
     if max_leaves is not None:
         body["max_leaves"] = max_leaves
+    if candidate_pool is not None:
+        body["candidate_pool"] = candidate_pool
 
 
 def delete_store_sync(

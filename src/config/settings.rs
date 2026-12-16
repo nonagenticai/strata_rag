@@ -42,6 +42,11 @@ pub struct Config {
     /// `search::RERANK_BATCH_SIZE` passages. Single-leaf, `leaf_ids` and non-hierarchical paths
     /// keep `rerank_candidates`.
     pub hierarchical_rerank_candidates: usize,
+    /// `STRATA_CANDIDATE_POOL`: how many fused candidate chunks (per dense/lexical list, and the
+    /// pool the fill pass fetches) one search may draw (default 50, 1..=`search::MAX_CANDIDATES`).
+    /// A wide pool with `max_chunks_per_document: 1` is document-level retrieval: hundreds of
+    /// distinct candidate documents are fused, then the best `rerank_candidates` are reranked.
+    pub candidate_pool: usize,
     /// `STRATA_PROVIDERS_FILE`: the deployment's `providers.toml`.
     pub providers_file: PathBuf,
     /// The loaded `providers_file`: set by [`Config::from_env`] (which has the env its `env:` key
@@ -166,6 +171,9 @@ pub struct Config {
     /// `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default 160000): total characters of expanded
     /// document chunks an ask may add.
     pub ask_document_context_max_chars: usize,
+    /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
+    /// query, as if the request set `graph: true`.
+    pub graph_augment: bool,
 }
 
 impl fmt::Debug for Config {
@@ -183,6 +191,7 @@ impl fmt::Debug for Config {
                 "hierarchical_rerank_candidates",
                 &self.hierarchical_rerank_candidates,
             )
+            .field("candidate_pool", &self.candidate_pool)
             .field("providers_file", &self.providers_file)
             .field("deployment", &self.deployment)
             .field("provider_key", &self.provider_key)
@@ -225,6 +234,7 @@ impl fmt::Debug for Config {
                 "ask_document_context_max_chars",
                 &self.ask_document_context_max_chars,
             )
+            .field("graph_augment", &self.graph_augment)
             .finish()
     }
 }
@@ -267,6 +277,11 @@ impl Config {
                 env,
                 "STRATA_HIERARCHICAL_RERANK_CANDIDATES",
                 "100",
+            )?,
+            candidate_pool: parse(
+                env,
+                "STRATA_CANDIDATE_POOL",
+                &crate::search::CANDIDATES.to_string(),
             )?,
             providers_file: PathBuf::from(
                 get(env, "STRATA_PROVIDERS_FILE")
@@ -351,6 +366,7 @@ impl Config {
                 "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS",
                 "160000",
             )?,
+            graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -384,6 +400,13 @@ impl Config {
                 "STRATA_HIERARCHICAL_RERANK_CANDIDATES must be within [1, {}], got {}",
                 crate::search::MAX_CANDIDATES,
                 self.hierarchical_rerank_candidates
+            )));
+        }
+        if self.candidate_pool == 0 || self.candidate_pool > crate::search::MAX_CANDIDATES {
+            return Err(config_err(format!(
+                "STRATA_CANDIDATE_POOL must be within [1, {}], got {}",
+                crate::search::MAX_CANDIDATES,
+                self.candidate_pool
             )));
         }
         if self.leaf_max_tokens < 1 {

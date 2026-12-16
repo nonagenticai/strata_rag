@@ -71,6 +71,11 @@ pub struct QueryRequest {
     /// Platform hits scoring below this after the penalty are dropped (default: none).
     #[serde(default)]
     pub platform_min_score: Option<f32>,
+    /// Opt-in query-time graph augmentation: after the normal search, follow entity co-occurrence
+    /// from the top result documents to bridge documents in the searched leaves, rerank them, and
+    /// merge them into the results (default false; also enabled by `STRATA_GRAPH_AUGMENT`).
+    #[serde(default)]
+    pub graph: bool,
     /// Most chunks of any one document in the result (default 3, `0` = no cap). Diversity control,
     /// so `top_k` results are not several passages of the same document.
     #[serde(default = "d_max_chunks_per_document")]
@@ -82,6 +87,12 @@ pub struct QueryRequest {
     /// `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)`.
     #[serde(default)]
     pub rerank_candidates: Option<usize>,
+    /// Optional override of the fused candidate-pool budget, clamped DOWN to the deployment's
+    /// `STRATA_CANDIDATE_POOL`. A wide pool with `max_chunks_per_document: 1` retrieves at the
+    /// document level: many distinct documents enter the pool, the best `rerank_candidates` are
+    /// reranked.
+    #[serde(default)]
+    pub candidate_pool: Option<usize>,
     #[serde(default)]
     pub ef_search: Option<u32>,
     #[serde(default)]
@@ -107,8 +118,10 @@ impl QueryRequest {
             supersedes: None,
             platform_penalty: None,
             platform_min_score: None,
+            graph: false,
             max_chunks_per_document: d_max_chunks_per_document(),
             rerank_candidates: None,
+            candidate_pool: None,
             ef_search: None,
             exact_scan_max_chunks: None,
         }

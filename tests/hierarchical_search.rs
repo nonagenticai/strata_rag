@@ -362,3 +362,30 @@ async fn multi_leaf_hierarchical_reranks_a_wider_pool_in_bounded_batches() {
         "request rerank_candidates lowers the hierarchical budget to 7"
     );
 }
+
+#[tokio::test]
+async fn flat_searches_every_leaf_ignoring_beam_and_min_score() {
+    let (engine, _db) = test_engine().await;
+    let (root, sea, music) = tree(&engine).await;
+    // A strict embed route would pick one leaf; flat searches them all through the same tree.
+    let req = QueryRequest {
+        route_mode: RouteMode::Flat,
+        root_id: Some(root),
+        beam: 1,
+        min_score: 2.0,
+        ..QueryRequest::new("violin melody")
+    };
+    let resp = engine.query(tn(), &req).await.unwrap();
+    assert_eq!(resp.routing.mode_used, Some(RouteMode::Flat));
+    let mut leaves = resp.routing.leaves.clone();
+    leaves.sort();
+    let mut expected = vec![sea, music];
+    expected.sort();
+    assert_eq!(leaves, expected, "every leaf under the root, no routing");
+    assert!(
+        resp.results
+            .iter()
+            .any(|r| r.store_path.contains(&"music".to_string())),
+        "the music-only leaf is searched and its chunk returned"
+    );
+}
