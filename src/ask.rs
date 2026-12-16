@@ -50,7 +50,10 @@ check all the sources and include every relevant item or fact you find, citing t
 Do not stop after the first matching source: combine facts from multiple documents into one direct, synthesized answer when no single source holds the complete answer. \
 For questions with several parts, or that ask how many, which most, or to compare across sources, \
 identify each part you need to answer, check every source for each part, count or list the supporting evidence before concluding, \
-and explicitly state any part the sources do not cover.";
+and explicitly state any part the sources do not cover. \
+End the answer with one final line of exactly this form: Short answer: <minimal answer span>. \
+The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
+Omit that line only when you say that you do not know.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
 /// platform-knowledge §6.4).
@@ -113,6 +116,12 @@ pub struct AskDocument {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AskResponse {
     pub answer: String,
+    /// The minimal answer span from the answer's trailing `Short answer:` line, with citation
+    /// markers, markdown emphasis, wrapping quotes and a trailing period stripped; absent when the
+    /// model wrote no such line or the span was empty or longer than 300 chars (the line is then
+    /// left in `answer`, so no content is ever lost).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_answer: Option<String>,
     /// The chunk ids of every cited document (all its retrieved chunks, first-mention document order).
     pub citations: Vec<Uuid>,
     /// The numbered prompt sources: one entry per document, in `[n]` order.
@@ -376,6 +385,101 @@ pub fn build_prompt(
             content: user,
         },
     ]
+}
+
+/// The `Short answer:` line length ceiling: a sentence is not a short answer.
+const SHORT_ANSWER_MAX_CHARS: usize = 300;
+
+/// Strip bracketed citation markers such as `[1]`, `[2, 5]` and `[G1]` from a span.
+fn strip_citation_markers_for_span(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            out.push('[');
+            out.push_str(after);
+            return out;
+        };
+        let inner = &after[..close];
+        let numeric = !inner.is_empty()
+            && inner.split(',').all(|part| {
+                let part = part.trim();
+                let part = part
+                    .strip_prefix('G')
+                    .or_else(|| part.strip_prefix('g'))
+                    .unwrap_or(part);
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+            });
+        if !numeric {
+            out.push('[');
+            out.push_str(inner);
+            out.push(']');
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Split a trailing `Short answer: <span>` line off a synthesis answer.
+///
+/// The last matching line wins (the prompt asks for it at the end). Every such line is removed
+/// from the body; the span is cleaned of citation markers, markdown emphasis, wrapping quotes and
+/// a trailing period. An empty or over-long span is `None`. Never loses content: an over-long
+/// span leaves the text untouched, and a line-only synthesis keeps the original text as the body.
+pub fn split_short_answer(text: &str) -> (String, Option<String>) {
+    let mut found: Option<(usize, String)> = None;
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line
+            .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '>' | '*' | '_' | '#' | '-'));
+        let label = "short answer:";
+        if trimmed.len() >= label.len()
+            && trimmed.is_char_boundary(label.len())
+            && trimmed[..label.len()].eq_ignore_ascii_case(label)
+        {
+            found = Some((i, trimmed[label.len()..].to_string()));
+        }
+    }
+    let Some((line_idx, raw_span)) = found else {
+        return (text.to_string(), None);
+    };
+    let mut span = strip_citation_markers_for_span(&raw_span);
+    span = span
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '`'))
+        .trim()
+        .to_string();
+    let quoted = |c: char| matches!(c, '"' | '\'');
+    if span.chars().count() >= 2
+        && span.chars().next().is_some_and(quoted)
+        && span.chars().last().is_some_and(quoted)
+    {
+        let start = span.chars().next().map_or(0, char::len_utf8);
+        let end = span
+            .len()
+            .saturating_sub(span.chars().last().map_or(0, char::len_utf8));
+        span = span[start..end].trim().to_string();
+    }
+    span = span.trim().trim_end_matches('.').trim().to_string();
+    if span.chars().count() > SHORT_ANSWER_MAX_CHARS {
+        return (text.to_string(), None);
+    }
+    let body = text
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| *i != line_idx)
+        .map(|(_, l)| l)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = body.trim().to_string();
+    let body = if body.is_empty() {
+        text.to_string()
+    } else {
+        body
+    };
+    (body, (!span.is_empty()).then_some(span))
 }
 
 /// `[n]` / `[n, m]` markers → the chunk ids of the `n`th document, 1-based, out-of-range ignored,
@@ -837,15 +941,18 @@ impl Engine {
     }
 
     fn finish_ask(prepared: PreparedAsk, answer: String, generate: u64) -> AskResponse {
+        // The trailing `Short answer:` line is split off first so the body is the prose answer.
+        let (answer_body, short_answer) = split_short_answer(&answer);
         // Markers are parsed BEFORE they are rewritten: an answer whose citations have already
         // become URLs would cite nothing.
-        let citations = extract_citations(&answer, &prepared.documents);
-        let answer = with_source_urls(&answer, &prepared.documents);
+        let citations = extract_citations(&answer_body, &prepared.documents);
+        let answer = with_source_urls(&answer_body, &prepared.documents);
         let mut providers = prepared.resp.providers;
         providers.chat = prepared.inf.chat_provider().map(StageProvider::from);
         let plan = prepared.scaffold.as_ref().map(|s| s.ms);
         AskResponse {
             answer,
+            short_answer,
             citations,
             documents: prepared.documents,
             results: prepared.resp.results,
@@ -929,6 +1036,26 @@ mod tests {
             msgs[1].content,
             "Sources:\n\n[1] (library / physics)\nquantum photons\n\n[2] (library / music)\nviolin melody\n\nQuestion: what is light?"
         );
+    }
+
+    #[test]
+    fn short_answer_is_split_losslessly() {
+        let (body, span) = split_short_answer("The limit is 10 MB [1].\nShort answer: 10 MB");
+        assert_eq!(body, "The limit is 10 MB [1].");
+        assert_eq!(span.as_deref(), Some("10 MB"));
+        // last line wins, markdown tolerated
+        let (body, span) = split_short_answer("Prose.\n**Short answer:** Paris [2].");
+        assert_eq!(body, "Prose.");
+        assert_eq!(span.as_deref(), Some("Paris"));
+        // over-long span leaves the text untouched
+        let long = format!("Prose.\nShort answer: {}", "x".repeat(301));
+        let (body, span) = split_short_answer(&long);
+        assert_eq!(body, long);
+        assert!(span.is_none());
+        // no line at all: unchanged
+        let (body, span) = split_short_answer("just prose");
+        assert_eq!(body, "just prose");
+        assert!(span.is_none());
     }
 
     #[test]

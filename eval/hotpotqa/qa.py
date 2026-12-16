@@ -71,6 +71,24 @@ def _correctness_user(question: str, gold_answers: list[str], answer: str) -> st
     return f"QUESTION:\n{question}\n\nGOLD ANSWER(S):\n{golds}\n\nANSWER:\n{answer}\n"
 
 
+_SHORT_ANSWER_LABEL = "short answer:"
+
+
+def short_answer_line(answer: str) -> str | None:
+    """The last `Short answer: <span>` line in a prose answer, cleaned; None when absent."""
+    found: str | None = None
+    for line in (answer or "").splitlines():
+        trimmed = line.lstrip(" \t>*_#-")
+        if trimmed[: len(_SHORT_ANSWER_LABEL)].lower() == _SHORT_ANSWER_LABEL:
+            raw = trimmed[len(_SHORT_ANSWER_LABEL) :]
+            span = metrics.strip_citation_markers(raw).strip().strip("*_`").strip()
+            if len(span) >= 2 and span[0] == span[-1] and span[0] in "\"'":
+                span = span[1:-1].strip()
+            span = span.rstrip(".").strip()
+            found = span or None
+    return found
+
+
 async def score(
     example: Example,
     answer: str,
@@ -78,16 +96,30 @@ async def score(
     judge: Judge | None,
     abstained: bool,
     abstain_reason: str | None = None,
+    short_answer: str | None = None,
 ) -> dict[str, Any]:
-    """EM/F1/cover-EM + optional LLM correctness for one multi-hop answer."""
+    """EM/F1/cover-EM + optional LLM correctness for one multi-hop answer.
+
+    EM and token-F1 are scored on the short answer span (the server's ``short_answer`` field,
+    else a trailing ``Short answer:`` line, else the full answer); ``cover_em`` stays on the full
+    answer. ``scored_on`` records which text produced EM/F1.
+    """
     gold = example.gold_answer or ""
+    span = (short_answer or "").strip() or short_answer_line(answer)
+    if short_answer and short_answer.strip():
+        scored, scored_on = short_answer.strip(), "short_answer"
+    elif span:
+        scored, scored_on = span, "answer_line"
+    else:
+        scored, scored_on = answer, "answer"
     row: dict[str, Any] = {
-        "em": metrics.exact_match(answer, gold),
+        "em": metrics.exact_match(scored, gold),
         "cover_em": metrics.cover_em(answer, gold),
+        "scored_on": scored_on,
     }
     # Best over aliases (2Wiki/Hotpot usually single, but be safe).
     for alias in example.all_gold_answers()[1:]:
-        row["em"] = max(row["em"], metrics.exact_match(answer, alias))
+        row["em"] = max(row["em"], metrics.exact_match(scored, alias))
         row["cover_em"] = max(row["cover_em"], metrics.cover_em(answer, alias))
 
     # f1 is maxed over the SAME alias list, but its ceiling and attainment must
@@ -99,8 +131,8 @@ async def score(
     # identical to the old loop, so `f1` itself is bit-for-bit unchanged.
     f1_aliases = [gold, *example.all_gold_answers()[1:]]
     best_f1, best_ceiling, best_alias = max(
-        ((metrics.token_f1(answer, a), metrics.token_f1_ceiling(answer, a), a) for a in f1_aliases),
-        key=lambda scored: scored[0],
+        ((metrics.token_f1(scored, a), metrics.token_f1_ceiling(scored, a), a) for a in f1_aliases),
+        key=lambda f: f[0],
     )
     row["f1"] = best_f1
     row["f1_ceiling"] = best_ceiling

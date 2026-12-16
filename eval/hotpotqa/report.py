@@ -79,6 +79,8 @@ def strata_summary(run_dir: Path) -> dict[str, Any]:
         "n_scored": len(_nums(ok, "judge_correct")),
         "n_errors": len(rows) - n,
         "recall_at_5": mean_cell(ok, "recall_at_5", n),
+        "em": mean_cell(ok, "em", n),
+        "f1": mean_cell(ok, "f1", n),
         "cover_em": mean_cell(ok, "cover_em", n),
         "judge_correct": mean_cell(ok, "judge_correct", n),
         "abstain_rate": (
@@ -115,6 +117,8 @@ def kag_summaries(summary_path: Path, rows_path: Path) -> list[dict[str, Any]]:
                 "n_scored": rung["n_scored"],
                 "n_errors": rung["n_errors"],
                 "recall_at_5": fmt(rung.get("recall_at_5")),
+                "em": fmt(rung.get("em")),
+                "f1": fmt(rung.get("f1")),
                 "cover_em": fmt(rung.get("cover_em")),
                 "judge_correct": fmt(rung.get("judge_correct")),
                 "abstain_rate": fmt(rung.get("abstain_rate")),
@@ -174,15 +178,15 @@ def render(strata: list[dict[str, Any]], kag: list[dict[str, Any]], kag_rows: li
         "Means are over non-error rows; a mean over fewer rows than `n - n_errors` shows its own",
         "`(n=...)`. Latency is end-to-end wall clock per question, generation included.",
         "",
-        "| system | n | n_scored | n_errors | recall@5 | cover_em | judge_correct | abstain_rate "
-        "| p50 ms | p95 ms |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| system | n | n_scored | n_errors | recall@5 | em | f1 | cover_em | judge_correct "
+        "| abstain_rate | p50 ms | p95 ms |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in [*strata, *kag]:
         lines.append(
             f"| {r['label']} | {r['n']} | {r['n_scored']} | {r['n_errors']} | {r['recall_at_5']} "
-            f"| {r['cover_em']} | {r['judge_correct']} | {r['abstain_rate']} | {ms(r['p50'])} "
-            f"| {ms(r['p95'])} |"
+            f"| {r.get('em', '-')} | {r.get('f1', '-')} | {r['cover_em']} | {r['judge_correct']} "
+            f"| {r['abstain_rate']} | {ms(r['p50'])} | {ms(r['p95'])} |"
         )
     lines += [
         "",
