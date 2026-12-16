@@ -407,7 +407,8 @@ when full), reject a source whose leaf embed model differs from the tenant's res
 | `STRATA_PROVIDER_KEY` | Base64 of the 32-byte key sealing tenant provider keys. Secret. Required for `PUT /api/tenant/providers` and whenever a stored key exists. |
 | `STRATA_BULK_EMBED_BATCH` / `STRATA_PROVIDER_BULK_CONCURRENCY` | Texts per ingest embed request (default 32) / concurrent ingest embed requests per embed provider (default 2). |
 | `STRATA_HNSW_EF_SEARCH` | `hnsw.ef_search` for the dense search (default 100, 1–1000). See [Search index](#search-index). |
-| `STRATA_RERANK_CANDIDATES` / `STRATA_HIERARCHICAL_RERANK_CANDIDATES` | Fused rows fetched and cross-encoder-scored (default 20; floored at `top_k`, capped at `MAX_CANDIDATES` = 200; single-leaf, `leaf_ids` and non-hierarchical searches). Multi-leaf `route_mode: "hierarchical"` uses `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (hierarchical default 100, 1–200), and a rerank budget above 20 is split into provider calls of at most 20 passages. See [Hierarchical routing](#hierarchical-routing). |
+| `STRATA_RERANK_CANDIDATES` / `STRATA_HIERARCHICAL_RERANK_CANDIDATES` | Fused rows fetched and cross-encoder-scored (default 20; floored at `top_k`, capped at `MAX_CANDIDATES` = 1000; single-leaf, `leaf_ids` and non-hierarchical searches). Multi-leaf `route_mode: "hierarchical"` or `"flat"` uses `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (hierarchical default 100, 1–1000), and a rerank budget above 20 is split into provider calls of at most 20 passages. See [Hierarchical routing](#hierarchical-routing). |
+| `STRATA_CANDIDATE_POOL` | Fused candidate-pool budget (default 50, 1–`MAX_CANDIDATES` = 1000). With `max_chunks_per_document: 1` a wide pool retrieves at document level: hundreds of distinct candidate documents are fused by RRF, and the best `rerank_candidates` are cross-encoder-scored. A request's `candidate_pool` clamps down to this value. |
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
 | `STRATA_ASK_STRATEGY` | The ask strategy a request that names none uses: `single` (default), `scaffold` or `multi_hop` (a planning completion, then the answer; see [Pages and citations](#pages-and-citations)). An unknown value is a startup error. |
@@ -522,9 +523,20 @@ rerank. The response's `routing` carries `summary_hits` (matched node summaries,
 `bridge` (ancestor summaries on the selected leaves' paths, up to 16); both are omitted when empty.
 `max_leaves` is ignored by non-hierarchical modes.
 
+`route_mode: "flat"` searches **every leaf under the root** with no routing at all (rank globally,
+read locally): no summary or vector route, no laya call, `beam`/`min_score`/`max_leaves` ignored.
+It is the full-corpus mode: the dense search uses the HNSW index over the whole leaf set (the exact
+bucket path is capped at 64 leaves / 250k chunks so a corpus-wide search does not issue thousands
+of exact scans), the lexical leg switches to an AND cascade over the question's content lexemes
+(an OR tsquery matches most of a multi-million-chunk table and cannot be ranked in time), and a
+document-title lexical list (the `documents_title_tsv_idx` GIN index, migration 0033) is fused in.
+A flat query with more than one leaf widens the rerank budget like a hierarchical route; combine it
+with `max_chunks_per_document: 1`, a wide `STRATA_CANDIDATE_POOL` and `top_k` for document-level
+retrieval.
+
 A routed hierarchical query that selects **more than one leaf** widens the fused candidate pool and
 rerank budget to `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (default
-100, capped at `MAX_CANDIDATES` = 200): the dense and lexical lists each fetch that many rows, the
+100, capped at `MAX_CANDIDATES` = 1000): the dense and lexical lists each fetch that many rows, the
 pool is RRF-fused, and the cross-encoder scores up to that many fetched candidates before `top_k`
 is cut. This is the fix for the measured full-corpus EnterpriseRAG-Bench gap (511,794 documents,
 1,772 leaves, `max_leaves=256`, ~50k-document routed pool, `top_k=10`): summary routing reached
@@ -553,7 +565,7 @@ deployment's configuration):
 | field | rule |
 |---|---|
 | `max_chunks_per_document` | at most this many chunks of any one document in the result (default 3; `0` = no cap) — diversity, so `top_k` is not several passages of one document |
-| `rerank_candidates` | cross-encoder budget and fused candidate pool, floored at `top_k` (every returned row is reranked) and capped at the deployment budget: `STRATA_RERANK_CANDIDATES` (default 20), or `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (default 100) on a multi-leaf hierarchical route, hard cap `MAX_CANDIDATES` = 200 |
+| `rerank_candidates` | cross-encoder budget and fused candidate pool, floored at `top_k` (every returned row is reranked) and capped at the deployment budget: `STRATA_RERANK_CANDIDATES` (default 20), or `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (default 100) on a multi-leaf hierarchical route, hard cap `MAX_CANDIDATES` = 1000 |
 | `ef_search` | `hnsw.ef_search` for this query, at most the deployment's `STRATA_HNSW_EF_SEARCH` |
 | `exact_scan_max_chunks` | exact-scan cutoff for this query, at most the deployment's `STRATA_EXACT_SCAN_MAX_CHUNKS` (`0` = always HNSW) |
 
@@ -844,6 +856,12 @@ anchors, such as audio transcripts, records or plain text, and for chunks ingest
 migration 0007). Every `/api/query` and `/api/ask` result carries them, together with the chunk's
 `ord` in its document and the document's `title` and `source`, so a citation can say
 "Survey, p. 2–3".
+
+`/api/ask` returns an additive `short_answer` when the answer ends with a `Short answer: <span>`
+line (the prompt asks for one): the minimal span with citation markers, markdown emphasis,
+wrapping quotes and a trailing period stripped, at most 300 characters. The line is removed from
+`answer`; an over-long span leaves the text untouched and `short_answer` absent. HotpotQA's
+official EM/F1 is scored on this span.
 
 `/api/ask` numbers **documents, not chunks**: one numbered source per document, with every
 retrieved chunk of that document (in `ord` order) under the same number, and the document's merged

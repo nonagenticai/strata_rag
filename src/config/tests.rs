@@ -60,6 +60,7 @@ fn defaults_match_contract() {
     assert_eq!(c.chunk_overlap, 48);
     assert_eq!(c.rerank_candidates, 20);
     assert_eq!(c.hierarchical_rerank_candidates, 100);
+    assert_eq!(c.candidate_pool, 50);
     assert_eq!(
         c.providers_file,
         PathBuf::from("/etc/strata/providers.toml")
