@@ -255,7 +255,15 @@ async fn rerank_merged(
     {
         return results;
     }
-    let passages: Vec<String> = results.iter().map(|r| r.text.clone()).collect();
+    let passages: Vec<String> = results
+        .iter()
+        .map(
+            |r| match r.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(title) => format!("{title}\n{}", r.text),
+                None => r.text.clone(),
+            },
+        )
+        .collect();
     match inf.rerank(question.to_string(), passages).await {
         Ok(scores) => apply_rerank_scores(results, &scores),
         Err(e) => {

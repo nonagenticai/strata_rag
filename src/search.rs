@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
     choose_dense_path, dense_search_path, exact_buckets, fetch_chunks, leaf_chunk_counts,
-    leaf_set_chunks, lexical_all_search, lexical_search, lexical_stem_all_search,
-    lexical_stem_search,
+    leaf_set_chunks, lexical_cascade_search, lexical_search, lexical_stem_search,
+    title_lexical_search,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -41,6 +41,8 @@ const MAX_EXACT_BUCKET_CHUNKS: i64 = 250_000;
 /// an OR tsquery over a whole-corpus leaf set matches most of the table and its `ts_rank_cd`
 /// ordering is too slow for a query (measured >120 s on 2.5M chunks); AND is index-fast.
 const LEXICAL_OR_MAX_CHUNKS: i64 = 50_000;
+/// RRF weight of the document-title lexical list: a title match is a strong relevance signal.
+const TITLE_LIST_WEIGHT: f32 = 1.0;
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 2;
@@ -533,9 +535,22 @@ pub async fn search_groups_ef_with_pool(
     }
 
     let t_rerank = Instant::now();
+    // Prefix a passage with its document title (when it has one): the cross-encoder then sees the
+    // document's name as well as its text, and title matches lift the right document.
     let passages: Vec<String> = candidates[..n_rerank]
         .iter()
-        .map(|c| c.chunk.text.clone())
+        .map(|c| {
+            match c
+                .chunk
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                Some(title) => format!("{title}\n{}", c.chunk.text),
+                None => c.chunk.text.clone(),
+            }
+        })
         .collect();
     let scores = rerank_batched(inf, q_text, &passages).await?;
     if scores.len() != n_rerank {
@@ -692,26 +707,37 @@ async fn search_pass(
     let lexical_and = leaf_set_chunks(pool, owners, &all_leaves).await? > LEXICAL_OR_MAX_CHUNKS;
     let lex_fut = async {
         if lexical_and {
-            lexical_all_search(pool, owners, &all_leaves, q_text, limit, filter).await
+            lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, false).await
         } else {
             lexical_search(pool, owners, &all_leaves, q_text, limit, filter).await
         }
     };
-    // `STRATA_LEXICAL_STEM` (default off): a third, English-stemmed lexical list. Off = the
+    // Document-title list: one chunk per matched document (title || source label), same OR/cascade
+    // split as the chunk lexical leg.
+    let title_fut = title_lexical_search(
+        pool,
+        owners,
+        &all_leaves,
+        q_text,
+        limit,
+        filter,
+        lexical_and,
+    );
+    // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
-    let (dense_groups, lexical, stem) = if lexical_stem {
+    let (dense_groups, lexical, stem, title) = if lexical_stem {
         let stem_fut = async {
             if lexical_and {
-                lexical_stem_all_search(pool, owners, &all_leaves, q_text, limit, filter).await
+                lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true).await
             } else {
                 lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
             }
         };
-        let (dense, lexical, stem) = tokio::join!(dense_fut, lex_fut, stem_fut);
-        (dense?, lexical?, Some(stem?))
+        let (dense, lexical, stem, title) = tokio::join!(dense_fut, lex_fut, stem_fut, title_fut);
+        (dense?, lexical?, Some(stem?), title?)
     } else {
-        let (dense, lexical) = tokio::join!(dense_fut, lex_fut);
-        (dense?, lexical?, None)
+        let (dense, lexical, title) = tokio::join!(dense_fut, lex_fut, title_fut);
+        (dense?, lexical?, None, title?)
     };
 
     let mut group_searches: Vec<GroupSearch> = Vec::with_capacity(dense_groups.len());
@@ -751,6 +777,17 @@ async fn search_pass(
         }
         lists.push(stem.iter().map(|(id, _)| *id).collect());
         weights.push(LEXICAL_STEM_WEIGHT);
+    }
+    // The title list: a document whose title matches the question is a strong candidate; one chunk
+    // per document carries the RRF vote, and its score is reported as the lexical score when the
+    // chunk has no lexical score of its own.
+    if !title.is_empty() {
+        all_short &= (title.len() as i64) < limit;
+        for (id, score) in &title {
+            lexical_by.entry(*id).or_insert(*score);
+        }
+        lists.push(title.iter().map(|(id, _)| *id).collect());
+        weights.push(TITLE_LIST_WEIGHT);
     }
     Ok(PassResult {
         group_searches,
