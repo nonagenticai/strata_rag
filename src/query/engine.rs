@@ -1052,7 +1052,7 @@ impl Engine {
                 }
             })
             .collect();
-        let results = hits
+        let mut results: Vec<QueryResult> = hits
             .into_iter()
             .map(|h| QueryResult {
                 chunk_id: h.chunk.chunk_id,
@@ -1075,6 +1075,33 @@ impl Engine {
                 metadata: h.chunk.metadata,
             })
             .collect();
+        // Graph augmentation ranks bridge documents by the cross-encoder alone; mixed-layer
+        // queries already applied platform precedence to the base results, so skip it there
+        // (tenant-only queries are unaffected).
+        let tenant_only_leaves = leaves
+            .iter()
+            .all(|leaf| r.layer(*leaf) != Some(Layer::Platform));
+        if (req.graph || self.cfg.graph_augment) && tenant_only_leaves && !results.is_empty() {
+            match super::graph::augment(
+                self,
+                tenant,
+                &r,
+                owners,
+                &leaves,
+                text,
+                &inf,
+                &filter,
+                results.clone(),
+                req.top_k,
+            )
+            .await
+            {
+                Ok(augmented) => results = augmented,
+                Err(err) => {
+                    tracing::warn!(error = %err, "graph augmentation failed; keeping base results")
+                }
+            }
+        }
         routing.leaves = leaves;
 
         Ok(QueryResponse {

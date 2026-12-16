@@ -71,6 +71,11 @@ pub struct QueryRequest {
     /// Platform hits scoring below this after the penalty are dropped (default: none).
     #[serde(default)]
     pub platform_min_score: Option<f32>,
+    /// Opt-in query-time graph augmentation: after the normal search, follow entity co-occurrence
+    /// from the top result documents to bridge documents in the searched leaves, rerank them, and
+    /// merge them into the results (default false; also enabled by `STRATA_GRAPH_AUGMENT`).
+    #[serde(default)]
+    pub graph: bool,
     /// Most chunks of any one document in the result (default 3, `0` = no cap). Diversity control,
     /// so `top_k` results are not several passages of the same document.
     #[serde(default = "d_max_chunks_per_document")]
@@ -113,6 +118,7 @@ impl QueryRequest {
             supersedes: None,
             platform_penalty: None,
             platform_min_score: None,
+            graph: false,
             max_chunks_per_document: d_max_chunks_per_document(),
             rerank_candidates: None,
             candidate_pool: None,

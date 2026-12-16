@@ -27,7 +27,13 @@ use crate::tenant::Tenant;
 // so the scan keeps walking the graph until enough rows have passed the filters. `relaxed_order`
 // may return rows slightly out of distance order, so the outer query re-sorts them (the pgvector
 // documented pattern); the materialisation keeps the planner from merging the two sorts.
-pub const DENSE_SQL: &str = "WITH r AS MATERIALIZED (SELECT id, embedding <=> $1 AS dist FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) ORDER BY embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
+pub // Global ANN path (flat / near-table leaf sets): the unfiltered inner scan is ordered by the vector
+// index (HNSW or IVFFlat) and the outer query applies leaf/owner scoping. A filtered inner scan
+// over thousands of leaves makes the planner estimate a tiny row count and pick a store-index scan
+// + full sort instead of the vector index; the unfiltered scan avoids that trap. The caller only
+// uses this path when the searched leaves hold most of the table, so the overfetch is small.
+const DENSE_GLOBAL_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, store_id, embedding <=> $1 AS dist FROM chunks ORDER BY embedding <=> $1 LIMIT $3) SELECT c.id, 1 - c.dist AS sim FROM cand c JOIN stores s ON s.id = c.store_id WHERE c.store_id = ANY($2) AND s.tenant = ANY($4) ORDER BY c.dist, c.id LIMIT $5";
+const DENSE_SQL: &str = "WITH r AS MATERIALIZED (SELECT id, embedding <=> $1 AS dist FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) ORDER BY embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
 // OR-of-terms query (NOT websearch_to_tsquery, which ANDs every word: the PoC measured a
 // median of 0 lexical candidates on natural-language questions with it). Each lexeme is
 // quote_literal'd and the whole cast to tsquery, never re-parsed by to_tsquery: 'simple' keeps
@@ -355,6 +361,52 @@ pub async fn dense_search_ef(
         DensePath::Hnsw,
     )
     .await
+}
+
+/// Total chunks over every store (`stores.content_chunks` is trigger-maintained, migration 0020).
+/// Used to choose the global ANN path when the searched leaf set holds most of the table.
+pub async fn total_content_chunks(pool: &sqlx::PgPool) -> Result<i64> {
+    let n: i64 = sqlx::query_scalar("SELECT coalesce(sum(content_chunks), 0)::bigint FROM stores")
+        .fetch_one(pool)
+        .await?;
+    Ok(n)
+}
+
+/// Global ANN dense search for large leaf sets: an unfiltered inner ANN scan (the vector index is
+/// chosen by the planner) overfetched by `overfetch_factor` and a 2x margin, then leaf/owner-scoped
+/// in the outer query. `overfetch_factor` = ceil(total chunks / leaf chunks). Owner/leaf scoping
+/// stays in SQL, so only authorized leaves' chunks are ever returned.
+pub async fn dense_global_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    q: &[f32],
+    limit: i64,
+    ef_search: u32,
+    overfetch_factor: i64,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let factor = overfetch_factor.max(1);
+    let inner = limit
+        .saturating_mul(factor)
+        .saturating_mul(2)
+        .saturating_add(64)
+        .clamp(limit, 50_000);
+    let mut tx = pool.begin().await?;
+    set_hnsw_scan(&mut tx, ef_search).await?;
+    let rows: Vec<(Uuid, f64)> = sqlx::query_as::<_, (Uuid, f64)>(DENSE_GLOBAL_SQL)
+        .bind(Vector::from(q.to_vec()))
+        .bind(leaves)
+        .bind(inner)
+        .bind(owners)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|(id, sim)| (id, sim as f32)).collect())
 }
 
 /// `dense_search_ef` on the given path: the same statement and owner scoping either way; `path`

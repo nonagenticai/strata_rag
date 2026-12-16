@@ -171,6 +171,9 @@ pub struct Config {
     /// `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default 160000): total characters of expanded
     /// document chunks an ask may add.
     pub ask_document_context_max_chars: usize,
+    /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
+    /// query, as if the request set `graph: true`.
+    pub graph_augment: bool,
 }
 
 impl fmt::Debug for Config {
@@ -231,6 +234,7 @@ impl fmt::Debug for Config {
                 "ask_document_context_max_chars",
                 &self.ask_document_context_max_chars,
             )
+            .field("graph_augment", &self.graph_augment)
             .finish()
     }
 }
@@ -362,6 +366,7 @@ impl Config {
                 "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS",
                 "160000",
             )?,
+            graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
         };
         cfg.validate()?;
         Ok(cfg)

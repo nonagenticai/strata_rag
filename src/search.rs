@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
-    choose_dense_path, dense_search_path, exact_buckets, fetch_chunks, leaf_chunk_counts,
-    leaf_set_chunks, lexical_cascade_search, lexical_search, lexical_stem_search,
-    title_lexical_search,
+    choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
+    leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_search,
+    lexical_stem_search, title_lexical_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -616,6 +616,21 @@ async fn search_pass(
         .iter()
         .flat_map(|g| g.leaves.iter().copied())
         .collect();
+    // Global ANN path conditions: the searched leaves hold at least 5% of the table, so an
+    // unfiltered ANN overfetch returns enough authorized rows, and the request has no document
+    // filter (a filtered inner scan would be wrong to scope outside the filter).
+    let leaf_chunks = leaf_set_chunks(pool, owners, &all_leaves).await?;
+    let table_chunks = total_content_chunks(pool).await?;
+    let use_global = filter.is_empty()
+        && all_leaves.len() > 1
+        && leaf_chunks > LEXICAL_OR_MAX_CHUNKS
+        && table_chunks > 0
+        && leaf_chunks.saturating_mul(20) >= table_chunks;
+    let overfetch_factor = if leaf_chunks > 0 {
+        (table_chunks.saturating_add(leaf_chunks - 1)) / leaf_chunks
+    } else {
+        1
+    };
     let dense_fut =
         futures_util::future::try_join_all(groups.iter().enumerate().map(|(i, g)| async move {
             let t = Instant::now();
@@ -623,7 +638,21 @@ async fn search_pass(
                 Some(p) => {
                     let path = p[i];
                     let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
-                        dense_search_path(pool, owners, g.leaves, v, limit, filter, ef_search, path)
+                        if path == DensePath::Hnsw && use_global && filter.is_empty() {
+                            dense_global_search(
+                                pool,
+                                owners,
+                                g.leaves,
+                                v,
+                                limit,
+                                ef_search,
+                                overfetch_factor,
+                            )
+                        } else {
+                            dense_search_path(
+                                pool, owners, g.leaves, v, limit, filter, ef_search, path,
+                            )
+                        }
                     }))
                     .await?;
                     (lists, path)
@@ -685,9 +714,21 @@ async fn search_pass(
                         };
                         crate::metrics::record_dense_path(path);
                         let lists = futures_util::future::try_join_all(g.q_vecs.iter().map(|v| {
-                            dense_search_path(
-                                pool, owners, g.leaves, v, limit, filter, ef_search, path,
-                            )
+                            if path == DensePath::Hnsw && use_global && filter.is_empty() {
+                                dense_global_search(
+                                    pool,
+                                    owners,
+                                    g.leaves,
+                                    v,
+                                    limit,
+                                    ef_search,
+                                    overfetch_factor,
+                                )
+                            } else {
+                                dense_search_path(
+                                    pool, owners, g.leaves, v, limit, filter, ef_search, path,
+                                )
+                            }
                         }))
                         .await?;
                         (lists, path)
@@ -704,7 +745,7 @@ async fn search_pass(
         }));
     // Large leaf sets (a flat corpus search) use the AND-of-terms lexical statement; a small leaf
     // set keeps the OR list (its ranking is cheap there and finds partial term matches).
-    let lexical_and = leaf_set_chunks(pool, owners, &all_leaves).await? > LEXICAL_OR_MAX_CHUNKS;
+    let lexical_and = leaf_chunks > LEXICAL_OR_MAX_CHUNKS;
     let lex_fut = async {
         if lexical_and {
             lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, false).await

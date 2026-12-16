@@ -180,7 +180,20 @@ async fn sweep_stale_jobs_on(conn: &mut sqlx::PgConnection, only: Option<Tenant>
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    Ok(ingest + copies + hierarchies)
+    let graphs = sqlx::query(
+        "UPDATE graph_jobs SET state = 'interrupted', error = $2, updated_at = now() \
+         WHERE id IN (SELECT id FROM graph_jobs \
+                      WHERE state = 'running' AND ($1::uuid IS NULL OR tenant = $1) \
+                        AND (heartbeat_at IS NULL OR heartbeat_at < now() - make_interval(secs => $3)) \
+                      FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(tenant)
+    .bind(crate::graph::INTERRUPTED)
+    .bind(crate::graph::GRAPH_STALE_AFTER.as_secs_f64())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(ingest + copies + hierarchies + graphs)
 }
 
 /// Finishes `job` `done` with `chunks`, inside the caller's transaction — the one that writes the
@@ -240,7 +253,8 @@ impl Engine {
         let running: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM ingest_jobs WHERE tenant = $1 AND state = 'running') \
                   + (SELECT count(*) FROM reembed_copy_jobs WHERE tenant = $1 AND state = 'running') \
-                  + (SELECT count(*) FROM hierarchy_jobs WHERE tenant = $1 AND state = 'running')",
+                  + (SELECT count(*) FROM hierarchy_jobs WHERE tenant = $1 AND state = 'running') \
+                  + (SELECT count(*) FROM graph_jobs WHERE tenant = $1 AND state = 'running')",
         )
         .bind(tenant.id())
         .fetch_one(&mut *conn)
