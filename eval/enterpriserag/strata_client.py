@@ -28,7 +28,7 @@ from typing import Any
 
 import httpx
 
-ROUTE_MODES = ("embed", "laya", "hybrid", "hierarchical")
+ROUTE_MODES = ("embed", "laya", "hybrid", "hierarchical", "flat")
 ASK_STRATEGIES = ("single", "scaffold", "multi_hop")
 
 
