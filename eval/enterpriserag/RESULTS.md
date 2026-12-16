@@ -1,3 +1,82 @@
+# EnterpriseRAG-Bench rerun — 2026-12-15/16 (image `sha-3bbb95c`, official scorer)
+
+Merged main `3bbb95c` (`#119` answer prompts, `#120` hierarchical rerank widening, `#121` A2
+hierarchy builder), image `ghcr.io/nonagenticai/strata-rag:sha-3bbb95c`
+(`sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74`). Raw artifacts:
+`results/2026-12-15-rerun/` (`weak60/`, `full-500/`, `erb-judge-controls.json`). Judge:
+`local-llm` via local `judge_shim.py` (127.0.0.1:18098) -> local port-forward
+127.0.0.1:18099 -> internal inference-router; official ERB scorer `--no-correction --skip-citation-stripping
+--parallelism 8`. Judge controls: positive 4/4, negative 0/4, citation-only 0/4 — pass.
+Self-graded caveat applies (not leaderboard-comparable). The inference-router tenant was
+topped up with a 1,000,000,000-token manual monthly stacking budget after the original 50M
+monthly cap was exhausted.
+
+## Full corpus — all 500 questions, hierarchical tree (511,794 docs, 1,772 leaves)
+
+Corpus: `~/data/erb/test.parquet` (sha256 `6b0747bf…`), restored root
+`01a2798c-d01b-7746-8162-472cf1628159` (`enterpriserag-questions`, tenant `…00b1`) with 9 routers,
+1,772 leaves, 511,794 documents, 2,511,180 chunks, 17,156 `store_summaries`. No re-ingest: the
+manifest (511,957 rows, sha256 `592cdda0…`) and checkpoint (511,957 rows, sha256 `1e0dca3f…`)
+were reconstructed from the DB; 163 content-dedup collided dsids were matched to their duplicate
+stored document by Rust-normalised content_hash and assigned its leaf. Request config: 500
+questions, `route_mode=hierarchical`, `max_leaves=256`, `strategy=single`, top_k 10, max_tokens
+1024, expansion on (default), `STRATA_RERANK_CANDIDATES=20` with the new #120 default
+`STRATA_HIERARCHICAL_RERANK_CANDIDATES=100` effective on multi-leaf routes (5 batches of 20
+passages, up to 2 in flight per query). 0 error rows, 0 skipped rows, every row `strategy=single`.
+
+| metric | prior full corpus (`sha-5fe43e2`, 2026-12-15) | this rerun (`sha-3bbb95c`) | delta |
+|---|---:|---:|---:|
+| average correctness | 44.20 % | **54.80 %** | +10.60 |
+| average completeness | 48.71 % | **61.28 %** | +12.57 |
+| combined (Overall Score) | 41.29 | **52.26** | **+10.97** |
+| average document recall | 44.71 % | **49.21 %** | +4.50 |
+| average invalid extra docs | 8.62 | 8.53 | −0.09 |
+| answered / skipped / errors | 500 / 0 / 0 | 500 / 0 / 0 | — |
+
+Per question type (combined; prior → this): basic 47.77 → 53.50 (n=175), semantic 28.80 → 35.58
+(n=125), intra_document_reasoning 57.50 → 60.00 (n=40), project_related 47.63 → 41.54 (n=40,
+−6.09), constrained 55.67 → 65.09 (n=30), conflicting_info 62.38 → 68.66 (n=20), completeness
+19.70 → 35.02 (n=20), miscellaneous 58.33 → 82.50 (n=20), high_level 0.00 → 58.00 (n=10),
+info_not_found 0.00 → 100.00 (n=20). Paired by question against the prior full-corpus record:
+correctness **71 W / 18 L / 411 T** (exact two-sided sign test p = 1.30e-08), recall **40 W /
+15 L / 415 T** (p = 0.0010), completeness improved 127 / worsened 52 / tied 321. Latency at the
+mixed concurrency passes, ms: e2e p50 69,371 / p95 123,771; query p50 45,480 / p95 76,106;
+generate p50 21,590 / p95 62,336 (rerank p50 22,882; search p50 20,709; mean 194.4 leaves).
+
+Run passes (ask): an initial concurrency-8 attempt aborted after 6 rows because #120's batched
+100-candidate rerank (8 asks × 2 concurrent batches) returned rerank 503 busy; the main
+concurrency-4 pass reached 340 non-error rows + 13 transient `rerank timeout` /
+`generation_unavailable` rows before a timeout burst; a short concurrency-2 subset, then a
+concurrency-4 resume reached 500 rows with 2 `generation_unavailable` error rows (`qst_0465`,
+`qst_0466`), and a final concurrency-2 `--resume` retried those two to a clean 500/500, 0 error
+rows. Ask window 03:27:50–06:27:49 UTC; scoring 06:28:02–06:50:18 UTC (22m16s). Committed
+`meta.json` is the final retry pass (498 resumed, 2 asked, 0 errors); the full pass history,
+manifest/DB hashes, and per-pass logs are in `results/2026-12-15-rerun/full-500/provenance.json`.
+
+## Weak-category subset 60 (gold scope, 284 docs)
+
+60 questions (`completeness` 20 + `project_related` 40, reconstructed deterministically from the
+committed fixture; sha256 `19115238…`), 284 gold docs, 0 error rows, 0 skipped, strategy
+`multi_hop`, top_k 10, hybrid, max_tokens 1024, rerank_candidates 20, document-context expansion
+on (default), concurrency 4. Ask 02:17:57–02:50:59 UTC (33m02s); scoring 02:53:54–03:01:19 UTC.
+
+| metric | base (`sha-5fe43e2`, expand=false) | expand (`sha-5fe43e2`, expand=true) | this rerun (`sha-3bbb95c`, expand=true) | delta vs prior expand |
+|---|---:|---:|---:|---:|
+| average correctness | 70.00 % | 86.67 % | **91.67 %** | +5.00 |
+| average completeness | 66.44 % | 80.26 % | **81.52 %** | +1.26 |
+| combined (Overall Score) | 52.20 | 74.12 | **78.30** | **+4.18** |
+| average document recall (gold scope) | 85.60 % | 87.81 % | 86.87 % | −0.94 |
+| average invalid extra docs | 3.68 | 3.28 | 3.38 | +0.10 |
+
+Per type (this run): `project_related` n=40 correct 97.5 %, complete 81.93 %, combined 81.10,
+recall 92.33; `completeness` n=20 correct 80.0 %, complete 80.72 %, combined 72.72, recall 75.95.
+Paired correctness vs prior expand: 3 W / 0 L / 57 T, exact sign test p = 0.25 (small sample;
+completeness improved on 17, worsened on 14, tied 29 of 60). 0 error/skipped rows; per-question
+60-row set matches the prior 60 question ids. Full provenance/deltas:
+`results/2026-12-15-rerun/weak60/provenance.json`.
+
+---
+
 # EnterpriseRAG-Bench — 2026-12-15 expansion + full corpus (image `sha-5fe43e2`, official scorer)
 
 Final image measured: `ghcr.io/nonagenticai/strata-rag:sha-5fe43e2`

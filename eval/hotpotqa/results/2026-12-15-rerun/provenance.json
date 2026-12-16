@@ -1,0 +1,170 @@
+{
+  "record": "HotpotQA n=150 decision set, leaf scope hybrid, doc-context expansion default, merged main rerun 2026-12-15/16 UTC",
+  "repository": {
+    "name": "nonagenticai/strata_rag",
+    "main_sha": "3bbb95c",
+    "main_full_sha": "3bbb95cd8719c8d46193db6611cd8c7e288c867e",
+    "changes_after_prior_record": [
+      "#119 answer prompts (c7be204)",
+      "#120 hierarchical rerank widening (59894a8)",
+      "#121 hierarchy builder A2 (3bbb95c)"
+    ]
+  },
+  "service_image": {
+    "tag": "ghcr.io/nonagenticai/strata-rag:sha-3bbb95c",
+    "digest": "sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74",
+    "pod_image_id": "ghcr.io/nonagenticai/strata-rag@sha256:58da82e94901436236bcafac01ea45a09ee1d4e54061626db88aea417f737d74"
+  },
+  "instance": "ephemeral pg-bench + strata-bench, namespace strata-rag, port-forward 18095, bench providers.toml, auth off, tenant 00000000-0000-7000-8000-0000000000d1, production deployment/strata-rag untouched",
+  "env": "STRATA_ASK_STRATEGY=multi_hop, STRATA_REQUEST_TIMEOUT_MS=300000, STRATA_PROVIDER_BULK_CONCURRENCY=32, STRATA_BULK_EMBED_BATCH=32, STRATA_RERANK_CANDIDATES=20, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000, STRATA_DB_STATEMENT_TIMEOUT_MS=180000, STRATA_TENANT_QUERY_CONCURRENCY unset -> default 8, STRATA_HIERARCHICAL_RERANK_CANDIDATES unset -> default 100 (multi-leaf hierarchical only)",
+  "providers": "bench providers.toml: embed BAAI/bge-m3@1024 via internal embedding endpoint (timeout 300000ms, concurrency 32); rerank BAAI/bge-reranker-v2-m3 via internal rerank endpoint (v1/cohere, timeout 30000ms, concurrency 8); chat local-llm routed via internal inference-router (/api, timeout 240000ms, concurrency 8, thinking false, temperature 0.2); laya configured; auth off (STRATA_API_TOKENS empty); loopback bind 127.0.0.1:8092, port-forward 18095",
+  "corpus": {
+    "data": "eval/hotpotqa/data/n150.jsonl",
+    "data_sha256": "0056862d2bc99b0a2b9bb0ab92b4c10957efc875552b79f1f04698f4d2b77b15",
+    "n_examples": 150,
+    "passages": 1487,
+    "tenant": "00000000-0000-7000-8000-0000000000d1 (fresh tenant, previously empty)",
+    "store_id": "01a27ccd-57ed-762b-ad4c-fed98d31dcd3",
+    "store_name": "hotpotqa-n150",
+    "parent_id": null,
+    "ingest": {
+      "n_passages": 1487,
+      "n_documents": 1487,
+      "created": 1487,
+      "existing": 0,
+      "collision_docs": 0,
+      "collided_passages": 0,
+      "seconds": 162.5
+    },
+    "ingest_window_utc": "2026-12-16T03:02:41Z - 2026-12-16T03:05:24Z"
+  },
+  "run": {
+    "scope": "leaf",
+    "route_mode": "hybrid",
+    "top_k": 10,
+    "max_tokens": 800,
+    "concurrency": 4,
+    "strategy_requested": null,
+    "effective_strategy": "multi_hop",
+    "strategy_uniform": true,
+    "expand_request_field": false,
+    "document_context_expansion": true,
+    "expansion_note": "STRATA_ASK_EXPAND_DOCUMENTS=true (app default since #117) expands answer context with full documents; harness query-expansion --expand flag is not requested (meta.expand=false, as in the prior 2026-12-15-final record), n_expansion_fallbacks=0",
+    "rerank_candidates_env": 20,
+    "n_rows": 150,
+    "n_errors": 0,
+    "n_expansion_fallbacks": 0,
+    "started_at": "2026-12-16T03:02:40.150352+00:00",
+    "finished_at": "2026-12-16T03:21:58.304626+00:00",
+    "duration_s": 1158,
+    "latency_ms": {
+      "e2e_p50": 23601.5,
+      "e2e_p95": 32635.2,
+      "query_p50": 3658.5,
+      "query_p95": 5526.6,
+      "generate_p50": 3588.5,
+      "generate_p95": 8011.6
+    }
+  },
+  "judge": {
+    "protocol": "router",
+    "url": "http://127.0.0.1:18099 (local port-forward -> internal inference-router /api/chat/completions)",
+    "token_file": "~/.config/strata-rag/licenses.env",
+    "token_key": "VLLM_LICENSE_TOKEN (value never printed)",
+    "model": "local-llm",
+    "max_tokens": 900,
+    "temperature": 0.0,
+    "preflight": "ok",
+    "failures": 0,
+    "served_models": [
+      "local-llm"
+    ],
+    "served_providers": [
+      "local-provider"
+    ],
+    "controls_note": "Judge controls v2 recorded in results/2026-12-14-live/judge-controls.json (positive 50/50, negative 0/50, citation-only 0/50) on same router/local-llm instrument; fresh ERB judge_shim controls run this session passed positive 4/4, negative 0/4, citation-only 0/4 (see ../../enterpriserag/results/2026-12-15-rerun/erb-judge-controls.json) and a live shim probe returned OK",
+    "router_budget_note": "inference-router tenant was topped up with a 1,000,000,000-token manual monthly stacking budget because the original 50M monthly cap was exhausted; verified live chat completion through the judge bridge before runs",
+    "caveat": "self-graded local-llm judge"
+  },
+  "metrics": {
+    "recall_at_5": 0.9467,
+    "recall_at_10": 0.9867,
+    "ndcg_at_10": 0.9355,
+    "mrr": 0.9671,
+    "f1": 0.1188,
+    "cover_em": 0.8667,
+    "judge_correct": 0.9333,
+    "judge_correct_n": 140,
+    "abstain": 0.0,
+    "n_citations_mean": 2.18,
+    "leaves_used": [
+      1
+    ],
+    "laya_consulted_rows": 0,
+    "judge_errors": 0,
+    "errors": 0
+  },
+  "comparison": {
+    "prior_2026_12_15_final": {
+      "dir": "../../2026-12-15-final",
+      "image": "sha-5fe43e2",
+      "recall_at_5": 0.9433,
+      "recall_at_10": 0.99,
+      "ndcg_at_10": 0.9366,
+      "mrr": 0.9671,
+      "f1": 0.1242,
+      "cover_em": 0.8667,
+      "judge_correct": 0.9333,
+      "judge_correct_n": 140,
+      "p50_e2e_ms": 24007.3,
+      "p95_e2e_ms": 38047.4,
+      "errors": 0
+    },
+    "deltas": {
+      "recall_at_5": 0.0034,
+      "recall_at_10": -0.0033,
+      "ndcg_at_10": -0.0011,
+      "mrr": 0.0,
+      "f1": -0.0054,
+      "cover_em": 0.0,
+      "judge_correct": 0.0,
+      "judge_correct_n": 0,
+      "p50_e2e_ms": -405.8
+    },
+    "paired_judge_correct": {
+      "W": 4,
+      "L": 4,
+      "T": 142,
+      "n": 150,
+      "exact_sign_p_two_sided": 1.0
+    },
+    "paired_recall_at_5": {
+      "W": 1,
+      "L": 0,
+      "T": 149,
+      "n": 150,
+      "exact_sign_p_two_sided": 1.0
+    },
+    "paired_recall_at_10": {
+      "W": 1,
+      "L": 2,
+      "T": 147,
+      "n": 150,
+      "exact_sign_p_two_sided": 1.0
+    },
+    "note": "non-regression: judge unchanged (140/150, 4W/4L), recall@5 +0.0034 (1 question), recall@10 -0.0033 (net -1), all p=1.0"
+  },
+  "validation": {
+    "results_rows": 150,
+    "unique_example_ids": 150,
+    "example_ids_match_prior_final": true,
+    "error_rows": 0,
+    "judge_errors": 0,
+    "all_rows_strategy": "multi_hop",
+    "expansion_fallbacks": 0
+  },
+  "artifacts": {
+    "results_jsonl_sha256": "18ce768531996907b3b4c6859225036502aa7ca4f4ec7bcd2525553b5dee88e3",
+    "meta_json_sha256": "77d7aa0e3a239a3adec996d67e8e27172decc3b2d7a3aa9bcca89e97aad12447"
+  }
+}
