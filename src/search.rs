@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
     choose_dense_path, dense_search_path, exact_buckets, fetch_chunks, leaf_chunk_counts,
-    leaf_set_chunks, lexical_search, lexical_stem_search,
+    leaf_set_chunks, lexical_all_search, lexical_search, lexical_stem_all_search,
+    lexical_stem_search,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -24,11 +25,22 @@ pub const CANDIDATES: usize = 50;
 /// Hard ceiling on the fused candidate pool and rerank budget of one search. `CANDIDATES` stays
 /// the default pool (and `MAX_TOP_K`); a wider deployment budget (multi-leaf hierarchical routing)
 /// may grow the pool up to this bound.
-pub const MAX_CANDIDATES: usize = 200;
+pub const MAX_CANDIDATES: usize = 1000;
 /// Most passages one rerank provider call carries. A rerank budget larger than this is split into
 /// batches of at most this many passages, so each provider call keeps the latency / timeout
 /// envelope of the default 20-passage search while the total candidate budget grows.
 pub const RERANK_BATCH_SIZE: usize = 20;
+/// Ceiling on the exact-scan bucket count of one leaf set. A leaf set whose every leaf is small
+/// is exact-scanned in buckets (A3a), but a whole-corpus flat search spans thousands of leaves;
+/// thousands of serial exact-scan statements are slower than the global HNSW path, so above these
+/// bounds the search keeps the HNSW path for the whole set.
+const MAX_EXACT_BUCKETS: usize = 64;
+/// Ceiling on the total chunks an exact-bucket leaf set may hold before the HNSW path is preferred.
+const MAX_EXACT_BUCKET_CHUNKS: i64 = 250_000;
+/// Above this many chunks in the searched leaf set the lexical leg uses the AND-of-terms query:
+/// an OR tsquery over a whole-corpus leaf set matches most of the table and its `ts_rank_cd`
+/// ordering is too slow for a query (measured >120 s on 2.5M chunks); AND is index-fast.
+const LEXICAL_OR_MAX_CHUNKS: i64 = 50_000;
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 2;
@@ -313,6 +325,46 @@ pub async fn search_groups_ef(
     lexical_stem: bool,
     prec: Option<&Precedence>,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
+    search_groups_ef_with_pool(
+        pool,
+        owners,
+        inf,
+        groups,
+        q_text,
+        top_k,
+        rerank_candidates,
+        rerank_candidates,
+        max_per_document,
+        filter,
+        ef_search,
+        exact_max_chunks,
+        lexical_stem,
+        prec,
+    )
+    .await
+}
+
+/// [`search_groups_ef`] with an explicit fused candidate-pool budget (`candidate_pool_requested`,
+/// clamped into `[CANDIDATES, MAX_CANDIDATES]` and never below the rerank budget). A wide pool lets
+/// a document-level caller (e.g. a flat corpus search with one chunk per document) see many more
+/// documents than the cross-encoder can score, then rerank the best of them.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_groups_ef_with_pool(
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    inf: &InferenceHandle,
+    groups: &[DenseGroup<'_>],
+    q_text: &str,
+    top_k: usize,
+    rerank_candidates: usize,
+    candidate_pool_requested: usize,
+    max_per_document: usize,
+    filter: &ChunkFilter,
+    ef_search: u32,
+    exact_max_chunks: u64,
+    lexical_stem: bool,
+    prec: Option<&Precedence>,
+) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     let supplied = groups.len();
     let groups: Vec<DenseGroup<'_>> = groups
         .iter()
@@ -335,7 +387,8 @@ pub async fn search_groups_ef(
     // candidate pool and the fetched fused pool up to MAX_CANDIDATES: a 256-leaf hierarchical
     // route spans ~50k documents, and a 20-passage rerank window over a 50-pool cannot promote a
     // gold document that sits deeper in the dense/lexical lists.
-    let (rerank_budget, candidate_pool) = search_budget(rerank_candidates, top_k);
+    let (rerank_budget, candidate_pool) =
+        search_budget(rerank_candidates, top_k, candidate_pool_requested);
     // With a diversity cap the fetch spans the whole candidate pool: a document that floods the
     // fused list must not starve top_k of the other documents.
     let fetch_budget = if max_per_document == 0 {
@@ -569,7 +622,12 @@ async fn search_pass(
                         None
                     } else {
                         let counts = leaf_chunk_counts(pool, owners, g.leaves).await?;
-                        exact_buckets(&counts, exact_max_chunks)
+                        let total: i64 = counts.iter().map(|(_, n)| *n).sum();
+                        if counts.len() <= MAX_EXACT_BUCKETS && total <= MAX_EXACT_BUCKET_CHUNKS {
+                            exact_buckets(&counts, exact_max_chunks)
+                        } else {
+                            None
+                        }
                     };
                     if let Some(buckets) = buckets {
                         crate::metrics::record_dense_path(DensePath::Exact);
@@ -629,15 +687,27 @@ async fn search_pass(
                 },
             ))
         }));
-    let lex_fut = lexical_search(pool, owners, &all_leaves, q_text, limit, filter);
+    // Large leaf sets (a flat corpus search) use the AND-of-terms lexical statement; a small leaf
+    // set keeps the OR list (its ranking is cheap there and finds partial term matches).
+    let lexical_and = leaf_set_chunks(pool, owners, &all_leaves).await? > LEXICAL_OR_MAX_CHUNKS;
+    let lex_fut = async {
+        if lexical_and {
+            lexical_all_search(pool, owners, &all_leaves, q_text, limit, filter).await
+        } else {
+            lexical_search(pool, owners, &all_leaves, q_text, limit, filter).await
+        }
+    };
     // `STRATA_LEXICAL_STEM` (default off): a third, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
     let (dense_groups, lexical, stem) = if lexical_stem {
-        let (dense, lexical, stem) = tokio::join!(
-            dense_fut,
-            lex_fut,
-            lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter)
-        );
+        let stem_fut = async {
+            if lexical_and {
+                lexical_stem_all_search(pool, owners, &all_leaves, q_text, limit, filter).await
+            } else {
+                lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
+            }
+        };
+        let (dense, lexical, stem) = tokio::join!(dense_fut, lex_fut, stem_fut);
         (dense?, lexical?, Some(stem?))
     } else {
         let (dense, lexical) = tokio::join!(dense_fut, lex_fut);
@@ -698,9 +768,16 @@ async fn search_pass(
 /// `MAX_CANDIDATES`. `candidate_pool` keeps the default `CANDIDATES` floor and grows with a wider
 /// rerank budget, capped at `MAX_CANDIDATES`, so a wider budget also fetches deeper dense and
 /// lexical lists to fuse.
-pub fn search_budget(rerank_candidates: usize, top_k: usize) -> (usize, usize) {
+pub fn search_budget(
+    rerank_candidates: usize,
+    top_k: usize,
+    candidate_pool: usize,
+) -> (usize, usize) {
     let rerank_budget = rerank_candidates.max(top_k).min(MAX_CANDIDATES);
-    let candidate_pool = rerank_budget.clamp(CANDIDATES, MAX_CANDIDATES);
+    let candidate_pool = candidate_pool
+        .max(CANDIDATES)
+        .max(rerank_budget)
+        .min(MAX_CANDIDATES);
     (rerank_budget, candidate_pool)
 }
 
@@ -831,12 +908,17 @@ mod tests {
     #[test]
     fn search_budget_keeps_the_default_pool_and_widens_with_the_rerank_budget() {
         // A default budget keeps today's 50-candidate pool and 20 rerank calls.
-        assert_eq!(search_budget(20, 10), (20, CANDIDATES));
+        assert_eq!(search_budget(20, 10, CANDIDATES), (20, CANDIDATES));
         // top_k floors the rerank budget and never shrinks the candidate pool.
-        assert_eq!(search_budget(4, 10), (10, CANDIDATES));
+        assert_eq!(search_budget(4, 10, CANDIDATES), (10, CANDIDATES));
         // A wider budget widens the pool to match it, bounded at MAX_CANDIDATES.
-        assert_eq!(search_budget(100, 10), (100, 100));
-        assert_eq!(search_budget(500, 10), (MAX_CANDIDATES, MAX_CANDIDATES));
+        assert_eq!(search_budget(100, 10, CANDIDATES), (100, 100));
+        assert_eq!(
+            search_budget(500, 10, CANDIDATES),
+            (MAX_CANDIDATES, MAX_CANDIDATES)
+        );
+        // A request may widen the candidate pool independently of the rerank budget.
+        assert_eq!(search_budget(100, 10, 800), (100, 800));
     }
 
     /// The eval entry point keeps its previous contract: an empty leaf scope is an `Ok` empty

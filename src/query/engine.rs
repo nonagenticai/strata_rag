@@ -15,7 +15,9 @@ use crate::inference::InferenceHandle;
 use crate::ingest::{source_field, valid_topic_key};
 use crate::precedence::{DEFAULT_DEDUP_JACCARD, Layer, PrecedenceOpts};
 use crate::routing::{RouteMode, RouteParams, Tree, TreeNode, route_with_budget};
-use crate::search::{DenseGroup, Precedence, SearchTimings, elapsed_ms, search_groups_ef};
+use crate::search::{
+    DenseGroup, Precedence, SearchTimings, elapsed_ms, search_groups_ef_with_pool,
+};
 use crate::tenant::Tenant;
 
 use super::types::{
@@ -135,6 +137,13 @@ pub(super) fn validate(req: &QueryRequest) -> Result<()> {
     {
         return Err(StrataError::InvalidInput(
             "rerank_candidates must be at least 1".to_string(),
+        ));
+    }
+    if let Some(n) = req.candidate_pool
+        && n == 0
+    {
+        return Err(StrataError::InvalidInput(
+            "candidate_pool must be at least 1".to_string(),
         ));
     }
     if let Some(ef) = req.ef_search
@@ -970,12 +979,12 @@ impl Engine {
                 q_vecs: q_vecs.as_slice(),
             })
             .collect();
-        // A routed multi-leaf hierarchical search spans many leaves (up to 256, ~50k documents in
-        // the full ERB corpus), so the 20-row leaf budget cannot reach the dense recall@50-100
-        // range; widen it to the hierarchical budget. `leaf_ids`, a single selected leaf and every
-        // non-hierarchical route keep the deployment's `rerank_candidates`.
+        // A routed multi-leaf search (hierarchical or flat over a whole root) spans many leaves, so
+        // the 20-row leaf budget cannot reach the dense recall@50-100 range; widen it to the
+        // hierarchical budget. `leaf_ids`, a single selected leaf and every non-hierarchical route
+        // keep the deployment's `rerank_candidates`.
         let multi_leaf_hierarchical = matches!(&targets, Targets::Roots(_))
-            && req.route_mode == RouteMode::Hierarchical
+            && matches!(req.route_mode, RouteMode::Hierarchical | RouteMode::Flat)
             && leaves.len() > 1;
         let rerank_candidates = effective_rerank_candidates(
             self.cfg.rerank_candidates,
@@ -983,6 +992,11 @@ impl Engine {
             req.rerank_candidates,
             multi_leaf_hierarchical,
         );
+        // Same clamp rule as the rerank budget: a request may lower the deployment's pool, never
+        // raise it.
+        let candidate_pool = req
+            .candidate_pool
+            .map_or(self.cfg.candidate_pool, |n| n.min(self.cfg.candidate_pool));
         let (hits, st, searches) = if leaves.is_empty() {
             // An empty tree or a childless router routes no leaves: a valid empty result. A caller
             // naming an empty scope is rejected earlier (`validate`), and `search_groups_ef` now
@@ -990,7 +1004,7 @@ impl Engine {
             // legitimate "nothing to search" case here instead of calling it.
             (Vec::new(), SearchTimings::default(), Vec::new())
         } else {
-            search_groups_ef(
+            search_groups_ef_with_pool(
                 &self.pool,
                 owners,
                 &inf,
@@ -999,6 +1013,7 @@ impl Engine {
                 req.top_k,
                 // per-request knobs only ever LOWER the deployment's value
                 rerank_candidates,
+                candidate_pool,
                 req.max_chunks_per_document,
                 &filter,
                 req.ef_search

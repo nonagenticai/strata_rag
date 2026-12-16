@@ -490,6 +490,29 @@ async fn embed_strict_follows_a_single_branch() {
 }
 
 #[tokio::test]
+async fn flat_returns_every_leaf_under_the_root_without_laya() {
+    let l = library();
+    let oracle = FixedOracle::new(&[("library", 1.0)]);
+    let out = route(
+        &l.tree,
+        l.root,
+        &physics_q(),
+        "q",
+        &params(RouteMode::Flat, 1, 0.9),
+        some(&oracle),
+    )
+    .await;
+    assert_eq!(out.mode_used, RouteMode::Flat);
+    assert_eq!(out.leaves.len(), 4, "every leaf, not a beam of them");
+    for leaf in [l.phys, l.chem, l.music] {
+        assert!(out.leaves.contains(&leaf));
+    }
+    assert_eq!(oracle.calls(), 0, "flat routing never consults laya");
+    assert!(!out.laya_consulted);
+    assert_eq!(out.laya_fallback, None);
+}
+
+#[tokio::test]
 async fn embed_wide_caps_each_level_not_each_router() {
     let l = library();
     let out = route(

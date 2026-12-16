@@ -82,6 +82,12 @@ pub struct QueryRequest {
     /// `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)`.
     #[serde(default)]
     pub rerank_candidates: Option<usize>,
+    /// Optional override of the fused candidate-pool budget, clamped DOWN to the deployment's
+    /// `STRATA_CANDIDATE_POOL`. A wide pool with `max_chunks_per_document: 1` retrieves at the
+    /// document level: many distinct documents enter the pool, the best `rerank_candidates` are
+    /// reranked.
+    #[serde(default)]
+    pub candidate_pool: Option<usize>,
     #[serde(default)]
     pub ef_search: Option<u32>,
     #[serde(default)]
@@ -109,6 +115,7 @@ impl QueryRequest {
             platform_min_score: None,
             max_chunks_per_document: d_max_chunks_per_document(),
             rerank_candidates: None,
+            candidate_pool: None,
             ef_search: None,
             exact_scan_max_chunks: None,
         }

@@ -11,6 +11,8 @@ pub enum RouteMode {
     Hybrid,
     /// Select leaves from searchable store-summary passages (multi-level); see `query::engine`.
     Hierarchical,
+    /// Search every leaf under the root without routing (rank globally, read locally).
+    Flat,
 }
 
 #[derive(Debug, Clone, Copy)]

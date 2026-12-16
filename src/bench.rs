@@ -139,6 +139,7 @@ fn mode_label(mode: RouteMode) -> &'static str {
         RouteMode::Laya => "laya",
         RouteMode::Hybrid => "hybrid",
         RouteMode::Hierarchical => "hierarchical",
+        RouteMode::Flat => "flat",
     }
 }
 
