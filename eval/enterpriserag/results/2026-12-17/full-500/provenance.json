@@ -1,0 +1,114 @@
+{
+  "date": "2026-12-17",
+  "main_commit": "6891330",
+  "merged_pr": 124,
+  "prior_main": "ad90968",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-6891330",
+  "image_digest": "sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5",
+  "bench_stack": {
+    "namespace": "strata-rag",
+    "node": "strato-server",
+    "components": [
+      "pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus)",
+      "strata-bench (this image, env STRATA_ASK_STRATEGY=multi_hop STRATA_RERANK_CANDIDATES=20 STRATA_HIERARCHICAL_RERANK_CANDIDATES=150 STRATA_CANDIDATE_POOL=4000 STRATA_ASK_EXPAND_DOCUMENTS=true)",
+      "ir-proxy"
+    ],
+    "db_state": {
+      "root_store_id": "01a2798c-d01b-7746-8162-472cf1628159",
+      "tenant": "00000000-0000-7000-8000-0000000000b1",
+      "documents": 511794,
+      "leaves": 1772,
+      "chunks": 2511180,
+      "summaries": 17156,
+      "title_embedding_backfilled": 513565,
+      "title_index": "documents_title_embedding_hnsw (hnsw over documents.title_embedding, built once after binary-COPY load, 3882 MB)",
+      "chunk_vector_index": "chunks_embedding_ivfflat (lists=512, DB default ivfflat.probes=16; the restored bench DB did not carry migration 0009 HNSW)",
+      "graph_build": "graph_jobs job 01a27ea8-a0cc-73f5-8abf-f728b5117add done 2026-12-17T12:00:58Z: 511,794 documents, 1,310,578 entities, 1,500,000 co-occurrence edges (MAX_GRAPH_EDGES cap reached), 22,108 Leiden communities; query graph flag false for this ERB run"
+    }
+  },
+  "request_config": {
+    "questions": 500,
+    "route_mode": "flat",
+    "top_k": 10,
+    "max_chunks_per_document": 1,
+    "candidate_pool": 4000,
+    "rerank_candidates": 50,
+    "strategy": "single",
+    "max_tokens": 1024,
+    "expand": false,
+    "ask_expand_documents": true,
+    "ask_document_context_max_chars": 160000,
+    "concurrency": 2,
+    "note": "three persistent rerank-timeout rows were retried with rerank_candidates=20 at concurrency 1 (same image and all other flags)"
+  },
+  "retry_passes": [
+    {
+      "pass": "main-1",
+      "window": "06:22:17Z-08:31Z",
+      "result": "stopped at 350 rows to re-evaluate config"
+    },
+    {
+      "pass": "main-2",
+      "window": "08:49:48Z-09:57:01Z",
+      "result": "500 rows, 23 rerank-timeout error rows",
+      "concurrency": 2
+    },
+    {
+      "pass": "retry-1",
+      "window": "10:26:41Z-10:50:03Z",
+      "result": "23 rows retried, all 23 timed out again during rerank-provider degradation",
+      "concurrency": 2
+    },
+    {
+      "pass": "retry-2",
+      "window": "11:14:30Z-11:39:10Z",
+      "result": "23 rows retried at concurrency 1, 20 succeeded, 3 timed out",
+      "concurrency": 1
+    },
+    {
+      "pass": "retry-3",
+      "window": "11:39:49Z-11:45:43Z",
+      "result": "3 rows retried at rerank_candidates=20 concurrency 1, all succeeded -> 500 rows, 0 errors",
+      "concurrency": 1,
+      "rerank_candidates": 20
+    }
+  ],
+  "scoring": {
+    "command": "uv run --extra corpus python score.py --erb-repo ~/src/EnterpriseRAG-Bench --answers /tmp/erb-final/full-500/answers.jsonl --questions data/questions.jsonl --out /tmp/erb-final/full-500/score.json --parallelism 8",
+    "judge": "local-llm (Qwen/Qwen4-35B-A3B-FP8) via judge_shim.py 127.0.0.1:18098 and router port-forward 18099",
+    "flags": "--no-correction --skip-citation-stripping --parallelism 8",
+    "controls": "prior 2026-12-15 controls on same judge instrument: positive 4/4, negative 0/4, citation-only 0/4 (not re-run this session)",
+    "started_at": "2026-12-17T11:45:43Z",
+    "finished_at": "2026-12-17T12:07:04Z",
+    "n_questions": 500,
+    "skipped_rows": 0
+  },
+  "metrics": {
+    "average_correctness_pct": 57.2,
+    "average_completeness_pct": 61.17,
+    "combined_score": 53.95,
+    "average_recall_pct": 50.5,
+    "average_invalid_extra_docs": 9.29,
+    "errors": 0,
+    "skipped": 0,
+    "e2e_ms_p50": 41200,
+    "e2e_ms_p95": 84700,
+    "query_ms_p50": 16300,
+    "query_ms_p95": 37600,
+    "generate_ms_p50": 21600,
+    "generate_ms_p95": 58400
+  },
+  "paired_vs_2026_12_15_rerun": {
+    "prior_image": "sha-3bbb95c",
+    "correctness": "57.20 vs 54.80; 66W/54L/380T exact two-sided sign test p=0.315",
+    "completeness": "61.17 vs 61.28; 101W/104L/295T p=0.889",
+    "combined": "53.95 vs 52.26; 83W/74L/343T p=0.523",
+    "recall": "50.50 vs 49.21; 72W/64L/334T p=0.549",
+    "interpretation": "no statistically significant change at n=500; ERB leaderboard target (98.36 overall, 98.12 recall) NOT met"
+  },
+  "caveats": [
+    "self-graded local-llm judge, not leaderboard-comparable",
+    "no gold-answer correction and no citation stripping, as in prior ERB records",
+    "title embeddings were generated offline with the same BAAI/bge-m3 model/snapshot and loaded via pgvector binary COPY (same text rule title || source, trim, 500 chars) after migration 0036; the product backfill-titles CLI implements the same operation through the provider"
+  ]
+}
