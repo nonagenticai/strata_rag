@@ -1223,8 +1223,22 @@ async fn search_pass(
             continue;
         }
         all_short &= id_lists.iter().all(|l| (l.len() as i64) < limit);
-        let weights_eq = vec![1.0_f32; id_lists.len()];
-        let merged = rrf_weighted(&id_lists, &weights_eq, RRF_K)?;
+        // Preserve each item's BEST rank across the category's per-query lists (min-rank merge)
+        // rather than summing votes: a rare hit at rank 57 of the original question's pair list
+        // must not sink below hundreds of multi-query common hits in the one merged list.
+        let mut best: HashMap<Uuid, (usize, f32)> = HashMap::new();
+        for list in &id_lists {
+            for (rank, id) in list.iter().enumerate() {
+                best.entry(*id)
+                    .and_modify(|(r, _)| *r = (*r).min(rank))
+                    .or_insert((rank, 1.0 / (RRF_K + rank as f32)));
+            }
+        }
+        let mut merged: Vec<(Uuid, f32)> = best
+            .into_iter()
+            .map(|(id, (rank, _))| (id, 1.0 / (RRF_K + rank as f32)))
+            .collect();
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (id, score) in &merged {
             lexical_by.entry(*id).or_insert(*score);
         }
