@@ -59,7 +59,7 @@ const TITLE_LIST_LIMIT: i64 = 512;
 /// RRF weight of each pair-AND lexical list built from an expansion search query. A pair match is
 /// selective and lands the answer chunk in the pool even when a dense or title match ranks it deep,
 /// so it votes above the broad dense/title lists.
-const PAIR_LIST_WEIGHT: f32 = 2.0;
+const PAIR_LIST_WEIGHT: f32 = 3.0;
 /// Chunks returned by one pair-AND lexical list before fusion.
 const PAIR_LIST_LIMIT: usize = 1000;
 /// Most expansion search queries turned into pair-AND lexical lists per search.
@@ -505,10 +505,19 @@ pub async fn search_groups_ef_with_pool(
         // order; the quota prefix is bounded by the rerank budget, so no extra reranks are spent.
         let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(take);
         let mut picked: HashSet<Uuid> = HashSet::new();
-        if pass.lists.len() > 1 && rerank_budget >= pass.lists.len() {
-            let per_list = rerank_budget / pass.lists.len();
-            for rank in 0..per_list {
-                for list in &pass.lists {
+        if pass.lists.len() > 1 && !pass.weights.is_empty() {
+            let total_weight: f32 = pass.weights.iter().sum();
+            let quotas: Vec<usize> = pass
+                .weights
+                .iter()
+                .map(|w| ((rerank_budget as f32 * *w / total_weight).floor() as usize).max(1))
+                .collect();
+            let max_quota = quotas.iter().copied().max().unwrap_or(0);
+            for rank in 0..max_quota {
+                for (i, list) in pass.lists.iter().enumerate() {
+                    if rank >= quotas[i] {
+                        continue;
+                    }
                     if let Some(id) = list.get(rank)
                         && picked.insert(*id)
                     {
