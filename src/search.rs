@@ -541,12 +541,6 @@ pub async fn search_groups_ef_with_pool(
             .enumerate()
             .map(|(i, (id, _))| (*id, i))
             .collect();
-        for id in &ids {
-            chunk_pos
-                .entry(*id)
-                .or_insert_with(|| fused_pos.get(id).copied().unwrap_or(usize::MAX));
-            chunk_strong.entry(*id).or_insert(pass.strong.contains(id));
-        }
         // A multi-chunk cap gets a few extra review chunks per document so the cross-encoder
         // sees the answering passage even when fused siblings crowd it; the output cap is
         // re-applied after rerank. Cap 1 keeps the exact legacy starvation semantics.
@@ -1377,7 +1371,7 @@ async fn title_dense_lists(
     // Sequential: one small HNSW query per vector; parallelising all seven variants exhausted
     // the connection pool under concurrent ask traffic.
     for g in groups {
-        for q_vec in &g.q_vecs {
+        for q_vec in g.q_vecs {
             let list = title_dense_search(pool, owners, g.leaves, q_vec, limit, filter).await?;
             if !list.is_empty() {
                 lists.push(list);
