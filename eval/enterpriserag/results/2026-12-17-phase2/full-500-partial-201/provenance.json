@@ -1,0 +1,49 @@
+{
+  "date": "2026-12-17",
+  "main_commit": "18635a2",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-18635a2",
+  "stack": "bench stack strata-rag, tenant b1, flat route over full ERB root 01a2798c-d01b-7746-8162-472cf1628159 (511k docs / 1772 leaves), expand=true, strategy=single, top_k=10, max_chunks_per_document=10, rerank_candidates=400, candidate_pool=4000, max_tokens=2048, context max 60000 chars, concurrency 8",
+  "scope": "PARTIAL full corpus: first 201 of 500 questions answered (175 basic + 26 semantic); run stopped at 201/500 to bound wall time (~2h projected at ~14-16 s/question throughput). 0 errors. Scores are official ERB scorer aggregates over the 201 completed rows with local-llm judge via judge_shim (self-graded caveat); not leaderboard-comparable.",
+  "metrics": {
+    "completed_questions": 201,
+    "correctness_pct": 75.12,
+    "completeness_pct": 76.23,
+    "combined_cc": 72.71,
+    "doc_recall_pct": 76.12,
+    "invalid_extra_docs": 8.4,
+    "by_type": {
+      "basic": {
+        "n": 175,
+        "correct": 80.0,
+        "complete": 80.67,
+        "combined": 77.72,
+        "recall": 81.71,
+        "extras": 8.26
+      },
+      "semantic": {
+        "n": 26,
+        "correct": 42.31,
+        "complete": 46.35,
+        "combined": 39.04,
+        "recall": 38.46,
+        "extras": 9.38
+      }
+    }
+  },
+  "paired_baseline_same_201": {
+    "correctness_pct": 56.22,
+    "completeness_pct": 59.49,
+    "combined_cc": 54.13,
+    "doc_recall_pct": 53.73,
+    "invalid_extra_docs": 9.46,
+    "source": "2026-12-17/full-500/results.jsonl erb_* fields"
+  },
+  "full500_baseline_2026_12_17": {
+    "correctness_pct": 57.2,
+    "completeness_pct": 61.17,
+    "combined_cc": 53.95,
+    "doc_recall_pct": 50.5,
+    "invalid_extra_docs": 9.29
+  },
+  "judge": "local-llm via judge_shim.py (ERB official metrics_based_eval, --no-correction --skip-citation-stripping); self-graded, not leaderboard judge"
+}
