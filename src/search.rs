@@ -1265,8 +1265,21 @@ async fn search_pass(
     })
 }
 
+/// Function/question words that must not anchor an adjacent-phrase title match: bigrams such as
+/// "what is" or "of the" match almost every title and bury the rare entity phrases.
+const PHRASE_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
+    "did", "do", "does", "for", "from", "had", "has", "have", "here", "how", "if", "in", "into",
+    "is", "it", "its", "may", "might", "no", "not", "of", "on", "or", "our", "over", "should",
+    "so", "than", "that", "the", "their", "then", "there", "these", "they", "this", "those", "to",
+    "under", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "whose", "why",
+    "will", "with", "would", "yes",
+];
+
 /// Adjacent-word phrase queries (`'a' <-> 'b'`) for the title phrase search. Words are lowercased
-/// and stripped to alphanumerics; at most 12 distinct bigrams.
+/// and stripped to alphanumerics; at most 12 distinct content bigrams (both words non-stopword and
+/// at least 2 characters). Stopword-filtered so a rare entity phrase like "satellite grove" is not
+/// outranked by documents matching several common-word bigrams.
 fn phrase_queries(text: &str) -> Vec<String> {
     let words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -1276,7 +1289,11 @@ fn phrase_queries(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for pair in words.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        if a.len() < 2 || b.len() < 2 {
+        if a.len() < 2
+            || b.len() < 2
+            || PHRASE_STOPWORDS.contains(&a.as_str())
+            || PHRASE_STOPWORDS.contains(&b.as_str())
+        {
             continue;
         }
         let phrase = format!("'{a}' <-> '{b}'");
@@ -1527,5 +1544,19 @@ mod tests {
         assert!(hits.is_empty());
         assert!(searches.is_empty());
         assert_eq!(timings.passes, 0);
+    }
+
+    #[test]
+    fn phrase_queries_drops_stopword_bigrams() {
+        let phrases = phrase_queries(
+            "What was the high-percentile latency concern reported after a smoke test for Satellite Grove?",
+        );
+        assert!(phrases.contains(&"'satellite' <-> 'grove'".to_string()));
+        assert!(phrases.contains(&"'smoke' <-> 'test'".to_string()));
+        assert!(
+            !phrases
+                .iter()
+                .any(|p| p.contains("'the'") || p.contains("'was'"))
+        );
     }
 }
