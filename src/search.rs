@@ -541,14 +541,7 @@ pub async fn search_groups_ef_with_pool(
             .enumerate()
             .map(|(i, (id, _))| (*id, i))
             .collect();
-        // A multi-chunk cap gets a few extra review chunks per document so the cross-encoder
-        // sees the answering passage even when fused siblings crowd it; the output cap is
-        // re-applied after rerank. Cap 1 keeps the exact legacy starvation semantics.
-        let fetch_cap = if max_per_document > 1 {
-            max_per_document.saturating_add(5)
-        } else {
-            max_per_document
-        };
+        let fetch_cap = max_per_document;
         let mut selected: Option<HashSet<Uuid>> = None;
         if max_per_document > 0 {
             let mut per_doc_best: HashMap<Uuid, Vec<(usize, Uuid)>> = HashMap::new();
@@ -750,22 +743,6 @@ pub async fn search_groups_ef_with_pool(
             }
         }
     }
-    let candidates = if max_per_document > 1 {
-        let mut kept_per_doc: HashMap<Uuid, usize> = HashMap::new();
-        candidates
-            .into_iter()
-            .filter(|c| {
-                let n = kept_per_doc.entry(c.chunk.document_id).or_insert(0);
-                if *n >= max_per_document {
-                    return false;
-                }
-                *n += 1;
-                true
-            })
-            .collect()
-    } else {
-        candidates
-    };
     let candidates = apply_precedence(candidates, prec, top_k);
     Ok((
         candidates,
