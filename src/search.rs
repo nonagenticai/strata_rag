@@ -909,11 +909,10 @@ async fn doc_rerank_refine(
             return candidates;
         }
     };
-    let mut already_scored: HashSet<Uuid> = candidates
-        .iter()
-        .filter(|c| c.scores.rerank.is_some())
-        .map(|c| c.chunk.chunk_id)
-        .collect();
+    // Every chunk already in `candidates` (scored or in the un-reranked tail) is skipped so a
+    // chunk can never appear twice in the candidate list; only already-SCORED chunks count
+    // toward the per-document cap.
+    let mut already_present: HashSet<Uuid> = candidates.iter().map(|c| c.chunk.chunk_id).collect();
     let mut scored_per_doc: HashMap<Uuid, usize> = HashMap::new();
     for c in &candidates {
         if c.scores.rerank.is_some() {
@@ -922,7 +921,7 @@ async fn doc_rerank_refine(
     }
     let mut to_score: Vec<ChunkText> = Vec::new();
     for chunk in fetched {
-        if already_scored.contains(&chunk.chunk_id) {
+        if already_present.contains(&chunk.chunk_id) {
             continue;
         }
         let n = scored_per_doc.entry(chunk.document_id).or_insert(0);
@@ -930,7 +929,7 @@ async fn doc_rerank_refine(
             continue;
         }
         *n += 1;
-        already_scored.insert(chunk.chunk_id);
+        already_present.insert(chunk.chunk_id);
         to_score.push(chunk);
     }
     if to_score.is_empty() {
