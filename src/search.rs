@@ -45,6 +45,9 @@ const MAX_EXACT_BUCKET_CHUNKS: i64 = 250_000;
 const LEXICAL_OR_MAX_CHUNKS: i64 = 50_000;
 /// RRF weight of the document-title lexical list: a title match is a strong relevance signal.
 const TITLE_LIST_WEIGHT: f32 = 1.0;
+/// Weight of exact adjacent-phrase and pair-AND title lists: a rare entity phrase in a title is a
+/// strong, precision signal and must survive RRF fusion against broad dense/lexical lists.
+const TITLE_STRONG_WEIGHT: f32 = 2.5;
 /// RRF weight of the document-title dense list (`title || source` embedding, migration 0036).
 pub const TITLE_DENSE_WEIGHT: f32 = 1.0;
 /// Ceiling on the rows each document-title list may contribute to fusion on a wide search. A
@@ -72,7 +75,7 @@ const LLM_RERANK_MAX_TOKENS: u32 = 200;
 const LLM_RERANK_PROMPT: &str = "You select documents that can help answer a question. Given the question and candidate documents (title and short excerpt), return the document numbers that contain information needed to answer it, most relevant first. Include a document when it answers the question fully or partially; omit unrelated documents; include at most 10. If none are relevant return an empty list. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
-const RERANK_BATCH_CONCURRENCY: usize = 2;
+const RERANK_BATCH_CONCURRENCY: usize = 8;
 /// Floor for the number of search passes `search_groups_ef` runs when the per-document cap starves
 /// `top_k`. The budget grows with the rows the cap can still starve (`fill_pass_budget`), and each
 /// retry fetches a doubling window, so a document larger than the whole candidate pool no longer
@@ -1048,7 +1051,7 @@ async fn search_pass(
                 let leaves = leaves;
                 async move {
                     match tokio::time::timeout(
-                        Duration::from_secs(20),
+                        Duration::from_secs(8),
                         lexical_pair_search(
                             pool,
                             owners,
@@ -1230,7 +1233,7 @@ async fn search_pass(
             lexical_by.entry(*id).or_insert(*score);
         }
         lists.push(tp.iter().map(|(id, _)| *id).collect());
-        weights.push(TITLE_LIST_WEIGHT);
+        weights.push(TITLE_STRONG_WEIGHT);
     }
     for ph in title_phrases {
         if ph.is_empty() {
@@ -1240,7 +1243,7 @@ async fn search_pass(
             lexical_by.entry(*id).or_insert(*score);
         }
         lists.push(ph.iter().map(|(id, _)| *id).collect());
-        weights.push(TITLE_LIST_WEIGHT);
+        weights.push(TITLE_STRONG_WEIGHT);
     }
     // Pair-AND lexical lists from expansion search queries: a selective list lands answer chunks
     // that dense and title matches rank far outside a small rerank window.

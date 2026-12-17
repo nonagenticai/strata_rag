@@ -731,10 +731,10 @@ pub async fn lexical_cascade_search(
 
 /// Ceiling on distinct content lexemes one pair search expands: 10 lexemes form at most 45 AND
 /// pairs, each a selective, index-fast match.
-const LEXICAL_PAIR_MAX_LEXEMES: i64 = 10;
+const LEXICAL_PAIR_MAX_LEXEMES: i64 = 6;
 /// Chunks fetched per AND pair before union and OR rescoring. An unordered `LIMIT` lets the GIN
 /// bitmap scan stop after this many matches instead of ranking every match of a common pair.
-const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 200;
+const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 80;
 
 /// Large-corpus lexical search over all AND pairs of the query's content lexemes: every pair is
 /// matched (selective and index-fast), the union is rescored by the OR of all lexemes, and the
@@ -972,7 +972,7 @@ const TITLE_PHRASE_SQL: &str = "WITH phrases AS ( \
 ), ranked AS ( \
     SELECT id, row_number() OVER (PARTITION BY p ORDER BY r DESC, id) AS rn FROM hits \
 ), fused AS ( \
-    SELECT id, sum(1.0 / (60.0 + rn)) AS score \
+    SELECT id, sum(1.0 / (60.0 + rn))::float4 AS score \
     FROM ranked GROUP BY id ORDER BY score DESC, id LIMIT $3 \
 ) SELECT id, score FROM fused";
 
