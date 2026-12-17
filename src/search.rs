@@ -505,12 +505,12 @@ pub async fn search_groups_ef_with_pool(
         // order; the quota prefix is bounded by the rerank budget, so no extra reranks are spent.
         let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(take);
         let mut picked: HashSet<Uuid> = HashSet::new();
-        if pass.lists.len() > 1 && !pass.weights.is_empty() {
+        if pass.lists.len() > 1 && pass.lists.len() <= rerank_budget && !pass.weights.is_empty() {
             let total_weight: f32 = pass.weights.iter().sum();
             let quotas: Vec<usize> = pass
                 .weights
                 .iter()
-                .map(|w| ((rerank_budget as f32 * *w / total_weight).floor() as usize).max(1))
+                .map(|w| (rerank_budget as f32 * *w / total_weight).floor() as usize)
                 .collect();
             let max_quota = quotas.iter().copied().max().unwrap_or(0);
             for rank in 0..max_quota {
