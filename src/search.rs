@@ -1191,14 +1191,13 @@ async fn search_pass(
     // Auxiliary categories are each fused into ONE list (rank sum across their per-query
     // variants) so the per-list rerank quota stays deep: splitting title-dense/phrase/pair votes
     // across a dozen lists shrinks every list's quota to a handful of rows.
-    let aux: [(&str, Vec<Vec<(Uuid, f32)>>, f32); 5] = [
-        ("title dense", title_dense, TITLE_DENSE_WEIGHT),
-        ("extra title", extra_titles, TITLE_LIST_WEIGHT),
-        ("title pair", title_pairs, TITLE_STRONG_WEIGHT),
-        ("title phrase", title_phrases, TITLE_STRONG_WEIGHT),
-        ("pair lexical", pairs, PAIR_LIST_WEIGHT),
-    ];
-    for (_name, items, weight) in aux {
+    for (items, weight) in [
+        (title_dense, TITLE_DENSE_WEIGHT),
+        (extra_titles, TITLE_LIST_WEIGHT),
+        (title_pairs, TITLE_STRONG_WEIGHT),
+        (title_phrases, TITLE_STRONG_WEIGHT),
+        (pairs, PAIR_LIST_WEIGHT),
+    ] {
         let id_lists: Vec<Vec<Uuid>> = items
             .into_iter()
             .filter(|l| !l.is_empty())
