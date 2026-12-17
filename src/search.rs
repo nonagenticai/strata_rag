@@ -1188,60 +1188,33 @@ async fn search_pass(
         lists.push(title.iter().map(|(id, _)| *id).collect());
         weights.push(TITLE_LIST_WEIGHT);
     }
-    // The title-dense list(s): one per non-empty embedding-model group whose title vectors match
-    // the query. Appended last, so a database with no title embeddings fuses exactly as before.
-    for td in title_dense {
-        if td.is_empty() {
+    // Auxiliary categories are each fused into ONE list (rank sum across their per-query
+    // variants) so the per-list rerank quota stays deep: splitting title-dense/phrase/pair votes
+    // across a dozen lists shrinks every list's quota to a handful of rows.
+    let aux: [(&str, Vec<Vec<(Uuid, f32)>>, f32); 5] = [
+        ("title dense", title_dense, TITLE_DENSE_WEIGHT),
+        ("extra title", extra_titles, TITLE_LIST_WEIGHT),
+        ("title pair", title_pairs, TITLE_STRONG_WEIGHT),
+        ("title phrase", title_phrases, TITLE_STRONG_WEIGHT),
+        ("pair lexical", pairs, PAIR_LIST_WEIGHT),
+    ];
+    for (_name, items, weight) in aux {
+        let id_lists: Vec<Vec<Uuid>> = items
+            .into_iter()
+            .filter(|l| !l.is_empty())
+            .map(|l| l.into_iter().map(|(id, _)| id).collect())
+            .collect();
+        if id_lists.is_empty() {
             continue;
         }
-        all_short &= (td.len() as i64) < limit;
-        for (id, score) in &td {
+        all_short &= id_lists.iter().all(|l| (l.len() as i64) < limit);
+        let weights_eq = vec![1.0_f32; id_lists.len()];
+        let merged = rrf_weighted(&id_lists, &weights_eq, RRF_K)?;
+        for (id, score) in &merged {
             lexical_by.entry(*id).or_insert(*score);
         }
-        lists.push(td.iter().map(|(id, _)| *id).collect());
-        weights.push(TITLE_DENSE_WEIGHT);
-    }
-    for extra in extra_titles {
-        if extra.is_empty() {
-            continue;
-        }
-        for (id, score) in &extra {
-            lexical_by.entry(*id).or_insert(*score);
-        }
-        lists.push(extra.iter().map(|(id, _)| *id).collect());
-        weights.push(TITLE_LIST_WEIGHT);
-    }
-    for tp in title_pairs {
-        if tp.is_empty() {
-            continue;
-        }
-        for (id, score) in &tp {
-            lexical_by.entry(*id).or_insert(*score);
-        }
-        lists.push(tp.iter().map(|(id, _)| *id).collect());
-        weights.push(TITLE_STRONG_WEIGHT);
-    }
-    for ph in title_phrases {
-        if ph.is_empty() {
-            continue;
-        }
-        for (id, score) in &ph {
-            lexical_by.entry(*id).or_insert(*score);
-        }
-        lists.push(ph.iter().map(|(id, _)| *id).collect());
-        weights.push(TITLE_STRONG_WEIGHT);
-    }
-    // Pair-AND lexical lists from expansion search queries: a selective list lands answer chunks
-    // that dense and title matches rank far outside a small rerank window.
-    for pair in pairs {
-        if pair.is_empty() {
-            continue;
-        }
-        for (id, score) in &pair {
-            lexical_by.entry(*id).or_insert(*score);
-        }
-        lists.push(pair.iter().map(|(id, _)| *id).collect());
-        weights.push(PAIR_LIST_WEIGHT);
+        lists.push(merged.iter().map(|(id, _)| *id).collect());
+        weights.push(weight);
     }
     Ok(PassResult {
         group_searches,
