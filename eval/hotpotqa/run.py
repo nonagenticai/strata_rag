@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -46,6 +47,32 @@ from strata_client import (
     delete_store_sync,
     predicted_ranking,
 )
+
+
+def read_example_ids(path: Path) -> set[str]:
+    """Example ids from a file: comma- or whitespace-separated tokens (blank lines ignored)."""
+    tokens = [t for t in re.split(r"[\s,]+", path.read_text(encoding="utf-8")) if t]
+    if not tokens:
+        raise ValueError(f"{path}: no example ids")
+    return set(tokens)
+
+
+def select_examples(examples: list[Example], limit: int, ids_file: Path | None) -> list[Example]:
+    """The examples to ask: the first ``limit`` (0 = all), narrowed to ``ids_file`` when given."""
+    asked = examples[:limit] if limit > 0 else examples
+    if ids_file is None:
+        return asked
+    wanted = read_example_ids(ids_file)
+    missed = wanted - {ex.id for ex in asked}
+    if missed:
+        raise RuntimeError(
+            f"{len(missed)} example id(s) in {ids_file} are not in the requested examples: "
+            f"{sorted(missed)[:5]}"
+        )
+    selected = [ex for ex in asked if ex.id in wanted]
+    if not selected:
+        raise RuntimeError(f"{ids_file} selected no example")
+    return selected
 
 
 def store_name(data_file: Path) -> str:
@@ -159,6 +186,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "auth-off server and by a *:<token> token",
     )
     ap.add_argument("--data", type=Path, default=DATA_FILE)
+    ap.add_argument(
+        "--example-ids-file",
+        type=Path,
+        default=None,
+        help="ask only the examples whose ids are named in this file (comma/whitespace "
+        "separated), e.g. a dev subset rebuilt from a committed text-free results file; "
+        "the subset's passages are ingested and no other example is asked",
+    )
     args = ap.parse_args(argv)
     if not 1 <= args.top_k <= 50:
         ap.error("--top-k must be 1..50 (strata's MAX_TOP_K)")
@@ -414,7 +449,7 @@ async def preflight_judge(judge: Judge) -> None:
 
 async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]:
     examples = load_examples(args.data)
-    asked = examples[: args.limit] if args.limit > 0 else examples
+    asked = select_examples(examples, args.limit, args.example_ids_file)
     args.out.mkdir(parents=True, exist_ok=True)
 
     cfg = BenchConfig()
@@ -470,7 +505,8 @@ async def run_async(args: argparse.Namespace, state: RunState) -> dict[str, Any]
             meta["store_id"] = state.store_id
 
             t0 = time.perf_counter()
-            n_passages = await ingest_corpus(client, state.store_id, examples, state.index)
+            corpus = asked if args.example_ids_file is not None else examples
+            n_passages = await ingest_corpus(client, state.store_id, corpus, state.index)
             meta["ingest"] = {
                 "n_passages": n_passages,
                 "n_documents": len(state.index.sources),
