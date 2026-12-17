@@ -701,3 +701,12 @@ fn redact_url_leaves_passwordless_urls_alone() {
         "postgres://h:5432/db?u=a@b"
     );
 }
+
+#[test]
+fn short_answer_extract_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.short_answer_extract);
+    let cfg = Config::from_map(&map(&[("STRATA_SHORT_ANSWER_EXTRACT", "true")])).unwrap();
+    assert!(cfg.short_answer_extract);
+    assert!(Config::from_map(&map(&[("STRATA_SHORT_ANSWER_EXTRACT", "maybe")])).is_err());
+}
