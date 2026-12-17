@@ -5,7 +5,7 @@
 //! precedence (`crate::precedence`) is applied around the rerank (`Precedence`).
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -628,7 +628,6 @@ pub async fn search_groups_ef_with_pool(
         );
         b.total_cmp(&a)
     });
-    let mut candidates = candidates;
     if llm_rerank && !llm_shortlist.is_empty() {
         match llm_select_documents(inf, q_text, &llm_shortlist).await {
             Ok(selected) if !selected.is_empty() => {
@@ -714,10 +713,10 @@ async fn llm_select_documents(
         .map_err(|e| StrataError::Model(format!("llm rerank decode: {e}")))?;
     let mut out: Vec<Uuid> = Vec::new();
     for n in raw.docs {
-        if let Some((id, _)) = n.checked_sub(1).and_then(|i| docs.get(i)) {
-            if !out.contains(id) {
-                out.push(*id);
-            }
+        if let Some((id, _)) = n.checked_sub(1).and_then(|i| docs.get(i))
+            && !out.contains(id)
+        {
+            out.push(*id);
         }
     }
     Ok(out)
@@ -947,9 +946,34 @@ async fn search_pass(
             .filter(|q| !q.trim().is_empty())
             .take(MAX_PAIR_QUERIES)
             .map(|q| {
-                lexical_pair_search(pool, owners, &all_leaves, q.as_str(), pair_limit, filter)
+                let query = q.clone();
+                async move {
+                    match tokio::time::timeout(
+                        Duration::from_secs(20),
+                        lexical_pair_search(
+                            pool,
+                            owners,
+                            &all_leaves,
+                            query.as_str(),
+                            pair_limit,
+                            filter,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(rows)) => rows,
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "pair lexical search failed; skipping it");
+                            Vec::new()
+                        }
+                        Err(_) => {
+                            tracing::warn!("pair lexical search timed out; skipping it");
+                            Vec::new()
+                        }
+                    }
+                }
             });
-        futures_util::future::try_join_all(futures).await
+        Ok(futures_util::future::join_all(futures).await)
     };
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
