@@ -307,6 +307,22 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::BackfillTitles {
+            tenant: TenantArg { tenant },
+            store,
+            batch_size,
+        } => {
+            let store_id = match store {
+                Some(r) => Some(resolve_store_ref(&engine.store_tree(tenant).await?, &r)?),
+                None => None,
+            };
+            let report = engine.backfill_titles(tenant, store_id, batch_size).await?;
+            println!(
+                "backfilled {} document title(s) in {} store(s) ({} skipped)",
+                report.documents, report.stores, report.skipped
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Bench {
             tenant: TenantArg { tenant },
             queries,

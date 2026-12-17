@@ -30,6 +30,22 @@ pub const MAX_PROVENANCE_FIELD_CHARS: usize = 2048;
 /// The `metadata` key provenance is stored under.
 pub const PROVENANCE_KEY: &str = "provenance";
 
+/// Longest document-title embedding text, in chars.
+pub const TITLE_EMBED_MAX_CHARS: usize = 500;
+
+/// The text embedded for `documents.title_embedding`: the title (when present) and the document's
+/// source label joined by a space, trimmed and cut to `TITLE_EMBED_MAX_CHARS` characters. A blank
+/// or absent title falls back to the source label alone; `None` when both are blank (no embed
+/// call; the document keeps a NULL vector and the title-dense search skips it).
+pub fn title_embed_text(title: Option<&str>, source: &str) -> Option<String> {
+    let joined = format!("{} {}", title.unwrap_or(""), source);
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(TITLE_EMBED_MAX_CHARS).collect())
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum IngestOutcome {
@@ -365,12 +381,13 @@ async fn reconcile_existing(
     source: &str,
     title: Option<&str>,
     origin: &SourceFields,
+    title_embedding: Option<&[f32]>,
 ) -> Result<DocumentRow> {
     if !same_source(&doc, origin) {
         return Ok(doc);
     }
     let id = doc.id;
-    documents::update_document_source(conn, tenant, id, source, title, origin)
+    documents::update_document_source(conn, tenant, id, source, title, origin, title_embedding)
         .await?
         // the leaf lock is held, and every delete takes it first
         .ok_or_else(|| StrataError::NotFound(format!("document {id}")))
@@ -487,11 +504,13 @@ impl Engine {
             chunks: Vec<Chunk>,
             origin: SourceFields,
             embeddings: Vec<Vec<f32>>,
+            title_embedding: Option<Vec<f32>>,
         }
         let mut prepared: Vec<Prepared> = Vec::with_capacity(docs.len());
         let mut first_of: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut texts: Vec<String> = Vec::new();
         let mut owners: Vec<usize> = Vec::new();
+        let mut title_owners: Vec<usize> = Vec::new();
         for doc in docs {
             let mut origin = doc.tag.validate()?;
             let provenance = doc.knowledge.apply(&mut origin)?;
@@ -523,12 +542,17 @@ impl Engine {
             let doc_tokens = i32::try_from(self.tc.count(&normalized)).map_err(|_| {
                 StrataError::InvalidInput("document exceeds 2^31 tokens".to_string())
             })?;
+            let title_text = title_embed_text(doc.title.as_deref(), &doc.source);
             let idx = prepared.len();
             if !first_of.contains_key(&hash) {
                 first_of.insert(hash.clone(), idx);
                 for c in &chunks {
                     texts.push(c.text.clone());
                     owners.push(idx);
+                }
+                if let Some(text) = title_text {
+                    texts.push(text);
+                    title_owners.push(idx);
                 }
             }
             prepared.push(Prepared {
@@ -539,19 +563,25 @@ impl Engine {
                 chunks,
                 origin,
                 embeddings: Vec::new(),
+                title_embedding: None,
             });
         }
         if !texts.is_empty() {
-            let vectors = inf.embed(texts).await?;
-            if vectors.len() != owners.len() {
+            let mut vectors = inf.embed(texts).await?;
+            let chunk_vectors = owners.len();
+            if vectors.len() != chunk_vectors + title_owners.len() {
                 return Err(StrataError::Model(format!(
-                    "{} embeddings for {} chunks",
+                    "{} embeddings for {chunk_vectors} chunks and {} document titles",
                     vectors.len(),
-                    owners.len()
+                    title_owners.len()
                 )));
             }
+            let title_vectors = vectors.split_off(chunk_vectors);
             for (vector, &idx) in vectors.into_iter().zip(&owners) {
                 prepared[idx].embeddings.push(vector);
+            }
+            for (vector, &idx) in title_vectors.into_iter().zip(&title_owners) {
+                prepared[idx].title_embedding = Some(vector);
             }
         }
 
@@ -599,6 +629,7 @@ impl Engine {
                         &p.source,
                         p.title.as_deref(),
                         &p.origin,
+                        p.title_embedding.as_deref(),
                     )
                     .await?;
                     seen.insert(p.hash.clone(), row.clone());
@@ -616,6 +647,7 @@ impl Engine {
                 p.title.as_deref(),
                 &p.hash,
                 p.doc_tokens,
+                p.title_embedding.as_deref(),
                 &p.origin,
             )
             .await?;
@@ -728,10 +760,27 @@ impl Engine {
         // 5. cheap cap pre-check, so an over-cap document is never embedded
         check_cap(store_id, leaf.token_count, adding, self.cfg.leaf_max_tokens)?;
 
-        // 6. embed BEFORE the transaction: no row lock held during inference
-        let embeddings = inf
-            .embed(chunks.iter().map(|c| c.text.clone()).collect())
-            .await?;
+        // 6. embed BEFORE the transaction: no row lock held during inference. The document title
+        //    vector rides in the same provider call as the chunks (InputType::Document).
+        let title_text = title_embed_text(title.as_deref(), &source);
+        let has_title = title_text.is_some();
+        let mut embed_texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
+        if let Some(text) = &title_text {
+            embed_texts.push(text.clone());
+        }
+        let mut embeddings = inf.embed(embed_texts).await?;
+        let title_embedding = if has_title {
+            if embeddings.len() != chunks.len() + 1 {
+                return Err(StrataError::Model(format!(
+                    "{} embeddings for {} chunks and 1 document title",
+                    embeddings.len(),
+                    chunks.len()
+                )));
+            }
+            embeddings.pop()
+        } else {
+            None
+        };
 
         // 7. one transaction; the leaf row lock serialises concurrent ingests
         //    into this leaf (Review Focus #2). Retried once on a deadlock.
@@ -745,6 +794,7 @@ impl Engine {
                 doc_tokens,
                 &chunks,
                 &embeddings,
+                title_embedding.as_deref(),
                 &origin,
                 job,
             )
@@ -831,9 +881,25 @@ impl Engine {
         }
         let doc_tokens = i32::try_from(self.tc.count(&normalized))
             .map_err(|_| StrataError::InvalidInput("document exceeds 2^31 tokens".to_string()))?;
-        let embeddings = inf
-            .embed(chunks.iter().map(|c| c.text.clone()).collect())
-            .await?;
+        let title_text = title_embed_text(title, source);
+        let has_title = title_text.is_some();
+        let mut embed_texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
+        if let Some(text) = &title_text {
+            embed_texts.push(text.clone());
+        }
+        let mut embeddings = inf.embed(embed_texts).await?;
+        let title_embedding = if has_title {
+            if embeddings.len() != chunks.len() + 1 {
+                return Err(StrataError::Model(format!(
+                    "{} embeddings for {} chunks and 1 document title",
+                    embeddings.len(),
+                    chunks.len()
+                )));
+            }
+            embeddings.pop()
+        } else {
+            None
+        };
 
         // 3. one transaction; retried once on a deadlock, like ingest and delete
         let row = crate::db::retry_once(|| {
@@ -847,6 +913,7 @@ impl Engine {
                 doc_tokens,
                 &chunks,
                 &embeddings,
+                title_embedding.as_deref(),
                 &origin,
             )
         })
@@ -870,6 +937,7 @@ impl Engine {
         doc_tokens: i32,
         chunks: &[Chunk],
         embeddings: &[Vec<f32>],
+        title_embedding: Option<&[f32]>,
         origin: &SourceFields,
     ) -> Result<DocumentRow> {
         let mut tx = self.pool.begin().await?;
@@ -910,7 +978,8 @@ impl Engine {
             .await?;
         sqlx::query(
             "UPDATE documents SET source = $2, title = $3, content_hash = $4, token_count = $5, \
-             source_id = $6, source_run = $7, metadata = $8, topic_keys = $9, supersedes = $10 \
+             source_id = $6, source_run = $7, metadata = $8, topic_keys = $9, supersedes = $10, \
+             title_embedding = $11 \
              WHERE id = $1",
         )
         .bind(id)
@@ -925,6 +994,7 @@ impl Engine {
         ))
         .bind(origin.topic_keys.as_deref().unwrap_or_default())
         .bind(origin.supersedes.as_deref().unwrap_or_default())
+        .bind(title_embedding.map(|v| pgvector::Vector::from(v.to_vec())))
         .execute(&mut *tx)
         .await
         .map_err(|e| match e {
@@ -975,7 +1045,7 @@ impl Engine {
             tx.rollback().await?;
             return Ok(None);
         };
-        let doc = reconcile_existing(&mut tx, tenant, doc, source, title, origin).await?;
+        let doc = reconcile_existing(&mut tx, tenant, doc, source, title, origin, None).await?;
         tx.commit().await?;
         Ok(Some(doc))
     }
@@ -994,6 +1064,7 @@ impl Engine {
         doc_tokens: i32,
         chunks: &[Chunk],
         embeddings: &[Vec<f32>],
+        title_embedding: Option<&[f32]>,
         origin: &SourceFields,
         job: Option<Uuid>,
     ) -> Result<std::result::Result<Uuid, DocumentRow>> {
@@ -1002,7 +1073,9 @@ impl Engine {
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
         if let Some(doc) = documents::find_document_by_hash(&mut tx, store_id, hash).await? {
-            let doc = reconcile_existing(&mut tx, tenant, doc, source, title, origin).await?;
+            let doc =
+                reconcile_existing(&mut tx, tenant, doc, source, title, origin, title_embedding)
+                    .await?;
             tx.commit().await?;
             return Ok(Err(doc));
         }
@@ -1012,9 +1085,17 @@ impl Engine {
             i64::from(doc_tokens),
             self.cfg.leaf_max_tokens,
         )?;
-        let doc_id =
-            documents::insert_document(&mut tx, store_id, source, title, hash, doc_tokens, origin)
-                .await?;
+        let doc_id = documents::insert_document(
+            &mut tx,
+            store_id,
+            source,
+            title,
+            hash,
+            doc_tokens,
+            title_embedding,
+            origin,
+        )
+        .await?;
         documents::insert_chunks(&mut tx, doc_id, store_id, chunks, embeddings).await?;
         stores::recompute_upwards(&mut tx, tenant, store_id, self.cfg.profile_alpha).await?;
         // The job's terminal row commits with the document: a job the stale sweep already failed
@@ -1445,5 +1526,27 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn title_embed_text_joins_title_and_source_and_falls_back_to_source() {
+        assert_eq!(
+            title_embed_text(Some("Whales"), "notes/sea.md").as_deref(),
+            Some("Whales notes/sea.md")
+        );
+        assert_eq!(
+            title_embed_text(None, "notes/sea.md").as_deref(),
+            Some("notes/sea.md")
+        );
+        assert_eq!(
+            title_embed_text(Some("   "), "notes/sea.md").as_deref(),
+            Some("notes/sea.md")
+        );
+        assert_eq!(title_embed_text(None, "   "), None);
+        assert_eq!(title_embed_text(Some(""), ""), None);
+        let long = format!("{} tail", "x".repeat(TITLE_EMBED_MAX_CHARS + 20));
+        let got = title_embed_text(Some(&long), "s").unwrap();
+        assert_eq!(got.chars().count(), TITLE_EMBED_MAX_CHARS);
+        assert!(got.starts_with(&"x".repeat(10)));
     }
 }

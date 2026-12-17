@@ -180,9 +180,9 @@ async fn the_diversity_cap_fills_top_k_past_a_document_larger_than_the_old_fixed
 /// The fill budget is TOTAL rows per list (`MAX_FILL_TOTAL`), not a pass count. A document with
 /// more chunks than that budget still starves `top_k`: every window is filled by the flood, so the
 /// cap admits one chunk in the first pass and no later pass can add a second (the cap counts
-/// across passes). The loop spends exactly the five-pass ladder — 50 + 100 + 200 + 400 + 800 =
-/// 1,550 — and returns the one row it found: never an error, and never the ~19,200-row scan a
-/// pass-count-only bound allowed.
+/// across passes). The loop spends the doubling ladder up to `MAX_FILL_TOTAL` — 50 + 100 + 200 +
+/// 400 + 800, then 1,600-row steps down to the remaining budget — and returns the one row it
+/// found: never an error, and never the ~19,200-row scan a pass-count-only bound allowed.
 #[tokio::test]
 async fn the_diversity_cap_starves_top_k_for_a_document_larger_than_the_total_fill_budget() {
     let db = common::TestDb::start().await;
@@ -241,8 +241,8 @@ async fn the_diversity_cap_starves_top_k_for_a_document_larger_than_the_total_fi
     .await
     .expect("a starved search returns what it found, not an error");
     assert_eq!(
-        timings.passes, 5,
-        "the total-row budget stops the ladder after 50+100+200+400+800 = MAX_FILL_TOTAL \
+        timings.passes, 8,
+        "the total-row budget stops the ladder once the doubling windows sum to MAX_FILL_TOTAL \
          ({MAX_FILL_TOTAL})"
     );
     assert_eq!(

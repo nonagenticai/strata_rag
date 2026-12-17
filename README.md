@@ -773,6 +773,28 @@ and `wolv`, so irregular plurals are not conflated. That is the one limitation: 
 Snowball stemming, not full lemmatisation. The flag stays **off by default**; the column and GIN
 index exist either way, so toggling the flag never rewrites the table (0027 does that once).
 
+### Title embeddings
+
+Every ingested document also embeds its title and source label — `(title.unwrap_or("") + " " +
+source).trim()`, cut to 500 characters — with the same embed provider as its chunks, stored in
+`documents.title_embedding` (`vector(1024)`, HNSW index `documents_title_embedding_hnsw`,
+migration 0036). The query reuses the original query vector (`q_vecs[0]`) per embedding-model
+group, looks up the nearest document title vectors, maps each matching document to its lowest-`ord`
+chunk, and fuses that list as one more RRF list (`search::TITLE_DENSE_WEIGHT` = 1.0); only positive
+cosine similarities enter the list. Documents with a NULL title embedding are skipped, so a
+database that has not been backfilled behaves as before (the title list contributes no rows). A
+same-source re-delivery still does not re-embed; if it changes the title or source label, the stored
+title vector is cleared and can be refilled by the backfill command below. `strata reembed`
+re-embeds title vectors along with the tree's chunks and summaries.
+
+Backfill `documents.title_embedding` for documents that already exist (resumable and idempotent:
+only NULL rows are read and updated; `--store` accepts a uuid or a name path and covers that
+store's subtree):
+
+```bash
+strata backfill-titles --tenant <uuid> [--store <uuid-or-path>] [--batch-size 256]
+```
+
 ### Re-embedding after a provider switch
 
 A store records the model that made its vectors, and query / ingest refuse a tree whose model differs
