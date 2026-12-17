@@ -734,7 +734,7 @@ pub async fn lexical_cascade_search(
 const LEXICAL_PAIR_MAX_LEXEMES: i64 = 6;
 /// Chunks fetched per AND pair before union and OR rescoring. An unordered `LIMIT` lets the GIN
 /// bitmap scan stop after this many matches instead of ranking every match of a common pair.
-const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 80;
+const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 200;
 
 /// Large-corpus lexical search over all AND pairs of the query's content lexemes: every pair is
 /// matched (selective and index-fast), the union is rescored by the OR of all lexemes, and the

@@ -1023,43 +1023,44 @@ async fn search_pass(
     // Expansion search queries become selective pair-AND lexical lists on a large corpus.
     let pair_limit = limit.min(PAIR_LIST_LIMIT as i64);
     let pair_lists_fut = async {
-        if !lexical_and || lexical_queries.is_empty() {
+        if !lexical_and {
             return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
         }
+        // The original question plus up to three expansion rewrites: the original's own rare
+        // word pairs are the most precise lexical signal when the question shares vocabulary
+        // with the answering document.
+        let queries: Vec<String> = std::iter::once(q_text.to_string())
+            .chain(
+                lexical_queries
+                    .iter()
+                    .filter(|q| !q.trim().is_empty())
+                    .take(MAX_PAIR_QUERIES)
+                    .cloned(),
+            )
+            .collect();
         let leaves: &[Uuid] = &all_leaves;
-        let futures = lexical_queries
-            .iter()
-            .filter(|q| !q.trim().is_empty())
-            .take(MAX_PAIR_QUERIES)
-            .map(move |q| {
-                let query = q.clone();
-                let leaves = leaves;
-                async move {
-                    match tokio::time::timeout(
-                        Duration::from_secs(8),
-                        lexical_pair_search(
-                            pool,
-                            owners,
-                            leaves,
-                            query.as_str(),
-                            pair_limit,
-                            filter,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(rows)) => rows,
-                        Ok(Err(err)) => {
-                            tracing::warn!(error = %err, "pair lexical search failed; skipping it");
-                            Vec::new()
-                        }
-                        Err(_) => {
-                            tracing::warn!("pair lexical search timed out; skipping it");
-                            Vec::new()
-                        }
+        let futures = queries.into_iter().map(move |q| {
+            let query = q.clone();
+            let leaves = leaves;
+            async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(12),
+                    lexical_pair_search(pool, owners, leaves, query.as_str(), pair_limit, filter),
+                )
+                .await
+                {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "pair lexical search failed; skipping it");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("pair lexical search timed out; skipping it");
+                        Vec::new()
                     }
                 }
-            });
+            }
+        });
         Ok(futures_util::future::join_all(futures).await)
     };
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
