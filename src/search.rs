@@ -15,7 +15,7 @@ use crate::db::search::{
     choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
     leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_pair_search,
     lexical_search, lexical_stem_search, title_dense_search, title_lexical_search,
-    title_pair_search, title_phrase_search, total_content_chunks,
+    title_phrase_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -499,7 +499,33 @@ pub async fn search_groups_ef_with_pool(
         } else {
             pass_limit
         };
-        let ids: Vec<Uuid> = fused.iter().take(take).map(|(id, _)| *id).collect();
+        // Guarantee every list's top entries reach the rerank pool: under heavy RRF crowding a
+        // gold chunk that appears in one expansion list (e.g. a rewrite dense list) can sit past
+        // the global rerank cutoff. Round-robin the per-list head first, then fill from the fused
+        // order; the quota prefix is bounded by the rerank budget, so no extra reranks are spent.
+        let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(take);
+        let mut picked: HashSet<Uuid> = HashSet::new();
+        if pass.lists.len() > 1 && rerank_budget >= pass.lists.len() {
+            let per_list = rerank_budget / pass.lists.len();
+            for rank in 0..per_list {
+                for list in &pass.lists {
+                    if let Some(id) = list.get(rank) {
+                        if picked.insert(*id) {
+                            ordered_ids.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+        for (id, _) in &fused {
+            if ordered_ids.len() >= take {
+                break;
+            }
+            if picked.insert(*id) {
+                ordered_ids.push(*id);
+            }
+        }
+        let ids: Vec<Uuid> = ordered_ids;
         let mut by_id: HashMap<Uuid, ChunkText> = fetch_chunks(pool, owners, &ids)
             .await?
             .into_iter()
@@ -937,50 +963,9 @@ async fn search_pass(
     };
     // Pair-AND title lists for the original question and the expansion queries: a title that
     // matches a rare name pair (a company or product) is not buried under common-word titles.
-    let title_pair_fut = async {
-        if !lexical_and {
-            return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
-        }
-        let queries: Vec<String> = std::iter::once(q_text.to_string())
-            .chain(
-                lexical_queries
-                    .iter()
-                    .filter(|q| !q.trim().is_empty())
-                    .take(MAX_PAIR_QUERIES)
-                    .cloned(),
-            )
-            .collect();
-        let leaves: &[Uuid] = &all_leaves;
-        let futures = queries.into_iter().map(move |query| {
-            let leaves = leaves;
-            async move {
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    title_pair_search(
-                        pool,
-                        owners,
-                        leaves,
-                        query.as_str(),
-                        title_limit.min(TITLE_QUERY_LIST_LIMIT),
-                        filter,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(rows)) => rows,
-                    Ok(Err(err)) => {
-                        tracing::warn!(error = %err, "title pair search failed; skipping it");
-                        Vec::new()
-                    }
-                    Err(_) => {
-                        tracing::warn!("title pair search timed out; skipping it");
-                        Vec::new()
-                    }
-                }
-            }
-        });
-        Ok(futures_util::future::join_all(futures).await)
-    };
+    // Pair-AND title scans are superseded by the stopword-filtered phrase title list below; on a
+    // 511k-document store common pairs scan for many seconds, so the list is disabled.
+    let title_pair_fut = async { Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new()) };
     // Adjacent-phrase title lists for the question and the expansion queries: an exact name phrase
     // in a title ranks first in its phrase list even when common words match thousands of titles.
     let title_phrase_fut = async {

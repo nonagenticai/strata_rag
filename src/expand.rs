@@ -19,7 +19,7 @@ pub const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// four generated variants hold 4 of 5 votes, so a drifted HyDE passage can outvote the user's words.
 pub const ORIGINAL_QUERY_WEIGHT: f32 = 2.0;
 
-pub const MAX_REWRITES: usize = 3;
+pub const MAX_REWRITES: usize = 5;
 
 /// HyDE paragraph + 3 short rewrites, as JSON; generous so the object is never cut mid-string.
 pub const EXPAND_MAX_TOKENS: u32 = 600;
@@ -29,7 +29,7 @@ pub const MAX_VARIANT_CHARS: usize = 2000;
 
 const EXPAND_PROMPT: &str = "Given a user search query, output a JSON object with:
   \"hyde_passage\": a short hypothetical excerpt from a document that directly answers the query, written in likely document vocabulary (names, configuration keys, regions, dates).
-  \"rewrites\": three short keyword search queries (5-14 words each) that a document answering the query would contain. Use likely exact names, configuration keys, region codes, dates, product terms and technical synonyms; make one look like a plausible document title.
+  \"rewrites\": five diverse short keyword search queries (5-14 words each) that a document answering the query would contain. Vary the wording: use technical synonyms, likely configuration keys and field names, exact terms from the query, and one plausible document title. Do not invent product or company names that are not in the query; when unsure of a name, describe the concept instead.
 
 Output strict JSON. No prose outside the JSON object.
 
@@ -144,7 +144,10 @@ mod tests {
             m[0].content
                 .contains("\"hyde_passage\": a short hypothetical excerpt")
         );
-        assert!(m[0].content.contains("three short keyword search queries"));
+        assert!(
+            m[0].content
+                .contains("five diverse short keyword search queries")
+        );
         assert!(m[0].content.ends_with("Query: who wrote Dune?\n"));
     }
 
@@ -166,9 +169,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_drops_blank_rewrites_and_caps_at_three() {
-        let e = parse(r#"{"hyde_passage":"p","rewrites":["", " a ","b","  ","c","d"]}"#).unwrap();
-        assert_eq!(e.rewrites, ["a", "b", "c"]);
+    fn parse_drops_blank_rewrites_and_caps_at_five() {
+        let e = parse(r#"{"hyde_passage":"p","rewrites":["", " a ","b","  ","c","d","e","f"]}"#)
+            .unwrap();
+        assert_eq!(e.rewrites, ["a", "b", "c", "d", "e"]);
         let none = parse(r#"{"hyde_passage":"p"}"#).unwrap();
         assert!(none.rewrites.is_empty());
     }
