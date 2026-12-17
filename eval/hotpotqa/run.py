@@ -428,6 +428,7 @@ async def score_one(
         if judge is not None and "judge_correct" not in row:
             row["judge_error"] = judge.last_error
     answer_row["answer"] = answer
+    answer_row["short_answer"] = short_answer
     return row, answer_row
 
 
