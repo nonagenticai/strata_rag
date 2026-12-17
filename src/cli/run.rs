@@ -324,6 +324,25 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::EnsureIndexes { drop_ivfflat } => {
+            let pool = crate::db::connect_with(
+                &engine.cfg.database_url,
+                crate::db::PoolSettings {
+                    max_connections: 1,
+                    statement_timeout: std::time::Duration::ZERO,
+                    ..crate::db::PoolSettings::default()
+                },
+            )
+            .await?;
+            let report = crate::db::search::ensure_vector_indexes(&pool, drop_ivfflat).await?;
+            println!(
+                "chunks_hnsw_created={} titles_hnsw_created={} ivfflat_dropped={}",
+                report.chunks_hnsw_created,
+                report.titles_hnsw_created,
+                report.ivfflat_dropped.join(",")
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Bench {
             tenant: TenantArg { tenant },
             queries,

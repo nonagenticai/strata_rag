@@ -137,6 +137,14 @@ pub enum Command {
         #[arg(long, default_value_t = crate::backfill::DEFAULT_BACKFILL_BATCH)]
         batch_size: usize,
     },
+    /// Ensure the dense HNSW vector indexes exist (created concurrently when missing) and
+    /// optionally drop legacy IVFFlat chunk-embedding indexes so the planner uses HNSW. Run on a
+    /// database restored from a dump whose vector indexes do not match the migrations.
+    EnsureIndexes {
+        /// Drop legacy IVFFlat chunk-embedding indexes once the chunks HNSW index exists.
+        #[arg(long)]
+        drop_ivfflat: bool,
+    },
     /// Query latency p50/p95 per stage and ingest throughput (chunks/s).
     Bench {
         #[command(flatten)]

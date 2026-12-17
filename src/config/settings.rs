@@ -174,6 +174,17 @@ pub struct Config {
     /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
     /// query, as if the request set `graph: true`.
     pub graph_augment: bool,
+    /// `STRATA_DOC_RERANK` (default false): document-level rerank refinement for every query —
+    /// the top documents by best-chunk score are re-scored over up to `doc_rerank_chunks` of
+    /// their chunks, and results are ranked one document at a time by the document's best chunk
+    /// score (see `search::DocRerankOpts`).
+    pub doc_rerank: bool,
+    /// `STRATA_DOC_RERANK_DOCS` (default 20, 0..=200): most documents one search re-scores in the
+    /// document-level refinement.
+    pub doc_rerank_docs: usize,
+    /// `STRATA_DOC_RERANK_CHUNKS` (default 10, 1..=64): most chunks of one document the document-
+    /// level refinement scores in total (chunks already in the rerank window count).
+    pub doc_rerank_chunks: usize,
     /// `STRATA_SHORT_ANSWER_EXTRACT` (default false): after generation, one bounded chat call
     /// extracts the minimal short-answer span from the prose answer
     /// (`crate::ask::refine_short_answer`); the prose body is always kept.
@@ -239,6 +250,9 @@ impl fmt::Debug for Config {
                 &self.ask_document_context_max_chars,
             )
             .field("graph_augment", &self.graph_augment)
+            .field("doc_rerank", &self.doc_rerank)
+            .field("doc_rerank_docs", &self.doc_rerank_docs)
+            .field("doc_rerank_chunks", &self.doc_rerank_chunks)
             .field("short_answer_extract", &self.short_answer_extract)
             .finish()
     }
@@ -372,6 +386,17 @@ impl Config {
                 "160000",
             )?,
             graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
+            doc_rerank: parse(env, "STRATA_DOC_RERANK", "false")?,
+            doc_rerank_docs: parse(
+                env,
+                "STRATA_DOC_RERANK_DOCS",
+                &crate::search::DOC_RERANK_DEFAULT_DOCS.to_string(),
+            )?,
+            doc_rerank_chunks: parse(
+                env,
+                "STRATA_DOC_RERANK_CHUNKS",
+                &crate::search::DOC_RERANK_DEFAULT_CHUNKS.to_string(),
+            )?,
             short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
         };
         cfg.validate()?;
@@ -413,6 +438,22 @@ impl Config {
                 "STRATA_CANDIDATE_POOL must be within [1, {}], got {}",
                 crate::search::MAX_CANDIDATES,
                 self.candidate_pool
+            )));
+        }
+        if self.doc_rerank_docs > crate::search::DOC_RERANK_MAX_DOCS {
+            return Err(config_err(format!(
+                "STRATA_DOC_RERANK_DOCS must be within [0, {}], got {}",
+                crate::search::DOC_RERANK_MAX_DOCS,
+                self.doc_rerank_docs
+            )));
+        }
+        if self.doc_rerank_chunks == 0
+            || self.doc_rerank_chunks > crate::search::DOC_RERANK_MAX_CHUNKS
+        {
+            return Err(config_err(format!(
+                "STRATA_DOC_RERANK_CHUNKS must be within [1, {}], got {}",
+                crate::search::DOC_RERANK_MAX_CHUNKS,
+                self.doc_rerank_chunks
             )));
         }
         if self.leaf_max_tokens < 1 {
