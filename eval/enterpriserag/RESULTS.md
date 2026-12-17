@@ -1,3 +1,63 @@
+# EnterpriseRAG-Bench full corpus — 2026-12-17 (image `sha-6891330`, official scorer, 500/500)
+
+Merged main `6891330` (`#124` document title-embedding retrieval leg, candidate pool ceiling
+4000, `strata backfill-titles`; on top of `#123` flat route, short answers, Rust/Postgres entity
+graph with typed relations), image `ghcr.io/nonagenticai/strata-rag:sha-6891330`
+(`sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5`). Bench stack in
+namespace `strata-rag` (ephemeral benchmark stack): `pg-bench` (restored 511,794-doc / 1,772-leaf /
+2,511,180-chunk store `01a2798c-d01b-7746-8162-472cf1628159`, tenant
+`00000000-0000-7000-8000-0000000000b1`), `strata-bench`, `ir-proxy`. No re-ingest: 511,957
+checkpoint records resumed, 0 created. Stored schema additions used in this run: migration 0036
+`documents.title_embedding` backfilled for 513,565 documents (BAAI/bge-m3 vectors computed with the
+same title||source / 500-char rule, loaded by pgvector binary COPY; HNSW index built in 2m47s);
+chunk vectors served by IVFFlat lists=512 with `ivfflat.probes=16` (the restored bench DB did not
+carry migration 0009's HNSW). The full-corpus graph job also completed on this store (1,310,578
+entities, 1,500,000 co-occurrence edges at the cap, 22,108 Leiden communities); query-time graph
+augmentation was off for this ERB run.
+
+Request config: 500 questions, `route_mode=flat` (all 1,772 leaves), `top_k=10`,
+`max_chunks_per_document=1`, `candidate_pool=4000`, `rerank_candidates=50`, `strategy=single`,
+`max_tokens=1024`, query expansion off, document-context expansion on (cap 160,000 chars),
+concurrency 2. Judge: `local-llm` (Qwen4-35B-A3B-FP8) through `judge_shim.py` (127.0.0.1:18098) ->
+router 18099; official ERB scorer `--no-correction --skip-citation-stripping --parallelism 8`.
+Prior judge sanity controls (positive 4/4, negative 0/4, citation-only 0/4) apply to the same
+instrument; not re-run this session. 500/500 answers scored, 0 skipped.
+
+| metric | prior full corpus `sha-3bbb95c` (2026-12-15) | this run `6891330` | delta |
+|---|---:|---:|---:|
+| average correctness | 54.80 % | **57.20 %** | +2.40 |
+| average completeness | 61.28 % | **61.17 %** | −0.11 |
+| combined (Overall Score) | 52.26 | **53.95** | **+1.69** |
+| average document recall | 49.21 % | **50.50 %** | +1.29 |
+| average invalid extra docs | 8.53 | 9.29 | +0.76 |
+| answered / skipped / errors | 500 / 0 / 0 | 500 / 0 / 0 | — |
+
+Paired by question against the 2026-12-15 full-corpus run (same 500 questions and scorer):
+correctness **66 W / 54 L / 380 T** (exact two-sided sign test p = 0.315), completeness **101 W /
+104 L / 295 T** (p = 0.889), combined **83 W / 74 L / 343 T** (p = 0.523), document recall **72 W /
+64 L / 334 T** (p = 0.549). **The change is not statistically significant at n=500: the ERB
+leaderboard target (codos.ai 98.36 overall / 98.12 recall; fresh end-to-end top 92.64) was not
+met.** The measured diagnosis is that retrieval remains the bottleneck: flat dense ANN over the
+2.51M chunks (probes=16) has a BGE-M3 recall ceiling around 0.55–0.62 recall@100 docs even with
+title-vector fusion (+~0.05 offline), and cross-encoder reranking cannot recover gold documents
+that never enter the candidate pool.
+
+Per question type (combined; prior → this): basic 53.50 → **57.80** (n=175), semantic 35.58 →
+32.20 (n=125), intra_document_reasoning 60.00 → **70.00** (n=40), project_related 41.54 → **56.40**
+(n=40), constrained 65.09 → **72.41** (n=30), conflicting_info 68.66 → 54.47 (n=20), completeness
+35.02 → 29.28 (n=20), miscellaneous 82.50 → 62.50 (n=20), high_level 58.00 → **68.00** (n=10),
+info_not_found 100.00 → 100.00 (n=20). Latency at concurrency 2, ms: e2e p50 41,200 / p95 84,700;
+query p50 16,300 / p95 37,600; generate p50 21,600 / p95 58,400.
+
+Run passes (all in `provenance.json`): main pass started 06:22:17Z, stopped at 350 rows to
+re-evaluate config; resumed pass 08:49:48Z–09:57:01Z reached 500 rows with 23 rerank-timeout
+(`retryable: timeout`/503) error rows; a 10:26 retry pass failed all 23 during a rerank-provider
+degradation; an 11:14 concurrency-1 retry fixed 20 of 23; the final 11:39 retry of the 3 remaining
+rows at `rerank_candidates=20`, concurrency 1 succeeded → 500/500 rows, 0 errors. Scoring
+11:45–12:07 UTC.
+
+---
+
 # EnterpriseRAG-Bench rerun — 2026-12-15/16 (image `sha-3bbb95c`, official scorer)
 
 Merged main `3bbb95c` (`#119` answer prompts, `#120` hierarchical rerank widening, `#121` A2
