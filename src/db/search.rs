@@ -968,7 +968,7 @@ const TITLE_PHRASE_SQL: &str = "WITH phrases AS ( \
           AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', p.p) \
         ORDER BY ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) DESC, d.id \
         LIMIT $5 \
-    ) d \
+    ) picked JOIN documents d ON d.id = picked.id \
 ), ranked AS ( \
     SELECT id, row_number() OVER (PARTITION BY p ORDER BY r DESC, id) AS rn FROM hits \
 ), fused AS ( \
