@@ -671,7 +671,7 @@ impl Engine {
         // expansion needs a chat provider: none configured (or an unusable registration) is the
         // caller's error, not a silent degrade (a configured provider that fails or is slow still
         // degrades, below)
-        if req.expand {
+        if req.expand || req.llm_rerank {
             inf.require_chat()?;
         }
         let mut providers = StageProviders::of(&inf);
@@ -716,12 +716,18 @@ impl Engine {
         let embed_ms: Vec<u64> = embedded.iter().map(|(_, _, ms)| *ms).collect();
         let mut q_vecs: Vec<Vec<Vec<f32>>> =
             embedded.into_iter().map(|(v, _, _)| vec![v]).collect();
+        let mut lexical_queries: Vec<String> = Vec::new();
         let expansion = match expansion {
             None => None,
             Some((Ok(e), ms)) => {
+                lexical_queries = e.rewrites.clone();
+                // Dense search embeds the HyDE excerpt and all keyword rewrites: a rewrite that
+                // names the document's own vocabulary lands the gold chunk at dense rank 1 where
+                // the paraphrased question alone ranks it thousands deep.
+                let dense_texts = e.variants();
                 let variants = futures_util::future::try_join_all(groups.iter().map(|g| {
                     self.query_cache
-                        .embed_queries_for(tenant, g.owner, &g.inf, e.variants())
+                        .embed_queries_for(tenant, g.owner, &g.inf, dense_texts.clone())
                 }))
                 .await?;
                 for (vecs, more) in q_vecs.iter_mut().zip(variants) {
@@ -1024,6 +1030,8 @@ impl Engine {
                     }),
                 self.cfg.lexical_stem,
                 precedence.as_ref(),
+                &lexical_queries,
+                req.llm_rerank,
             )
             .await?
         };

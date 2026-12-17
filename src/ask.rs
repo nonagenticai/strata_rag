@@ -51,12 +51,14 @@ When the sources do contain the answer, answer directly and do not add an absten
 Answer in complete sentences that state the answer itself; a citation marker on its own is not an answer. \
 When the question asks for several facts, for all or every item, or for information spread across sources, \
 check all the sources and include every relevant item or fact you find, citing the source of each. \
+When the sources state numbers, percentages, thresholds, dates, configuration keys, or names that answer any part of the question, reproduce each exact value and cite it; never round, omit, or summarize away a requested value. \
 Do not stop after the first matching source: combine facts from multiple documents into one direct, synthesized answer when no single source holds the complete answer. \
 For questions with several parts, or that ask how many, which most, or to compare across sources, \
 identify each part you need to answer, check every source for each part, count or list the supporting evidence before concluding, \
 and explicitly state any part the sources do not cover. \
 End the answer with one final line of exactly this form: Short answer: <minimal answer span>. \
 The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
+Copy the span verbatim from the source text (the exact name, title, date, number, or short phrase the source uses); do not paraphrase, expand, or add qualifiers. \
 Omit that line only when you say that you do not know.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec

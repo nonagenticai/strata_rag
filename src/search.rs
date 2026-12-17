@@ -5,15 +5,17 @@
 //! precedence (`crate::precedence`) is applied around the rerank (`Precedence`).
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use crate::clients::chat::ChatMessage;
 use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
     choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
-    leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_search,
-    lexical_stem_search, title_dense_search, title_lexical_search, total_content_chunks,
+    leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_pair_search,
+    lexical_search, lexical_stem_search, title_dense_search, title_lexical_search,
+    title_phrase_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -43,11 +45,37 @@ const MAX_EXACT_BUCKET_CHUNKS: i64 = 250_000;
 const LEXICAL_OR_MAX_CHUNKS: i64 = 50_000;
 /// RRF weight of the document-title lexical list: a title match is a strong relevance signal.
 const TITLE_LIST_WEIGHT: f32 = 1.0;
+/// Weight of exact adjacent-phrase and pair-AND title lists: a rare entity phrase in a title is a
+/// strong, precision signal and must survive RRF fusion against broad dense/lexical lists.
+const TITLE_STRONG_WEIGHT: f32 = 2.5;
 /// RRF weight of the document-title dense list (`title || source` embedding, migration 0036).
 pub const TITLE_DENSE_WEIGHT: f32 = 1.0;
+/// Ceiling on the rows each document-title list may contribute to fusion on a wide search. A
+/// title list spans the whole corpus of titles, so letting it fill the candidate budget lets weak
+/// title matches at rank 3000 outvote a strong chunk vector hit at the same rank and pushes the
+/// chunk hit out of the rerank pool (measured on the ERB full corpus). Small searches keep their
+/// full limit.
+const TITLE_LIST_LIMIT: i64 = 512;
+/// RRF weight of each pair-AND lexical list built from an expansion search query. A pair match is
+/// selective and lands the answer chunk in the pool even when a dense or title match ranks it deep,
+/// so it votes above the broad dense/title lists.
+const PAIR_LIST_WEIGHT: f32 = 2.0;
+/// Chunks returned by one pair-AND lexical list before fusion.
+const PAIR_LIST_LIMIT: usize = 1000;
+/// Most expansion search queries turned into pair-AND lexical lists per search.
+const MAX_PAIR_QUERIES: usize = 3;
+/// Rows each expansion query's title-lexical list may contribute to fusion.
+const TITLE_QUERY_LIST_LIMIT: i64 = 128;
+/// Distinct fused-order documents shown to the optional listwise LLM selector.
+const LLM_RERANK_DOCS: usize = 300;
+/// Longest excerpt per document in the listwise selector prompt.
+const LLM_RERANK_SNIPPET_CHARS: usize = 220;
+/// Output budget of the listwise selector's JSON reply.
+const LLM_RERANK_MAX_TOKENS: u32 = 200;
+const LLM_RERANK_PROMPT: &str = "You select documents that can help answer a question. Given the question and candidate documents (title and short excerpt), return the document numbers that contain information needed to answer it, most relevant first. Include a document when it answers the question fully or partially; omit unrelated documents; include at most 10. If none are relevant return an empty list. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
-const RERANK_BATCH_CONCURRENCY: usize = 2;
+const RERANK_BATCH_CONCURRENCY: usize = 8;
 /// Floor for the number of search passes `search_groups_ef` runs when the per-document cap starves
 /// `top_k`. The budget grows with the rows the cap can still starve (`fill_pass_budget`), and each
 /// retry fetches a doubling window, so a document larger than the whole candidate pool no longer
@@ -345,6 +373,8 @@ pub async fn search_groups_ef(
         exact_max_chunks,
         lexical_stem,
         prec,
+        &[],
+        false,
     )
     .await
 }
@@ -369,6 +399,8 @@ pub async fn search_groups_ef_with_pool(
     exact_max_chunks: u64,
     lexical_stem: bool,
     prec: Option<&Precedence>,
+    lexical_queries: &[String],
+    llm_rerank: bool,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     let supplied = groups.len();
     let groups: Vec<DenseGroup<'_>> = groups
@@ -453,6 +485,7 @@ pub async fn search_groups_ef_with_pool(
             ef_search,
             exact_max_chunks,
             lexical_stem,
+            lexical_queries,
         )
         .await?;
         fill_total += pass_limit;
@@ -466,7 +499,33 @@ pub async fn search_groups_ef_with_pool(
         } else {
             pass_limit
         };
-        let ids: Vec<Uuid> = fused.iter().take(take).map(|(id, _)| *id).collect();
+        // Guarantee every list's top entries reach the rerank pool: under heavy RRF crowding a
+        // gold chunk that appears in one expansion list (e.g. a rewrite dense list) can sit past
+        // the global rerank cutoff. Round-robin the per-list head first, then fill from the fused
+        // order; the quota prefix is bounded by the rerank budget, so no extra reranks are spent.
+        let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(take);
+        let mut picked: HashSet<Uuid> = HashSet::new();
+        if pass.lists.len() > 1 && rerank_budget >= pass.lists.len() {
+            let per_list = rerank_budget / pass.lists.len();
+            for rank in 0..per_list {
+                for list in &pass.lists {
+                    if let Some(id) = list.get(rank)
+                        && picked.insert(*id)
+                    {
+                        ordered_ids.push(*id);
+                    }
+                }
+            }
+        }
+        for (id, _) in &fused {
+            if ordered_ids.len() >= take {
+                break;
+            }
+            if picked.insert(*id) {
+                ordered_ids.push(*id);
+            }
+        }
+        let ids: Vec<Uuid> = ordered_ids;
         let mut by_id: HashMap<Uuid, ChunkText> = fetch_chunks(pool, owners, &ids)
             .await?
             .into_iter()
@@ -474,6 +533,42 @@ pub async fn search_groups_ef_with_pool(
             .collect();
         // RRF order; a chunk deleted between search and fetch simply drops out. Shadowing (the
         // strongest precedence rule) drops a platform row before the cap or the rerank sees it.
+        // Under a per-document cap, keep that document's chunks with the best fused (RRF)
+        // position rather than the first to arrive: the answering chunk can enter through a
+        // later list while earlier lists carry lower-value siblings of the same document.
+        let fused_pos: HashMap<Uuid, usize> = fused
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, i))
+            .collect();
+        let fetch_cap = max_per_document;
+        let mut selected: Option<HashSet<Uuid>> = None;
+        if max_per_document > 0 {
+            let mut per_doc_best: HashMap<Uuid, Vec<(usize, Uuid)>> = HashMap::new();
+            for id in &ids {
+                let Some(chunk) = by_id.get(id) else {
+                    continue;
+                };
+                let layer = owners.layer_of(chunk.owner);
+                if prec.is_some_and(|p| {
+                    layer == Layer::Platform && precedence::shadowed(&chunk.topic_keys, &p.shadow)
+                }) {
+                    continue;
+                }
+                per_doc_best
+                    .entry(chunk.document_id)
+                    .or_default()
+                    .push((fused_pos.get(id).copied().unwrap_or(usize::MAX), *id));
+            }
+            let mut keep: HashSet<Uuid> = HashSet::new();
+            for mut list in per_doc_best.into_values() {
+                list.sort_unstable();
+                for (_, id) in list.into_iter().take(fetch_cap) {
+                    keep.insert(id);
+                }
+            }
+            selected = Some(keep);
+        }
         for id in &ids {
             let Some(chunk) = by_id.remove(id) else {
                 continue;
@@ -484,9 +579,12 @@ pub async fn search_groups_ef_with_pool(
             }) {
                 continue;
             }
-            if max_per_document > 0 {
+            if let Some(keep) = &selected {
+                if !keep.contains(id) {
+                    continue;
+                }
                 let n = per_doc.entry(chunk.document_id).or_insert(0);
-                if *n >= max_per_document {
+                if *n >= fetch_cap {
                     continue;
                 }
                 *n += 1;
@@ -537,6 +635,46 @@ pub async fn search_groups_ef_with_pool(
         ));
     }
 
+    let llm_shortlist: Vec<(Uuid, String)> = if llm_rerank {
+        // One snippet per document, choosing the document's chunk with the best dense
+        // similarity rather than whichever chunk happened to fuse first.
+        let mut best_chunk: HashMap<Uuid, &ScoredChunk> = HashMap::new();
+        for c in &candidates {
+            let score = c.scores.dense.unwrap_or(f32::MIN);
+            let better = match best_chunk.get(&c.chunk.document_id) {
+                None => true,
+                Some(prev) => score > prev.scores.dense.unwrap_or(f32::MIN),
+            };
+            if better {
+                best_chunk.insert(c.chunk.document_id, c);
+            }
+        }
+        let mut seen_docs: HashSet<Uuid> = HashSet::new();
+        let mut docs = Vec::new();
+        for c in &candidates {
+            if !seen_docs.insert(c.chunk.document_id) {
+                continue;
+            }
+            let Some(best) = best_chunk.get(&c.chunk.document_id) else {
+                continue;
+            };
+            let title = best.chunk.title.as_deref().unwrap_or("").trim();
+            let body = best
+                .chunk
+                .text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body: String = body.chars().take(LLM_RERANK_SNIPPET_CHARS).collect();
+            docs.push((c.chunk.document_id, format!("{title}\n{body}")));
+            if docs.len() >= LLM_RERANK_DOCS {
+                break;
+            }
+        }
+        docs
+    } else {
+        Vec::new()
+    };
     let t_rerank = Instant::now();
     // Prefix a passage with its document title (when it has one): the cross-encoder then sees the
     // document's name as well as its text, and title matches lift the right document.
@@ -574,6 +712,37 @@ pub async fn search_groups_ef_with_pool(
         );
         b.total_cmp(&a)
     });
+    if llm_rerank && !llm_shortlist.is_empty() {
+        match llm_select_documents(inf, q_text, &llm_shortlist).await {
+            Ok(selected) if !selected.is_empty() => {
+                let mut chosen: Vec<ScoredChunk> = Vec::new();
+                for doc_id in selected {
+                    if let Some(best) = candidates
+                        .iter()
+                        .filter(|c| c.chunk.document_id == doc_id)
+                        .max_by(|a, b| {
+                            a.scores
+                                .rerank
+                                .unwrap_or(f32::MIN)
+                                .total_cmp(&b.scores.rerank.unwrap_or(f32::MIN))
+                        })
+                    {
+                        chosen.push(best.clone());
+                    }
+                    if chosen.len() >= top_k {
+                        break;
+                    }
+                }
+                if !chosen.is_empty() {
+                    candidates = chosen;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "llm rerank failed; keeping the cross-encoder order")
+            }
+        }
+    }
     let candidates = apply_precedence(candidates, prec, top_k);
     Ok((
         candidates,
@@ -584,6 +753,57 @@ pub async fn search_groups_ef_with_pool(
         },
         group_searches,
     ))
+}
+
+/// Ask the chat model to choose relevant documents from the fused-order shortlist. Returns the
+/// selected document ids in the model's order; an unparseable reply is an error (the caller keeps
+/// the cross-encoder result).
+async fn llm_select_documents(
+    inf: &InferenceHandle,
+    question: &str,
+    docs: &[(Uuid, String)],
+) -> Result<Vec<Uuid>> {
+    let mut user = format!("Question: {question}\n\nCandidate documents:\n");
+    for (i, (_, snippet)) in docs.iter().enumerate() {
+        user.push_str(&format!("[{}] {}\n", i + 1, snippet));
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: LLM_RERANK_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: user,
+        },
+    ];
+    let reply = inf.chat(&messages, LLM_RERANK_MAX_TOKENS).await?;
+    let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
+        return Err(StrataError::Model(
+            "llm rerank: no JSON object in reply".to_string(),
+        ));
+    };
+    if end < start {
+        return Err(StrataError::Model(
+            "llm rerank: malformed JSON reply".to_string(),
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        #[serde(default)]
+        docs: Vec<usize>,
+    }
+    let raw: Raw = serde_json::from_str(&reply[start..=end])
+        .map_err(|e| StrataError::Model(format!("llm rerank decode: {e}")))?;
+    let mut out: Vec<Uuid> = Vec::new();
+    for n in raw.docs {
+        if let Some((id, _)) = n.checked_sub(1).and_then(|i| docs.get(i))
+            && !out.contains(id)
+        {
+            out.push(*id);
+        }
+    }
+    Ok(out)
 }
 
 /// One fill pass of `search_groups_ef`: every dense group's vectors plus the lexical list (and
@@ -614,6 +834,7 @@ async fn search_pass(
     ef_search: u32,
     exact_max_chunks: u64,
     lexical_stem: bool,
+    lexical_queries: &[String],
 ) -> Result<PassResult> {
     let all_leaves: Vec<Uuid> = groups
         .iter()
@@ -765,21 +986,151 @@ async fn search_pass(
     };
     // Document-title list: one chunk per matched document (title || source label), same OR/cascade
     // split as the chunk lexical leg.
+    let title_limit = limit.min(TITLE_LIST_LIMIT);
+    // Title matches always use the OR statement: titles are short and few, so the OR ranking is
+    // cheap and the AND cascade's first-match rule hid relevant titles whenever one prefix level
+    // happened to match an unrelated title.
     let title_fut = title_lexical_search(
         pool,
         owners,
         &all_leaves,
         q_text,
-        limit,
+        title_limit,
         filter,
-        lexical_and,
+        false,
     );
+    // Title OR lists for the expansion search queries too: an expansion query that names the
+    // entity in a document title (the company or product in question) puts that document at the
+    // top of the title list even when the original question's words rank it deep.
+    let extra_title_fut = async {
+        if lexical_queries.is_empty() {
+            return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
+        }
+        let extra_limit = title_limit.min(TITLE_QUERY_LIST_LIMIT);
+        let futures = lexical_queries
+            .iter()
+            .filter(|q| !q.trim().is_empty())
+            .take(MAX_PAIR_QUERIES)
+            .map(|q| {
+                title_lexical_search(pool, owners, &all_leaves, q, extra_limit, filter, false)
+            });
+        futures_util::future::try_join_all(futures).await
+    };
+    // Pair-AND title lists for the original question and the expansion queries: a title that
+    // matches a rare name pair (a company or product) is not buried under common-word titles.
+    // Pair-AND title scans are superseded by the stopword-filtered phrase title list below; on a
+    // 511k-document store common pairs scan for many seconds, so the list is disabled.
+    let title_pair_fut = async { Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new()) };
+    // Adjacent-phrase title lists for the question and the expansion queries: an exact name phrase
+    // in a title ranks first in its phrase list even when common words match thousands of titles.
+    let title_phrase_fut = async {
+        if !lexical_and {
+            return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
+        }
+        let queries: Vec<String> = std::iter::once(q_text.to_string())
+            .chain(
+                lexical_queries
+                    .iter()
+                    .filter(|q| !q.trim().is_empty())
+                    .take(MAX_PAIR_QUERIES)
+                    .cloned(),
+            )
+            .collect();
+        let phrase_lists: Vec<Vec<String>> = queries
+            .iter()
+            .map(|q| phrase_queries(q))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let leaves: &[Uuid] = &all_leaves;
+        let futures = phrase_lists.into_iter().map(move |phrases| {
+            let leaves = leaves;
+            async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    title_phrase_search(
+                        pool,
+                        owners,
+                        leaves,
+                        &phrases,
+                        title_limit.min(TITLE_QUERY_LIST_LIMIT),
+                        filter,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "title phrase search failed; skipping it");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("title phrase search timed out; skipping it");
+                        Vec::new()
+                    }
+                }
+            }
+        });
+        Ok(futures_util::future::join_all(futures).await)
+    };
     // Document-title dense list(s): each embedding-model group's original query vector against its
     // leaves' `documents.title_embedding` (migration 0036). Empty lists are dropped.
-    let title_dense_fut = title_dense_lists(pool, owners, groups, limit, filter);
+    let title_dense_fut = title_dense_lists(pool, owners, groups, title_limit, filter);
+    // Expansion search queries become selective pair-AND lexical lists on a large corpus.
+    let pair_limit = limit.min(PAIR_LIST_LIMIT as i64);
+    let pair_lists_fut = async {
+        if !lexical_and {
+            return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
+        }
+        // The original question plus up to three expansion rewrites: the original's own rare
+        // word pairs are the most precise lexical signal when the question shares vocabulary
+        // with the answering document.
+        let queries: Vec<String> = std::iter::once(q_text.to_string())
+            .chain(
+                lexical_queries
+                    .iter()
+                    .filter(|q| !q.trim().is_empty())
+                    .take(MAX_PAIR_QUERIES)
+                    .cloned(),
+            )
+            .collect();
+        let leaves: &[Uuid] = &all_leaves;
+        let futures = queries.into_iter().map(move |q| {
+            let query = q.clone();
+            let leaves = leaves;
+            async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(12),
+                    lexical_pair_search(pool, owners, leaves, query.as_str(), pair_limit, filter),
+                )
+                .await
+                {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "pair lexical search failed; skipping it");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("pair lexical search timed out; skipping it");
+                        Vec::new()
+                    }
+                }
+            }
+        });
+        Ok(futures_util::future::join_all(futures).await)
+    };
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
-    let (dense_groups, lexical, stem, title, title_dense) = if lexical_stem {
+    let (
+        dense_groups,
+        lexical,
+        stem,
+        title,
+        extra_titles,
+        title_pairs,
+        title_phrases,
+        title_dense,
+        pairs,
+    ) = if lexical_stem {
         let stem_fut = async {
             if lexical_and {
                 lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true).await
@@ -787,13 +1138,60 @@ async fn search_pass(
                 lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
             }
         };
-        let (dense, lexical, stem, title, title_dense) =
-            tokio::join!(dense_fut, lex_fut, stem_fut, title_fut, title_dense_fut);
-        (dense?, lexical?, Some(stem?), title?, title_dense?)
+        let (
+            dense,
+            lexical,
+            stem,
+            title,
+            extra_titles,
+            title_pairs,
+            title_phrases,
+            title_dense,
+            pairs,
+        ) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            stem_fut,
+            title_fut,
+            extra_title_fut,
+            title_pair_fut,
+            title_phrase_fut,
+            title_dense_fut,
+            pair_lists_fut
+        );
+        (
+            dense?,
+            lexical?,
+            Some(stem?),
+            title?,
+            extra_titles?,
+            title_pairs?,
+            title_phrases?,
+            title_dense?,
+            pairs?,
+        )
     } else {
-        let (dense, lexical, title, title_dense) =
-            tokio::join!(dense_fut, lex_fut, title_fut, title_dense_fut);
-        (dense?, lexical?, None, title?, title_dense?)
+        let (dense, lexical, title, extra_titles, title_pairs, title_phrases, title_dense, pairs) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            title_fut,
+            extra_title_fut,
+            title_pair_fut,
+            title_phrase_fut,
+            title_dense_fut,
+            pair_lists_fut
+        );
+        (
+            dense?,
+            lexical?,
+            None,
+            title?,
+            extra_titles?,
+            title_pairs?,
+            title_phrases?,
+            title_dense?,
+            pairs?,
+        )
     };
 
     let mut group_searches: Vec<GroupSearch> = Vec::with_capacity(dense_groups.len());
@@ -845,18 +1243,42 @@ async fn search_pass(
         lists.push(title.iter().map(|(id, _)| *id).collect());
         weights.push(TITLE_LIST_WEIGHT);
     }
-    // The title-dense list(s): one per non-empty embedding-model group whose title vectors match
-    // the query. Appended last, so a database with no title embeddings fuses exactly as before.
-    for td in title_dense {
-        if td.is_empty() {
+    // Auxiliary categories are each fused into ONE list (rank sum across their per-query
+    // variants) so the per-list rerank quota stays deep: splitting title-dense/phrase/pair votes
+    // across a dozen lists shrinks every list's quota to a handful of rows.
+    for (items, weight, is_strong) in [
+        (title_dense, TITLE_DENSE_WEIGHT, false),
+        (extra_titles, TITLE_LIST_WEIGHT, false),
+        (title_pairs, TITLE_STRONG_WEIGHT, false),
+        (title_phrases, TITLE_STRONG_WEIGHT, true),
+        (pairs, PAIR_LIST_WEIGHT, true),
+    ] {
+        let id_lists: Vec<Vec<Uuid>> = items
+            .into_iter()
+            .filter(|l| !l.is_empty())
+            .map(|l| l.into_iter().map(|(id, _)| id).collect())
+            .collect();
+        if id_lists.is_empty() {
             continue;
         }
-        all_short &= (td.len() as i64) < limit;
-        for (id, score) in &td {
+        all_short &= id_lists.iter().all(|l| (l.len() as i64) < limit);
+        // The first list is the original question's own signal; weight it strongly so a rare
+        // hit at rank 57 of the original pair list is not buried under multi-query common hits.
+        let first_weight = if is_strong { 6.0_f32 } else { 2.0_f32 };
+        let mut merged_scores: HashMap<Uuid, f32> = HashMap::new();
+        for (i, list) in id_lists.iter().enumerate() {
+            let w = if i == 0 { first_weight } else { 1.0 };
+            for (rank, id) in list.iter().enumerate() {
+                *merged_scores.entry(*id).or_insert(0.0) += w / (RRF_K + rank as f32);
+            }
+        }
+        let mut merged: Vec<(Uuid, f32)> = merged_scores.into_iter().collect();
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (id, score) in &merged {
             lexical_by.entry(*id).or_insert(*score);
         }
-        lists.push(td.iter().map(|(id, _)| *id).collect());
-        weights.push(TITLE_DENSE_WEIGHT);
+        lists.push(merged.iter().map(|(id, _)| *id).collect());
+        weights.push(weight);
     }
     Ok(PassResult {
         group_searches,
@@ -869,9 +1291,52 @@ async fn search_pass(
     })
 }
 
-/// One title-dense list per embedding-model group, each using that group's original query vector
-/// (`q_vecs[0]`, the question; expansion variants do not run this leg) and its own leaves. Empty
-/// lists are dropped so a database with no title embeddings adds no list to the fusion.
+/// Function/question words that must not anchor an adjacent-phrase title match: bigrams such as
+/// "what is" or "of the" match almost every title and bury the rare entity phrases.
+const PHRASE_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
+    "did", "do", "does", "for", "from", "had", "has", "have", "here", "how", "if", "in", "into",
+    "is", "it", "its", "may", "might", "no", "not", "of", "on", "or", "our", "over", "should",
+    "so", "than", "that", "the", "their", "then", "there", "these", "they", "this", "those", "to",
+    "under", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "whose", "why",
+    "will", "with", "would", "yes",
+];
+
+/// Adjacent-word phrase queries (`'a' <-> 'b'`) for the title phrase search. Words are lowercased
+/// and stripped to alphanumerics; at most 12 distinct content bigrams (both words non-stopword and
+/// at least 2 characters). Stopword-filtered so a rare entity phrase like "satellite grove" is not
+/// outranked by documents matching several common-word bigrams.
+fn phrase_queries(text: &str) -> Vec<String> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for pair in words.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if a.len() < 2
+            || b.len() < 2
+            || PHRASE_STOPWORDS.contains(&a.as_str())
+            || PHRASE_STOPWORDS.contains(&b.as_str())
+        {
+            continue;
+        }
+        let phrase = format!("'{a}' <-> '{b}'");
+        if !out.contains(&phrase) {
+            out.push(phrase);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// One title-dense list per embedding-model group and query vector (the question plus every
+/// expansion variant: rewrites that paraphrase the question's topic find semantically matching
+/// titles even when the original question's words do not). Empty lists are dropped so a database
+/// with no title embeddings adds no list to the fusion.
 async fn title_dense_lists(
     pool: &sqlx::PgPool,
     owners: Owners,
@@ -879,14 +1344,18 @@ async fn title_dense_lists(
     limit: i64,
     filter: &ChunkFilter,
 ) -> Result<Vec<Vec<(Uuid, f32)>>> {
-    let lists = futures_util::future::try_join_all(groups.iter().filter_map(|g| {
-        let q_vec = g.q_vecs.first()?;
-        Some(title_dense_search(
-            pool, owners, g.leaves, q_vec, limit, filter,
-        ))
-    }))
-    .await?;
-    Ok(lists.into_iter().filter(|l| !l.is_empty()).collect())
+    let mut lists = Vec::new();
+    // Sequential: one small HNSW query per vector; parallelising all seven variants exhausted
+    // the connection pool under concurrent ask traffic.
+    for g in groups {
+        for q_vec in g.q_vecs {
+            let list = title_dense_search(pool, owners, g.leaves, q_vec, limit, filter).await?;
+            if !list.is_empty() {
+                lists.push(list);
+            }
+        }
+    }
+    Ok(lists)
 }
 
 /// The rerank budget and candidate pool of one search: `(rerank_budget, candidate_pool)`.
@@ -1106,5 +1575,19 @@ mod tests {
         assert!(hits.is_empty());
         assert!(searches.is_empty());
         assert_eq!(timings.passes, 0);
+    }
+
+    #[test]
+    fn phrase_queries_drops_stopword_bigrams() {
+        let phrases = phrase_queries(
+            "What was the high-percentile latency concern reported after a smoke test for Satellite Grove?",
+        );
+        assert!(phrases.contains(&"'satellite' <-> 'grove'".to_string()));
+        assert!(phrases.contains(&"'smoke' <-> 'test'".to_string()));
+        assert!(
+            !phrases
+                .iter()
+                .any(|p| p.contains("'the'") || p.contains("'was'"))
+        );
     }
 }
