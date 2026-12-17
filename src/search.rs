@@ -1373,17 +1373,18 @@ async fn title_dense_lists(
     limit: i64,
     filter: &ChunkFilter,
 ) -> Result<Vec<Vec<(Uuid, f32)>>> {
-    let queries: Vec<(&[Uuid], &Vec<f32>)> = groups
-        .iter()
-        .flat_map(|g| g.q_vecs.iter().map(move |q_vec| (g.leaves, q_vec)))
-        .collect();
-    let lists = futures_util::future::try_join_all(
-        queries
-            .into_iter()
-            .map(|(leaves, q_vec)| title_dense_search(pool, owners, leaves, q_vec, limit, filter)),
-    )
-    .await?;
-    Ok(lists.into_iter().filter(|l| !l.is_empty()).collect())
+    let mut lists = Vec::new();
+    // Sequential: one small HNSW query per vector; parallelising all seven variants exhausted
+    // the connection pool under concurrent ask traffic.
+    for g in groups {
+        for q_vec in &g.q_vecs {
+            let list = title_dense_search(pool, owners, g.leaves, q_vec, limit, filter).await?;
+            if !list.is_empty() {
+                lists.push(list);
+            }
+        }
+    }
+    Ok(lists)
 }
 
 /// The rerank budget and candidate pool of one search: `(rerank_budget, candidate_pool)`.
