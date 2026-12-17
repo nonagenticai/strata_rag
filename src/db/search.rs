@@ -1171,3 +1171,88 @@ mod tests {
         );
     }
 }
+
+/// Outcome of [`ensure_vector_indexes`]: which HNSW indexes were created and which legacy
+/// IVFFlat chunk indexes were dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorIndexReport {
+    pub chunks_hnsw_created: bool,
+    pub titles_hnsw_created: bool,
+    pub ivfflat_dropped: Vec<String>,
+}
+
+/// Ensures the dense HNSW indexes the search path is written for exist: `chunks_embedding_hnsw`
+/// (migration 0009) and `documents_title_embedding_hnsw` (migration 0036). A restored or
+/// hand-built database can miss an index a migration is recorded for (the 2026-12-17 EnterpriseRAG
+/// bench store carried `_sqlx_migrations` 0009 while serving dense search from a low-probe IVFFlat
+/// index `chunks_embedding_ivfflat`), and the global dense statement's recall then follows that
+/// index instead of the HNSW the query settings (`hnsw.iterative_scan`, `hnsw.ef_search`) target.
+///
+/// Both indexes are built with `CREATE INDEX CONCURRENTLY` (the caller must run this outside a
+/// transaction, on a connection with no statement timeout); a create is skipped when an HNSW
+/// index on the column already exists. With `drop_ivfflat`, legacy IVFFlat indexes on
+/// `chunks.embedding` are dropped (concurrently) once the chunks HNSW index exists, so the planner
+/// cannot pick a low-probe IVFFlat scan over it.
+pub async fn ensure_vector_indexes(
+    pool: &sqlx::PgPool,
+    drop_ivfflat: bool,
+) -> Result<VectorIndexReport> {
+    let chunks_hnsw: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() \
+         AND tablename = 'chunks' AND indexdef ILIKE '%USING hnsw%' AND indexdef ILIKE '%(embedding%'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let had_chunks_hnsw = chunks_hnsw > 0;
+    let mut chunks_hnsw_created = false;
+    if !had_chunks_hnsw {
+        sqlx::query(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS chunks_embedding_hnsw \
+             ON chunks USING hnsw (embedding vector_cosine_ops)",
+        )
+        .execute(pool)
+        .await?;
+        chunks_hnsw_created = true;
+    }
+    let titles_hnsw: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() \
+         AND tablename = 'documents' AND indexdef ILIKE '%USING hnsw%' \
+         AND indexdef ILIKE '%title_embedding%'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mut titles_hnsw_created = false;
+    if titles_hnsw == 0 {
+        sqlx::query(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS documents_title_embedding_hnsw \
+             ON documents USING hnsw (title_embedding vector_cosine_ops)",
+        )
+        .execute(pool)
+        .await?;
+        titles_hnsw_created = true;
+    }
+    let mut ivfflat_dropped = Vec::new();
+    if drop_ivfflat && (had_chunks_hnsw || chunks_hnsw_created) {
+        let legacy: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() \
+             AND tablename = 'chunks' AND indexdef ILIKE '%USING ivfflat%' \
+             AND indexdef ILIKE '%(embedding%'",
+        )
+        .fetch_all(pool)
+        .await?;
+        for name in legacy {
+            let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {quoted}"
+            )))
+            .execute(pool)
+            .await?;
+            ivfflat_dropped.push(name);
+        }
+    }
+    Ok(VectorIndexReport {
+        chunks_hnsw_created,
+        titles_hnsw_created,
+        ivfflat_dropped,
+    })
+}

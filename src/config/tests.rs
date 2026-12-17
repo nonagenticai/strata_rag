@@ -701,3 +701,31 @@ fn redact_url_leaves_passwordless_urls_alone() {
         "postgres://h:5432/db?u=a@b"
     );
 }
+
+#[test]
+fn doc_rerank_settings_default_off_and_validate_bounds() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.doc_rerank);
+    assert_eq!(cfg.doc_rerank_docs, crate::search::DOC_RERANK_DEFAULT_DOCS);
+    assert_eq!(
+        cfg.doc_rerank_chunks,
+        crate::search::DOC_RERANK_DEFAULT_CHUNKS
+    );
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_DOC_RERANK", "true"),
+        ("STRATA_DOC_RERANK_DOCS", "30"),
+        ("STRATA_DOC_RERANK_CHUNKS", "8"),
+    ]))
+    .unwrap();
+    assert!(cfg.doc_rerank);
+    assert_eq!(cfg.doc_rerank_docs, 30);
+    assert_eq!(cfg.doc_rerank_chunks, 8);
+    for bad in [
+        map(&[("STRATA_DOC_RERANK", "maybe")]),
+        map(&[("STRATA_DOC_RERANK_DOCS", "201")]),
+        map(&[("STRATA_DOC_RERANK_CHUNKS", "0")]),
+        map(&[("STRATA_DOC_RERANK_CHUNKS", "65")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}

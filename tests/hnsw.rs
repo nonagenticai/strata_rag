@@ -13,8 +13,8 @@ use serde_json::json;
 use sqlx::PgPool;
 use strata_rag::db::search::{
     ChunkFilter, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DENSE_SQL, DensePath,
-    choose_dense_path, dense_search, dense_search_ef, dense_search_path, leaf_set_chunks,
-    set_exact_scan, set_hnsw_scan,
+    choose_dense_path, dense_search, dense_search_ef, dense_search_path, ensure_vector_indexes,
+    leaf_set_chunks, set_exact_scan, set_hnsw_scan,
 };
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
@@ -457,4 +457,53 @@ async fn a_leaf_set_with_every_leaf_under_the_threshold_is_exact_even_over_the_s
         "every leaf fits, so the set is exact-bucketed"
     );
     assert_eq!(resp.results.len(), 5);
+}
+
+/// `ensure_vector_indexes`: a migrated database already has both HNSW indexes; a restored one
+/// that lost the chunks index (and carries a legacy IVFFlat index instead) gets it rebuilt
+/// concurrently and the legacy index dropped so the planner uses HNSW.
+#[tokio::test]
+async fn ensure_vector_indexes_rebuilds_missing_hnsw_and_drops_legacy_ivfflat() {
+    let (engine, _db) = test_engine().await;
+    let report = ensure_vector_indexes(&engine.pool, true).await.unwrap();
+    assert!(!report.chunks_hnsw_created, "migration 0009 created it");
+    assert!(!report.titles_hnsw_created, "migration 0036 created it");
+    assert!(report.ivfflat_dropped.is_empty());
+
+    sqlx::query("DROP INDEX chunks_embedding_hnsw")
+        .execute(&engine.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE INDEX chunks_embedding_ivfflat ON chunks USING ivfflat (embedding vector_cosine_ops) \
+         WITH (lists = 1)",
+    )
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    let report = ensure_vector_indexes(&engine.pool, true).await.unwrap();
+    assert!(report.chunks_hnsw_created);
+    assert!(!report.titles_hnsw_created);
+    assert_eq!(
+        report.ivfflat_dropped,
+        vec!["chunks_embedding_ivfflat".to_string()]
+    );
+    let hnsw: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE tablename = 'chunks' AND indexdef ILIKE '%USING hnsw%'",
+    )
+    .fetch_one(&engine.pool)
+    .await
+    .unwrap();
+    let ivfflat: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE tablename = 'chunks' AND indexdef ILIKE '%USING ivfflat%'",
+    )
+    .fetch_one(&engine.pool)
+    .await
+    .unwrap();
+    assert_eq!(hnsw, 1);
+    assert_eq!(ivfflat, 0);
+    // Idempotent on a second run.
+    let again = ensure_vector_indexes(&engine.pool, true).await.unwrap();
+    assert!(!again.chunks_hnsw_created);
+    assert!(again.ivfflat_dropped.is_empty());
 }
