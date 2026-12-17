@@ -947,28 +947,32 @@ async fn search_pass(
                     .cloned(),
             )
             .collect();
-        let futures = queries.into_iter().map(|query| async move {
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                title_pair_search(
-                    pool,
-                    owners,
-                    &all_leaves,
-                    query.as_str(),
-                    title_limit.min(TITLE_QUERY_LIST_LIMIT),
-                    filter,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(rows)) => rows,
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "title pair search failed; skipping it");
-                    Vec::new()
-                }
-                Err(_) => {
-                    tracing::warn!("title pair search timed out; skipping it");
-                    Vec::new()
+        let leaves: &[Uuid] = &all_leaves;
+        let futures = queries.into_iter().map(move |query| {
+            let leaves = leaves;
+            async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    title_pair_search(
+                        pool,
+                        owners,
+                        leaves,
+                        query.as_str(),
+                        title_limit.min(TITLE_QUERY_LIST_LIMIT),
+                        filter,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "title pair search failed; skipping it");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("title pair search timed out; skipping it");
+                        Vec::new()
+                    }
                 }
             }
         });
@@ -983,19 +987,21 @@ async fn search_pass(
         if !lexical_and || lexical_queries.is_empty() {
             return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
         }
+        let leaves: &[Uuid] = &all_leaves;
         let futures = lexical_queries
             .iter()
             .filter(|q| !q.trim().is_empty())
             .take(MAX_PAIR_QUERIES)
-            .map(|q| {
+            .map(move |q| {
                 let query = q.clone();
+                let leaves = leaves;
                 async move {
                     match tokio::time::timeout(
                         Duration::from_secs(20),
                         lexical_pair_search(
                             pool,
                             owners,
-                            &all_leaves,
+                            leaves,
                             query.as_str(),
                             pair_limit,
                             filter,
