@@ -229,6 +229,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 beam,
                 max_leaves: None,
                 min_score,
+                min_rerank_score: None,
                 root_id: None,
                 root_ids: None,
                 leaf_ids: None,
