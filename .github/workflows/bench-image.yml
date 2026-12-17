@@ -1,0 +1,32 @@
+# Manual, branch-scoped benchmark image build. Temporary lane tooling: builds this ref's
+# Dockerfile and pushes ghcr.io/<owner>/strata-rag:bench-<short sha> so the ephemeral bench stack
+# can run a branch without merging. Production publishing remains ci-public.yml on main.
+name: bench-image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push branch image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/strata-rag:bench-${SHA:0:12}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker build -t "$image" .
+          docker push "$image"
+          echo "IMAGE=$image" >> "$GITHUB_STEP_SUMMARY"

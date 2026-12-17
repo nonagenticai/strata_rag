@@ -45,6 +45,12 @@ const LEXICAL_OR_MAX_CHUNKS: i64 = 50_000;
 const TITLE_LIST_WEIGHT: f32 = 1.0;
 /// RRF weight of the document-title dense list (`title || source` embedding, migration 0036).
 pub const TITLE_DENSE_WEIGHT: f32 = 1.0;
+/// Ceiling on the rows each document-title list may contribute to fusion on a wide search. A
+/// title list spans the whole corpus of titles, so letting it fill the candidate budget lets weak
+/// title matches at rank 3000 outvote a strong chunk vector hit at the same rank and pushes the
+/// chunk hit out of the rerank pool (measured on the ERB full corpus). Small searches keep their
+/// full limit.
+const TITLE_LIST_LIMIT: i64 = 256;
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 2;
@@ -765,18 +771,19 @@ async fn search_pass(
     };
     // Document-title list: one chunk per matched document (title || source label), same OR/cascade
     // split as the chunk lexical leg.
+    let title_limit = limit.min(TITLE_LIST_LIMIT);
     let title_fut = title_lexical_search(
         pool,
         owners,
         &all_leaves,
         q_text,
-        limit,
+        title_limit,
         filter,
         lexical_and,
     );
     // Document-title dense list(s): each embedding-model group's original query vector against its
     // leaves' `documents.title_embedding` (migration 0036). Empty lists are dropped.
-    let title_dense_fut = title_dense_lists(pool, owners, groups, limit, filter);
+    let title_dense_fut = title_dense_lists(pool, owners, groups, title_limit, filter);
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
     let (dense_groups, lexical, stem, title, title_dense) = if lexical_stem {
