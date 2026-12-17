@@ -119,6 +119,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="fused candidate-pool override (clamped down to the server's STRATA_CANDIDATE_POOL)",
     )
     ap.add_argument(
+        "--min-rerank-score",
+        type=float,
+        default=None,
+        help="drop results whose rerank score is below this value (0..1; server default 0)",
+    )
+    ap.add_argument(
         "--expand",
         action="store_true",
         help="query expansion (HyDE + rewrites) on /api/query and /api/ask",
@@ -246,6 +252,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--candidate-pool must be >= 1")
     if args.beam is not None and not 1 <= args.beam <= 256:
         ap.error("--beam must be 1..256")
+    if args.min_rerank_score is not None and not 0.0 <= args.min_rerank_score <= 1.0:
+        ap.error("--min-rerank-score must be 0..1")
     if args.min_score is not None and not 0.0 <= args.min_score <= 1.0:
         ap.error("--min-score must be 0..1")
     if args.max_leaves is not None and not 1 <= args.max_leaves <= 256:
@@ -653,6 +661,7 @@ async def answer_one(
         knobs = {
             "beam": args.beam,
             "min_score": args.min_score,
+            "min_rerank_score": args.min_rerank_score,
             "max_chunks_per_document": args.max_chunks_per_document,
             "rerank_candidates": args.rerank_candidates,
             "candidate_pool": args.candidate_pool,
@@ -837,6 +846,7 @@ async def run_async(
         "max_tokens": args.max_tokens,
         "beam": args.beam,
         "min_score": args.min_score,
+        "min_rerank_score": args.min_rerank_score,
         "max_chunks_per_document": args.max_chunks_per_document,
         "rerank_candidates": args.rerank_candidates,
         "candidate_pool": args.candidate_pool,

@@ -170,6 +170,13 @@ pub(super) fn validate(req: &QueryRequest) -> Result<()> {
             "platform_penalty must be between 0 and 1, got {p}"
         )));
     }
+    if let Some(m) = req.min_rerank_score
+        && (!m.is_finite() || !(0.0..=1.0).contains(&m))
+    {
+        return Err(StrataError::InvalidInput(format!(
+            "min_rerank_score must be within [0, 1], got {m}"
+        )));
+    }
     if let Some(m) = req.platform_min_score
         && !m.is_finite()
     {
@@ -1032,6 +1039,7 @@ impl Engine {
                 precedence.as_ref(),
                 &lexical_queries,
                 req.llm_rerank,
+                req.min_rerank_score.unwrap_or(self.cfg.min_rerank_score),
             )
             .await?
         };

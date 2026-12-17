@@ -167,6 +167,7 @@ class StrataClient:
         max_tokens: int,
         beam: int | None = None,
         min_score: float | None = None,
+        min_rerank_score: float | None = None,
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
         candidate_pool: int | None = None,
@@ -193,6 +194,8 @@ class StrataClient:
             max_leaves,
             candidate_pool,
         )
+        if min_rerank_score is not None:
+            body["min_rerank_score"] = min_rerank_score
         if expand:
             body["expand"] = True
         if llm_rerank:
@@ -214,6 +217,7 @@ class StrataClient:
         root_id: str | None,
         beam: int | None = None,
         min_score: float | None = None,
+        min_rerank_score: float | None = None,
         max_chunks_per_document: int | None = None,
         rerank_candidates: int | None = None,
         candidate_pool: int | None = None,
@@ -237,6 +241,8 @@ class StrataClient:
             max_leaves,
             candidate_pool,
         )
+        if min_rerank_score is not None:
+            body["min_rerank_score"] = min_rerank_score
         if expand:
             body["expand"] = True
         if llm_rerank:

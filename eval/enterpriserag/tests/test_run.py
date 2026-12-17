@@ -806,6 +806,8 @@ def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -
                     "1",
                     "--rerank-candidates",
                     "6",
+                    "--min-rerank-score",
+                    "0.75",
                 )
             )
             == 0
@@ -813,10 +815,12 @@ def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -
     (body,) = bodies
     assert body["beam"] == 4
     assert body["min_score"] == 0.2
+    assert body["min_rerank_score"] == 0.75
     assert body["max_chunks_per_document"] == 1
     assert body["rerank_candidates"] == 6
     meta = json.loads((tmp_path / "knobs" / "meta.json").read_text())
     assert meta["beam"] == 4 and meta["min_score"] == 0.2
+    assert meta["min_rerank_score"] == 0.75
     assert meta["max_chunks_per_document"] == 1 and meta["rerank_candidates"] == 6
 
     # Absent flags send no knob keys at all.
@@ -828,7 +832,14 @@ def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -
         assert run.main(_args(data, corpus, tmp_path / "default", "--ingest", "gold")) == 0
     (body,) = bodies
     assert not (
-        {"beam", "min_score", "max_chunks_per_document", "rerank_candidates", "max_leaves"}
+        {
+            "beam",
+            "min_score",
+            "min_rerank_score",
+            "max_chunks_per_document",
+            "rerank_candidates",
+            "max_leaves",
+        }
         & body.keys()
     )
 
