@@ -716,9 +716,11 @@ impl Engine {
         let embed_ms: Vec<u64> = embedded.iter().map(|(_, _, ms)| *ms).collect();
         let mut q_vecs: Vec<Vec<Vec<f32>>> =
             embedded.into_iter().map(|(v, _, _)| vec![v]).collect();
+        let mut lexical_queries: Vec<String> = Vec::new();
         let expansion = match expansion {
             None => None,
             Some((Ok(e), ms)) => {
+                lexical_queries = e.rewrites.clone();
                 let variants = futures_util::future::try_join_all(groups.iter().map(|g| {
                     self.query_cache
                         .embed_queries_for(tenant, g.owner, &g.inf, e.variants())
@@ -1024,6 +1026,7 @@ impl Engine {
                     }),
                 self.cfg.lexical_stem,
                 precedence.as_ref(),
+                &lexical_queries,
             )
             .await?
         };

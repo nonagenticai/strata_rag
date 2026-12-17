@@ -12,8 +12,9 @@ use uuid::Uuid;
 use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
     choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
-    leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_search,
-    lexical_stem_search, title_dense_search, title_lexical_search, total_content_chunks,
+    leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_pair_search,
+    lexical_search, lexical_stem_search, title_dense_search, title_lexical_search,
+    total_content_chunks,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -50,7 +51,15 @@ pub const TITLE_DENSE_WEIGHT: f32 = 1.0;
 /// title matches at rank 3000 outvote a strong chunk vector hit at the same rank and pushes the
 /// chunk hit out of the rerank pool (measured on the ERB full corpus). Small searches keep their
 /// full limit.
-const TITLE_LIST_LIMIT: i64 = 256;
+const TITLE_LIST_LIMIT: i64 = 512;
+/// RRF weight of each pair-AND lexical list built from an expansion search query. A pair match is
+/// selective and lands the answer chunk in the pool even when a dense or title match ranks it deep,
+/// so it votes above the broad dense/title lists.
+const PAIR_LIST_WEIGHT: f32 = 2.0;
+/// Chunks returned by one pair-AND lexical list before fusion.
+const PAIR_LIST_LIMIT: usize = 500;
+/// Most expansion search queries turned into pair-AND lexical lists per search.
+const MAX_PAIR_QUERIES: usize = 3;
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 2;
@@ -351,6 +360,7 @@ pub async fn search_groups_ef(
         exact_max_chunks,
         lexical_stem,
         prec,
+        &[],
     )
     .await
 }
@@ -375,6 +385,7 @@ pub async fn search_groups_ef_with_pool(
     exact_max_chunks: u64,
     lexical_stem: bool,
     prec: Option<&Precedence>,
+    lexical_queries: &[String],
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     let supplied = groups.len();
     let groups: Vec<DenseGroup<'_>> = groups
@@ -459,6 +470,7 @@ pub async fn search_groups_ef_with_pool(
             ef_search,
             exact_max_chunks,
             lexical_stem,
+            lexical_queries,
         )
         .await?;
         fill_total += pass_limit;
@@ -620,6 +632,7 @@ async fn search_pass(
     ef_search: u32,
     exact_max_chunks: u64,
     lexical_stem: bool,
+    lexical_queries: &[String],
 ) -> Result<PassResult> {
     let all_leaves: Vec<Uuid> = groups
         .iter()
@@ -772,6 +785,9 @@ async fn search_pass(
     // Document-title list: one chunk per matched document (title || source label), same OR/cascade
     // split as the chunk lexical leg.
     let title_limit = limit.min(TITLE_LIST_LIMIT);
+    // Title matches always use the OR statement: titles are short and few, so the OR ranking is
+    // cheap and the AND cascade's first-match rule hid relevant titles whenever one prefix level
+    // happened to match an unrelated title.
     let title_fut = title_lexical_search(
         pool,
         owners,
@@ -779,14 +795,29 @@ async fn search_pass(
         q_text,
         title_limit,
         filter,
-        lexical_and,
+        false,
     );
     // Document-title dense list(s): each embedding-model group's original query vector against its
     // leaves' `documents.title_embedding` (migration 0036). Empty lists are dropped.
     let title_dense_fut = title_dense_lists(pool, owners, groups, title_limit, filter);
+    // Expansion search queries become selective pair-AND lexical lists on a large corpus.
+    let pair_limit = limit.min(PAIR_LIST_LIMIT as i64);
+    let pair_lists_fut = async {
+        if !lexical_and || lexical_queries.is_empty() {
+            return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
+        }
+        let futures = lexical_queries
+            .iter()
+            .filter(|q| !q.trim().is_empty())
+            .take(MAX_PAIR_QUERIES)
+            .map(|q| {
+                lexical_pair_search(pool, owners, &all_leaves, q.as_str(), pair_limit, filter)
+            });
+        futures_util::future::try_join_all(futures).await
+    };
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
-    let (dense_groups, lexical, stem, title, title_dense) = if lexical_stem {
+    let (dense_groups, lexical, stem, title, title_dense, pairs) = if lexical_stem {
         let stem_fut = async {
             if lexical_and {
                 lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true).await
@@ -794,13 +825,24 @@ async fn search_pass(
                 lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
             }
         };
-        let (dense, lexical, stem, title, title_dense) =
-            tokio::join!(dense_fut, lex_fut, stem_fut, title_fut, title_dense_fut);
-        (dense?, lexical?, Some(stem?), title?, title_dense?)
+        let (dense, lexical, stem, title, title_dense, pairs) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            stem_fut,
+            title_fut,
+            title_dense_fut,
+            pair_lists_fut
+        );
+        (dense?, lexical?, Some(stem?), title?, title_dense?, pairs?)
     } else {
-        let (dense, lexical, title, title_dense) =
-            tokio::join!(dense_fut, lex_fut, title_fut, title_dense_fut);
-        (dense?, lexical?, None, title?, title_dense?)
+        let (dense, lexical, title, title_dense, pairs) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            title_fut,
+            title_dense_fut,
+            pair_lists_fut
+        );
+        (dense?, lexical?, None, title?, title_dense?, pairs?)
     };
 
     let mut group_searches: Vec<GroupSearch> = Vec::with_capacity(dense_groups.len());
@@ -864,6 +906,18 @@ async fn search_pass(
         }
         lists.push(td.iter().map(|(id, _)| *id).collect());
         weights.push(TITLE_DENSE_WEIGHT);
+    }
+    // Pair-AND lexical lists from expansion search queries: a selective list lands answer chunks
+    // that dense and title matches rank far outside a small rerank window.
+    for pair in pairs {
+        if pair.is_empty() {
+            continue;
+        }
+        for (id, score) in &pair {
+            lexical_by.entry(*id).or_insert(*score);
+        }
+        lists.push(pair.iter().map(|(id, _)| *id).collect());
+        weights.push(PAIR_LIST_WEIGHT);
     }
     Ok(PassResult {
         group_searches,

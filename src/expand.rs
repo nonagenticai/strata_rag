@@ -28,8 +28,8 @@ pub const EXPAND_MAX_TOKENS: u32 = 600;
 pub const MAX_VARIANT_CHARS: usize = 2000;
 
 const EXPAND_PROMPT: &str = "Given a user search query, output a JSON object with:
-  \"hyde_passage\": a short hypothetical paragraph that would directly answer the query as if it were an excerpt from a document.
-  \"rewrites\": three alternative phrasings of the query that preserve intent but vary vocabulary.
+  \"hyde_passage\": a short hypothetical excerpt from a document that directly answers the query, written in likely document vocabulary (names, configuration keys, regions, dates).
+  \"rewrites\": three short keyword search queries (5-14 words each) that a document answering the query would contain. Use likely exact names, configuration keys, region codes, dates, product terms and technical synonyms; make one look like a plausible document title.
 
 Output strict JSON. No prose outside the JSON object.
 
@@ -142,9 +142,9 @@ mod tests {
         assert_eq!(m[0].role, "user");
         assert!(
             m[0].content
-                .contains("\"hyde_passage\": a short hypothetical paragraph")
+                .contains("\"hyde_passage\": a short hypothetical excerpt")
         );
-        assert!(m[0].content.contains("three alternative phrasings"));
+        assert!(m[0].content.contains("three short keyword search queries"));
         assert!(m[0].content.ends_with("Query: who wrote Dune?\n"));
     }
 

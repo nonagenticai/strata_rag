@@ -729,6 +729,70 @@ pub async fn lexical_cascade_search(
     Ok(Vec::new())
 }
 
+/// Ceiling on distinct content lexemes one pair search expands: 10 lexemes form at most 45 AND
+/// pairs, each a selective, index-fast match.
+const LEXICAL_PAIR_MAX_LEXEMES: i64 = 10;
+/// Chunks fetched per AND pair before union and OR rescoring. An unordered `LIMIT` lets the GIN
+/// bitmap scan stop after this many matches instead of ranking every match of a common pair.
+const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 200;
+
+/// Large-corpus lexical search over all AND pairs of the query's content lexemes: every pair is
+/// matched (selective and index-fast), the union is rescored by the OR of all lexemes, and the
+/// best `limit` chunks are returned. Unlike the cascade, a full-AND miss does not hide a document
+/// that matches a useful subset of terms. No chunk filters are applied (returns empty when a
+/// filter is set); the unfiltered path is the flat corpus search.
+const LEXICAL_PAIR_SQL: &str = "WITH lex AS ( \
+    SELECT l FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS l \
+    WHERE to_tsvector('english', l) <> ''::tsvector \
+    GROUP BY l ORDER BY length(l) DESC, l LIMIT $4 \
+), pairs AS ( \
+    SELECT quote_literal(a.l) || ' & ' || quote_literal(b.l) AS tsq \
+    FROM lex a JOIN lex b ON a.l < b.l \
+), scoped AS MATERIALIZED ( \
+    SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($5) \
+), hits AS ( \
+    SELECT c.id FROM pairs p CROSS JOIN LATERAL ( \
+        SELECT c.id FROM chunks c \
+        WHERE c.store_id IN (SELECT id FROM scoped) \
+          AND c.tsv @@ to_tsquery('simple', p.tsq) \
+        LIMIT $6 \
+    ) c \
+), u AS (SELECT DISTINCT id FROM hits), \
+orq AS ( \
+    SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM lex ORDER BY l), ' | '), '')::tsquery AS t \
+) \
+SELECT u.id, ts_rank_cd(c.tsv, orq.t) AS r \
+FROM u JOIN chunks c ON c.id = u.id CROSS JOIN orq \
+WHERE orq.t IS NOT NULL \
+ORDER BY r DESC, u.id \
+LIMIT $3";
+
+/// Pair-AND lexical candidates for `text` over `leaves`, owner-scoped; empty when a document
+/// filter is set (the filtered path keeps the existing filtered statements).
+pub async fn lexical_pair_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || text.trim().is_empty() || !filter.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let rows: Vec<(Uuid, f32)> = sqlx::query_as(LEXICAL_PAIR_SQL)
+        .bind(text)
+        .bind(leaves)
+        .bind(limit)
+        .bind(LEXICAL_PAIR_MAX_LEXEMES)
+        .bind(&owners)
+        .bind(LEXICAL_PAIR_PER_PAIR_LIMIT)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
 /// Above this many searched leaves the title-dense search uses the global ANN statement (an
 /// unfiltered inner scan, then leaf / owner / filter scoping in the outer query); at or below it
 /// the direct filtered statement lets the planner scan the searched leaves.
