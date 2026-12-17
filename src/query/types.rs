@@ -38,6 +38,12 @@ pub struct QueryRequest {
     pub max_leaves: Option<usize>,
     #[serde(default = "d_min_score")]
     pub min_score: f32,
+    /// Drop results whose cross-encoder rerank score is below this value (within [0, 1]).
+    /// Absent: the deployment's `STRATA_MIN_RERANK_SCORE` applies (`0` = no cutoff). `top_k` then
+    /// stays a ceiling: a query may return fewer results, or none, when every candidate scores
+    /// below the cutoff. Applied to the raw rerank score, before platform precedence penalties.
+    #[serde(default)]
+    pub min_rerank_score: Option<f32>,
     /// Route from this store (one tree). At most one of `root_id` / `root_ids` / `leaf_ids`; none
     /// of them = the tenant's only root (several roots: 409 `ambiguous_root`, D90).
     #[serde(default)]
@@ -114,6 +120,7 @@ impl QueryRequest {
             beam: d_beam(),
             max_leaves: None,
             min_score: d_min_score(),
+            min_rerank_score: None,
             root_id: None,
             root_ids: None,
             leaf_ids: None,

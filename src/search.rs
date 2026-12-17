@@ -416,6 +416,7 @@ pub async fn search_groups_ef(
         &[],
         false,
         DocRerankOpts::OFF,
+        0.0,
     )
     .await
 }
@@ -443,6 +444,7 @@ pub async fn search_groups_ef_with_pool(
     lexical_queries: &[String],
     llm_rerank: bool,
     doc_rerank: DocRerankOpts,
+    min_rerank_score: f32,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     let supplied = groups.len();
     let groups: Vec<DenseGroup<'_>> = groups
@@ -756,6 +758,10 @@ pub async fn search_groups_ef_with_pool(
         candidates =
             doc_rerank_refine(pool, owners, inf, q_text, candidates, prec, doc_rerank).await;
     }
+    // Relevance cutoff (`min_rerank_score`): drop candidates below the threshold (and the
+    // un-reranked tail) after the document refinement, before the top_k cut, so `top_k` is a
+    // ceiling rather than a quota.
+    candidates = retain_min_rerank(candidates, min_rerank_score);
     let mut llm_chosen = false;
     if llm_rerank && !llm_shortlist.is_empty() {
         match llm_select_documents(inf, q_text, &llm_shortlist).await {
@@ -1632,6 +1638,19 @@ async fn rerank_batched(
     Ok(scores)
 }
 
+/// Keeps candidates whose cross-encoder rerank score is at least `min` (0.0 = no cutoff: every
+/// candidate is kept, exactly as before). A candidate without a rerank score (the un-reranked
+/// tail) is dropped when a cutoff is set: it is not known to be relevant.
+fn retain_min_rerank(candidates: Vec<ScoredChunk>, min: f32) -> Vec<ScoredChunk> {
+    if min <= 0.0 {
+        return candidates;
+    }
+    candidates
+        .into_iter()
+        .filter(|c| c.scores.rerank.is_some_and(|s| s >= min))
+        .collect()
+}
+
 /// `precedence::apply` (which cuts to `top_k` itself, so the near-duplicate dedup only counts
 /// tenant hits that are kept) when there is a precedence and at least one platform row; else
 /// `hits` cut to `top_k` (a tenant-only search keeps exactly its pre-platform order).
@@ -1911,5 +1930,25 @@ mod tests {
         let out = select_document_ranked(hits, 3, 1);
         let ids: Vec<Uuid> = out.iter().map(|c| c.chunk.chunk_id).collect();
         assert_eq!(ids, vec![id(31), id(11), id(21)]);
+    }
+
+    #[test]
+    fn retain_min_rerank_zero_keeps_everything_and_drops_below_the_cutoff() {
+        let candidates = vec![
+            scored_chunk(1, 1, Some(0.9)),
+            scored_chunk(2, 2, Some(0.8)),
+            scored_chunk(3, 3, Some(0.5)),
+            scored_chunk(4, 4, None),
+        ];
+        let kept = retain_min_rerank(candidates.clone(), 0.0);
+        assert_eq!(kept.len(), 4, "0.0 is no cutoff: unchanged");
+        let kept = retain_min_rerank(candidates.clone(), 0.8);
+        let ids: Vec<Uuid> = kept.iter().map(|c| c.chunk.chunk_id).collect();
+        assert_eq!(
+            ids,
+            vec![id(1), id(2)],
+            "the value equal to the cutoff is kept"
+        );
+        assert!(retain_min_rerank(candidates, 0.95).is_empty());
     }
 }

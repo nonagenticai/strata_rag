@@ -329,3 +329,20 @@ fn routing_info_omits_absent_fallback() {
         serde_json::json!({"mode_used": "embed", "leaves": [], "laya_consulted": false})
     );
 }
+
+#[test]
+fn min_rerank_score_is_validated() {
+    let ok: QueryRequest =
+        serde_json::from_value(serde_json::json!({"query": "x", "min_rerank_score": 0.8})).unwrap();
+    assert!(validate(&ok).is_ok());
+    for bad in [
+        serde_json::json!({"query": "x", "min_rerank_score": 1.5}),
+        serde_json::json!({"query": "x", "min_rerank_score": -0.1}),
+    ] {
+        let r: QueryRequest = serde_json::from_value(bad.clone()).unwrap();
+        assert!(
+            matches!(validate(&r), Err(StrataError::InvalidInput(_))),
+            "{bad}"
+        );
+    }
+}

@@ -174,6 +174,10 @@ pub struct Config {
     /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
     /// query, as if the request set `graph: true`.
     pub graph_augment: bool,
+    /// `STRATA_MIN_RERANK_SCORE` (default 0.0, within [0, 1]): when above 0, results whose
+    /// cross-encoder rerank score is below this value are dropped for every query that does not
+    /// set its own `min_rerank_score` (`top_k` stays a ceiling).
+    pub min_rerank_score: f32,
     /// `STRATA_DOC_RERANK` (default false): document-level rerank refinement for every query —
     /// the top documents by best-chunk score are re-scored over up to `doc_rerank_chunks` of
     /// their chunks, and results are ranked one document at a time by the document's best chunk
@@ -250,6 +254,7 @@ impl fmt::Debug for Config {
                 &self.ask_document_context_max_chars,
             )
             .field("graph_augment", &self.graph_augment)
+            .field("min_rerank_score", &self.min_rerank_score)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
@@ -386,6 +391,7 @@ impl Config {
                 "160000",
             )?,
             graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
+            min_rerank_score: parse(env, "STRATA_MIN_RERANK_SCORE", "0.0")?,
             doc_rerank: parse(env, "STRATA_DOC_RERANK", "false")?,
             doc_rerank_docs: parse(
                 env,
@@ -438,6 +444,12 @@ impl Config {
                 "STRATA_CANDIDATE_POOL must be within [1, {}], got {}",
                 crate::search::MAX_CANDIDATES,
                 self.candidate_pool
+            )));
+        }
+        if !self.min_rerank_score.is_finite() || !(0.0..=1.0).contains(&self.min_rerank_score) {
+            return Err(config_err(format!(
+                "STRATA_MIN_RERANK_SCORE must be within [0, 1], got {}",
+                self.min_rerank_score
             )));
         }
         if self.doc_rerank_docs > crate::search::DOC_RERANK_MAX_DOCS {

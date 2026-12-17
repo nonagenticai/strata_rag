@@ -147,6 +147,7 @@ def body_for(args: argparse.Namespace, question: str) -> dict[str, Any]:
         ("max_leaves", args.max_leaves),
         ("beam", args.beam),
         ("min_score", args.min_score),
+        ("min_rerank_score", args.min_rerank_score),
         ("max_chunks_per_document", args.max_chunks_per_document),
         ("rerank_candidates", args.rerank_candidates),
         ("candidate_pool", args.candidate_pool),
@@ -298,6 +299,7 @@ def summarize(
             "max_leaves": args.max_leaves,
             "max_chunks_per_document": args.max_chunks_per_document,
             "rerank_candidates": args.rerank_candidates,
+            "min_rerank_score": args.min_rerank_score,
             "candidate_pool": args.candidate_pool,
             "ef_search": args.ef_search,
             "exact_scan_max_chunks": args.exact_scan_max_chunks,
@@ -341,6 +343,12 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-leaves", type=int, default=None)
     ap.add_argument("--beam", type=int, default=None)
     ap.add_argument("--min-score", type=float, default=None)
+    ap.add_argument(
+        "--min-rerank-score",
+        type=float,
+        default=None,
+        help="drop results whose rerank score is below this value (0..1; server default 0)",
+    )
     ap.add_argument("--max-chunks-per-document", type=int, default=1)
     ap.add_argument("--rerank-candidates", type=int, default=None)
     ap.add_argument("--candidate-pool", type=int, default=None)
