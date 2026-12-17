@@ -174,6 +174,10 @@ pub struct Config {
     /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
     /// query, as if the request set `graph: true`.
     pub graph_augment: bool,
+    /// `STRATA_SHORT_ANSWER_EXTRACT` (default false): after generation, one bounded chat call
+    /// extracts the minimal short-answer span from the prose answer
+    /// (`crate::ask::refine_short_answer`); the prose body is always kept.
+    pub short_answer_extract: bool,
 }
 
 impl fmt::Debug for Config {
@@ -235,6 +239,7 @@ impl fmt::Debug for Config {
                 &self.ask_document_context_max_chars,
             )
             .field("graph_augment", &self.graph_augment)
+            .field("short_answer_extract", &self.short_answer_extract)
             .finish()
     }
 }
@@ -367,6 +372,7 @@ impl Config {
                 "160000",
             )?,
             graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
+            short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
         };
         cfg.validate()?;
         Ok(cfg)

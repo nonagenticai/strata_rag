@@ -25,11 +25,15 @@ pub const PLAN_TIMEOUT: Duration = Duration::from_secs(120);
 
 const PLAN_PROMPT: &str = "You are a careful research assistant. Given numbered sources and a \
 question, plan the reasoning steps needed to answer it. Break the question into the minimal \
-ordered steps (at most 3) that together cover every part of it. For each step, answer it strictly \
-from the sources, naming the source number and citing every source it relies on; if a step cannot \
-be answered from the sources, still state the exact sub-question needed as a specific search query \
-(it will be looked up) and set its answer to null. Do not answer the question itself as a final \
-answer. Output strict JSON with this shape and no prose outside it: \
+ordered steps (at most 3) that together cover every part of it. For a bridge question — one that \
+first identifies an intermediate entity (a person, work, team, place, award or event) and then \
+asks something about what is linked to it — make finding that intermediate entity its own step, \
+and phrase the next step's question using its answer. For a comparison question (A or B), make \
+one step per compared item that asks for the fact to compare, then compare them. For each step, \
+answer it strictly from the sources, naming the source number and citing every source it relies \
+on; if a step cannot be answered from the sources, still state the exact sub-question needed as a \
+specific search query (it will be looked up) and set its answer to null. Do not answer the \
+question itself as a final answer. Output strict JSON with this shape and no prose outside it: \
 {\"steps\":[{\"question\":\"...\",\"answer\":\"...\" or null}]}";
 
 /// Which ask strategy a request selected.
