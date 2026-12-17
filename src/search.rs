@@ -1328,7 +1328,7 @@ async fn search_pass(
         all_short &= id_lists.iter().all(|l| (l.len() as i64) < limit);
         // The first list is the original question's own signal; weight it strongly so a rare
         // hit at rank 57 of the original pair list is not buried under multi-query common hits.
-        let first_weight = if is_strong { 4.0_f32 } else { 2.0_f32 };
+        let first_weight = if is_strong { 6.0_f32 } else { 2.0_f32 };
         let mut merged_scores: HashMap<Uuid, f32> = HashMap::new();
         for (i, list) in id_lists.iter().enumerate() {
             let w = if i == 0 { first_weight } else { 1.0 };
