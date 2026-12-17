@@ -721,10 +721,10 @@ impl Engine {
             None => None,
             Some((Ok(e), ms)) => {
                 lexical_queries = e.rewrites.clone();
-                // Dense search takes the question + the HyDE excerpt; the keyword rewrites are
-                // used by the lexical, title and pair-AND lists, so embedding them again as
-                // dense vectors would triple the expensive ANN scans for little recall gain.
-                let dense_texts = vec![e.hyde_passage.clone()];
+                // Dense search embeds the HyDE excerpt and all keyword rewrites: a rewrite that
+                // names the document's own vocabulary lands the gold chunk at dense rank 1 where
+                // the paraphrased question alone ranks it thousands deep.
+                let dense_texts = e.variants();
                 let variants = futures_util::future::try_join_all(groups.iter().map(|g| {
                     self.query_cache
                         .embed_queries_for(tenant, g.owner, &g.inf, dense_texts.clone())
