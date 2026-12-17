@@ -171,6 +171,7 @@ class StrataClient:
         rerank_candidates: int | None = None,
         candidate_pool: int | None = None,
         expand: bool = False,
+        llm_rerank: bool = False,
         graph: bool = False,
         max_leaves: int | None = None,
         instructions: str | None = None,
@@ -194,6 +195,8 @@ class StrataClient:
         )
         if expand:
             body["expand"] = True
+        if llm_rerank:
+            body["llm_rerank"] = True
         if graph:
             body["graph"] = True
         if instructions is not None:
@@ -215,6 +218,7 @@ class StrataClient:
         rerank_candidates: int | None = None,
         candidate_pool: int | None = None,
         expand: bool = False,
+        llm_rerank: bool = False,
         graph: bool = False,
         max_leaves: int | None = None,
     ) -> dict[str, Any]:
@@ -235,6 +239,8 @@ class StrataClient:
         )
         if expand:
             body["expand"] = True
+        if llm_rerank:
+            body["llm_rerank"] = True
         if graph:
             body["graph"] = True
         return (await self._req("POST", "/api/query", json=body)).json()

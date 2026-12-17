@@ -124,6 +124,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="query expansion (HyDE + rewrites) on /api/query and /api/ask",
     )
     ap.add_argument(
+        "--llm-rerank",
+        action="store_true",
+        help="listwise LLM document selection on /api/query and /api/ask",
+    )
+    ap.add_argument(
         "--graph",
         action="store_true",
         help="query-time graph augmentation (QueryRequest.graph) on /api/query and /api/ask",
@@ -652,6 +657,7 @@ async def answer_one(
             "rerank_candidates": args.rerank_candidates,
             "candidate_pool": args.candidate_pool,
             "expand": args.expand,
+            "llm_rerank": args.llm_rerank,
             "graph": args.graph,
             "max_leaves": args.max_leaves,
         }
@@ -835,6 +841,7 @@ async def run_async(
         "rerank_candidates": args.rerank_candidates,
         "candidate_pool": args.candidate_pool,
         "expand": args.expand,
+        "llm_rerank": args.llm_rerank,
         "graph": args.graph,
         "max_leaves": args.max_leaves,
         # The strategy the request named (None = the server's configured default). The effective
