@@ -4,7 +4,7 @@ Merged main `6891330` (`#124` title-embedding retrieval leg, candidate pool ceil
 `strata backfill-titles`; on top of `#123` flat route, short answers, Rust/Postgres entity graph
 with typed relations), image `ghcr.io/nonagenticai/strata-rag:sha-6891330`
 (`sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5`). Ephemeral bench
-stack in namespace `strata-rag` on strato-server (`pg-bench` restored full ERB corpus with
+stack in namespace `strata-rag` (ephemeral benchmark stack) (`pg-bench` restored full ERB corpus with
 `documents.title_embedding` backfilled for 513,565 documents via binary COPY of the title
 vectors, `strata-bench`, `ir-proxy`); tenant `00000000-0000-7000-8000-0000000000d1`, fresh stores,
 auth off, concurrency 4, top_k 10, hybrid leaf scope, max_tokens 800, strategy `multi_hop`,

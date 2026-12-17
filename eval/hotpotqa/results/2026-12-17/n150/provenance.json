@@ -4,7 +4,7 @@
   "merged_pr": 124,
   "image": "ghcr.io/nonagenticai/strata-rag:sha-6891330",
   "image_digest": "sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5",
-  "bench_stack": "ephemeral namespace strata-rag on strato-server: pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus + title_embedding backfill), strata-bench (this image), ir-proxy; auth off; tenant 00000000-0000-7000-8000-0000000000d1",
+  "bench_stack": "ephemeral namespace strata-rag (benchmark stack): pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus + title_embedding backfill), strata-bench (this image), ir-proxy; auth off; tenant 00000000-0000-7000-8000-0000000000d1",
   "server_env": {
     "STRATA_ASK_STRATEGY": "multi_hop",
     "STRATA_RERANK_CANDIDATES": "20",

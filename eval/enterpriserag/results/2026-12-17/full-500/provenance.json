@@ -7,7 +7,7 @@
   "image_digest": "sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5",
   "bench_stack": {
     "namespace": "strata-rag",
-    "node": "strato-server",
+    "node": "ephemeral benchmark cluster node",
     "components": [
       "pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus)",
       "strata-bench (this image, env STRATA_ASK_STRATEGY=multi_hop STRATA_RERANK_CANDIDATES=20 STRATA_HIERARCHICAL_RERANK_CANDIDATES=150 STRATA_CANDIDATE_POOL=4000 STRATA_ASK_EXPAND_DOCUMENTS=true)",

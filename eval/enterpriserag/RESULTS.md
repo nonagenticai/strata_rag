@@ -4,7 +4,7 @@ Merged main `6891330` (`#124` document title-embedding retrieval leg, candidate 
 4000, `strata backfill-titles`; on top of `#123` flat route, short answers, Rust/Postgres entity
 graph with typed relations), image `ghcr.io/nonagenticai/strata-rag:sha-6891330`
 (`sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5`). Bench stack in
-namespace `strata-rag` on strato-server: `pg-bench` (restored 511,794-doc / 1,772-leaf /
+namespace `strata-rag` (ephemeral benchmark stack): `pg-bench` (restored 511,794-doc / 1,772-leaf /
 2,511,180-chunk store `01a2798c-d01b-7746-8162-472cf1628159`, tenant
 `00000000-0000-7000-8000-0000000000b1`), `strata-bench`, `ir-proxy`. No re-ingest: 511,957
 checkpoint records resumed, 0 created. Stored schema additions used in this run: migration 0036
