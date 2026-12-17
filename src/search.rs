@@ -61,7 +61,7 @@ const TITLE_LIST_LIMIT: i64 = 512;
 /// so it votes above the broad dense/title lists.
 const PAIR_LIST_WEIGHT: f32 = 2.0;
 /// Chunks returned by one pair-AND lexical list before fusion.
-const PAIR_LIST_LIMIT: usize = 500;
+const PAIR_LIST_LIMIT: usize = 1000;
 /// Most expansion search queries turned into pair-AND lexical lists per search.
 const MAX_PAIR_QUERIES: usize = 3;
 /// Rows each expansion query's title-lexical list may contribute to fusion.

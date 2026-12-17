@@ -731,7 +731,7 @@ pub async fn lexical_cascade_search(
 
 /// Ceiling on distinct content lexemes one pair search expands: 10 lexemes form at most 45 AND
 /// pairs, each a selective, index-fast match.
-const LEXICAL_PAIR_MAX_LEXEMES: i64 = 6;
+const LEXICAL_PAIR_MAX_LEXEMES: i64 = 12;
 /// Chunks fetched per AND pair before union and OR rescoring. An unordered `LIMIT` lets the GIN
 /// bitmap scan stop after this many matches instead of ranking every match of a common pair.
 const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 200;
@@ -751,21 +751,19 @@ const LEXICAL_PAIR_SQL: &str = "WITH lex AS ( \
 ), scoped AS MATERIALIZED ( \
     SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($5) \
 ), hits AS ( \
-    SELECT c.id FROM pairs p CROSS JOIN LATERAL ( \
+    SELECT p.tsq, c.id FROM pairs p CROSS JOIN LATERAL ( \
         SELECT c.id FROM chunks c \
         WHERE c.store_id IN (SELECT id FROM scoped) \
           AND c.tsv @@ to_tsquery('simple', p.tsq) \
         LIMIT $6 \
     ) c \
-), u AS (SELECT DISTINCT id FROM hits), \
-orq AS ( \
-    SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM lex ORDER BY l), ' | '), '')::tsquery AS t \
+), sizes AS ( \
+    SELECT tsq, count(*) AS n FROM hits GROUP BY tsq \
+), u AS ( \
+    SELECT id, sum(CASE WHEN n < $6 THEN 3.0 ELSE 1.0 END)::float4 AS r \
+    FROM hits JOIN sizes USING (tsq) GROUP BY id \
 ) \
-SELECT u.id, ts_rank_cd(c.tsv, orq.t) AS r \
-FROM u JOIN chunks c ON c.id = u.id CROSS JOIN orq \
-WHERE orq.t IS NOT NULL \
-ORDER BY r DESC, u.id \
-LIMIT $3";
+SELECT id, r FROM u ORDER BY r DESC, id LIMIT $3";
 
 /// Pair-AND lexical candidates for `text` over `leaves`, owner-scoped; empty when a document
 /// filter is set (the filtered path keeps the existing filtered statements).
