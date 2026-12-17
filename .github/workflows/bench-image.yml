@@ -4,6 +4,8 @@
 name: bench-image
 
 on:
+  push:
+    branches: ["lane/retrieval-phase2"]
   workflow_dispatch:
 
 permissions:
