@@ -87,6 +87,15 @@ const TITLE_OR_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple
 const TITLE_CASCADE_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', $1)) AS r FROM documents d WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', $1) ORDER BY r DESC LIMIT $3";
 const TITLE_CASCADE_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', $1)) AS r FROM documents d WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY r DESC LIMIT $3";
 
+// Document-title dense statements (migration 0036): nearest `documents.title_embedding` vectors,
+// mapped to each document's lowest-`ord` chunk. `$1` query vector, `$2` leaves, `$3` limit (the
+// global statement's is the inner overfetch), `$4` owners, `$5`/`$6` optional source_id / metadata
+// filters. The direct statement is for a small leaf set (the planner can exact-scan it); the global
+// statement is the unfiltered ANN inner scan + outer leaf/owner/filter scoping pattern of
+// `DENSE_GLOBAL_SQL`, for a corpus-wide leaf set. `NULL` title embeddings are skipped.
+const TITLE_DENSE_DIRECT_SQL: &str = "WITH r AS MATERIALIZED (SELECT d.id, d.title_embedding <=> $1 AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.title_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY d.title_embedding <=> $1 LIMIT $3) SELECT c.id, 1 - r.dist AS sim FROM r JOIN LATERAL (SELECT id FROM chunks WHERE document_id = r.id ORDER BY ord, id LIMIT 1) c ON true ORDER BY r.dist, c.id";
+const TITLE_DENSE_GLOBAL_SQL: &str = "WITH cand AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.metadata, d.title_embedding <=> $1 AS dist FROM documents d WHERE d.title_embedding IS NOT NULL ORDER BY d.title_embedding <=> $1 LIMIT $3) SELECT c.id, 1 - cand.dist AS sim FROM cand JOIN stores s ON s.id = cand.store_id JOIN LATERAL (SELECT id FROM chunks WHERE document_id = cand.id ORDER BY ord, id LIMIT 1) c ON true WHERE cand.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR cand.source_id = ANY($5)) AND ($6::jsonb IS NULL OR cand.metadata @> $6) ORDER BY cand.dist, c.id LIMIT $7";
+
 // The chunk's document-level provenance rides along in the same query (no per-hit lookup), with
 // its store's owner and the document's `topic_keys` for precedence (`crate::precedence`).
 // Owner-scoped like the searches: another tenant's chunk ids return no rows.
@@ -720,6 +729,88 @@ pub async fn lexical_cascade_search(
     Ok(Vec::new())
 }
 
+/// Above this many searched leaves the title-dense search uses the global ANN statement (an
+/// unfiltered inner scan, then leaf / owner / filter scoping in the outer query); at or below it
+/// the direct filtered statement lets the planner scan the searched leaves.
+pub const TITLE_DENSE_GLOBAL_MIN_LEAVES: usize = 64;
+
+/// Which statement the title-dense leg runs for a searched leaf set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleDenseScope {
+    Direct,
+    Global,
+}
+
+/// The title-dense scope for `leaf_count` searched leaves.
+pub fn title_dense_scope(leaf_count: usize) -> TitleDenseScope {
+    if leaf_count > TITLE_DENSE_GLOBAL_MIN_LEAVES {
+        TitleDenseScope::Global
+    } else {
+        TitleDenseScope::Direct
+    }
+}
+
+/// The SQL statement the title-dense search runs for `leaf_count` searched leaves.
+pub fn title_dense_sql(leaf_count: usize) -> &'static str {
+    match title_dense_scope(leaf_count) {
+        TitleDenseScope::Direct => TITLE_DENSE_DIRECT_SQL,
+        TitleDenseScope::Global => TITLE_DENSE_GLOBAL_SQL,
+    }
+}
+
+/// (chunk_id, cosine similarity), best first, at most `limit`, for the lowest-`ord` chunk of each
+/// `owners`' document in `leaves` whose `title_embedding` is closest to the original query vector
+/// `q_vec` (migration 0036). Applies `filter.source_ids` / `filter.metadata`; documents with a
+/// NULL title embedding are skipped. Only positive similarities are returned: an orthogonal or
+/// opposite title vector is not a match and must not inject an arbitrary row into the RRF fusion.
+/// The scope is chosen by `title_dense_scope(leaves.len())`; the global path overfetches the inner
+/// ANN scan by 2x before the outer scope/filter cut, like `dense_global_search`.
+pub async fn title_dense_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    q_vec: &[f32],
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let global = title_dense_scope(leaves.len()) == TitleDenseScope::Global;
+    let mut tx = pool.begin().await?;
+    set_hnsw_scan(&mut tx, DEFAULT_EF_SEARCH).await?;
+    let rows: Vec<(Uuid, f64)> = if global {
+        let inner = limit.saturating_mul(2);
+        sqlx::query_as::<_, (Uuid, f64)>(TITLE_DENSE_GLOBAL_SQL)
+            .bind(Vector::from(q_vec.to_vec()))
+            .bind(leaves)
+            .bind(inner)
+            .bind(&owners)
+            .bind(filter.source_ids.as_deref())
+            .bind(filter.metadata.as_ref().map(Json))
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await?
+    } else {
+        sqlx::query_as::<_, (Uuid, f64)>(TITLE_DENSE_DIRECT_SQL)
+            .bind(Vector::from(q_vec.to_vec()))
+            .bind(leaves)
+            .bind(limit)
+            .bind(&owners)
+            .bind(filter.source_ids.as_deref())
+            .bind(filter.metadata.as_ref().map(Json))
+            .fetch_all(&mut *tx)
+            .await?
+    };
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, sim)| *sim > 0.0)
+        .map(|(id, sim)| (id, sim as f32))
+        .collect())
+}
+
 /// Document-title lexical search: the same OR list (small leaf sets) or AND cascade (large leaf
 /// sets) over `documents.title || documents.source` via the expression GIN index. Returns one
 /// result per matched document (its lowest-`ord` chunk), in title-rank order.
@@ -855,5 +946,23 @@ mod tests {
             "a 2-chunk leaf is too large"
         );
         assert_eq!(exact_buckets(&[], 10), Some(vec![]));
+    }
+
+    #[test]
+    fn title_dense_scope_switches_to_global_past_the_leaf_threshold() {
+        assert_eq!(title_dense_scope(0), TitleDenseScope::Direct);
+        assert_eq!(
+            title_dense_scope(TITLE_DENSE_GLOBAL_MIN_LEAVES),
+            TitleDenseScope::Direct
+        );
+        assert_eq!(
+            title_dense_scope(TITLE_DENSE_GLOBAL_MIN_LEAVES + 1),
+            TitleDenseScope::Global
+        );
+        assert_eq!(title_dense_sql(1), TITLE_DENSE_DIRECT_SQL);
+        assert_eq!(
+            title_dense_sql(TITLE_DENSE_GLOBAL_MIN_LEAVES + 1),
+            TITLE_DENSE_GLOBAL_SQL
+        );
     }
 }

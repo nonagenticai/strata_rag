@@ -82,6 +82,7 @@ fn engine_commands_require_a_valid_tenant() {
             &["strata", "query", "q"],
             &["strata", "ask", "q"],
             &["strata", "bench"],
+            &["strata", "backfill-titles"],
             &["strata", "reembed", "--store", "root"],
             &["strata", "eval", "--load", "t.json"],
         ] {
@@ -488,6 +489,54 @@ fn parses_reembed() {
         other => panic!("unexpected {other:?}"),
     }
     assert!(Cli::try_parse_from(["strata", "reembed", "--tenant", TENANT]).is_err());
+}
+
+#[test]
+fn parses_backfill_titles() {
+    match parse(&[
+        "strata",
+        "backfill-titles",
+        "--store",
+        "library/science",
+        "--batch-size",
+        "64",
+    ])
+    .command
+    {
+        Command::BackfillTitles {
+            tenant: TenantArg { tenant: t },
+            store,
+            batch_size,
+        } => {
+            assert_eq!(t, tenant());
+            assert_eq!(store.as_deref(), Some("library/science"));
+            assert_eq!(batch_size, 64);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match parse(&["strata", "backfill-titles"]).command {
+        Command::BackfillTitles {
+            tenant: TenantArg { tenant: t },
+            store,
+            batch_size,
+        } => {
+            assert_eq!(t, tenant());
+            assert_eq!(store, None);
+            assert_eq!(batch_size, crate::backfill::DEFAULT_BACKFILL_BATCH);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(
+        Cli::try_parse_from([
+            "strata",
+            "backfill-titles",
+            "--batch-size",
+            "many",
+            "--tenant",
+            TENANT
+        ])
+        .is_err()
+    );
 }
 
 #[test]

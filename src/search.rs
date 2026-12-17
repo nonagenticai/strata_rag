@@ -13,7 +13,7 @@ use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
     choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
     leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_search,
-    lexical_stem_search, title_lexical_search, total_content_chunks,
+    lexical_stem_search, title_dense_search, title_lexical_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -25,7 +25,7 @@ pub const CANDIDATES: usize = 50;
 /// Hard ceiling on the fused candidate pool and rerank budget of one search. `CANDIDATES` stays
 /// the default pool (and `MAX_TOP_K`); a wider deployment budget (multi-leaf hierarchical routing)
 /// may grow the pool up to this bound.
-pub const MAX_CANDIDATES: usize = 1000;
+pub const MAX_CANDIDATES: usize = 4000;
 /// Most passages one rerank provider call carries. A rerank budget larger than this is split into
 /// batches of at most this many passages, so each provider call keeps the latency / timeout
 /// envelope of the default 20-passage search while the total candidate budget grows.
@@ -43,6 +43,8 @@ const MAX_EXACT_BUCKET_CHUNKS: i64 = 250_000;
 const LEXICAL_OR_MAX_CHUNKS: i64 = 50_000;
 /// RRF weight of the document-title lexical list: a title match is a strong relevance signal.
 const TITLE_LIST_WEIGHT: f32 = 1.0;
+/// RRF weight of the document-title dense list (`title || source` embedding, migration 0036).
+pub const TITLE_DENSE_WEIGHT: f32 = 1.0;
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 2;
@@ -60,13 +62,14 @@ const MAX_FILL_FETCH: usize = CANDIDATES * 32;
 const MAX_FILL_PASS_CEILING: usize = 12;
 /// Ceiling on the cumulative per-list SQL `LIMIT` one search may request across all its fill
 /// passes (`SUM(fill_limit)`). Each retry doubles its window, so with the default 50-row pool the
-/// ladder is 50 + 100 + 200 + 400 + 800 = 1,550 over at most five passes. Without this bound a tenant
+/// ladder starts 50 + 100 + 200 + 400 + 800 = 1,550 and continues in 1,600-row steps up to
+/// `MAX_FILL_TOTAL` (5,550), so a wide candidate pool fits one pass. Without this bound a tenant
 /// could ingest one huge repetitive document and force `MAX_FILL_PASS_CEILING` passes at
 /// `MAX_FILL_FETCH` rows each — up to 12 × 1,600 = 19,200 rows scanned per list on a capped query.
 /// The budget is what stops the loop when the cap keeps starving `top_k`: a document larger than
 /// 1,550 fetched ids still starves it. The search then returns the rows it did find within the
 /// budget (never an error); exclusion lists grow only by ids a completed pass actually fetched.
-pub const MAX_FILL_TOTAL: usize = 1_550;
+pub const MAX_FILL_TOTAL: usize = 5_550;
 /// RRF weight of the English-stemmed lexical list when `STRATA_LEXICAL_STEM` is on. Equal to the
 /// unstemmed lexical list's 1.0: it is a different matcher over the same query (stemmed vs exact
 /// lexeme), not a supplement of the same one, and a document matching both legitimately earns both
@@ -300,8 +303,8 @@ fn fill_pass_budget(top_k: usize, max_per_document: usize) -> usize {
 /// happens, further passes re-query excluding the chunk ids each completed pass fetched and append
 /// their fused order after the previous pass'. Each retry doubles its fetch window up to
 /// `MAX_FILL_FETCH`, but the per-list `LIMIT` summed across every pass is capped at
-/// `MAX_FILL_TOTAL` (1,550 rows; with the default 50-row pool that is
-/// 50 + 100 + 200 + 400 + 800 over at most five passes), so the
+/// `MAX_FILL_TOTAL` (5,550 rows; the default 50-row pool ladder is
+/// 50 + 100 + 200 + 400 + 800, then 1,600-row steps up to the budget), so the
 /// pass-count ceiling can never turn a tenant's one huge repetitive document into ~19,200 rows of
 /// dense/lexical scan per list. A document larger than that budget still starves `top_k`; the
 /// search returns the rows it found within the budget and never errors. With
@@ -771,9 +774,12 @@ async fn search_pass(
         filter,
         lexical_and,
     );
+    // Document-title dense list(s): each embedding-model group's original query vector against its
+    // leaves' `documents.title_embedding` (migration 0036). Empty lists are dropped.
+    let title_dense_fut = title_dense_lists(pool, owners, groups, limit, filter);
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
-    let (dense_groups, lexical, stem, title) = if lexical_stem {
+    let (dense_groups, lexical, stem, title, title_dense) = if lexical_stem {
         let stem_fut = async {
             if lexical_and {
                 lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true).await
@@ -781,11 +787,13 @@ async fn search_pass(
                 lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
             }
         };
-        let (dense, lexical, stem, title) = tokio::join!(dense_fut, lex_fut, stem_fut, title_fut);
-        (dense?, lexical?, Some(stem?), title?)
+        let (dense, lexical, stem, title, title_dense) =
+            tokio::join!(dense_fut, lex_fut, stem_fut, title_fut, title_dense_fut);
+        (dense?, lexical?, Some(stem?), title?, title_dense?)
     } else {
-        let (dense, lexical, title) = tokio::join!(dense_fut, lex_fut, title_fut);
-        (dense?, lexical?, None, title?)
+        let (dense, lexical, title, title_dense) =
+            tokio::join!(dense_fut, lex_fut, title_fut, title_dense_fut);
+        (dense?, lexical?, None, title?, title_dense?)
     };
 
     let mut group_searches: Vec<GroupSearch> = Vec::with_capacity(dense_groups.len());
@@ -837,6 +845,19 @@ async fn search_pass(
         lists.push(title.iter().map(|(id, _)| *id).collect());
         weights.push(TITLE_LIST_WEIGHT);
     }
+    // The title-dense list(s): one per non-empty embedding-model group whose title vectors match
+    // the query. Appended last, so a database with no title embeddings fuses exactly as before.
+    for td in title_dense {
+        if td.is_empty() {
+            continue;
+        }
+        all_short &= (td.len() as i64) < limit;
+        for (id, score) in &td {
+            lexical_by.entry(*id).or_insert(*score);
+        }
+        lists.push(td.iter().map(|(id, _)| *id).collect());
+        weights.push(TITLE_DENSE_WEIGHT);
+    }
     Ok(PassResult {
         group_searches,
         paths: paths_used,
@@ -846,6 +867,26 @@ async fn search_pass(
         lexical_by,
         all_short,
     })
+}
+
+/// One title-dense list per embedding-model group, each using that group's original query vector
+/// (`q_vecs[0]`, the question; expansion variants do not run this leg) and its own leaves. Empty
+/// lists are dropped so a database with no title embeddings adds no list to the fusion.
+async fn title_dense_lists(
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    groups: &[DenseGroup<'_>],
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<Vec<(Uuid, f32)>>> {
+    let lists = futures_util::future::try_join_all(groups.iter().filter_map(|g| {
+        let q_vec = g.q_vecs.first()?;
+        Some(title_dense_search(
+            pool, owners, g.leaves, q_vec, limit, filter,
+        ))
+    }))
+    .await?;
+    Ok(lists.into_iter().filter(|l| !l.is_empty()).collect())
 }
 
 /// The rerank budget and candidate pool of one search: `(rerank_budget, candidate_pool)`.
@@ -1000,7 +1041,7 @@ mod tests {
         assert_eq!(search_budget(100, 10, CANDIDATES), (100, 100));
         assert_eq!(search_budget(500, 10, CANDIDATES), (500, 500));
         assert_eq!(
-            search_budget(1500, 10, CANDIDATES),
+            search_budget(5000, 10, CANDIDATES),
             (MAX_CANDIDATES, MAX_CANDIDATES)
         );
         // A request may widen the candidate pool independently of the rerank budget.

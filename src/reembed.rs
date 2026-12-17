@@ -25,6 +25,7 @@ use uuid::Uuid;
 use crate::db::stores::{self, StoreRow};
 use crate::engine::{Engine, desc_text};
 use crate::error::{Result, StrataError};
+use crate::ingest::title_embed_text;
 use crate::tenant::Tenant;
 
 /// Default `--batch`: chunk texts handed to the embed provider lane per call (the lane itself
@@ -105,17 +106,23 @@ impl Engine {
         let members = subtree_depths(&rows, root);
         let by_id: HashMap<Uuid, &StoreRow> = rows.iter().map(|r| (r.id, r)).collect();
         let run = Uuid::now_v7();
+        // Document title vectors are staged in the same table under their own run id, so memory
+        // stays bounded by one batch and the final transaction can still switch everything at once.
+        let title_run = Uuid::now_v7();
         // rows of a run whose process died before it could clean up
         sqlx::query("DELETE FROM reembed_staging WHERE created_at < now() - interval '7 days'")
             .execute(&self.pool)
             .await?;
         let done = self
-            .reembed_staged(tenant, root, batch, run, &members, &by_id, &model, &inf)
+            .reembed_staged(
+                tenant, root, batch, run, title_run, &members, &by_id, &model, &inf,
+            )
             .await;
         if done.is_err() {
             // the transaction rolled back; drop this run's staged vectors (best effort)
-            if let Err(e) = sqlx::query("DELETE FROM reembed_staging WHERE run = $1")
-                .bind(run)
+            let runs = [run, title_run];
+            if let Err(e) = sqlx::query("DELETE FROM reembed_staging WHERE run = ANY($1)")
+                .bind(runs.as_slice())
                 .execute(&self.pool)
                 .await
             {
@@ -142,6 +149,7 @@ impl Engine {
         root: Uuid,
         batch: usize,
         run: Uuid,
+        title_run: Uuid,
         members: &[(Uuid, i32)],
         by_id: &HashMap<Uuid, &StoreRow>,
         model: &str,
@@ -189,6 +197,66 @@ impl Engine {
                     .zip(vecs)
                     .map(|((id, store_id, text), v)| (*id, *store_id, text.clone(), v)),
             );
+        }
+        // document title vectors: the same title || source text ingest embeds, staged under this
+        // run's title key (migration 0036; a document with a blank title and source keeps NULL)
+        let batch_i64 = i64::try_from(batch).unwrap_or(i64::MAX);
+        let mut title_doc_ids: Vec<Uuid> = Vec::new();
+        let mut blank_title_ids: Vec<Uuid> = Vec::new();
+        let mut staged_titles = 0usize;
+        let mut last_doc: Option<Uuid> = None;
+        loop {
+            let part: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, source, title FROM documents \
+                 WHERE store_id = ANY($1) AND ($2::uuid IS NULL OR id > $2) \
+                 ORDER BY id LIMIT $3",
+            )
+            .bind(member_ids.as_slice())
+            .bind(last_doc)
+            .bind(batch_i64)
+            .fetch_all(&self.pool)
+            .await?;
+            if part.is_empty() {
+                break;
+            }
+            let n = part.len();
+            last_doc = Some(part[n - 1].0);
+            let mut ids: Vec<Uuid> = Vec::new();
+            let mut texts: Vec<String> = Vec::new();
+            for (id, source, title) in part {
+                title_doc_ids.push(id);
+                match title_embed_text(title.as_deref(), &source) {
+                    Some(text) => {
+                        ids.push(id);
+                        texts.push(text);
+                    }
+                    None => blank_title_ids.push(id),
+                }
+            }
+            if !ids.is_empty() {
+                let vecs = inf.embed(texts).await?;
+                if vecs.len() != ids.len() {
+                    return Err(StrataError::Model(format!(
+                        "{} embeddings for {} document titles",
+                        vecs.len(),
+                        ids.len()
+                    )));
+                }
+                let vecs: Vec<Vector> = vecs.into_iter().map(Vector::from).collect();
+                sqlx::query(
+                    "INSERT INTO reembed_staging (run, chunk_id, embedding) \
+                     SELECT $1, u.id, u.v FROM unnest($2::uuid[], $3::vector[]) AS u(id, v)",
+                )
+                .bind(title_run)
+                .bind(ids.as_slice())
+                .bind(vecs)
+                .execute(&self.pool)
+                .await?;
+                staged_titles += ids.len();
+            }
+            if n < batch {
+                break;
+            }
         }
         // chunk texts and vectors one batch at a time; the vectors go to the staging table
         let chunk_ids: Vec<Uuid> =
@@ -288,6 +356,46 @@ impl Engine {
         if u64::try_from(now).unwrap_or(u64::MAX) != updated {
             return Err(changed_meanwhile(format!("the chunks under {root}")));
         }
+        // document title vectors: every non-blank title document is staged and rewritten, blank
+        // ones keep a NULL vector, and no document may have appeared or vanished meanwhile
+        let docs_now: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM documents WHERE store_id = ANY($1)")
+                .bind(member_ids.as_slice())
+                .fetch_one(&mut *tx)
+                .await?;
+        if usize::try_from(docs_now).unwrap_or(usize::MAX) != title_doc_ids.len() {
+            return Err(changed_meanwhile(format!("the documents under {root}")));
+        }
+        let mut updated_titles = 0u64;
+        for ids in title_doc_ids.chunks(batch) {
+            updated_titles += sqlx::query(
+                "UPDATE documents d SET title_embedding = r.embedding \
+                 FROM reembed_staging r \
+                 WHERE r.run = $1 AND r.chunk_id = ANY($2) AND d.id = r.chunk_id \
+                   AND d.store_id = ANY($3)",
+            )
+            .bind(title_run)
+            .bind(ids)
+            .bind(member_ids.as_slice())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if !blank_title_ids.is_empty() {
+            sqlx::query(
+                "UPDATE documents SET title_embedding = NULL \
+                 WHERE id = ANY($1) AND store_id = ANY($2)",
+            )
+            .bind(blank_title_ids.as_slice())
+            .bind(member_ids.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        }
+        if u64::try_from(staged_titles).unwrap_or(u64::MAX) != updated_titles {
+            return Err(changed_meanwhile(format!(
+                "the document titles under {root}"
+            )));
+        }
         for (id, desc_vec) in member_ids.iter().zip(desc_vecs) {
             sqlx::query(
                 "UPDATE stores SET desc_vec = $2, embed_model = $3, updated_at = now() \
@@ -332,8 +440,9 @@ impl Engine {
         for (id, _, _) in &locked {
             stores::recompute_node(&mut tx, tenant, *id, self.cfg.profile_alpha).await?;
         }
-        sqlx::query("DELETE FROM reembed_staging WHERE run = $1")
-            .bind(run)
+        let runs = [run, title_run];
+        sqlx::query("DELETE FROM reembed_staging WHERE run = ANY($1)")
+            .bind(runs.as_slice())
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

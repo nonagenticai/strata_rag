@@ -37,6 +37,7 @@ use crate::db::documents::{self, SourceFields};
 use crate::db::stores::{self, NewStore, StoreRow};
 use crate::engine::{Engine, desc_text};
 use crate::error::{Result, StrataError};
+use crate::ingest::title_embed_text;
 use crate::reembed::{DEFAULT_REEMBED_BATCH, subtree_depths};
 use crate::tenant::Tenant;
 use crate::text::Chunk;
@@ -701,9 +702,59 @@ impl Engine {
                     chunks.len()
                 )));
             }
+            // document title vectors: copied with the source in copy_vectors mode, else embedded
+            // with the target's providers from the same title || source text ingest uses
+            let doc_meta: Vec<(Uuid, String, Option<String>, Option<pgvector::Vector>)> =
+                sqlx::query_as(
+                    "SELECT id, source, title, \
+                            CASE WHEN $2 THEN title_embedding END AS title_embedding \
+                     FROM documents WHERE id = ANY($1) ORDER BY id",
+                )
+                .bind(new_docs.as_slice())
+                .bind(state.copy_vectors)
+                .fetch_all(&self.pool)
+                .await?;
+            let mut title_vecs: HashMap<Uuid, Option<Vec<f32>>> =
+                HashMap::with_capacity(doc_meta.len());
+            if state.copy_vectors {
+                for (id, _, _, v) in doc_meta {
+                    title_vecs.insert(id, v.map(|v| v.to_vec()));
+                }
+            } else {
+                let mut need: Vec<(Uuid, String)> = Vec::new();
+                for (id, source, title, _) in &doc_meta {
+                    match title_embed_text(title.as_deref(), source) {
+                        Some(text) => need.push((*id, text)),
+                        None => {
+                            title_vecs.insert(*id, None);
+                        }
+                    }
+                }
+                for part in need.chunks(DEFAULT_REEMBED_BATCH) {
+                    let vecs = inf
+                        .embed(part.iter().map(|(_, text)| text.clone()).collect())
+                        .await?;
+                    if vecs.len() != part.len() {
+                        return Err(StrataError::Model(format!(
+                            "{} embeddings for {} document titles",
+                            vecs.len(),
+                            part.len()
+                        )));
+                    }
+                    for ((id, _), v) in part.iter().zip(vecs) {
+                        title_vecs.insert(*id, Some(v));
+                    }
+                }
+            }
             // a document without chunks (none is written so) is known, and skipped at the write
             for id in &new_docs {
-                state.docs.insert(*id, DocCopy::default());
+                state.docs.insert(
+                    *id,
+                    DocCopy {
+                        title_embedding: title_vecs.remove(id).flatten(),
+                        ..DocCopy::default()
+                    },
+                );
             }
             for (c, v) in chunks.into_iter().zip(vecs) {
                 if let Some(d) = state.docs.get_mut(&c.document_id) {
@@ -908,6 +959,7 @@ impl Engine {
                 d.title.as_deref(),
                 &d.content_hash,
                 d.token_count,
+                copy.title_embedding.as_deref(),
                 &SourceFields {
                     source_id: d.source_id.clone(),
                     source_run: d.source_run.clone(),
@@ -1008,6 +1060,7 @@ impl CopyState {
 struct DocCopy {
     chunks: Vec<Chunk>,
     vecs: Vec<Vec<f32>>,
+    title_embedding: Option<Vec<f32>>,
 }
 
 /// The source never held still: after [`REEMBED_COPY_MAX_PASSES`] passes the source still had

@@ -1468,7 +1468,8 @@ impl Engine {
         loop {
             let doc_rows = sqlx::query(
                 "SELECT jd.leaf_key, d.id, d.source, d.title, d.content_hash, d.token_count, \
-                        d.source_id, d.source_run, d.metadata, d.topic_keys, d.supersedes \
+                        d.source_id, d.source_run, d.metadata, d.topic_keys, d.supersedes, \
+                        d.title_embedding \
                  FROM hierarchy_job_docs jd JOIN documents d ON d.id = jd.document_id \
                  WHERE jd.job_id = $1 \
                    AND (jd.leaf_key > $2 OR (jd.leaf_key = $2 AND jd.document_id > $3)) \
@@ -1505,6 +1506,8 @@ impl Engine {
                 let Json(metadata): Json<Map<String, Value>> = row.try_get("metadata")?;
                 let topic_keys: Vec<String> = row.try_get("topic_keys")?;
                 let supersedes: Vec<String> = row.try_get("supersedes")?;
+                let title_embedding: Option<Vector> = row.try_get("title_embedding")?;
+                let title_embedding = title_embedding.map(|v| v.to_vec());
                 let new_doc = documents::insert_document(
                     &mut tx,
                     target_leaf,
@@ -1512,6 +1515,7 @@ impl Engine {
                     title.as_deref(),
                     &content_hash,
                     token_count,
+                    title_embedding.as_deref(),
                     &SourceFields {
                         source_id,
                         source_run,

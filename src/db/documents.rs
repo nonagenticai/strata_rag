@@ -96,9 +96,13 @@ pub(crate) async fn find_document_by_hash(
 
 /// A re-delivered document of the same source: takes the new `source` label, and the run,
 /// metadata (replaced whole), topic keys and supersedes (each replaced whole) and title when
-/// given; an absent one keeps the stored value (a re-delivery never erases a run). Content, chunks
-/// and vectors are untouched. `None`: the document is gone (deleted concurrently) or not
+/// given; an absent one keeps the stored value (a re-delivery never erases a run). Content and
+/// chunk vectors are untouched. `title_embedding` is the caller's freshly embedded title vector
+/// when it has one; otherwise a changed title or source clears the stored vector (a stale vector
+/// for the old title is worse than none, and the backfill command can fill it again) while an
+/// unchanged label keeps it. `None`: the document is gone (deleted concurrently) or not
 /// `tenant`'s. Callers hold the leaf lock.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_document_source(
     conn: &mut PgConnection,
     tenant: Tenant,
@@ -106,10 +110,14 @@ pub(crate) async fn update_document_source(
     source: &str,
     title: Option<&str>,
     origin: &SourceFields,
+    title_embedding: Option<&[f32]>,
 ) -> Result<Option<DocumentRow>> {
     let row = sqlx::query(concat!(
         "UPDATE documents d SET source = $5, source_run = COALESCE($2, d.source_run), \
          metadata = COALESCE($3, d.metadata), title = COALESCE($4, d.title), \
+         title_embedding = COALESCE($9::vector, CASE WHEN \
+           d.title IS DISTINCT FROM COALESCE($4, d.title) OR d.source IS DISTINCT FROM $5 \
+           THEN NULL ELSE d.title_embedding END), \
          topic_keys = COALESCE($7::text[], d.topic_keys), \
          supersedes = COALESCE($8::text[], d.supersedes) \
          FROM stores s WHERE d.id = $1 AND s.id = d.store_id AND s.tenant = $6 RETURNING ",
@@ -123,11 +131,13 @@ pub(crate) async fn update_document_source(
     .bind(tenant.id())
     .bind(origin.topic_keys.as_deref())
     .bind(origin.supersedes.as_deref())
+    .bind(title_embedding.map(|v| Vector::from(v.to_vec())))
     .fetch_optional(&mut *conn)
     .await?;
     row.as_ref().map(document_row).transpose()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_document(
     conn: &mut PgConnection,
     store_id: Uuid,
@@ -135,14 +145,15 @@ pub(crate) async fn insert_document(
     title: Option<&str>,
     hash: &[u8],
     token_count: i32,
+    title_embedding: Option<&[f32]>,
     origin: &SourceFields,
 ) -> Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO documents \
-           (id, store_id, source, title, content_hash, token_count, source_id, source_run, metadata, \
-            topic_keys, supersedes) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+           (id, store_id, source, title, content_hash, token_count, title_embedding, source_id, \
+            source_run, metadata, topic_keys, supersedes) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(id)
     .bind(store_id)
@@ -150,6 +161,7 @@ pub(crate) async fn insert_document(
     .bind(title)
     .bind(hash)
     .bind(token_count)
+    .bind(title_embedding.map(|v| Vector::from(v.to_vec())))
     .bind(origin.source_id.as_deref())
     .bind(origin.source_run.as_deref())
     .bind(Json(origin.metadata.clone().unwrap_or_default()))

@@ -125,6 +125,18 @@ pub enum Command {
         #[arg(long, default_value_t = crate::reembed::DEFAULT_REEMBED_BATCH)]
         batch: usize,
     },
+    /// Backfill `documents.title_embedding` for existing documents that have none (resumable;
+    /// only NULL rows are read and updated).
+    BackfillTitles {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// Only this store's subtree: uuid or name path.
+        #[arg(long)]
+        store: Option<String>,
+        /// Documents embedded per provider call and per page.
+        #[arg(long, default_value_t = crate::backfill::DEFAULT_BACKFILL_BATCH)]
+        batch_size: usize,
+    },
     /// Query latency p50/p95 per stage and ingest throughput (chunks/s).
     Bench {
         #[command(flatten)]
