@@ -614,9 +614,11 @@ pub async fn search_groups_ef_with_pool(
                     .push((fused_pos.get(id).copied().unwrap_or(usize::MAX), *id));
             }
             let mut keep: HashSet<Uuid> = HashSet::new();
-            for mut list in per_doc_best.into_values() {
-                list.sort_unstable();
-                for (_, id) in list.into_iter().take(fetch_cap) {
+            for list in per_doc_best.into_values() {
+                for id in order_doc_chunks(&list, &pass.dense_by, doc_rerank.enabled)
+                    .into_iter()
+                    .take(fetch_cap)
+                {
                     keep.insert(id);
                 }
             }
@@ -1638,6 +1640,39 @@ async fn rerank_batched(
     Ok(scores)
 }
 
+/// Orders one document's candidate chunks for the per-document cap and returns the chunk ids.
+/// Without document-level rerank, by fused position (the pre-existing choice). With
+/// `prefer_dense` (document-level rerank), a chunk with a dense similarity comes first, highest
+/// similarity first, and chunks without one follow in fused order. A document's representative
+/// chunk is then its most query-similar chunk rather than whichever chunk happened to fuse
+/// first — with `max_chunks_per_document: 1` a summary or title chunk that entered through a
+/// cheaper list would otherwise hide the chunk that actually answers.
+fn order_doc_chunks(
+    chunks: &[(usize, Uuid)],
+    dense_by: &HashMap<Uuid, f32>,
+    prefer_dense: bool,
+) -> Vec<Uuid> {
+    let mut ordered = chunks.to_vec();
+    if prefer_dense {
+        ordered.sort_by(|(fa, ia), (fb, ib)| {
+            let da = dense_by.get(ia).copied();
+            let db = dense_by.get(ib).copied();
+            match (da, db) {
+                (Some(x), Some(y)) => y
+                    .total_cmp(&x)
+                    .then_with(|| fa.cmp(fb))
+                    .then_with(|| ia.cmp(ib)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => fa.cmp(fb).then_with(|| ia.cmp(ib)),
+            }
+        });
+    } else {
+        ordered.sort_unstable();
+    }
+    ordered.into_iter().map(|(_, id)| id).collect()
+}
+
 /// Keeps candidates whose cross-encoder rerank score is at least `min` (0.0 = no cutoff: every
 /// candidate is kept, exactly as before). A candidate without a rerank score (the un-reranked
 /// tail) is dropped when a cutoff is set: it is not known to be relevant.
@@ -1930,6 +1965,37 @@ mod tests {
         let out = select_document_ranked(hits, 3, 1);
         let ids: Vec<Uuid> = out.iter().map(|c| c.chunk.chunk_id).collect();
         assert_eq!(ids, vec![id(31), id(11), id(21)]);
+    }
+
+    #[test]
+    fn order_doc_chunks_prefers_dense_similarity_only_when_requested() {
+        let mut dense = HashMap::new();
+        dense.insert(id(21), 0.80);
+        dense.insert(id(11), 0.70);
+        // (fused_pos, chunk id): chunk 11 fused first, chunk 21 second, chunk 31 third (no dense).
+        let chunks = vec![(0usize, id(11)), (5usize, id(21)), (2usize, id(31))];
+        assert_eq!(
+            order_doc_chunks(&chunks, &dense, false),
+            vec![id(11), id(31), id(21)],
+            "off: fused order unchanged"
+        );
+        assert_eq!(
+            order_doc_chunks(&chunks, &dense, true),
+            vec![id(21), id(11), id(31)],
+            "on: highest dense similarity first, chunks without one last"
+        );
+        // Equal dense scores fall back to fused position; no dense scores keep fused order.
+        let mut tie = HashMap::new();
+        tie.insert(id(11), 0.5);
+        tie.insert(id(21), 0.5);
+        assert_eq!(
+            order_doc_chunks(&[(3, id(21)), (1, id(11))], &tie, true),
+            vec![id(11), id(21)]
+        );
+        assert_eq!(
+            order_doc_chunks(&[(3, id(21)), (1, id(11))], &HashMap::new(), true),
+            vec![id(11), id(21)]
+        );
     }
 
     #[test]
