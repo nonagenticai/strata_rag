@@ -1039,6 +1039,11 @@ impl Engine {
                 precedence.as_ref(),
                 &lexical_queries,
                 req.llm_rerank,
+                crate::search::DocRerankOpts {
+                    enabled: self.cfg.doc_rerank,
+                    docs: self.cfg.doc_rerank_docs,
+                    chunks_per_doc: self.cfg.doc_rerank_chunks,
+                },
                 req.min_rerank_score.unwrap_or(self.cfg.min_rerank_score),
             )
             .await?

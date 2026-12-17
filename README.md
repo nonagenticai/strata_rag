@@ -409,6 +409,8 @@ when full), reject a source whose leaf embed model differs from the tenant's res
 | `STRATA_HNSW_EF_SEARCH` | `hnsw.ef_search` for the dense search (default 100, 1–1000). See [Search index](#search-index). |
 | `STRATA_RERANK_CANDIDATES` / `STRATA_HIERARCHICAL_RERANK_CANDIDATES` | Fused rows fetched and cross-encoder-scored (default 20; floored at `top_k`, capped at `MAX_CANDIDATES` = 1000; single-leaf, `leaf_ids` and non-hierarchical searches). Multi-leaf `route_mode: "hierarchical"` or `"flat"` uses `max(STRATA_RERANK_CANDIDATES, STRATA_HIERARCHICAL_RERANK_CANDIDATES)` (hierarchical default 100, 1–1000), and a rerank budget above 20 is split into provider calls of at most 20 passages. See [Hierarchical routing](#hierarchical-routing). |
 | `STRATA_GRAPH_AUGMENT` | Query-time graph augmentation default when a request omits `graph` (default `false`; `graph: true` on the request enables it per query). Requires a built graph (`POST /api/stores/{id}/graph`). |
+| `STRATA_DOC_RERANK` / `STRATA_DOC_RERANK_DOCS` / `STRATA_DOC_RERANK_CHUNKS` | Document-level rerank refinement (default `false`, `20` documents, `10` chunks per document). After the chunk-level rerank, the top `DOCS` documents by their best chunk score are re-scored over up to `CHUNKS` of their chunks (the chunks already in the rerank window count toward the cap), and results are ordered one document at a time by the document's best chunk score. A document whose answer sits in a chunk other than the one that fused into the rerank window (a summary section, a later section of the same record) is then ranked by the chunk that actually answers. `DOCS` is 0–200, `CHUNKS` 1–64; values outside are a startup error. |
+| `STRATA_SHORT_ANSWER_EXTRACT` | After `/api/ask` generates an answer, one bounded chat call re-extracts the trailing `Short answer:` span from the prose answer using the full-noun-phrase / source-form conventions (default `false`; the prose body is always kept; a `NOT_FOUND`, empty, failed or timed-out reply keeps the original answer). Only the non-streaming `/api/ask` runs the pass. |
 | `STRATA_CANDIDATE_POOL` | Fused candidate-pool budget (default 50, 1–`MAX_CANDIDATES` = 1000). With `max_chunks_per_document: 1` a wide pool retrieves at document level: hundreds of distinct candidate documents are fused by RRF, and the best `rerank_candidates` are cross-encoder-scored. A request's `candidate_pool` clamps down to this value. |
 | `STRATA_MIN_RERANK_SCORE` | Drop results whose cross-encoder rerank score is below this value (default `0` = no cutoff, within [0, 1]). Applied before the `top_k` cut, so `top_k` stays a ceiling and a query may return fewer results. A request's `min_rerank_score` overrides it; the cutoff applies to the raw rerank score before platform precedence penalties. |
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
@@ -740,7 +742,14 @@ chunks, 26–32 s at 200k), and 0028's `CREATE INDEX` builds in a separate trans
 
 ### Search index
 
-Chunk embeddings carry an HNSW index (`vector_cosine_ops`, migration 0009). The dense search runs in
+Chunk embeddings carry an HNSW index (`vector_cosine_ops`, migration 0009). A database restored
+from a dump whose index set does not match the migrations can miss it — the 2026-12-17 EnterpriseRAG
+bench store recorded migration 0009 while serving dense search from a low-probe IVFFlat index
+(`chunks_embedding_ivfflat`), and the HNSW query settings have no effect on that index. Run
+`strata ensure-indexes --drop-ivfflat` on such a database: it creates any missing
+`chunks_embedding_hnsw` / `documents_title_embedding_hnsw` concurrently and drops legacy IVFFlat
+chunk-embedding indexes once HNSW exists (see [Title embeddings](#title-embeddings) for the command
+line). The dense search runs in
 a short transaction with `SET LOCAL hnsw.iterative_scan = relaxed_order` and `hnsw.ef_search =
 STRATA_HNSW_EF_SEARCH`: the index returns neighbours before the tenant / store / document filters,
 and the iterative scan keeps walking the graph until the filters have passed enough rows, so a leaf
@@ -794,6 +803,14 @@ store's subtree):
 
 ```bash
 strata backfill-titles --tenant <uuid> [--store <uuid-or-path>] [--batch-size 256]
+```
+
+Ensure the dense HNSW indexes exist (creating missing ones concurrently — run it outside a
+transaction; a large table takes a while) and optionally drop legacy IVFFlat chunk-embedding
+indexes so the planner uses HNSW:
+
+```bash
+strata ensure-indexes [--drop-ivfflat]
 ```
 
 ### Re-embedding after a provider switch

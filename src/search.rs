@@ -76,6 +76,46 @@ const LLM_RERANK_PROMPT: &str = "You select documents that can help answer a que
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 8;
+/// Wall-clock limit of one title-phrase search before that list is skipped (and logged). The list
+/// is a strong precision signal; on a loaded database (8 concurrent searches against the 6-CPU
+/// bench store) 10 s was exceeded and the list was dropped, degrading retrieval silently, so the
+/// cap leaves headroom for a busy database while still bounding one pathological query.
+const TITLE_PHRASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wall-clock limit of one pair-AND lexical search; same rationale as `TITLE_PHRASE_TIMEOUT`.
+const PAIR_LEXICAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Document-level rerank refinement (`DocRerankOpts`): after the chunk-level rerank, the top
+/// `docs` documents by their best chunk score are re-scored over up to `chunks_per_doc` of their
+/// chunks (the cross-encoder sees the section that answers, not only the section that fused), and
+/// results are ranked one document at a time by the document's best chunk score. Off by default in
+/// the library; the deployment enables it with `STRATA_DOC_RERANK`.
+pub const DOC_RERANK_DEFAULT_DOCS: usize = 20;
+/// Most chunks of one document the document-level refinement scores (total, including chunks
+/// already in the rerank window). Measured on the 511,794-document ERB store: chunks per document
+/// avg 4.9, p50 4, p90 9, p99 11, max 36 — 10 covers p90 of documents completely while capping a
+/// huge document's share of the rerank call.
+pub const DOC_RERANK_DEFAULT_CHUNKS: usize = 10;
+/// Ceiling on `DocRerankOpts::docs` (the refinement only re-scores what the rerank window found).
+pub const DOC_RERANK_MAX_DOCS: usize = 200;
+/// Ceiling on `DocRerankOpts::chunks_per_doc`: one document cannot turn the refinement into an
+/// unbounded rerank of its whole text.
+pub const DOC_RERANK_MAX_CHUNKS: usize = 64;
+
+/// Document-level rerank refinement settings for one search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocRerankOpts {
+    pub enabled: bool,
+    pub docs: usize,
+    pub chunks_per_doc: usize,
+}
+
+impl DocRerankOpts {
+    /// The pre-existing behaviour: chunk-level rerank only, results in chunk-score order.
+    pub const OFF: Self = Self {
+        enabled: false,
+        docs: 0,
+        chunks_per_doc: 0,
+    };
+}
 /// Floor for the number of search passes `search_groups_ef` runs when the per-document cap starves
 /// `top_k`. The budget grows with the rows the cap can still starve (`fill_pass_budget`), and each
 /// retry fetches a doubling window, so a document larger than the whole candidate pool no longer
@@ -375,6 +415,7 @@ pub async fn search_groups_ef(
         prec,
         &[],
         false,
+        DocRerankOpts::OFF,
         0.0,
     )
     .await
@@ -402,6 +443,7 @@ pub async fn search_groups_ef_with_pool(
     prec: Option<&Precedence>,
     lexical_queries: &[String],
     llm_rerank: bool,
+    doc_rerank: DocRerankOpts,
     min_rerank_score: f32,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     let supplied = groups.len();
@@ -691,18 +733,7 @@ pub async fn search_groups_ef_with_pool(
     // document's name as well as its text, and title matches lift the right document.
     let passages: Vec<String> = candidates[..n_rerank]
         .iter()
-        .map(|c| {
-            match c
-                .chunk
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-            {
-                Some(title) => format!("{title}\n{}", c.chunk.text),
-                None => c.chunk.text.clone(),
-            }
-        })
+        .map(|c| rerank_passage(c.chunk.title.as_deref(), &c.chunk.text))
         .collect();
     let scores = rerank_batched(inf, q_text, &passages).await?;
     if scores.len() != n_rerank {
@@ -723,9 +754,15 @@ pub async fn search_groups_ef_with_pool(
         );
         b.total_cmp(&a)
     });
+    if doc_rerank.enabled && doc_rerank.docs > 0 && doc_rerank.chunks_per_doc > 1 {
+        candidates =
+            doc_rerank_refine(pool, owners, inf, q_text, candidates, prec, doc_rerank).await;
+    }
     // Relevance cutoff (`min_rerank_score`): drop candidates below the threshold (and the
-    // un-reranked tail) before the top_k cut, so `top_k` is a ceiling rather than a quota.
+    // un-reranked tail) after the document refinement, before the top_k cut, so `top_k` is a
+    // ceiling rather than a quota.
     candidates = retain_min_rerank(candidates, min_rerank_score);
+    let mut llm_chosen = false;
     if llm_rerank && !llm_shortlist.is_empty() {
         match llm_select_documents(inf, q_text, &llm_shortlist).await {
             Ok(selected) if !selected.is_empty() => {
@@ -749,6 +786,7 @@ pub async fn search_groups_ef_with_pool(
                 }
                 if !chosen.is_empty() {
                     candidates = chosen;
+                    llm_chosen = true;
                 }
             }
             Ok(_) => {}
@@ -756,6 +794,9 @@ pub async fn search_groups_ef_with_pool(
                 tracing::warn!(error = %err, "llm rerank failed; keeping the cross-encoder order")
             }
         }
+    }
+    if doc_rerank.enabled && !llm_chosen {
+        candidates = select_document_ranked(candidates, top_k, max_per_document);
     }
     let candidates = apply_precedence(candidates, prec, top_k);
     Ok((
@@ -818,6 +859,186 @@ async fn llm_select_documents(
         }
     }
     Ok(out)
+}
+
+/// The passage text one chunk is reranked as: its document title first when it has one, so the
+/// cross-encoder sees the document's name as well as the chunk text.
+fn rerank_passage(title: Option<&str>, text: &str) -> String {
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => format!("{title}\n{text}"),
+        None => text.to_string(),
+    }
+}
+
+/// Document-level rerank refinement (see [`DocRerankOpts`]): for the top `docs` documents by their
+/// current best-chunk rerank score, fetch the document's chunks, cross-encode up to
+/// `chunks_per_doc` chunks of it in total (the ones already scored count toward the cap), add the
+/// newly scored chunks to `candidates`, and leave `candidates` in chunk-score order. Fail-soft: a
+/// failed fetch or rerank call logs a warning and keeps the chunk-level result unchanged.
+async fn doc_rerank_refine(
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    inf: &InferenceHandle,
+    q_text: &str,
+    mut candidates: Vec<ScoredChunk>,
+    prec: Option<&Precedence>,
+    opts: DocRerankOpts,
+) -> Vec<ScoredChunk> {
+    let mut best_by_doc: HashMap<Uuid, f32> = HashMap::new();
+    for c in &candidates {
+        if let Some(s) = c.scores.rerank {
+            let entry = best_by_doc
+                .entry(c.chunk.document_id)
+                .or_insert(f32::NEG_INFINITY);
+            if s > *entry {
+                *entry = s;
+            }
+        }
+    }
+    let mut ranked_docs: Vec<(Uuid, f32)> = best_by_doc.into_iter().collect();
+    ranked_docs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let doc_ids: Vec<Uuid> = ranked_docs
+        .into_iter()
+        .take(opts.docs)
+        .map(|(id, _)| id)
+        .collect();
+    if doc_ids.is_empty() {
+        return candidates;
+    }
+    let fetched = match crate::db::search::fetch_document_chunks(pool, owners, &doc_ids).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "document rerank fetch failed; keeping the chunk-level rerank"
+            );
+            return candidates;
+        }
+    };
+    // Every chunk already in `candidates` (scored or in the un-reranked tail) is skipped so a
+    // chunk can never appear twice in the candidate list; only already-SCORED chunks count
+    // toward the per-document cap.
+    let mut already_present: HashSet<Uuid> = candidates.iter().map(|c| c.chunk.chunk_id).collect();
+    let mut scored_per_doc: HashMap<Uuid, usize> = HashMap::new();
+    for c in &candidates {
+        if c.scores.rerank.is_some() {
+            *scored_per_doc.entry(c.chunk.document_id).or_insert(0) += 1;
+        }
+    }
+    let mut to_score: Vec<ChunkText> = Vec::new();
+    for chunk in fetched {
+        if already_present.contains(&chunk.chunk_id) {
+            continue;
+        }
+        let n = scored_per_doc.entry(chunk.document_id).or_insert(0);
+        if *n >= opts.chunks_per_doc {
+            continue;
+        }
+        *n += 1;
+        already_present.insert(chunk.chunk_id);
+        to_score.push(chunk);
+    }
+    if to_score.is_empty() {
+        return candidates;
+    }
+    let passages: Vec<String> = to_score
+        .iter()
+        .map(|c| rerank_passage(c.title.as_deref(), &c.text))
+        .collect();
+    let scores = match rerank_batched(inf, q_text, &passages).await {
+        Ok(scores) if scores.len() == to_score.len() => scores,
+        Ok(scores) => {
+            tracing::warn!(
+                got = scores.len(),
+                want = to_score.len(),
+                "document rerank returned the wrong score count; keeping the chunk-level rerank"
+            );
+            return candidates;
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "document rerank scoring failed; keeping the chunk-level rerank"
+            );
+            return candidates;
+        }
+    };
+    for (chunk, score) in to_score.into_iter().zip(scores) {
+        let layer = owners.layer_of(chunk.owner);
+        if prec.is_some_and(|p| {
+            layer == Layer::Platform && precedence::shadowed(&chunk.topic_keys, &p.shadow)
+        }) {
+            continue;
+        }
+        candidates.push(ScoredChunk {
+            scores: Scores {
+                dense: None,
+                lexical: None,
+                rerank: Some(score),
+            },
+            layer,
+            chunk,
+        });
+    }
+    // Stable: chunks with equal scores keep their previous relative order.
+    candidates.sort_by(|a, b| {
+        b.scores
+            .rerank
+            .unwrap_or(f32::MIN)
+            .total_cmp(&a.scores.rerank.unwrap_or(f32::MIN))
+    });
+    candidates
+}
+
+/// Order `candidates` by document rather than chunk: documents rank by their best chunk rerank
+/// score, each document's chunks follow by score, and at most `max_chunks_per_document` chunks
+/// (0 = no cap) of any document are kept inside `top_k` results. A document whose chunks all tie
+/// keeps the candidates' relative order (stable sort), so ties stay RRF-ordered as before.
+fn select_document_ranked(
+    candidates: Vec<ScoredChunk>,
+    top_k: usize,
+    max_chunks_per_document: usize,
+) -> Vec<ScoredChunk> {
+    let mut best_by_doc: HashMap<Uuid, f32> = HashMap::new();
+    for c in &candidates {
+        let entry = best_by_doc
+            .entry(c.chunk.document_id)
+            .or_insert(f32::NEG_INFINITY);
+        let s = c.scores.rerank.unwrap_or(f32::NEG_INFINITY);
+        if s > *entry {
+            *entry = s;
+        }
+    }
+    let mut ordered = candidates;
+    ordered.sort_by(|a, b| {
+        let da = best_by_doc[&a.chunk.document_id];
+        let db = best_by_doc[&b.chunk.document_id];
+        db.total_cmp(&da).then_with(|| {
+            b.scores
+                .rerank
+                .unwrap_or(f32::MIN)
+                .total_cmp(&a.scores.rerank.unwrap_or(f32::MIN))
+        })
+    });
+    let cap = if max_chunks_per_document == 0 {
+        usize::MAX
+    } else {
+        max_chunks_per_document
+    };
+    let mut per_doc: HashMap<Uuid, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(top_k.min(ordered.len()));
+    for c in ordered {
+        if out.len() >= top_k {
+            break;
+        }
+        let n = per_doc.entry(c.chunk.document_id).or_insert(0);
+        if *n >= cap {
+            continue;
+        }
+        *n += 1;
+        out.push(c);
+    }
+    out
 }
 
 /// One fill pass of `search_groups_ef`: every dense group's vectors plus the lexical list (and
@@ -1060,7 +1281,7 @@ async fn search_pass(
             let leaves = leaves;
             async move {
                 match tokio::time::timeout(
-                    Duration::from_secs(10),
+                    TITLE_PHRASE_TIMEOUT,
                     title_phrase_search(
                         pool,
                         owners,
@@ -1113,7 +1334,7 @@ async fn search_pass(
             let leaves = leaves;
             async move {
                 match tokio::time::timeout(
-                    Duration::from_secs(12),
+                    PAIR_LEXICAL_TIMEOUT,
                     lexical_pair_search(pool, owners, leaves, query.as_str(), pair_limit, filter),
                 )
                 .await
@@ -1618,19 +1839,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn retain_min_rerank_zero_keeps_everything_and_drops_below_the_cutoff() {
-        let mk = |id: Uuid, score: Option<f32>| ScoredChunk {
+    fn scored_chunk(doc: u128, chunk: u128, score: Option<f32>) -> ScoredChunk {
+        ScoredChunk {
             chunk: ChunkText {
-                chunk_id: id,
-                document_id: id,
-                store_id: id,
-                owner: id,
+                chunk_id: id(chunk),
+                document_id: id(doc),
+                store_id: id(9),
+                owner: id(10),
                 ord: 0,
-                text: String::new(),
+                text: format!("chunk {chunk}"),
                 page_start: None,
                 page_end: None,
-                source: String::new(),
+                source: "test".to_string(),
                 title: None,
                 source_id: None,
                 source_run: None,
@@ -1643,12 +1863,82 @@ mod tests {
                 rerank: score,
             },
             layer: Layer::Tenant,
-        };
+        }
+    }
+
+    #[test]
+    fn rerank_passage_prepends_a_non_blank_title_only() {
+        assert_eq!(
+            rerank_passage(Some(" Doc title "), "body"),
+            "Doc title\nbody"
+        );
+        assert_eq!(rerank_passage(Some("   "), "body"), "body");
+        assert_eq!(rerank_passage(None, "body"), "body");
+    }
+
+    #[test]
+    fn document_ranked_selection_orders_documents_by_best_chunk() {
+        // Chunk order: A's best 0.9, B 0.8, C 0.7, A's other 0.5 (not sorted by doc).
+        let hits = vec![
+            scored_chunk(1, 11, Some(0.9)),
+            scored_chunk(2, 21, Some(0.8)),
+            scored_chunk(3, 31, Some(0.7)),
+            scored_chunk(1, 12, Some(0.5)),
+        ];
+        let out = select_document_ranked(hits, 2, 1);
+        let ids: Vec<Uuid> = out.iter().map(|c| c.chunk.chunk_id).collect();
+        assert_eq!(ids, vec![id(11), id(21)]);
+    }
+
+    #[test]
+    fn document_ranked_selection_lifts_a_document_whose_other_chunk_scores_higher() {
+        // X's first chunk scored 0.6; a later refinement pass scored X's second chunk 0.95.
+        // Ordering by document best score puts X (0.95) ahead of Y (0.7).
+        let hits = vec![
+            scored_chunk(2, 21, Some(0.7)),
+            scored_chunk(1, 11, Some(0.6)),
+            scored_chunk(1, 12, Some(0.95)),
+        ];
+        let out = select_document_ranked(hits, 2, 1);
+        let ids: Vec<Uuid> = out.iter().map(|c| c.chunk.chunk_id).collect();
+        assert_eq!(ids, vec![id(12), id(21)]);
+    }
+
+    #[test]
+    fn document_ranked_selection_honours_the_per_document_chunk_cap() {
+        let hits = vec![
+            scored_chunk(1, 11, Some(0.9)),
+            scored_chunk(1, 12, Some(0.8)),
+            scored_chunk(2, 21, Some(0.7)),
+        ];
+        let capped = select_document_ranked(hits.clone(), 3, 1);
+        let ids: Vec<Uuid> = capped.iter().map(|c| c.chunk.chunk_id).collect();
+        assert_eq!(ids, vec![id(11), id(21)]);
+        // 0 = no cap: the second chunk of doc 1 comes before doc 2's chunk.
+        let uncapped = select_document_ranked(hits, 3, 0);
+        let ids: Vec<Uuid> = uncapped.iter().map(|c| c.chunk.chunk_id).collect();
+        assert_eq!(ids, vec![id(11), id(12), id(21)]);
+    }
+
+    #[test]
+    fn document_ranked_selection_keeps_unscored_chunks_after_scored_ones() {
+        let hits = vec![
+            scored_chunk(1, 11, Some(0.4)),
+            scored_chunk(2, 21, None),
+            scored_chunk(3, 31, Some(0.6)),
+        ];
+        let out = select_document_ranked(hits, 3, 1);
+        let ids: Vec<Uuid> = out.iter().map(|c| c.chunk.chunk_id).collect();
+        assert_eq!(ids, vec![id(31), id(11), id(21)]);
+    }
+
+    #[test]
+    fn retain_min_rerank_zero_keeps_everything_and_drops_below_the_cutoff() {
         let candidates = vec![
-            mk(id(1), Some(0.9)),
-            mk(id(2), Some(0.8)),
-            mk(id(3), Some(0.5)),
-            mk(id(4), None),
+            scored_chunk(1, 1, Some(0.9)),
+            scored_chunk(2, 2, Some(0.8)),
+            scored_chunk(3, 3, Some(0.5)),
+            scored_chunk(4, 4, None),
         ];
         let kept = retain_min_rerank(candidates.clone(), 0.0);
         assert_eq!(kept.len(), 4, "0.0 is no cutoff: unchanged");
