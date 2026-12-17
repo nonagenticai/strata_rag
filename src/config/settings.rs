@@ -182,9 +182,13 @@ pub struct Config {
     /// `STRATA_DOC_RERANK_DOCS` (default 20, 0..=200): most documents one search re-scores in the
     /// document-level refinement.
     pub doc_rerank_docs: usize,
-    /// `STRATA_DOC_RERANK_CHUNKS` (default 6, 1..=64): most chunks of one document the document-
+    /// `STRATA_DOC_RERANK_CHUNKS` (default 10, 1..=64): most chunks of one document the document-
     /// level refinement scores in total (chunks already in the rerank window count).
     pub doc_rerank_chunks: usize,
+    /// `STRATA_SHORT_ANSWER_EXTRACT` (default false): after generation, one bounded chat call
+    /// extracts the minimal short-answer span from the prose answer
+    /// (`crate::ask::refine_short_answer`); the prose body is always kept.
+    pub short_answer_extract: bool,
 }
 
 impl fmt::Debug for Config {
@@ -249,6 +253,7 @@ impl fmt::Debug for Config {
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
+            .field("short_answer_extract", &self.short_answer_extract)
             .finish()
     }
 }
@@ -392,6 +397,7 @@ impl Config {
                 "STRATA_DOC_RERANK_CHUNKS",
                 &crate::search::DOC_RERANK_DEFAULT_CHUNKS.to_string(),
             )?,
+            short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
         };
         cfg.validate()?;
         Ok(cfg)

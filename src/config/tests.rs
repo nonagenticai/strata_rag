@@ -729,3 +729,12 @@ fn doc_rerank_settings_default_off_and_validate_bounds() {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn short_answer_extract_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.short_answer_extract);
+    let cfg = Config::from_map(&map(&[("STRATA_SHORT_ANSWER_EXTRACT", "true")])).unwrap();
+    assert!(cfg.short_answer_extract);
+    assert!(Config::from_map(&map(&[("STRATA_SHORT_ANSWER_EXTRACT", "maybe")])).is_err());
+}

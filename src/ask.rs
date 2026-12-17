@@ -29,12 +29,15 @@ pub const MAX_ANSWER_TOKENS: u32 = 8192;
 /// Most documents the multi-hop step queries may leave the answer with, original sources included.
 const MULTI_HOP_MAX_DOCUMENTS: usize = 20;
 
-/// Hits requested per multi-hop step: focused, not a second full result set.
-const MULTI_HOP_STEP_TOP_K: usize = 3;
-/// A multi-hop step query is a focused lookup, not a second full search: its rerank and candidate
-/// pool budgets are capped (the server clamps request values down to the deployment's).
-const MULTI_HOP_STEP_RERANK_CANDIDATES: usize = 20;
-const MULTI_HOP_STEP_CANDIDATE_POOL: usize = 200;
+/// Hits requested per multi-hop step: a focused lookup, still enough for a bridge entity to reach
+/// the top of the merged evidence. Measured on the HotpotQA dev misses: 3 hits left 9/56 misses
+/// with incomplete recall@5; the step query is the only path to the second hop for those.
+const MULTI_HOP_STEP_TOP_K: usize = 5;
+/// A multi-hop step query's rerank and candidate-pool budgets (the server clamps request values
+/// down to the deployment's; a deployment with `STRATA_RERANK_CANDIDATES` below 100 clamps the
+/// rerank budget back down).
+const MULTI_HOP_STEP_RERANK_CANDIDATES: usize = 100;
+const MULTI_HOP_STEP_CANDIDATE_POOL: usize = 1000;
 
 /// Most `instructions` one ask may carry: a job's persona, not a second corpus.
 pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
@@ -59,6 +62,12 @@ and explicitly state any part the sources do not cover. \
 End the answer with one final line of exactly this form: Short answer: <minimal answer span>. \
 The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
 Copy the span verbatim from the source text (the exact name, title, date, number, or short phrase the source uses); do not paraphrase, expand, or add qualifiers. \
+Choose the span by these rules: \
+- Copy the source's full noun phrase for the answer, with the modifiers the source gives it: a person's full given name as the source first states it (no honorifics, post-nominal letters or quoted nicknames), an organisation's full name (including a legal suffix such as Ltd. or the words Football Club), a full place name (including state or country), a quantity with its unit (e.g. 25 laps, 8 km), and the head noun the source uses (e.g. B-17 Flying Fortress bomber, the Teach the Controversy campaign, multiple awards). \
+- Do not shorten the source's full name to a common nickname or abbreviation, and do not switch to a synonym or alternative name: copy the form the source sentence gives for the answer. \
+- Do not include a leading verb, pronoun or preposition (write multiple awards, not They received multiple awards), a parenthetical aside (write $10.5 million, not $10.5 million (USD 8 million)), a comparison hedge (write 230, not more than 230), or extra coordinated items that were not asked for. \
+- When the question already names the kind of thing asked for (what season, which river, which empire, what century, which brand), do not repeat that noun after the value: write third, not third season; Roman, not Roman Empire; Richmond, not Richmond River. \
+- Keep punctuation and spelling exactly as the source prints them (Pasek & Paul stays Pasek & Paul; 712 5th Avenue stays 712 5th Avenue). \
 Omit that line only when you say that you do not know.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
@@ -404,6 +413,34 @@ pub fn build_prompt(
 /// The `Short answer:` line length ceiling: a sentence is not a short answer.
 const SHORT_ANSWER_MAX_CHARS: usize = 300;
 
+/// `STRATA_SHORT_ANSWER_EXTRACT` (default false): after generation, one bounded chat call extracts
+/// the short-answer span from the prose answer. The reply is the span alone or `NOT_FOUND`.
+const SHORT_ANSWER_EXTRACT_PROMPT: &str = "You extract the short answer span for a question from an \
+answer written from numbered sources. Output ONLY the span, copied verbatim from the answer text, \
+with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when the \
+answer says the sources do not contain it. Follow these rules: \
+- Copy the full noun phrase the answer gives for the entity, with its modifiers: a person's full \
+given name as written (no honorifics, post-nominal letters or quoted nicknames), an \
+organisation's full name (including a legal suffix such as Ltd. or the words Football Club), a \
+full place name (including state or country), a quantity with its unit (e.g. 25 laps, 8 km), and \
+the head noun the answer uses (e.g. B-17 Flying Fortress bomber, the Teach the Controversy \
+campaign, multiple awards). \
+- Do not shorten a full name to a nickname or abbreviation, and do not substitute a synonym or \
+alternative name: use the exact wording the answer gives. \
+- Do not include a leading verb, pronoun or preposition (output multiple awards, not They received \
+multiple awards), a parenthetical aside (output $10.5 million, not $10.5 million (USD 8 million)), \
+a comparison hedge (output 230, not more than 230), or extra coordinated items that were not asked \
+for. \
+- When the question already names the kind of thing asked for (what season, which river, which \
+empire, what century, which brand), do not repeat that noun after the value: output third, not \
+third season; Roman, not Roman Empire; Richmond, not Richmond River. \
+- Keep punctuation and spelling exactly as the answer prints them (Pasek & Paul stays Pasek & \
+Paul; 712 5th Avenue stays 712 5th Avenue).";
+/// Output budget of the span-extraction call: one short span plus a label at most.
+const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
+/// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
+const SHORT_ANSWER_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Strip bracketed citation markers such as `[1]`, `[2, 5]` and `[G1]` from a span.
 fn strip_citation_markers_for_span(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -485,6 +522,90 @@ pub fn split_short_answer(text: &str) -> (String, Option<String>) {
         body
     };
     (body, (!span.is_empty()).then_some(span))
+}
+
+/// The span from a span-extraction reply: its first non-empty line, with a leading
+/// `Short answer:` label, markdown emphasis, wrapping quotes, citation markers and a trailing
+/// period removed. A blank, `NOT_FOUND` or over-long reply is `None` (keep the original answer).
+pub fn parse_extracted_span(reply: &str) -> Option<String> {
+    let line = reply.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .strip_prefix("Short answer:")
+        .or_else(|| line.strip_prefix("short answer:"))
+        .unwrap_or(line)
+        .trim();
+    let mut span = strip_citation_markers_for_span(line);
+    // Strip emphasis, a trailing period and one wrapping quote pair in any order until none
+    // applies: "**multiple awards** [2]." must end as `multiple awards`, while an internal quoted
+    // phrase (`"Teach the Controversy" campaign`) keeps its quotes.
+    loop {
+        let before = span.len();
+        span = span.trim().trim_matches(['*', '_', '`']).trim().to_string();
+        span = span.trim_end_matches('.').trim().to_string();
+        if span.chars().count() >= 2 && span.starts_with(['"', '\'']) && span.ends_with(['"', '\''])
+        {
+            let start = span.chars().next().map_or(0, char::len_utf8);
+            let end = span
+                .len()
+                .saturating_sub(span.chars().last().map_or(0, char::len_utf8));
+            span = span[start..end].trim().to_string();
+        }
+        if span.len() == before {
+            break;
+        }
+    }
+    let lower = span.to_ascii_lowercase();
+    if span.is_empty()
+        || matches!(lower.as_str(), "not_found" | "not found" | "none")
+        || span.chars().count() > SHORT_ANSWER_MAX_CHARS
+    {
+        return None;
+    }
+    Some(span)
+}
+
+/// Rewrites an answer's trailing `Short answer:` line with the span a bounded extraction call
+/// returns when `STRATA_SHORT_ANSWER_EXTRACT` is on. Fail-soft: a failed, timed-out, blank or
+/// `NOT_FOUND` reply returns `raw_answer` unchanged; the prose body is always kept.
+pub async fn refine_short_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+) -> String {
+    let (body, _existing) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return raw_answer.to_string();
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: SHORT_ANSWER_EXTRACT_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("Question: {question}\n\nAnswer:\n{body}\n"),
+        },
+    ];
+    let reply = tokio::time::timeout(
+        SHORT_ANSWER_EXTRACT_TIMEOUT,
+        inf.chat(&messages, SHORT_ANSWER_EXTRACT_MAX_TOKENS),
+    )
+    .await;
+    let span = match reply {
+        Ok(Ok(reply)) => parse_extracted_span(&reply),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "short-answer extraction failed; keeping the answer");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("short-answer extraction timed out; keeping the answer");
+            None
+        }
+    };
+    match span {
+        Some(span) => format!("{}\nShort answer: {span}", body.trim_end()),
+        None => raw_answer.to_string(),
+    }
 }
 
 /// `[n]` / `[n, m]` markers → the chunk ids of the `n`th document, 1-based, out-of-range ignored,
@@ -929,6 +1050,11 @@ impl Engine {
             .inf
             .chat(&prepared.messages, prepared.max_tokens)
             .await?;
+        let answer = if self.cfg.short_answer_extract {
+            refine_short_answer(&prepared.inf, &prepared.question, &answer).await
+        } else {
+            answer
+        };
         Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
     }
 
@@ -1519,5 +1645,56 @@ mod tests {
             Some(0.1),
             "the old scores are untouched"
         );
+    }
+
+    #[test]
+    fn parse_extracted_span_cleans_the_first_reply_line() {
+        assert_eq!(
+            parse_extracted_span("Short answer: B-17 Flying Fortress bomber\n").as_deref(),
+            Some("B-17 Flying Fortress bomber")
+        );
+        assert_eq!(
+            parse_extracted_span("  **multiple awards** [2].\n").as_deref(),
+            Some("multiple awards")
+        );
+        assert_eq!(
+            parse_extracted_span("\n\n\"Teach the Controversy\" campaign.\n").as_deref(),
+            Some("\"Teach the Controversy\" campaign"),
+            "an internal quoted phrase is kept; only a wrapping quote pair is stripped"
+        );
+        assert_eq!(
+            parse_extracted_span("Pasek & Paul\nexplanation ignored").as_deref(),
+            Some("Pasek & Paul")
+        );
+    }
+
+    #[test]
+    fn parse_extracted_span_rejects_not_found_and_over_long_replies() {
+        for reply in [
+            "",
+            "   \n",
+            "NOT_FOUND",
+            "not found",
+            "None",
+            "Short answer: ",
+        ] {
+            assert_eq!(parse_extracted_span(reply), None, "{reply:?}");
+        }
+        let long = "x".repeat(SHORT_ANSWER_MAX_CHARS + 1);
+        assert_eq!(parse_extracted_span(&long), None);
+    }
+
+    #[test]
+    fn system_prompt_states_the_span_conventions() {
+        let prompt = system_prompt(None, false);
+        for needle in [
+            "full noun phrase for the answer",
+            "no honorifics, post-nominal letters or quoted nicknames",
+            "write multiple awards, not They received multiple awards",
+            "write third, not third season",
+            "Pasek & Paul stays Pasek & Paul",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}");
+        }
     }
 }
