@@ -67,7 +67,7 @@ const MAX_PAIR_QUERIES: usize = 3;
 /// Rows each expansion query's title-lexical list may contribute to fusion.
 const TITLE_QUERY_LIST_LIMIT: i64 = 128;
 /// Distinct fused-order documents shown to the optional listwise LLM selector.
-const LLM_RERANK_DOCS: usize = 250;
+const LLM_RERANK_DOCS: usize = 300;
 /// Longest excerpt per document in the listwise selector prompt.
 const LLM_RERANK_SNIPPET_CHARS: usize = 220;
 /// Output budget of the listwise selector's JSON reply.
@@ -597,14 +597,30 @@ pub async fn search_groups_ef_with_pool(
     }
 
     let llm_shortlist: Vec<(Uuid, String)> = if llm_rerank {
+        // One snippet per document, choosing the document's chunk with the best dense
+        // similarity rather than whichever chunk happened to fuse first.
+        let mut best_chunk: HashMap<Uuid, &ScoredChunk> = HashMap::new();
+        for c in &candidates {
+            let score = c.scores.dense.unwrap_or(f32::MIN);
+            let better = match best_chunk.get(&c.chunk.document_id) {
+                None => true,
+                Some(prev) => score > prev.scores.dense.unwrap_or(f32::MIN),
+            };
+            if better {
+                best_chunk.insert(c.chunk.document_id, c);
+            }
+        }
         let mut seen_docs: HashSet<Uuid> = HashSet::new();
         let mut docs = Vec::new();
         for c in &candidates {
             if !seen_docs.insert(c.chunk.document_id) {
                 continue;
             }
-            let title = c.chunk.title.as_deref().unwrap_or("").trim();
-            let body = c
+            let Some(best) = best_chunk.get(&c.chunk.document_id) else {
+                continue;
+            };
+            let title = best.chunk.title.as_deref().unwrap_or("").trim();
+            let body = best
                 .chunk
                 .text
                 .split_whitespace()
