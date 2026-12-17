@@ -15,7 +15,7 @@ use crate::db::search::{
     choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
     leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_pair_search,
     lexical_search, lexical_stem_search, title_dense_search, title_lexical_search,
-    title_pair_search, total_content_chunks,
+    title_pair_search, title_phrase_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -978,6 +978,57 @@ async fn search_pass(
         });
         Ok(futures_util::future::join_all(futures).await)
     };
+    // Adjacent-phrase title lists for the question and the expansion queries: an exact name phrase
+    // in a title ranks first in its phrase list even when common words match thousands of titles.
+    let title_phrase_fut = async {
+        if !lexical_and {
+            return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
+        }
+        let queries: Vec<String> = std::iter::once(q_text.to_string())
+            .chain(
+                lexical_queries
+                    .iter()
+                    .filter(|q| !q.trim().is_empty())
+                    .take(MAX_PAIR_QUERIES)
+                    .cloned(),
+            )
+            .collect();
+        let phrase_lists: Vec<Vec<String>> = queries
+            .iter()
+            .map(|q| phrase_queries(q))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let leaves: &[Uuid] = &all_leaves;
+        let futures = phrase_lists.into_iter().map(move |phrases| {
+            let leaves = leaves;
+            async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    title_phrase_search(
+                        pool,
+                        owners,
+                        leaves,
+                        &phrases,
+                        title_limit.min(TITLE_QUERY_LIST_LIMIT),
+                        filter,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "title phrase search failed; skipping it");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("title phrase search timed out; skipping it");
+                        Vec::new()
+                    }
+                }
+            }
+        });
+        Ok(futures_util::future::join_all(futures).await)
+    };
     // Document-title dense list(s): each embedding-model group's original query vector against its
     // leaves' `documents.title_embedding` (migration 0036). Empty lists are dropped.
     let title_dense_fut = title_dense_lists(pool, owners, groups, title_limit, filter);
@@ -1025,57 +1076,79 @@ async fn search_pass(
     };
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
-    let (dense_groups, lexical, stem, title, extra_titles, title_pairs, title_dense, pairs) =
-        if lexical_stem {
-            let stem_fut = async {
-                if lexical_and {
-                    lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true)
-                        .await
-                } else {
-                    lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
-                }
-            };
-            let (dense, lexical, stem, title, extra_titles, title_pairs, title_dense, pairs) = tokio::join!(
-                dense_fut,
-                lex_fut,
-                stem_fut,
-                title_fut,
-                extra_title_fut,
-                title_pair_fut,
-                title_dense_fut,
-                pair_lists_fut
-            );
-            (
-                dense?,
-                lexical?,
-                Some(stem?),
-                title?,
-                extra_titles?,
-                title_pairs?,
-                title_dense?,
-                pairs?,
-            )
-        } else {
-            let (dense, lexical, title, extra_titles, title_pairs, title_dense, pairs) = tokio::join!(
-                dense_fut,
-                lex_fut,
-                title_fut,
-                extra_title_fut,
-                title_pair_fut,
-                title_dense_fut,
-                pair_lists_fut
-            );
-            (
-                dense?,
-                lexical?,
-                None,
-                title?,
-                extra_titles?,
-                title_pairs?,
-                title_dense?,
-                pairs?,
-            )
+    let (
+        dense_groups,
+        lexical,
+        stem,
+        title,
+        extra_titles,
+        title_pairs,
+        title_phrases,
+        title_dense,
+        pairs,
+    ) = if lexical_stem {
+        let stem_fut = async {
+            if lexical_and {
+                lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true).await
+            } else {
+                lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
+            }
         };
+        let (
+            dense,
+            lexical,
+            stem,
+            title,
+            extra_titles,
+            title_pairs,
+            title_phrases,
+            title_dense,
+            pairs,
+        ) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            stem_fut,
+            title_fut,
+            extra_title_fut,
+            title_pair_fut,
+            title_phrase_fut,
+            title_dense_fut,
+            pair_lists_fut
+        );
+        (
+            dense?,
+            lexical?,
+            Some(stem?),
+            title?,
+            extra_titles?,
+            title_pairs?,
+            title_phrases?,
+            title_dense?,
+            pairs?,
+        )
+    } else {
+        let (dense, lexical, title, extra_titles, title_pairs, title_phrases, title_dense, pairs) = tokio::join!(
+            dense_fut,
+            lex_fut,
+            title_fut,
+            extra_title_fut,
+            title_pair_fut,
+            title_phrase_fut,
+            title_dense_fut,
+            pair_lists_fut
+        );
+        (
+            dense?,
+            lexical?,
+            None,
+            title?,
+            extra_titles?,
+            title_pairs?,
+            title_phrases?,
+            title_dense?,
+            pairs?,
+        )
+    };
 
     let mut group_searches: Vec<GroupSearch> = Vec::with_capacity(dense_groups.len());
     let mut paths_used: Vec<DensePath> = Vec::with_capacity(dense_groups.len());
@@ -1159,6 +1232,16 @@ async fn search_pass(
         lists.push(tp.iter().map(|(id, _)| *id).collect());
         weights.push(TITLE_LIST_WEIGHT);
     }
+    for ph in title_phrases {
+        if ph.is_empty() {
+            continue;
+        }
+        for (id, score) in &ph {
+            lexical_by.entry(*id).or_insert(*score);
+        }
+        lists.push(ph.iter().map(|(id, _)| *id).collect());
+        weights.push(TITLE_LIST_WEIGHT);
+    }
     // Pair-AND lexical lists from expansion search queries: a selective list lands answer chunks
     // that dense and title matches rank far outside a small rerank window.
     for pair in pairs {
@@ -1180,6 +1263,31 @@ async fn search_pass(
         lexical_by,
         all_short,
     })
+}
+
+/// Adjacent-word phrase queries (`'a' <-> 'b'`) for the title phrase search. Words are lowercased
+/// and stripped to alphanumerics; at most 12 distinct bigrams.
+fn phrase_queries(text: &str) -> Vec<String> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for pair in words.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if a.len() < 2 || b.len() < 2 {
+            continue;
+        }
+        let phrase = format!("'{a}' <-> '{b}'");
+        if !out.contains(&phrase) {
+            out.push(phrase);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// One title-dense list per embedding-model group, each using that group's original query vector

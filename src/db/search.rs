@@ -950,6 +950,75 @@ pub async fn title_pair_search(
     Ok(out)
 }
 
+/// Adjacent-word phrase title search: each phrase is an exact `<->` phrase match over
+/// `documents.title || documents.source`, ranked per phrase and fused by RRF across phrases. An
+/// exact name phrase in a title (`Satellite Grove`) wins even when common words in the same
+/// query match thousands of titles. Returns the same (chunk, score) shape as
+/// `title_lexical_search`; empty when a document filter is set.
+const TITLE_PHRASE_SQL: &str = "WITH phrases AS ( \
+    SELECT DISTINCT p FROM unnest($1::text[]) AS p \
+), scoped AS MATERIALIZED ( \
+    SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4) \
+), hits AS ( \
+    SELECT p.p, d.id, \
+           ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) AS r \
+    FROM phrases p CROSS JOIN LATERAL ( \
+        SELECT d.id FROM documents d \
+        WHERE d.store_id IN (SELECT id FROM scoped) \
+          AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', p.p) \
+        ORDER BY ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) DESC, d.id \
+        LIMIT $5 \
+    ) d \
+), ranked AS ( \
+    SELECT id, row_number() OVER (PARTITION BY p ORDER BY r DESC, id) AS rn FROM hits \
+), fused AS ( \
+    SELECT id, sum(1.0 / (60.0 + rn)) AS score \
+    FROM ranked GROUP BY id ORDER BY score DESC, id LIMIT $3 \
+) SELECT id, score FROM fused";
+
+/// Phrase-matched title candidates for `phrases` (each a `to_tsquery` phrase string), fused by RRF
+/// across the per-phrase rankings and mapped to each document's lowest-`ord` chunk.
+pub async fn title_phrase_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    phrases: &[String],
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || phrases.is_empty() || !filter.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let docs: Vec<(Uuid, f32)> = sqlx::query_as(TITLE_PHRASE_SQL)
+        .bind(phrases)
+        .bind(leaves)
+        .bind(limit)
+        .bind(&owners)
+        .bind(LEXICAL_PAIR_PER_PAIR_LIMIT / 10)
+        .fetch_all(pool)
+        .await?;
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = docs.iter().map(|(id, _)| *id).collect();
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ON (document_id) id, document_id FROM chunks \
+         WHERE document_id = ANY($1) ORDER BY document_id, ord",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut chunk_of: HashMap<Uuid, Uuid> = rows.into_iter().map(|(c, d)| (d, c)).collect();
+    let mut out = Vec::new();
+    for (doc, score) in docs {
+        if let Some(chunk) = chunk_of.remove(&doc) {
+            out.push((chunk, score));
+        }
+    }
+    Ok(out)
+}
+
 /// Document-title lexical search: the same OR list (small leaf sets) or AND cascade (large leaf
 /// sets) over `documents.title || documents.source` via the expression GIN index. Returns one
 /// result per matched document (its lowest-`ord` chunk), in title-rank order.
