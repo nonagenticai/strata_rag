@@ -703,6 +703,20 @@ fn redact_url_leaves_passwordless_urls_alone() {
 }
 
 #[test]
+fn min_rerank_score_defaults_off_and_validates() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.min_rerank_score, 0.0);
+    let cfg = Config::from_map(&map(&[("STRATA_MIN_RERANK_SCORE", "0.75")])).unwrap();
+    assert!((cfg.min_rerank_score - 0.75).abs() < 1e-6);
+    for bad in ["1.5", "-0.1", "NaN"] {
+        assert!(
+            Config::from_map(&map(&[("STRATA_MIN_RERANK_SCORE", bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn doc_rerank_settings_default_off_and_validate_bounds() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert!(!cfg.doc_rerank);
