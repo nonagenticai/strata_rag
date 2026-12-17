@@ -671,7 +671,7 @@ impl Engine {
         // expansion needs a chat provider: none configured (or an unusable registration) is the
         // caller's error, not a silent degrade (a configured provider that fails or is slow still
         // degrades, below)
-        if req.expand {
+        if req.expand || req.llm_rerank {
             inf.require_chat()?;
         }
         let mut providers = StageProviders::of(&inf);
@@ -1027,6 +1027,7 @@ impl Engine {
                 self.cfg.lexical_stem,
                 precedence.as_ref(),
                 &lexical_queries,
+                req.llm_rerank,
             )
             .await?
         };

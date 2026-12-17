@@ -53,6 +53,11 @@ pub struct QueryRequest {
     /// `expand`.
     #[serde(default)]
     pub expand: bool,
+    /// Ask the chat provider to listwise-select relevant documents from the fused-order candidate
+    /// shortlist and return one result per selected document (reduces unrelated extras and
+    /// promotes lexical candidates the cross-encoder misses). Requires a chat provider.
+    #[serde(default)]
+    pub llm_rerank: bool,
     /// Only chunks of documents whose `source_id` is one of these (non-empty list).
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
@@ -113,6 +118,7 @@ impl QueryRequest {
             root_ids: None,
             leaf_ids: None,
             expand: false,
+            llm_rerank: false,
             source_ids: None,
             metadata: None,
             supersedes: None,
