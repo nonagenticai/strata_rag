@@ -24,11 +24,26 @@ from constants import QUESTIONS_FILE
 from questions import Question, load_questions
 from strata_client import ROUTE_MODES, DocIndex, map_results_to_dsids
 
-# Small, deterministic iteration sets derived from the committed 2026-12-17 records.
-# `knownfail30` names semantic/basic questions where the last full-corpus run retrieved zero gold
-# documents plus five passing controls; it is the fast loop for a retrieval change.
+# Small, deterministic iteration sets derived from the committed 2026-12-17 phase-2 records.
+# `knownfail30` names semantic/basic questions where the 2026-12-17 phase-2 partial full-corpus
+# record (`results/2026-12-17-phase2/full-500-partial-201`, image `sha-18635a2`) retrieved zero
+# gold documents (12 basic + 13 semantic) plus five passing controls; it is the fast loop for a
+# retrieval change.
 KNOWNFAIL_IDS = (
-    "qst_0177",
+    # 12 basic zero-gold rows of the 2026-12-17 phase-2 201-row record
+    "qst_0002",
+    "qst_0021",
+    "qst_0032",
+    "qst_0038",
+    "qst_0041",
+    "qst_0043",
+    "qst_0050",
+    "qst_0056",
+    "qst_0058",
+    "qst_0061",
+    "qst_0064",
+    "qst_0068",
+    # 13 semantic zero-gold rows of the same record
     "qst_0178",
     "qst_0180",
     "qst_0181",
@@ -42,17 +57,7 @@ KNOWNFAIL_IDS = (
     "qst_0189",
     "qst_0190",
     "qst_0191",
-    "qst_0193",
-    "qst_0002",
-    "qst_0004",
-    "qst_0008",
-    "qst_0015",
-    "qst_0016",
-    "qst_0017",
-    "qst_0025",
-    "qst_0030",
-    "qst_0032",
-    "qst_0033",
+    # five passing controls (full gold recall on the same record)
     "qst_0001",
     "qst_0003",
     "qst_0005",
