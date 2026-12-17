@@ -186,10 +186,10 @@ async fn the_diversity_cap_fills_top_k_past_a_document_larger_than_the_old_fixed
 #[tokio::test]
 async fn the_diversity_cap_starves_top_k_for_a_document_larger_than_the_total_fill_budget() {
     let db = common::TestDb::start().await;
-    // The flood is ~43,000 tokens: above the harness's 10,000-token leaf cap, so raise it here or
-    // the ingest truncates below the fill budget and the test stops proving the bound.
+    // The flood is far above the harness's 10,000-token leaf cap, so raise the cap here or the
+    // ingest fails below the fill budget and the test stops proving the bound.
     let mut cfg = test_config();
-    cfg.leaf_max_tokens = 100_000;
+    cfg.leaf_max_tokens = 1_000_000;
     let engine = Engine::new(
         db.pool.clone(),
         InferenceHandle::fake(),
