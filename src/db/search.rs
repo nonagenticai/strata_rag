@@ -966,7 +966,6 @@ const TITLE_PHRASE_SQL: &str = "WITH phrases AS ( \
         SELECT d.id FROM documents d \
         WHERE d.store_id IN (SELECT id FROM scoped) \
           AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', p.p) \
-        ORDER BY ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) DESC, d.id \
         LIMIT $5 \
     ) picked JOIN documents d ON d.id = picked.id \
 ), ranked AS ( \
