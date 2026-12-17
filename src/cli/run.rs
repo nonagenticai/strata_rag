@@ -233,6 +233,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 root_ids: None,
                 leaf_ids: None,
                 expand,
+                llm_rerank: false,
                 source_ids: (!source_ids.is_empty()).then_some(source_ids),
                 metadata,
                 supersedes: None,
