@@ -415,27 +415,32 @@ const SHORT_ANSWER_MAX_CHARS: usize = 300;
 
 /// `STRATA_SHORT_ANSWER_EXTRACT` (default false): after generation, one bounded chat call extracts
 /// the short-answer span from the prose answer. The reply is the span alone or `NOT_FOUND`.
-const SHORT_ANSWER_EXTRACT_PROMPT: &str = "You extract the short answer span for a question from an \
-answer written from numbered sources. Output ONLY the span, copied verbatim from the answer text, \
-with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when the \
-answer says the sources do not contain it. Follow these rules: \
-- Copy the full noun phrase the answer gives for the entity, with its modifiers: a person's full \
-given name as written (no honorifics, post-nominal letters or quoted nicknames), an \
-organisation's full name (including a legal suffix such as Ltd. or the words Football Club), a \
-full place name (including state or country), a quantity with its unit (e.g. 25 laps, 8 km), and \
-the head noun the answer uses (e.g. B-17 Flying Fortress bomber, the Teach the Controversy \
-campaign, multiple awards). \
-- Do not shorten a full name to a nickname or abbreviation, and do not substitute a synonym or \
-alternative name: use the exact wording the answer gives. \
+const SHORT_ANSWER_EXTRACT_PROMPT: &str = "You extract the short answer span for a question from \
+numbered sources and an answer written from them. Output ONLY the span, copied verbatim from the \
+sources, with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when \
+the answer says the sources do not contain it. The answer text only tells you which fact is \
+wanted: find the exact phrase for it in the SOURCES and copy that phrase. Follow these rules: \
+- Copy the source sentence's full noun phrase for the answer, with the modifiers the source gives \
+it: a person's full given name as the source first states it (no honorifics, post-nominal letters \
+or quoted nicknames), an organisation's full name (including a legal suffix such as Ltd. or the \
+words Football Club), a full place name (including state or country), a quantity with its unit \
+(e.g. 25 laps, 8 km), and the head noun the source uses (e.g. B-17 Flying Fortress bomber, the \
+Teach the Controversy campaign, multiple awards). \
+- Prefer the source's own form over the answer's shorthand: write Donna Paige Helmintoller, not \
+Paige O'Hara; Kathryn Jean Martin, not Kathy Sullivan; Arthur Ignatius Conan Doyle, not Arthur \
+Conan Doyle; Pasek & Paul, not Pasek and Paul; 712 5th Avenue, not 712 Fifth Avenue. Do not \
+substitute a synonym or alternative name. \
 - Do not include a leading verb, pronoun or preposition (output multiple awards, not They received \
-multiple awards), a parenthetical aside (output $10.5 million, not $10.5 million (USD 8 million)), \
-a comparison hedge (output 230, not more than 230), or extra coordinated items that were not asked \
+multiple awards), anything in parentheses (output National Broadcasting Company, not National \
+Broadcasting Company (NBC)), a comparison hedge before a number (output 8 km, not nearly 8 km; \
+output 230, not more than 230), or extra coordinated items or other names that were not asked \
 for. \
-- When the question already names the kind of thing asked for (what season, which river, which \
-empire, what century, which brand), do not repeat that noun after the value: output third, not \
-third season; Roman, not Roman Empire; Richmond, not Richmond River. \
-- Keep punctuation and spelling exactly as the answer prints them (Pasek & Paul stays Pasek & \
-Paul; 712 5th Avenue stays 712 5th Avenue).";
+- When the question already names the kind of thing asked for, do not repeat that noun after the \
+value: what season -> third; which river -> Richmond; which empire -> Roman; what century -> \
+nineteenth; which university -> Oxford; what football club -> Manchester United; which city -> \
+Murray Hill; which brand -> Marvel. \
+- Keep punctuation and spelling exactly as the source prints them (an ampersand stays an \
+ampersand; an abbreviation like 5th stays 5th).";
 /// Output budget of the span-extraction call: one short span plus a label at most.
 const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
@@ -565,12 +570,15 @@ pub fn parse_extracted_span(reply: &str) -> Option<String> {
 }
 
 /// Rewrites an answer's trailing `Short answer:` line with the span a bounded extraction call
-/// returns when `STRATA_SHORT_ANSWER_EXTRACT` is on. Fail-soft: a failed, timed-out, blank or
-/// `NOT_FOUND` reply returns `raw_answer` unchanged; the prose body is always kept.
+/// returns when `STRATA_SHORT_ANSWER_EXTRACT` is on. The call sees the numbered `sources` block and
+/// the prose answer, so the extracted span can be copied in the source sentence's full form rather
+/// than the answer's shorthand. Fail-soft: a failed, timed-out, blank or `NOT_FOUND` reply returns
+/// `raw_answer` unchanged; the prose body is always kept.
 pub async fn refine_short_answer(
     inf: &InferenceHandle,
     question: &str,
     raw_answer: &str,
+    sources: &str,
 ) -> String {
     let (body, _existing) = split_short_answer(raw_answer);
     if body.trim().is_empty() {
@@ -583,7 +591,7 @@ pub async fn refine_short_answer(
         },
         ChatMessage {
             role: "user".to_string(),
-            content: format!("Question: {question}\n\nAnswer:\n{body}\n"),
+            content: format!("{sources}Question: {question}\n\nAnswer:\n{body}\n"),
         },
     ];
     let reply = tokio::time::timeout(
@@ -1051,7 +1059,8 @@ impl Engine {
             .chat(&prepared.messages, prepared.max_tokens)
             .await?;
         let answer = if self.cfg.short_answer_extract {
-            refine_short_answer(&prepared.inf, &prepared.question, &answer).await
+            let sources = source_block(&prepared.resp.results);
+            refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await
         } else {
             answer
         };
@@ -1695,6 +1704,24 @@ mod tests {
             "Pasek & Paul stays Pasek & Paul",
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}");
+        }
+    }
+
+    #[test]
+    fn extraction_prompt_prefers_the_sources_full_form() {
+        for needle in [
+            "copied verbatim from the sources",
+            "find the exact phrase for it in the SOURCES and copy that phrase",
+            "Donna Paige Helmintoller, not Paige O'Hara",
+            "what season -> third",
+            "what football club -> Manchester United",
+            "output National Broadcasting Company, not National Broadcasting Company (NBC)",
+            "output 8 km, not nearly 8 km",
+        ] {
+            assert!(
+                SHORT_ANSWER_EXTRACT_PROMPT.contains(needle),
+                "missing {needle:?}"
+            );
         }
     }
 }
