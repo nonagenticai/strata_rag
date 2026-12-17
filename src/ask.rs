@@ -58,6 +58,7 @@ identify each part you need to answer, check every source for each part, count o
 and explicitly state any part the sources do not cover. \
 End the answer with one final line of exactly this form: Short answer: <minimal answer span>. \
 The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
+Copy the span verbatim from the source text (the exact name, title, date, number, or short phrase the source uses); do not paraphrase, expand, or add qualifiers. \
 Omit that line only when you say that you do not know.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
