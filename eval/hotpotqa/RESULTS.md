@@ -1,3 +1,42 @@
+# Merged main `6891330` — 2026-12-17 (image `sha-6891330`, n=150 decision set and n=50 KAG set, official short-answer EM/F1)
+
+Merged main `6891330` (`#124` title-embedding retrieval leg, candidate pool ceiling 4000,
+`strata backfill-titles`; on top of `#123` flat route, short answers, Rust/Postgres entity graph
+with typed relations), image `ghcr.io/nonagenticai/strata-rag:sha-6891330`
+(`sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5`). Ephemeral bench
+stack in namespace `strata-rag` on strato-server (`pg-bench` restored full ERB corpus with
+`documents.title_embedding` backfilled for 513,565 documents via binary COPY of the title
+vectors, `strata-bench`, `ir-proxy`); tenant `00000000-0000-7000-8000-0000000000d1`, fresh stores,
+auth off, concurrency 4, top_k 10, hybrid leaf scope, max_tokens 800, strategy `multi_hop`,
+doc-context expansion on (default), judge `local-llm` via router/rubric v2 (0 judge failures).
+Raw text-free rows and provenance: `results/2026-12-17/n150/` and `results/2026-12-17/n50/`.
+
+| cell | n | err | recall@5 | recall@10 | nDCG@10 | MRR | judge_correct | cover_em | EM | F1 | p50 e2e | p95 e2e |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| n=150 decision set (`6891330`) | 150 | 0 | 0.9267 | 0.9700 | 0.9230 | 0.9632 | **0.9067** (136/150) | 0.82 | **0.5800** | **0.7538** | 26,200 ms | 40,700 ms |
+| n=50 KAG set (`6891330`) | 50 | 0 | 0.9700 | 1.0000 | 0.9628 | 0.9800 | **0.9000** (45/50) | 0.88 | **0.5800** | **0.7615** | 25,200 ms | 41,300 ms |
+
+- Official HotpotQA EM/F1 is scored on the parsed `Short answer:` span: 146/150 and 50/50 rows
+  (`scored_on=short_answer`), with answer-line/full-answer fallback recorded per row. On the
+  2026-12-15 record (same 150 questions) F1 was 0.119 and EM 0.000 because no short span was
+  emitted; paired EM 87 W / 0 L / 63 T and F1 129 W / 16 L / 5 T.
+- n=150 paired against the prior `sha-3bbb95c` record on the same questions/judge: judge 4 W /
+  8 L / 138 T (exact sign test p = 0.388), recall@5 2 W / 8 L / 140 T (p = 0.109), recall@10
+  1 W / 6 L / 143 T (p = 0.125) — small downward drift within run-to-run noise; 0 errors.
+- **KAG head-to-head (n=50, same questions and judge rubric, KAG promoted baseline
+  `kag_n50_20260902`)**: against KAG full — judge 0.900 vs 0.800 (6 W / 1 L / 43 T, p = 0.125),
+  recall@5 0.970 vs 0.940 (3 W / 0 L, p = 0.25), cover_em 0.880 vs 0.780 (5 W / 0 L, p = 0.0625),
+  official EM 0.580 vs 0.000 and F1 0.761 vs 0.100 (KAG's promoted baseline predates its
+  short-answer scoring; quality rests on judge/recall/cover_em). Against KAG `full_nobridge`:
+  recall@5 0.970 vs 0.960, judge 0.900 vs 0.840, cover_em 0.880 vs 0.780. Against KAG
+  `hybrid_rerank` (shipped default): judge 0.900 vs 0.840, recall@5 0.970 vs 0.930, cover_em
+  0.880 vs 0.760 (p = 0.031). Strata needs no Neo4j or multi-agent KARMA/HiRAG pipeline.
+- Judge controls: prior v2 controls on the same judge instrument and rubric passed (positive
+  50/50, negative 0/50, citation-only 0/50); not re-run this session. `local-llm` is also the
+  answer model, so judge scores are self-graded and are not an external-leaderboard measurement.
+
+---
+
 # Merged main `3bbb95c` rerun — 2026-12-15/16 (image `sha-3bbb95c`, n=150 decision set, leaf/hybrid, document-context expansion default)
 
 Merged main `3bbb95c` (`#119` answer prompts, `#120` hierarchical rerank widening, `#121` A2

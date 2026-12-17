@@ -1,0 +1,68 @@
+{
+  "date": "2026-12-17",
+  "main_commit": "6891330",
+  "merged_pr": 124,
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-6891330",
+  "image_digest": "sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5",
+  "bench_stack": "ephemeral namespace strata-rag on strato-server: pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus + title_embedding backfill), strata-bench (this image), ir-proxy; auth off; tenant 00000000-0000-7000-8000-0000000000d1",
+  "server_env": {
+    "STRATA_ASK_STRATEGY": "multi_hop",
+    "STRATA_RERANK_CANDIDATES": "20",
+    "STRATA_HIERARCHICAL_RERANK_CANDIDATES": "150",
+    "STRATA_CANDIDATE_POOL": "4000",
+    "STRATA_ASK_EXPAND_DOCUMENTS": "true",
+    "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS": "160000",
+    "STRATA_REQUEST_TIMEOUT_MS": "300000"
+  },
+  "judge": {
+    "protocol": "router",
+    "base_url": "http://127.0.0.1:18099",
+    "model": "local-llm",
+    "rubric": "KAG rubric v2 (copied)",
+    "controls": "same judge instrument and rubric as 2026-12-14 v2 controls: positive 50/50, negative 0/50, citation-only 0/50 (not re-run this session)"
+  },
+  "changes_vs_prior": "main 6891330 = flat route, document title-embedding retrieval leg (migration 0036, backfilled title vectors), candidate pool ceiling 4000, short-answer span parsing (AskResponse.short_answer) and official EM/F1 scoring, Rust/Postgres entity graph with typed relations.",
+  "dataset": "data/n150.jsonl (150 rows, decision set)",
+  "run": {
+    "scope": "leaf",
+    "route_mode": "hybrid",
+    "top_k": 10,
+    "max_tokens": 800,
+    "strategy": "multi_hop",
+    "concurrency": 4,
+    "n_rows": 150,
+    "n_errors": 0,
+    "store_id": "01a2836f-b606-772a-ba90-f51863d62f43",
+    "started_at": "2026-12-17T09:57:44Z",
+    "finished_at": "2026-12-17T10:19:18Z"
+  },
+  "metrics": {
+    "recall_at_5": 0.9267,
+    "recall_at_10": 0.97,
+    "ndcg_at_10": 0.923,
+    "mrr": 0.9632,
+    "judge_correct": 0.9067,
+    "judge_correct_count": "136/150",
+    "cover_em": 0.82,
+    "em": 0.58,
+    "f1": 0.7538,
+    "f1_ceiling": 0.845,
+    "f1_attainment": 0.88,
+    "abstain_rate": 0.0,
+    "scored_on": {
+      "short_answer": 146,
+      "answer": 4
+    },
+    "latency_ms_e2e_p50": 26200,
+    "latency_ms_e2e_p95": 40700
+  },
+  "paired_vs_2026_12_15_rerun": {
+    "note": "prior record image sha-3bbb95c, same 150 questions, same judge/rubric",
+    "judge_correct": "new 0.907 vs prev 0.933; 4W/8L/138T exact sign test p=0.388",
+    "recall_at_5": "0.927 vs 0.947; 2W/8L/140T p=0.109",
+    "recall_at_10": "0.970 vs 0.987; 1W/6L/143T p=0.125",
+    "em": "0.580 vs 0.000 (prior harness had no short_answer span; 87W/0L/63T)",
+    "f1": "0.754 vs 0.119 (129W/16L/5T)",
+    "interpretation": "retrieval/judge deltas within run-to-run noise; official EM/F1 now scored on emitted short answer"
+  }
+}

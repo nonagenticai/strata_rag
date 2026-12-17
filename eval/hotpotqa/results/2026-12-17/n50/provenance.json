@@ -1,0 +1,83 @@
+{
+  "date": "2026-12-17",
+  "main_commit": "6891330",
+  "merged_pr": 124,
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-6891330",
+  "image_digest": "sha256:4c780e0f330a7b6f4dfeb42740d4e74a6f30b8b3e0496b503405fbb4bac7aea5",
+  "bench_stack": "ephemeral namespace strata-rag on strato-server: pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus + title_embedding backfill), strata-bench (this image), ir-proxy; auth off; tenant 00000000-0000-7000-8000-0000000000d1",
+  "server_env": {
+    "STRATA_ASK_STRATEGY": "multi_hop",
+    "STRATA_RERANK_CANDIDATES": "20",
+    "STRATA_HIERARCHICAL_RERANK_CANDIDATES": "150",
+    "STRATA_CANDIDATE_POOL": "4000",
+    "STRATA_ASK_EXPAND_DOCUMENTS": "true",
+    "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS": "160000",
+    "STRATA_REQUEST_TIMEOUT_MS": "300000"
+  },
+  "judge": {
+    "protocol": "router",
+    "base_url": "http://127.0.0.1:18099",
+    "model": "local-llm",
+    "rubric": "KAG rubric v2 (copied)",
+    "controls": "same judge instrument and rubric as 2026-12-14 v2 controls: positive 50/50, negative 0/50, citation-only 0/50 (not re-run this session)"
+  },
+  "changes_vs_prior": "main 6891330 = flat route, document title-embedding retrieval leg (migration 0036, backfilled title vectors), candidate pool ceiling 4000, short-answer span parsing (AskResponse.short_answer) and official EM/F1 scoring, Rust/Postgres entity graph with typed relations.",
+  "dataset": "data/n50.jsonl (50 rows, KAG promoted question set)",
+  "run": {
+    "scope": "leaf",
+    "route_mode": "hybrid",
+    "top_k": 10,
+    "max_tokens": 800,
+    "strategy": "multi_hop",
+    "concurrency": 4,
+    "n_rows": 50,
+    "n_errors": 0,
+    "store_id": "01a28383-776b-740d-9afb-99cfdf96a602",
+    "started_at": "2026-12-17T10:19:19Z",
+    "finished_at": "2026-12-17T10:26:21Z"
+  },
+  "metrics": {
+    "recall_at_5": 0.97,
+    "recall_at_10": 1.0,
+    "ndcg_at_10": 0.9628,
+    "mrr": 0.98,
+    "judge_correct": 0.9,
+    "judge_correct_count": "45/50",
+    "cover_em": 0.88,
+    "em": 0.58,
+    "f1": 0.7615,
+    "f1_ceiling": 0.849,
+    "f1_attainment": 0.918,
+    "abstain_rate": 0.0,
+    "scored_on": {
+      "short_answer": 50
+    },
+    "latency_ms_e2e_p50": 25200,
+    "latency_ms_e2e_p95": 41300
+  },
+  "kag_head_to_head": {
+    "reference": "eval/hotpotqa/data/kag_n50_20260902.jsonl and summary (KAG promoted baseline, 5 modes)",
+    "vs_kag_full": {
+      "recall_at_5": "0.970 vs 0.940 (3W/0L/47T, p=0.25)",
+      "judge_correct": "0.900 vs 0.800 (6W/1L/43T, p=0.125)",
+      "cover_em": "0.880 vs 0.780 (5W/0L/45T, p=0.0625)",
+      "em": "0.580 vs 0.000 (29W/0L/21T, p=3.7e-09)",
+      "f1": "0.761 vs 0.100 (44W/3L/3T, p=2.5e-10)"
+    },
+    "vs_kag_hybrid_rerank": {
+      "recall_at_5": "0.970 vs 0.930 (3W/0L/47T)",
+      "judge_correct": "0.900 vs 0.840 (4W/1L/45T)",
+      "cover_em": "0.880 vs 0.760 (6W/0L/44T, p=0.031)",
+      "em": "0.580 vs 0.000",
+      "f1": "0.761 vs 0.111"
+    },
+    "vs_kag_full_nobridge": {
+      "recall_at_5": "0.970 vs 0.960 (2W/1L/47T)",
+      "judge_correct": "0.900 vs 0.840 (4W/1L/45T)",
+      "cover_em": "0.880 vs 0.780 (5W/0L/45T, p=0.0625)",
+      "em": "0.580 vs 0.000",
+      "f1": "0.761 vs 0.112"
+    },
+    "note": "KAG promoted n50 baseline predates its short-answer span scoring, so KAG EM/F1 are near zero; quality comparisons rest on judge_correct, recall@5 and cover_em."
+  }
+}
