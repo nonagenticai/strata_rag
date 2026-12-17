@@ -461,8 +461,6 @@ pub async fn search_groups_ef_with_pool(
     let mut pass_filter = filter.clone();
     let mut candidates: Vec<ScoredChunk> = Vec::new();
     let mut per_doc: HashMap<Uuid, usize> = HashMap::new();
-    let mut chunk_strong: HashMap<Uuid, bool> = HashMap::new();
-    let mut chunk_pos: HashMap<Uuid, usize> = HashMap::new();
     let mut pass_no: usize = 0;
     loop {
         // Stop before a pass would exceed the cumulative row budget and clamp the last pass to
@@ -634,36 +632,6 @@ pub async fn search_groups_ef_with_pool(
     }
     let search = elapsed_ms(t_search);
     let passes = u32::try_from(pass_no).unwrap_or(u32::MAX);
-    // Put one best chunk per unique document first so the rerank budget covers documents, not
-    // repeated chunks of a few documents: prefer a chunk found by the precise pair/phrase lists
-    // (strong), then the best fused position.
-    if candidates.len() > 1 {
-        let mut best_for_doc: HashMap<Uuid, ((u8, usize), usize)> = HashMap::new();
-        for (idx, c) in candidates.iter().enumerate() {
-            let strong_rank = if *chunk_strong.get(&c.chunk.chunk_id).unwrap_or(&false) {
-                0_u8
-            } else {
-                1_u8
-            };
-            let pos = *chunk_pos.get(&c.chunk.chunk_id).unwrap_or(&usize::MAX);
-            let key = (strong_rank, pos);
-            best_for_doc
-                .entry(c.chunk.document_id)
-                .and_modify(|cur| {
-                    if key < cur.0 {
-                        *cur = (key, idx);
-                    }
-                })
-                .or_insert((key, idx));
-        }
-        let mut chosen: Vec<((u8, usize), usize)> = best_for_doc.into_values().collect();
-        chosen.sort_unstable_by_key(|&(key, idx)| (key.1, idx));
-        let chosen_set: HashSet<usize> = chosen.iter().map(|&(_, idx)| idx).collect();
-        let mut order: Vec<usize> = chosen.into_iter().map(|(_, idx)| idx).collect();
-        order.extend((0..candidates.len()).filter(|i| !chosen_set.contains(i)));
-        let mut old: Vec<Option<ScoredChunk>> = candidates.into_iter().map(Some).collect();
-        candidates = order.into_iter().filter_map(|i| old[i].take()).collect();
-    }
     // Across all passes the rerank budget is still the first `rerank_budget` rows of the combined
     // order, never one budget per pass: extra passes add candidates, not rerank calls.
     let n_rerank = rerank_budget.min(candidates.len());
@@ -881,8 +849,6 @@ struct PassResult {
     lexical_by: HashMap<Uuid, f32>,
     /// Every list held fewer than the pass' `limit` rows: excluding more chunks cannot find any.
     all_short: bool,
-    /// Chunk ids that came from the high-precision pair-AND or phrase title lists.
-    strong: HashSet<Uuid>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1262,7 +1228,6 @@ async fn search_pass(
     let mut lists: Vec<Vec<Uuid>> = Vec::new();
     let mut weights: Vec<f32> = Vec::new();
     let mut all_short = true;
-    let mut strong: HashSet<Uuid> = HashSet::new();
     for (group_lists, group) in &dense_groups {
         for list in group_lists {
             all_short &= (list.len() as i64) < limit;
@@ -1340,9 +1305,6 @@ async fn search_pass(
         merged.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (id, score) in &merged {
             lexical_by.entry(*id).or_insert(*score);
-            if is_strong {
-                strong.insert(*id);
-            }
         }
         lists.push(merged.iter().map(|(id, _)| *id).collect());
         weights.push(weight);
@@ -1355,7 +1317,6 @@ async fn search_pass(
         dense_by,
         lexical_by,
         all_short,
-        strong,
     })
 }
 
