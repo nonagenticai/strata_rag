@@ -544,8 +544,13 @@ pub async fn search_groups_ef_with_pool(
                 continue;
             }
             if max_per_document > 0 {
+                // Fetch more chunks per document than the answer needs: the important chunk of
+                // a document can enter through a later list (e.g. a pair list at rank 57) after
+                // three siblings arrived from title/dense lists; the final per-document cap is
+                // applied after rerank, which orders the best chunks first.
+                let fetch_cap = max_per_document.saturating_mul(4);
                 let n = per_doc.entry(chunk.document_id).or_insert(0);
-                if *n >= max_per_document {
+                if *n >= fetch_cap {
                     continue;
                 }
                 *n += 1;
@@ -584,6 +589,22 @@ pub async fn search_groups_ef_with_pool(
     // order, never one budget per pass: extra passes add candidates, not rerank calls.
     let n_rerank = rerank_budget.min(candidates.len());
     if n_rerank == 0 {
+        let candidates = if max_per_document > 0 {
+            let mut kept_per_doc: HashMap<Uuid, usize> = HashMap::new();
+            candidates
+                .into_iter()
+                .filter(|c| {
+                    let n = kept_per_doc.entry(c.chunk.document_id).or_insert(0);
+                    if *n >= max_per_document {
+                        return false;
+                    }
+                    *n += 1;
+                    true
+                })
+                .collect()
+        } else {
+            candidates
+        };
         let candidates = apply_precedence(candidates, prec, top_k);
         return Ok((
             candidates,
@@ -704,6 +725,22 @@ pub async fn search_groups_ef_with_pool(
             }
         }
     }
+    let candidates = if max_per_document > 0 {
+        let mut kept_per_doc: HashMap<Uuid, usize> = HashMap::new();
+        candidates
+            .into_iter()
+            .filter(|c| {
+                let n = kept_per_doc.entry(c.chunk.document_id).or_insert(0);
+                if *n >= max_per_document {
+                    return false;
+                }
+                *n += 1;
+                true
+            })
+            .collect()
+    } else {
+        candidates
+    };
     let candidates = apply_precedence(candidates, prec, top_k);
     Ok((
         candidates,
