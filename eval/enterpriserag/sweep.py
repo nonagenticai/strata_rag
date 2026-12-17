@@ -24,34 +24,93 @@ from constants import QUESTIONS_FILE
 from questions import Question, load_questions
 from strata_client import ROUTE_MODES, DocIndex, map_results_to_dsids
 
+# Small, deterministic iteration sets derived from the committed 2026-12-17 records.
+# `knownfail30` names semantic/basic questions where the last full-corpus run retrieved zero gold
+# documents plus five passing controls; it is the fast loop for a retrieval change.
+KNOWNFAIL_IDS = (
+    "qst_0177",
+    "qst_0178",
+    "qst_0180",
+    "qst_0181",
+    "qst_0182",
+    "qst_0183",
+    "qst_0184",
+    "qst_0185",
+    "qst_0186",
+    "qst_0187",
+    "qst_0188",
+    "qst_0189",
+    "qst_0190",
+    "qst_0191",
+    "qst_0193",
+    "qst_0002",
+    "qst_0004",
+    "qst_0008",
+    "qst_0015",
+    "qst_0016",
+    "qst_0017",
+    "qst_0025",
+    "qst_0030",
+    "qst_0032",
+    "qst_0033",
+    "qst_0001",
+    "qst_0003",
+    "qst_0005",
+    "qst_0006",
+    "qst_0007",
+)
+
+DEV100_COUNTS = {
+    "semantic": 40,
+    "basic": 30,
+    "intra_document_reasoning": 8,
+    "project_related": 5,
+    "constrained": 4,
+    "conflicting_info": 3,
+    "completeness": 2,
+    "miscellaneous": 2,
+    "high_level": 2,
+    "info_not_found": 4,
+}
+
+STRATIFIED60_COUNTS = {
+    "basic": 13,
+    "semantic": 10,
+    "intra_document_reasoning": 5,
+    "project_related": 5,
+    "constrained": 5,
+    "conflicting_info": 4,
+    "completeness": 5,
+    "miscellaneous": 5,
+    "high_level": 4,
+    "info_not_found": 4,
+}
+
+
+def _stratified(questions: list[Question], counts: dict[str, int]) -> list[Question]:
+    by_type: dict[str, list[Question]] = defaultdict(list)
+    for q in questions:
+        by_type[q.question_type].append(q)
+    picked: list[Question] = []
+    for qtype, n in counts.items():
+        bucket = by_type.get(qtype, [])
+        if not bucket:
+            continue
+        step = max(1, len(bucket) // n)
+        picked.extend(bucket[::step][:n])
+    return sorted(picked, key=lambda q: q.question_id)
+
 
 def select_questions(questions: list[Question], subset: str, limit: int) -> list[Question]:
     if subset == "weak60":
         return [q for q in questions if q.question_type in {"completeness", "project_related"}]
+    if subset == "knownfail30":
+        wanted = set(KNOWNFAIL_IDS)
+        return [q for q in questions if q.question_id in wanted]
     if subset == "stratified60":
-        by_type: dict[str, list[Question]] = defaultdict(list)
-        for q in questions:
-            by_type[q.question_type].append(q)
-        counts = {
-            "basic": 13,
-            "semantic": 10,
-            "intra_document_reasoning": 5,
-            "project_related": 5,
-            "constrained": 5,
-            "conflicting_info": 4,
-            "completeness": 5,
-            "miscellaneous": 5,
-            "high_level": 4,
-            "info_not_found": 4,
-        }
-        picked: list[Question] = []
-        for qtype, n in counts.items():
-            bucket = by_type.get(qtype, [])
-            if not bucket:
-                continue
-            step = max(1, len(bucket) // n)
-            picked.extend(bucket[::step][:n])
-        return sorted(picked, key=lambda q: q.question_id)
+        return _stratified(questions, STRATIFIED60_COUNTS)
+    if subset == "dev100":
+        return _stratified(questions, DEV100_COUNTS)
     selected = list(questions)
     if limit > 0:
         selected = selected[:limit]
@@ -93,6 +152,8 @@ def body_for(args: argparse.Namespace, question: str) -> dict[str, Any]:
             body[key] = value
     if args.expand:
         body["expand"] = True
+    if args.llm_rerank:
+        body["llm_rerank"] = True
     if args.graph:
         body["graph"] = True
     return body
@@ -227,6 +288,7 @@ def summarize(
             "route_mode": args.route_mode,
             "top_k": args.top_k,
             "expand": args.expand,
+            "llm_rerank": args.llm_rerank,
             "graph": args.graph,
             "max_leaves": args.max_leaves,
             "max_chunks_per_document": args.max_chunks_per_document,
@@ -263,7 +325,11 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--questions", type=Path, default=QUESTIONS_FILE)
     ap.add_argument("--checkpoint", type=Path, default=None)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--subset", choices=("all", "stratified60", "weak60"), default="all")
+    ap.add_argument(
+        "--subset",
+        choices=("all", "stratified60", "weak60", "knownfail30", "dev100"),
+        default="all",
+    )
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--route-mode", choices=(*ROUTE_MODES, "flat"), default="flat")
     ap.add_argument("--top-k", type=int, default=30)
@@ -276,6 +342,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--ef-search", type=int, default=None)
     ap.add_argument("--exact-scan-max-chunks", type=int, default=None)
     ap.add_argument("--expand", action="store_true")
+    ap.add_argument("--llm-rerank", action="store_true")
     ap.add_argument("--graph", action="store_true")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=900.0)
