@@ -509,10 +509,10 @@ pub async fn search_groups_ef_with_pool(
             let per_list = rerank_budget / pass.lists.len();
             for rank in 0..per_list {
                 for list in &pass.lists {
-                    if let Some(id) = list.get(rank) {
-                        if picked.insert(*id) {
-                            ordered_ids.push(*id);
-                        }
+                    if let Some(id) = list.get(rank)
+                        && picked.insert(*id)
+                    {
+                        ordered_ids.push(*id);
                     }
                 }
             }
@@ -1296,9 +1296,10 @@ fn phrase_queries(text: &str) -> Vec<String> {
     out
 }
 
-/// One title-dense list per embedding-model group, each using that group's original query vector
-/// (`q_vecs[0]`, the question; expansion variants do not run this leg) and its own leaves. Empty
-/// lists are dropped so a database with no title embeddings adds no list to the fusion.
+/// One title-dense list per embedding-model group and query vector (the question plus every
+/// expansion variant: rewrites that paraphrase the question's topic find semantically matching
+/// titles even when the original question's words do not). Empty lists are dropped so a database
+/// with no title embeddings adds no list to the fusion.
 async fn title_dense_lists(
     pool: &sqlx::PgPool,
     owners: Owners,
@@ -1306,12 +1307,15 @@ async fn title_dense_lists(
     limit: i64,
     filter: &ChunkFilter,
 ) -> Result<Vec<Vec<(Uuid, f32)>>> {
-    let lists = futures_util::future::try_join_all(groups.iter().filter_map(|g| {
-        let q_vec = g.q_vecs.first()?;
-        Some(title_dense_search(
-            pool, owners, g.leaves, q_vec, limit, filter,
-        ))
-    }))
+    let queries: Vec<(&[Uuid], &Vec<f32>)> = groups
+        .iter()
+        .flat_map(|g| g.q_vecs.iter().map(move |q_vec| (g.leaves, q_vec)))
+        .collect();
+    let lists = futures_util::future::try_join_all(
+        queries
+            .into_iter()
+            .map(|(leaves, q_vec)| title_dense_search(pool, owners, leaves, q_vec, limit, filter)),
+    )
     .await?;
     Ok(lists.into_iter().filter(|l| !l.is_empty()).collect())
 }
