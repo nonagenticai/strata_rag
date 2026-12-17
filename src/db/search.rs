@@ -875,6 +875,81 @@ pub async fn title_dense_search(
         .collect())
 }
 
+/// Pair-AND title search: all AND pairs of the query's content lexemes over
+/// `documents.title || documents.source`, unioned and OR-rescored. A title that matches two rare
+/// query terms (a company or product name) outranks a title matching many common words. Small
+/// corpora and narrow leaf sets use the plain OR statement; this is for the flat corpus. Returns
+/// the same (chunk, score) shape as `title_lexical_search`.
+const TITLE_PAIR_SQL: &str = "WITH lex AS ( \
+    SELECT l FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS l \
+    WHERE to_tsvector('english', l) <> ''::tsvector \
+    GROUP BY l ORDER BY length(l) DESC, l LIMIT $4 \
+), pairs AS ( \
+    SELECT quote_literal(a.l) || ' & ' || quote_literal(b.l) AS tsq \
+    FROM lex a JOIN lex b ON a.l < b.l \
+), scoped AS MATERIALIZED ( \
+    SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($5) \
+), hits AS ( \
+    SELECT d.id FROM pairs p CROSS JOIN LATERAL ( \
+        SELECT d.id FROM documents d \
+        WHERE d.store_id IN (SELECT id FROM scoped) \
+          AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', p.tsq) \
+        LIMIT $6 \
+    ) d \
+), u AS (SELECT DISTINCT id FROM hits), \
+orq AS ( \
+    SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM lex ORDER BY l), ' | '), '')::tsquery AS t \
+) \
+SELECT u.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), orq.t) AS r \
+FROM u JOIN documents d ON d.id = u.id CROSS JOIN orq \
+WHERE orq.t IS NOT NULL \
+ORDER BY r DESC, u.id \
+LIMIT $3";
+
+/// Pair-AND title candidates over `leaves`, mapped to each document's lowest-`ord` chunk. Empty
+/// when a document filter is set.
+pub async fn title_pair_search(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    text: &str,
+    limit: i64,
+    filter: &ChunkFilter,
+) -> Result<Vec<(Uuid, f32)>> {
+    if leaves.is_empty() || limit <= 0 || text.trim().is_empty() || !filter.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = owners.into().ids();
+    let docs: Vec<(Uuid, f32)> = sqlx::query_as(TITLE_PAIR_SQL)
+        .bind(text)
+        .bind(leaves)
+        .bind(limit)
+        .bind(LEXICAL_PAIR_MAX_LEXEMES)
+        .bind(&owners)
+        .bind(LEXICAL_PAIR_PER_PAIR_LIMIT / 2)
+        .fetch_all(pool)
+        .await?;
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = docs.iter().map(|(id, _)| *id).collect();
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ON (document_id) id, document_id FROM chunks \
+         WHERE document_id = ANY($1) ORDER BY document_id, ord",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut chunk_of: HashMap<Uuid, Uuid> = rows.into_iter().map(|(c, d)| (d, c)).collect();
+    let mut out = Vec::new();
+    for (doc, score) in docs {
+        if let Some(chunk) = chunk_of.remove(&doc) {
+            out.push((chunk, score));
+        }
+    }
+    Ok(out)
+}
+
 /// Document-title lexical search: the same OR list (small leaf sets) or AND cascade (large leaf
 /// sets) over `documents.title || documents.source` via the expression GIN index. Returns one
 /// result per matched document (its lowest-`ord` chunk), in title-rank order.

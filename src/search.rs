@@ -15,7 +15,7 @@ use crate::db::search::{
     choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
     leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_pair_search,
     lexical_search, lexical_stem_search, title_dense_search, title_lexical_search,
-    total_content_chunks,
+    title_pair_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -932,6 +932,48 @@ async fn search_pass(
             });
         futures_util::future::try_join_all(futures).await
     };
+    // Pair-AND title lists for the original question and the expansion queries: a title that
+    // matches a rare name pair (a company or product) is not buried under common-word titles.
+    let title_pair_fut = async {
+        if !lexical_and {
+            return Ok::<Vec<Vec<(Uuid, f32)>>, StrataError>(Vec::new());
+        }
+        let queries: Vec<String> = std::iter::once(q_text.to_string())
+            .chain(
+                lexical_queries
+                    .iter()
+                    .filter(|q| !q.trim().is_empty())
+                    .take(MAX_PAIR_QUERIES)
+                    .cloned(),
+            )
+            .collect();
+        let futures = queries.into_iter().map(|query| async move {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                title_pair_search(
+                    pool,
+                    owners,
+                    &all_leaves,
+                    query.as_str(),
+                    title_limit.min(TITLE_QUERY_LIST_LIMIT),
+                    filter,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "title pair search failed; skipping it");
+                    Vec::new()
+                }
+                Err(_) => {
+                    tracing::warn!("title pair search timed out; skipping it");
+                    Vec::new()
+                }
+            }
+        });
+        Ok(futures_util::future::join_all(futures).await)
+    };
     // Document-title dense list(s): each embedding-model group's original query vector against its
     // leaves' `documents.title_embedding` (migration 0036). Empty lists are dropped.
     let title_dense_fut = title_dense_lists(pool, owners, groups, title_limit, filter);
@@ -977,51 +1019,57 @@ async fn search_pass(
     };
     // `STRATA_LEXICAL_STEM` (default off): a further, English-stemmed lexical list. Off = the
     // stemmed statement is never run and the fused input is exactly the pre-existing lists.
-    let (dense_groups, lexical, stem, title, extra_titles, title_dense, pairs) = if lexical_stem {
-        let stem_fut = async {
-            if lexical_and {
-                lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true).await
-            } else {
-                lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
-            }
+    let (dense_groups, lexical, stem, title, extra_titles, title_pairs, title_dense, pairs) =
+        if lexical_stem {
+            let stem_fut = async {
+                if lexical_and {
+                    lexical_cascade_search(pool, owners, &all_leaves, q_text, limit, filter, true)
+                        .await
+                } else {
+                    lexical_stem_search(pool, owners, &all_leaves, q_text, limit, filter).await
+                }
+            };
+            let (dense, lexical, stem, title, extra_titles, title_pairs, title_dense, pairs) = tokio::join!(
+                dense_fut,
+                lex_fut,
+                stem_fut,
+                title_fut,
+                extra_title_fut,
+                title_pair_fut,
+                title_dense_fut,
+                pair_lists_fut
+            );
+            (
+                dense?,
+                lexical?,
+                Some(stem?),
+                title?,
+                extra_titles?,
+                title_pairs?,
+                title_dense?,
+                pairs?,
+            )
+        } else {
+            let (dense, lexical, title, extra_titles, title_pairs, title_dense, pairs) = tokio::join!(
+                dense_fut,
+                lex_fut,
+                title_fut,
+                extra_title_fut,
+                title_pair_fut,
+                title_dense_fut,
+                pair_lists_fut
+            );
+            (
+                dense?,
+                lexical?,
+                None,
+                title?,
+                extra_titles?,
+                title_pairs?,
+                title_dense?,
+                pairs?,
+            )
         };
-        let (dense, lexical, stem, title, extra_titles, title_dense, pairs) = tokio::join!(
-            dense_fut,
-            lex_fut,
-            stem_fut,
-            title_fut,
-            extra_title_fut,
-            title_dense_fut,
-            pair_lists_fut
-        );
-        (
-            dense?,
-            lexical?,
-            Some(stem?),
-            title?,
-            extra_titles?,
-            title_dense?,
-            pairs?,
-        )
-    } else {
-        let (dense, lexical, title, extra_titles, title_dense, pairs) = tokio::join!(
-            dense_fut,
-            lex_fut,
-            title_fut,
-            extra_title_fut,
-            title_dense_fut,
-            pair_lists_fut
-        );
-        (
-            dense?,
-            lexical?,
-            None,
-            title?,
-            extra_titles?,
-            title_dense?,
-            pairs?,
-        )
-    };
 
     let mut group_searches: Vec<GroupSearch> = Vec::with_capacity(dense_groups.len());
     let mut paths_used: Vec<DensePath> = Vec::with_capacity(dense_groups.len());
@@ -1093,6 +1141,16 @@ async fn search_pass(
             lexical_by.entry(*id).or_insert(*score);
         }
         lists.push(extra.iter().map(|(id, _)| *id).collect());
+        weights.push(TITLE_LIST_WEIGHT);
+    }
+    for tp in title_pairs {
+        if tp.is_empty() {
+            continue;
+        }
+        for (id, score) in &tp {
+            lexical_by.entry(*id).or_insert(*score);
+        }
+        lists.push(tp.iter().map(|(id, _)| *id).collect());
         weights.push(TITLE_LIST_WEIGHT);
     }
     // Pair-AND lexical lists from expansion search queries: a selective list lands answer chunks
