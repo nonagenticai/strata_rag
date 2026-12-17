@@ -1,0 +1,47 @@
+{
+  "started_at": "2026-12-17T20:38:54.695471+00:00",
+  "base_url": "http://127.0.0.1:18095",
+  "scope": "leaf",
+  "route_mode": "hybrid",
+  "expand": false,
+  "top_k": 10,
+  "max_tokens": 1024,
+  "instructions": null,
+  "strategy_requested": "multi_hop",
+  "retrieval_only": false,
+  "max_chunks_per_document": null,
+  "rerank_candidates": null,
+  "concurrency": 4,
+  "n_examples_corpus": 150,
+  "n_examples_asked": 150,
+  "judge": null,
+  "auth": {
+    "bearer": false,
+    "tenant": "00000000-0000-7000-8000-0000000000d1"
+  },
+  "health": {
+    "db": "ok",
+    "embed": "ok",
+    "rerank": "ok",
+    "chat": "ok",
+    "laya": "down"
+  },
+  "store_id": "01a285ba-b351-7066-9e98-f675d5ccf7d1",
+  "ingest": {
+    "n_passages": 1487,
+    "n_documents": 1487,
+    "created": 1487,
+    "existing": 0,
+    "collision_docs": 0,
+    "collided_passages": 0,
+    "seconds": 173.7
+  },
+  "targets": {
+    "root_id": "01a285ba-b351-7066-9e98-f675d5ccf7d1"
+  },
+  "n_rows": 150,
+  "n_errors": 0,
+  "n_expansion_fallbacks": 0,
+  "strategy": "multi_hop",
+  "finished_at": "2026-12-17T20:49:37.223833+00:00"
+}
