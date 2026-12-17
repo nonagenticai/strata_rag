@@ -1326,21 +1326,17 @@ async fn search_pass(
             continue;
         }
         all_short &= id_lists.iter().all(|l| (l.len() as i64) < limit);
-        // Preserve each item's BEST rank across the category's per-query lists (min-rank merge)
-        // rather than summing votes: a rare hit at rank 57 of the original question's pair list
-        // must not sink below hundreds of multi-query common hits in the one merged list.
-        let mut best: HashMap<Uuid, (usize, f32)> = HashMap::new();
-        for list in &id_lists {
+        // The first list is the original question's own signal; weight it strongly so a rare
+        // hit at rank 57 of the original pair list is not buried under multi-query common hits.
+        let first_weight = if is_strong { 4.0_f32 } else { 2.0_f32 };
+        let mut merged_scores: HashMap<Uuid, f32> = HashMap::new();
+        for (i, list) in id_lists.iter().enumerate() {
+            let w = if i == 0 { first_weight } else { 1.0 };
             for (rank, id) in list.iter().enumerate() {
-                best.entry(*id)
-                    .and_modify(|(r, _)| *r = (*r).min(rank))
-                    .or_insert((rank, 1.0 / (RRF_K + rank as f32)));
+                *merged_scores.entry(*id).or_insert(0.0) += w / (RRF_K + rank as f32);
             }
         }
-        let mut merged: Vec<(Uuid, f32)> = best
-            .into_iter()
-            .map(|(id, (rank, _))| (id, 1.0 / (RRF_K + rank as f32)))
-            .collect();
+        let mut merged: Vec<(Uuid, f32)> = merged_scores.into_iter().collect();
         merged.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (id, score) in &merged {
             lexical_by.entry(*id).or_insert(*score);
