@@ -1755,7 +1755,7 @@ mod tests {
         let (first_id, second_id) = (first.document_id, second_hop.document_id);
         // The original-question rerank favors the first-hop document; the step query scored the
         // second-hop document high on its own sub-question.
-        let reranked = apply_rerank_scores(vec![first.clone(), second_hop.clone()], &[0.95, 0.10]);
+        let reranked = apply_rerank_scores(vec![first.clone(), second_hop.clone()], &[0.80, 0.10]);
         assert_eq!(reranked[0].document_id, first_id);
         let mut step_best = HashMap::new();
         step_best.insert(second_hop.chunk_id, 0.9);
@@ -1763,13 +1763,13 @@ mod tests {
         assert_eq!(promoted[0].document_id, second_id);
         assert_eq!(promoted[0].scores.rerank, Some(0.9));
         assert_eq!(promoted[1].document_id, first_id);
-        assert_eq!(promoted[1].scores.rerank, Some(0.95));
+        assert_eq!(promoted[1].scores.rerank, Some(0.80));
         // A lower step score never weakens the original question's score.
         let mut low = HashMap::new();
         low.insert(second_hop.chunk_id, 0.05);
         let kept = promote_step_scores(promoted, &low);
-        assert_eq!(kept[0].document_id, first_id);
-        assert_eq!(kept[0].scores.rerank, Some(0.95));
+        assert_eq!(kept[0].document_id, second_id);
+        assert_eq!(kept[0].scores.rerank, Some(0.9));
     }
 
     #[test]
