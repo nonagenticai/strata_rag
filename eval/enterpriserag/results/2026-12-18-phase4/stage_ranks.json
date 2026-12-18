@@ -1,0 +1,1108 @@
+{
+ "date": "2026-12-18",
+ "set": "ask60 zero-recall ids (20) plus controls omitted",
+ "store": "ERB full corpus tree root 01a2798c-d01b-7746-8162-472cf1628159, 511,794 docs / 2,511,180 chunks",
+ "config": "IVFFlat probes=64, dense inner limit 16064, limit 4000; title-dense HNSW ef_search=100 iterative relaxed_order limit 512; expansion = current main prompt (HyDE + 8 rewrites)",
+ "rows": [
+  {
+   "question_id": "qst_0051",
+   "question_type": "basic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 1,
+   "dense_original_rank": 1,
+   "dense_variant_ranks": {
+    "1": 5,
+    "2": 4,
+    "3": 687,
+    "4": 22,
+    "5": null,
+    "6": 223,
+    "7": 21,
+    "8": 1,
+    "9": 878
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 5,
+    "list_len": 1,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 2013,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    null,
+    600
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0056",
+   "question_type": "basic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 1,
+   "dense_original_rank": 1,
+   "dense_variant_ranks": {
+    "1": 1,
+    "2": 1,
+    "3": 179,
+    "4": 1,
+    "5": 120,
+    "6": 1,
+    "7": 1,
+    "8": 1,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 1,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 49,
+   "pair_sub_list_ranks": [
+    84,
+    78,
+    149,
+    68
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0140",
+   "question_type": "basic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": null,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": null,
+    "2": null,
+    "3": null,
+    "4": null,
+    "5": null,
+    "6": null,
+    "7": null,
+    "8": null,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": 152,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    21,
+    344,
+    40,
+    null,
+    null,
+    47,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 2,
+    "list_len": 13,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 749,
+   "pair_sub_list_ranks": [
+    null,
+    396,
+    217,
+    199
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0058",
+   "question_type": "basic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 2061,
+   "dense_original_rank": 2061,
+   "dense_variant_ranks": {
+    "1": null,
+    "2": 2710,
+    "3": null,
+    "4": null,
+    "5": null,
+    "6": null,
+    "7": null,
+    "8": 3784,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 11,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": null,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0168",
+   "question_type": "basic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 15,
+   "dense_original_rank": 43,
+   "dense_variant_ranks": {
+    "1": 64,
+    "2": 480,
+    "3": 52,
+    "4": 1808,
+    "5": null,
+    "6": 15,
+    "7": 2285,
+    "8": 27,
+    "9": 3674
+   },
+   "title_dense_merged_doc_rank": 2,
+   "title_dense_per_variant_ranks": [
+    2,
+    47,
+    2,
+    2,
+    68,
+    18,
+    1,
+    11,
+    1,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 5,
+    "list_len": 1,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 817,
+   "pair_sub_list_ranks": [
+    545,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    21,
+    21,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0155",
+   "question_type": "basic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 3297,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": 3297,
+    "2": null,
+    "3": null,
+    "4": null,
+    "5": null,
+    "6": null,
+    "7": null,
+    "8": null,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": 399,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    4,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 30,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 834,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    82,
+    487
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    13,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0178",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 1515,
+   "dense_original_rank": 1571,
+   "dense_variant_ranks": {
+    "1": null,
+    "2": 3014,
+    "3": null,
+    "4": 1515,
+    "5": 3449,
+    "6": null,
+    "7": null,
+    "8": 2053,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 4,
+    "list_len": 7,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 1573,
+   "pair_sub_list_ranks": [
+    null,
+    197,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0173",
+   "question_type": "basic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 281,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": 281,
+    "2": 3670,
+    "3": null,
+    "4": null,
+    "5": null,
+    "6": null,
+    "7": null,
+    "8": 3772,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 134,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": null,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0182",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 1759,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": null,
+    "2": null,
+    "3": null,
+    "4": null,
+    "5": null,
+    "6": 1759,
+    "7": null,
+    "8": null,
+    "9": 3976
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 2,
+    "list_len": 24,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 118,
+   "pair_sub_list_ranks": [
+    105,
+    68,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0180",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 50,
+   "dense_original_rank": 973,
+   "dense_variant_ranks": {
+    "1": null,
+    "2": 1659,
+    "3": null,
+    "4": 336,
+    "5": 396,
+    "6": 3604,
+    "7": 1156,
+    "8": 50,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": 794,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    84,
+    null,
+    null,
+    398,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 8,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": null,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0185",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 277,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": 277,
+    "2": 3258,
+    "3": null,
+    "4": 1709,
+    "5": null,
+    "6": null,
+    "7": null,
+    "8": 691,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 4,
+    "list_len": 1,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": null,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0184",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 889,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": 3344,
+    "2": null,
+    "3": null,
+    "4": 889,
+    "5": null,
+    "6": null,
+    "7": null,
+    "8": null,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 35,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": null,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0189",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 19,
+   "dense_original_rank": 19,
+   "dense_variant_ranks": {
+    "1": 2904,
+    "2": 3445,
+    "3": 221,
+    "4": 2146,
+    "5": 1497,
+    "6": null,
+    "7": null,
+    "8": 421,
+    "9": 335
+   },
+   "title_dense_merged_doc_rank": 121,
+   "title_dense_per_variant_ranks": [
+    29,
+    null,
+    437,
+    null,
+    470,
+    null,
+    null,
+    null,
+    null,
+    42
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 2,
+    "list_len": 2,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 277,
+   "pair_sub_list_ranks": [
+    336,
+    204,
+    4,
+    24
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0187",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 2237,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": 2292,
+    "2": 3572,
+    "3": null,
+    "4": null,
+    "5": 2237,
+    "6": null,
+    "7": null,
+    "8": null,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": null,
+    "list_len": 0,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": null,
+   "pair_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0190",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": null,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": null,
+    "2": null,
+    "3": null,
+    "4": null,
+    "5": null,
+    "6": null,
+    "7": null,
+    "8": null,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 4,
+    "list_len": 12,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 860,
+   "pair_sub_list_ranks": [
+    null,
+    79,
+    null,
+    726
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0188",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 3,
+   "dense_original_rank": 6,
+   "dense_variant_ranks": {
+    "1": 254,
+    "2": 4,
+    "3": 23,
+    "4": 15,
+    "5": 65,
+    "6": 3,
+    "7": 253,
+    "8": 19,
+    "9": 4
+   },
+   "title_dense_merged_doc_rank": 9,
+   "title_dense_per_variant_ranks": [
+    23,
+    58,
+    23,
+    4,
+    7,
+    49,
+    7,
+    null,
+    64,
+    13
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 1,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 68,
+   "pair_sub_list_ranks": [
+    140,
+    11,
+    56,
+    58
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0191",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 1,
+   "dense_original_rank": 312,
+   "dense_variant_ranks": {
+    "1": 1821,
+    "2": 2,
+    "3": null,
+    "4": 1,
+    "5": 8,
+    "6": null,
+    "7": 30,
+    "8": 237,
+    "9": 2
+   },
+   "title_dense_merged_doc_rank": 3037,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    494,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 4,
+    "list_len": 15,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 210,
+   "pair_sub_list_ranks": [
+    null,
+    14,
+    null,
+    1
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0198",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 22,
+   "dense_original_rank": 22,
+   "dense_variant_ranks": {
+    "1": 279,
+    "2": 596,
+    "3": 1183,
+    "4": 2031,
+    "5": 1034,
+    "6": 1016,
+    "7": 331,
+    "8": 51,
+    "9": 3501
+   },
+   "title_dense_merged_doc_rank": 67,
+   "title_dense_per_variant_ranks": [
+    5,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    61,
+    106,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 3,
+    "list_len": 9,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 410,
+   "pair_sub_list_ranks": [
+    334,
+    null,
+    null,
+    null
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0200",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 2297,
+   "dense_original_rank": null,
+   "dense_variant_ranks": {
+    "1": 2955,
+    "2": null,
+    "3": null,
+    "4": null,
+    "5": 2297,
+    "6": null,
+    "7": null,
+    "8": null,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 2,
+    "list_len": 38,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 4,
+   "pair_sub_list_ranks": [
+    6,
+    136,
+    12,
+    20
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "question_id": "qst_0193",
+   "question_type": "semantic",
+   "n_variants": 10,
+   "dense_best_chunk_rank": 34,
+   "dense_original_rank": 368,
+   "dense_variant_ranks": {
+    "1": 283,
+    "2": 282,
+    "3": 450,
+    "4": 34,
+    "5": 887,
+    "6": null,
+    "7": 45,
+    "8": 1841,
+    "9": null
+   },
+   "title_dense_merged_doc_rank": null,
+   "title_dense_per_variant_ranks": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "title_lexical_original_rank": null,
+   "extra_title_lexical_ranks": [
+    null,
+    null,
+    null
+   ],
+   "lexical_cascade": {
+    "level": 5,
+    "list_len": 1,
+    "gold_ranks": []
+   },
+   "pair_merged_doc_rank": 211,
+   "pair_sub_list_ranks": [
+    null,
+    143,
+    44,
+    6
+   ],
+   "title_phrase_sub_list_ranks": [
+    null,
+    null,
+    null,
+    null
+   ]
+  }
+ ]
+}
