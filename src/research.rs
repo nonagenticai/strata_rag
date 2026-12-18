@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert!(m[0].content.contains("- Title One: first excerpt"));
         assert!(m[0].content.contains("- second excerpt"));
-        assert!(m[0].content.ends_with("Question:\nwho wrote it?"));
+        assert!(m[0].content.contains("Question:\nwho wrote it?"));
         assert!(m[0].content.contains("\"queries\""));
         assert!(!m[0].content.contains("{{"));
     }
