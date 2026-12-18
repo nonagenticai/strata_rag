@@ -253,6 +253,9 @@ impl Engine {
                             pending.len()
                         )));
                     }
+                    // One transaction per batch: 511k profile rows are written with ~1k
+                    // commits rather than one fsync per document.
+                    let mut tx = self.pool.begin().await?;
                     for ((id, text), vec) in pending.into_iter().zip(vecs) {
                         let query = if refresh {
                             "UPDATE documents SET profile_text = $1, profile_embedding = $2::halfvec WHERE id = $3"
@@ -263,13 +266,14 @@ impl Engine {
                             .bind(&text)
                             .bind(Vector::from(vec))
                             .bind(id)
-                            .execute(&self.pool)
+                            .execute(&mut *tx)
                             .await?
                             .rows_affected();
                         let changed = usize::try_from(changed).unwrap_or(usize::MAX);
                         documents += changed;
                         written_here += changed;
                     }
+                    tx.commit().await?;
                 }
                 if n < batch_size {
                     break;
