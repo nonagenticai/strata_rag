@@ -71,7 +71,7 @@ const LLM_RERANK_DOCS: usize = 600;
 /// Documents per screening call; larger shortlists are screened in concurrent batches.
 const LLM_RERANK_BATCH_DOCS: usize = 200;
 /// Longest evidence excerpt per document in one screening batch prompt.
-const LLM_RERANK_SCREEN_CHARS: usize = 240;
+const LLM_RERANK_SCREEN_CHARS: usize = 360;
 /// Longest evidence excerpt per document in the final ordering prompt.
 const LLM_RERANK_SNIPPET_CHARS: usize = 600;
 /// Documents sent to the final ordering call (the union of batch picks is capped to this).
@@ -933,12 +933,26 @@ fn evidence_snippet(text: &str, question: &str, max_chars: usize) -> String {
             left += 1;
         }
         if left <= right && best.is_none_or(|(most, _, _)| distinct > most) {
-            // A window with no question term is not better than the leading excerpt.
-            best = Some((distinct, spans[left].0, spans[right].1));
+            // Track the word-index window; it is widened to the full excerpt budget below.
+            best = Some((distinct, left, right));
         }
     }
     let (start, end) = match best {
-        Some((most, start, end)) if most > 0 => (start, end),
+        Some((most, best_left, best_right)) if most > 0 => {
+            // Fill the rest of the excerpt budget with neighbouring context so an answer sentence
+            // just after the matched terms is included too (expand right first, then left).
+            let mut l = best_left;
+            let mut r = best_right;
+            while r + 1 < spans.len()
+                && joined[spans[l].0..spans[r + 1].1].chars().count() <= max_chars
+            {
+                r += 1;
+            }
+            while l > 0 && joined[spans[l - 1].0..spans[r].1].chars().count() <= max_chars {
+                l -= 1;
+            }
+            (spans[l].0, spans[r].1)
+        }
         _ => {
             let end = joined
                 .char_indices()
