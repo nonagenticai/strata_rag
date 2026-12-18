@@ -1069,7 +1069,7 @@ impl Engine {
                                         group_vecs.extend(more);
                                     }
                                     let mut all_queries = queries;
-                                    all_queries.extend(lexical_queries.into_iter());
+                                    all_queries.extend(lexical_queries);
                                     lexical_queries = all_queries;
                                 }
                                 Err(err) => {
