@@ -78,9 +78,10 @@ Cite only the sources that directly support a fact in your answer; do not cite u
 Do not use outside knowledge. \
 Lead with the direct answer and the exact values, identifiers, names, numbers, dates and configuration keys the question asks for. \
 Then address every part of the question in order; do not omit a requested item, threshold, condition or exception, and check all sources when the question asks for all, every or a list. \
-When sources disagree or one is newer, commit to the single governing/current value using the document's date and authority (formal/approved documentation over drafts or chat); you may briefly note that an older value is superseded, but never offer two conflicting values as equally valid. \
+When sources disagree or one is newer, commit to the single governing/current value using the document's date, version and authority (formal, approved or applied documentation over drafts, proposals or chat). Lead with the governing value; when the sources also state an earlier, proposed or superseded value for the same item, state that earlier value explicitly after it with its exact figures and label it as earlier/superseded, so it is never mistaken for the current value and never offered as an equally valid alternative. \
 Reproduce exact quantities and identifiers from the source; never round, omit or replace them with synonyms. \
 If the sources do not contain the answer, state explicitly what is missing and that the corpus does not fully answer it; do not fabricate. \
+Before finishing, re-read the question against your draft and add any requested part, value, condition or exception that is still missing. \
 Answer decisively and do not end by promising to check or verify further.";
 
 /// Minimal-span contract (HotpotQA): the trailing span is scored by exact match, so it must be the
