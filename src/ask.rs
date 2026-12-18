@@ -288,6 +288,31 @@ async fn rerank_merged(
     }
 }
 
+/// Raises each result's rerank score to the best step-query score that found its chunk and sorts
+/// stably by score. The original question often paraphrases an intermediate entity the step query
+/// names outright (a bridge question's second hop), so the original-question rerank scores the
+/// answering document low; a document highly relevant to any sub-question is relevant to the
+/// multi-hop question, so it keeps the stronger of the two scores.
+fn promote_step_scores(
+    mut results: Vec<QueryResult>,
+    step_best: &HashMap<Uuid, f32>,
+) -> Vec<QueryResult> {
+    for r in &mut results {
+        if let Some(&step_score) = step_best.get(&r.chunk_id)
+            && r.scores.rerank.is_none_or(|cur| step_score > cur)
+        {
+            r.scores.rerank = Some(step_score);
+        }
+    }
+    results.sort_by(|a, b| {
+        b.scores
+            .rerank
+            .unwrap_or(f32::MIN)
+            .total_cmp(&a.scores.rerank.unwrap_or(f32::MIN))
+    });
+    results
+}
+
 /// Sets each result's rerank score from `scores` (one per result, in input order) and sorts by it,
 /// stably: equal scores keep the merged order.
 fn apply_rerank_scores(mut results: Vec<QueryResult>, scores: &[f32]) -> Vec<QueryResult> {
@@ -1038,6 +1063,7 @@ impl Engine {
                     let mut merged = prepared.resp.results.clone();
                     let original_len = merged.len();
                     let mut leaves_used = prepared.resp.routing.leaves.clone();
+                    let mut step_best: HashMap<Uuid, f32> = HashMap::new();
                     for step in &plan.steps {
                         let mut sub = prepared.query.clone();
                         sub.query = step.question.clone();
@@ -1052,6 +1078,14 @@ impl Engine {
                                 for leaf in &r.routing.leaves {
                                     if !leaves_used.contains(leaf) {
                                         leaves_used.push(*leaf);
+                                    }
+                                }
+                                for hit in &r.results {
+                                    if let Some(score) = hit.scores.rerank {
+                                        let entry = step_best.entry(hit.chunk_id).or_insert(score);
+                                        if score > *entry {
+                                            *entry = score;
+                                        }
                                     }
                                 }
                                 let (next, added) =
@@ -1075,6 +1109,7 @@ impl Engine {
                     // their precedence order.
                     if merged.len() != original_len {
                         merged = rerank_merged(&prepared.inf, &prepared.question, merged).await;
+                        merged = promote_step_scores(merged, &step_best);
                         if prepared.expand_documents {
                             match self.expand_document_evidence(tenant, merged.clone()).await {
                                 Ok(expanded) => merged = expanded,
@@ -1707,6 +1742,30 @@ mod tests {
         assert_eq!(reranked[0].scores.rerank, Some(0.9));
         assert_eq!(reranked[1].document_id, existing);
         assert_eq!(reranked[1].scores.rerank, Some(0.2));
+    }
+
+    #[test]
+    fn step_scores_promote_a_step_retrieved_document_over_the_original_rerank() {
+        let first = chunk_of(Uuid::now_v7(), "first retrieval", 0, &["x"]);
+        let second_hop = chunk_of(Uuid::now_v7(), "step second hop", 0, &["x"]);
+        let (first_id, second_id) = (first.document_id, second.document_id);
+        // The original-question rerank favors the first-hop document; the step query scored the
+        // second-hop document high on its own sub-question.
+        let reranked = apply_rerank_scores(vec![first.clone(), second_hop.clone()], &[0.95, 0.10]);
+        assert_eq!(reranked[0].document_id, first_id);
+        let mut step_best = HashMap::new();
+        step_best.insert(second_hop.chunk_id, 0.9);
+        let promoted = promote_step_scores(reranked, &step_best);
+        assert_eq!(promoted[0].document_id, second_id);
+        assert_eq!(promoted[0].scores.rerank, Some(0.9));
+        assert_eq!(promoted[1].document_id, first_id);
+        assert_eq!(promoted[1].scores.rerank, Some(0.95));
+        // A lower step score never weakens the original question's score.
+        let mut low = HashMap::new();
+        low.insert(second_hop.chunk_id, 0.05);
+        let kept = promote_step_scores(promoted, &low);
+        assert_eq!(kept[0].document_id, first_id);
+        assert_eq!(kept[0].scores.rerank, Some(0.95));
     }
 
     #[test]
