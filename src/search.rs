@@ -1648,35 +1648,38 @@ async fn title_dense_lists(
     ef_search: u32,
     overfetch_factor: i64,
 ) -> Result<Vec<Vec<(Uuid, f32)>>> {
-    use futures_util::StreamExt;
     // Bounded concurrency (4): the 10 expansion vectors used to run one after another (~40
     // sequential transactions dominated flat-search latency), while launching all of them at once
-    // exhausted the connection pool under concurrent ask traffic.
+    // exhausted the connection pool under concurrent ask traffic. Chunked `try_join_all` (not a
+    // buffered stream: its closure does not satisfy the higher-ranked `Send` bound of API callers).
     let queries: Vec<(&[Uuid], &[f32])> = groups
         .iter()
         .flat_map(|g| g.q_vecs.iter().map(move |q| (g.leaves, q.as_slice())))
         .collect();
-    let mut indexed: Vec<(usize, Vec<(Uuid, f32)>)> =
-        futures_util::stream::iter(queries.into_iter().enumerate())
-            .map(|(i, (leaves, q_vec))| async move {
-                let list = title_dense_search_ef(
-                    pool,
-                    owners,
-                    leaves,
-                    q_vec,
-                    limit,
-                    filter,
-                    ef_search,
-                    overfetch_factor,
-                )
-                .await?;
-                Ok::<_, StrataError>((i, list))
-            })
-            .buffer_unordered(4)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+    let mut indexed: Vec<(usize, Vec<(Uuid, f32)>)> = Vec::with_capacity(queries.len());
+    for (chunk_start, chunk) in queries.chunks(4).enumerate() {
+        let part = futures_util::future::try_join_all(chunk.iter().enumerate().map(
+            |(j, (leaves, q_vec))| {
+                let i = chunk_start * 4 + j;
+                async move {
+                    let list = title_dense_search_ef(
+                        pool,
+                        owners,
+                        leaves,
+                        q_vec,
+                        limit,
+                        filter,
+                        ef_search,
+                        overfetch_factor,
+                    )
+                    .await?;
+                    Ok::<_, StrataError>((i, list))
+                }
+            },
+        ))
+        .await?;
+        indexed.extend(part);
+    }
     indexed.sort_by_key(|(i, _)| *i);
     Ok(indexed
         .into_iter()
