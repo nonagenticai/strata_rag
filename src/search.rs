@@ -1096,10 +1096,10 @@ fn parse_doc_selection(reply: &str) -> Result<Vec<usize>> {
             digits.clear();
         }
     }
-    if !digits.is_empty() {
-        if let Ok(n) = digits.parse::<usize>() {
-            out.push(n);
-        }
+    if !digits.is_empty()
+        && let Ok(n) = digits.parse::<usize>()
+    {
+        out.push(n);
     }
     if out.is_empty() {
         return Err(StrataError::Model(
