@@ -1,3 +1,74 @@
+# EnterpriseRAG-Bench full corpus — 2026-12-18 final (image `sha-296bd62`, official scorer, 500/500)
+
+Merged main `296bd62` (PR #147 robust LLM-selector reply parser, #148 LLM-selector fast path that
+cross-encodes only the selected documents' chunks, #149 corpus-vocabulary research queries
+`research: true`, #150 multi-hop step-score promotion + restored full-phrase span prompt, #151
+screening concurrency/token tuning, #152 selector title cap 140 chars), image
+`ghcr.io/nonagenticai/strata-rag:sha-296bd62`
+(`sha256:7a3278984f9997cde0419243b287ec10493e149c9e40425b80c250260806d98f`). Ephemeral bench stack
+namespace `strata-rag`: `pg-bench` (restored 511,794-doc / 1,772-leaf / 2,511,180-chunk store
+`01a2798c-d01b-7746-8162-472cf1628159`, tenant `00000000-0000-7000-8000-0000000000b1`, DB
+`ivfflat.probes=32`), `strata-bench`, `ir-proxy`; providers bge-m3 (vLLM pgx :8010), bge-reranker-v2-m3
+(MLX mini2), Qwen4-35B-A3B-FP8 `local-llm` (pgx :8001). No re-ingest: 511,957 checkpoint records
+resumed, 0 newly created; existing title-embedding HNSW index reused.
+
+Request config: 500 questions, `route_mode=flat`, `top_k=10`, `max_chunks_per_document=1`,
+`candidate_pool=800` (server ceiling 4000), `rerank_candidates=800`, `strategy=single`,
+`max_tokens=2048`, `expand=true` (HyDE + 8 rewrites), `llm_rerank=true` (LLM listwise selector,
+up to 600 screened docs, final top 30 → at most 10), `research=true` (up to 8 first-pass
+title/excerpt candidates → up to 5 new queries), `graph=false`, document-context expansion on
+(cap 160,000 chars), server `STRATA_DOC_RERANK=true` (fast path skips full cross-encoder/doc
+refinement when the selector succeeds), `STRATA_SHORT_ANSWER_EXTRACT=false`,
+`STRATA_DB_MAX_CONNECTIONS=180`, `STRATA_REQUEST_TIMEOUT_MS=600000` for the final leg. The run
+started at concurrency 5 (16 rows), restarted at concurrency 8 (357 new rows to 373 total), then
+restarted at concurrency 6 with the 600 s request timeout for the remaining 127 rows to avoid
+request-timeout rows on multi-gold questions; `--resume` skipped completed rows each time and
+there were 0 error rows overall. Judge: `local-llm` via `judge_shim.py` (127.0.0.1:18098) →
+bench chat tunnel 18013; official ERB scorer `--no-correction --skip-citation-stripping
+--parallelism 8`; self-graded. Prior judge sanity controls (positive 4/4, negative 0/4,
+citation-only 0/4) apply to the same instrument; not re-run this session. 500/500 answers scored,
+0 skipped.
+
+| metric | prior full corpus `sha-6891330` (2026-12-17) | this run `296bd62` | delta |
+|---|---:|---:|---:|
+| average correctness | 57.20 % | **69.80 %** | +12.60 |
+| average completeness | 61.17 % | **70.89 %** | +9.72 |
+| combined (Overall Score) | 53.95 | **65.17** | **+11.22** |
+| average document recall | 50.50 % | **65.33 %** | +14.83 |
+| average invalid extra docs | 9.29 | **4.33** | −4.96 |
+
+- Paired per question vs `6891330`: combined **125 W / 60 L / 315 T** (exact sign p = 2.0e-06,
+  +11.22); answer correct 100 W / 37 L (p = 7.0e-08); document recall 128 W / 39 L
+  (p = 2.9e-12); invalid extra docs (lower better) 11 W / 365 L (p = 6.2e-93, 30 no-gold rows).
+- Latency (mixed concurrency 5/8/6, single 6-CPU bench DB): e2e p50 158.2 s, p95 237.0 s;
+  median stage times embed 14.9 s, search 52.6 s, rerank 53.0 s, generate 26.2 s.
+- **Leaderboard gap:** combined 65.17 remains below the 92.64 end-to-end target and 98.36
+  codos.ai leaderboard best (correctness 99.2, completeness 98.54, recall 98.12, extras 0.87).
+  Every question type improved or held except project_related combined (56.40 → 55.47, recall
+  47.11 → 57.84 but completeness 69.82 → 65.76); the weakest areas remain semantic (combined
+  43.73, recall 42.40), completeness (46.38, recall 47.08) and project_related (55.47, recall
+  57.84). 278 of 470 gold rows retrieved all gold documents; 136 rows retrieved none (30 rows have
+  no gold documents). The target is honestly **not met**; this is a +11.22 combined / +14.83
+  recall improvement on the same 500 questions and official scorer.
+
+| question type | n | correct % | complete % | combined | recall % | extra docs |
+|---|---:|---:|---:|---:|---:|---:|
+| basic | 175 | 75.43 | 75.11 | 72.91 | 74.29 | 3.06 |
+| semantic | 125 | 48.00 | 52.57 | 43.73 | 42.40 | 5.70 |
+| intra_document_reasoning | 40 | 70.00 | 73.96 | 70.00 | 75.00 | 2.83 |
+| project_related | 40 | 75.00 | 65.76 | 55.47 | 57.84 | 7.53 |
+| constrained | 30 | 86.67 | 95.60 | 85.42 | 93.33 | 5.93 |
+| conflicting_info | 20 | 90.00 | 81.80 | 78.26 | 77.50 | 2.35 |
+| completeness | 20 | 55.00 | 58.79 | 46.38 | 47.08 | 5.25 |
+| miscellaneous | 20 | 85.00 | 84.17 | 79.17 | 90.00 | 2.20 |
+| high_level | 10 | 70.00 | 77.50 | 70.00 | n/a (no gold) | 0.00 |
+| info_not_found | 20 | 100.00 | 100.00 | 100.00 | n/a (no gold) | 0.00 |
+
+Raw text-free rows, meta, score and provenance:
+`results/2026-12-18-final/full-500/`.
+
+---
+
 # Retrieval-fix pilots — 2026-12-18 (image `sha-f1434df`, official ERB scorer, 20-question hard subset + 60-question stratified paired subset)
 
 Merged main `f1434df` (PR #141 retrieval-order document refinement, title-dense ef/overfetch/bounded
