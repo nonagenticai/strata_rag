@@ -1,0 +1,84 @@
+{
+  "date": "2026-12-18",
+  "main_commit": "296bd62",
+  "merged_prs": [
+    147,
+    148,
+    149,
+    150,
+    151,
+    152
+  ],
+  "prior_full_500_commit": "6891330",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-296bd62",
+  "image_digest": "sha256:7a3278984f9997cde0419243b287ec10493e149c9e40425b80c250260806d98f",
+  "bench_stack": {
+    "namespace": "strata-rag",
+    "components": [
+      "pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus; DB settings ivfflat.probes=32, ivfflat.iterative_scan=relaxed_order, hnsw.ef_search=100, hnsw.iterative_scan=relaxed_order)",
+      "strata-bench (this image; env STRATA_DOC_RERANK=true, STRATA_SHORT_ANSWER_EXTRACT=false, STRATA_DB_MAX_CONNECTIONS=180, STRATA_ASK_STRATEGY=single, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_RERANK_CANDIDATES=4000, STRATA_CANDIDATE_POOL=4000, STRATA_REQUEST_TIMEOUT_MS=600000 for the final leg, STRATA_DB_STATEMENT_TIMEOUT_MS=180000, STRATA_BIND=127.0.0.1:8092)",
+      "ir-proxy"
+    ],
+    "db_state": {
+      "root_store_id": "01a2798c-d01b-7746-8162-472cf1628159",
+      "tenant": "00000000-0000-7000-8000-0000000000b1",
+      "documents": 511794,
+      "leaves": 1772,
+      "chunks": 2511180,
+      "summaries": 17156,
+      "title_index": "documents_title_embedding_hnsw (hnsw over documents.title_embedding)",
+      "chunk_vector_index": "chunks_embedding_ivfflat (lists=512, DB default ivfflat.probes=32)"
+    },
+    "providers": "embed bge-m3 vLLM (pgx pooling server :8010 via emb_shim :8011 -> master tunnel 18010); rerank bge-reranker-v2-m3 via the MLX inference server (master tunnel 18012); chat Qwen4-35B-A3B-FP8 local-llm (pgx :8001 -> master tunnel 18013); judge local-llm via judge_shim.py 127.0.0.1:18098 -> 18013/v1/chat/completions"
+  },
+  "request_config": {
+    "questions": 500,
+    "route_mode": "flat",
+    "top_k": 10,
+    "max_chunks_per_document": 1,
+    "candidate_pool": 800,
+    "rerank_candidates": 800,
+    "strategy": "single",
+    "max_tokens": 2048,
+    "expand": true,
+    "llm_rerank": true,
+    "research": true,
+    "graph": false,
+    "ask_expand_documents": true,
+    "ask_document_context_max_chars": 160000,
+    "concurrency": 6,
+    "note": "run started at concurrency 5 (16 rows), restarted at concurrency 8 (357 new rows to 373 total), then restarted at concurrency 6 with STRATA_REQUEST_TIMEOUT_MS=600000 for the remaining 127 rows to avoid request-timeout rows on multi-gold questions; --resume skipped completed rows each time; 0 error rows overall"
+  },
+  "scoring": {
+    "command": "LLM_PROVIDER=anthropic LLM_API_KEY=shim LLM_MODEL_NAME=local-llm CHEAP_LLM_MODEL_NAME=local-llm ANTHROPIC_BASE_URL=http://127.0.0.1:18098 uv run --extra corpus python score.py --erb-repo ~/src/EnterpriseRAG-Bench --answers /tmp/final/erb500-final/answers.jsonl --questions data/questions.jsonl --out /tmp/final/erb500-final/score.json --parallelism 8",
+    "judge": "local-llm (Qwen/Qwen4-35B-A3B-FP8) via judge_shim.py 127.0.0.1:18098 -> bench chat tunnel 18013/v1/chat/completions",
+    "flags": "--no-correction --skip-citation-stripping --parallelism 8",
+    "controls": "prior 2026-12-15 controls on the same judge instrument: positive 4/4, negative 0/4, citation-only 0/4 (not re-run this session)",
+    "completed_questions": 500,
+    "skipped_rows": 0
+  },
+  "changes_vs_prior": {
+    "main_296bd62": "robust LLM-selector reply parser (#147), LLM-selector fast path skips full cross-encoder on selected docs (#148), corpus-vocabulary research queries research:true (#149), multi-hop step-score promotion + restored full-phrase span prompt (#150), screening concurrency/snippet tuning (#151), selector title cap 140 chars (#152)",
+    "request_config_deltas": "expand on (was off), llm_rerank on, research on, rerank_candidates 800 (was 50), candidate_pool 800 (was 4000), max_tokens 2048 (was 1024), DB ivfflat.probes 32 (was 16), concurrency 6 (was 2)"
+  },
+  "metrics": {
+    "combined": 65.17,
+    "average_correctness_pct": 69.8,
+    "average_completeness_pct": 70.89,
+    "average_recall_pct": 65.33,
+    "average_invalid_extra_docs": 4.33,
+    "n_errors": 0,
+    "n_rows": 500
+  },
+  "paired_vs_2026_12_17_full_500_6891330": {
+    "combined": "53.95 -> 65.17 (+11.22), 125 W / 60 L / 315 T, exact sign p=2.0e-06",
+    "answer_correct": "57.20% -> 69.80% (+12.60 pt), 100 W / 37 L / 363 T, p=7.0e-08",
+    "document_recall": "50.50% -> 65.33% (+14.83 pt; 470 scored rows), 128 W / 39 L, p=2.9e-12",
+    "invalid_extra_docs": "9.29 -> 4.33 (-4.96; 470 scored rows), 11 W / 365 L / 124 T (lower is better; 30 no-gold rows null), p=6.2e-93",
+    "latency_ms_e2e": {
+      "p50": 158200,
+      "p95": 237000,
+      "note": "median stage ms embed 14900, search 52600, rerank 53000, generate 26200"
+    }
+  }
+}
