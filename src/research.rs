@@ -222,6 +222,26 @@ mod tests {
         assert!(m[0].content.contains("- second excerpt"));
         assert!(m[0].content.ends_with("Question:\nwho wrote it?"));
         assert!(m[0].content.contains("\"queries\""));
+        assert!(!m[0].content.contains("{{"));
+    }
+
+    #[test]
+    fn request_research_flag_defaults_off_and_parses() {
+        let plain: crate::query::QueryRequest = serde_json::from_str(r#"{"query":"x"}"#).unwrap();
+        assert!(!plain.research);
+        let on: crate::query::QueryRequest =
+            serde_json::from_str(r#"{"query":"x","research":true}"#).unwrap();
+        assert!(on.research);
+    }
+
+    #[test]
+    fn prompt_caps_candidate_count() {
+        let many: Vec<ResearchCandidate> = (0..20)
+            .map(|i| ResearchCandidate::from_raw(Some(&format!("t{i}")), "e"))
+            .collect();
+        let m = build_messages("q", &many);
+        assert!(m[0].content.contains("- t7: e"));
+        assert!(!m[0].content.contains("- t8: e"));
     }
 
     #[test]
