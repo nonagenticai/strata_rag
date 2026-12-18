@@ -65,6 +65,70 @@ KNOWNFAIL_IDS = (
     "qst_0007",
 )
 
+MISS60_IDS = (
+    "qst_0004",
+    "qst_0016",
+    "qst_0017",
+    "qst_0030",
+    "qst_0031",
+    "qst_0039",
+    "qst_0041",
+    "qst_0043",
+    "qst_0047",
+    "qst_0049",
+    "qst_0050",
+    "qst_0054",
+    "qst_0058",
+    "qst_0061",
+    "qst_0064",
+    "qst_0065",
+    "qst_0074",
+    "qst_0075",
+    "qst_0078",
+    "qst_0082",
+    "qst_0178",
+    "qst_0181",
+    "qst_0182",
+    "qst_0184",
+    "qst_0185",
+    "qst_0186",
+    "qst_0187",
+    "qst_0188",
+    "qst_0190",
+    "qst_0191",
+    "qst_0197",
+    "qst_0198",
+    "qst_0199",
+    "qst_0201",
+    "qst_0202",
+    "qst_0204",
+    "qst_0205",
+    "qst_0206",
+    "qst_0207",
+    "qst_0209",
+    "qst_0210",
+    "qst_0212",
+    "qst_0357",
+    "qst_0374",
+    "qst_0367",
+    "qst_0354",
+    "qst_0358",
+    "qst_0343",
+    "qst_0355",
+    "qst_0361",
+    "qst_0437",
+    "qst_0444",
+    "qst_0448",
+    "qst_0450",
+    "qst_0301",
+    "qst_0303",
+    "qst_0430",
+    "qst_0412",
+    "qst_0385",
+    "qst_0454",
+)
+
+
 DEV100_COUNTS = {
     "semantic": 40,
     "basic": 30,
@@ -111,6 +175,9 @@ def select_questions(questions: list[Question], subset: str, limit: int) -> list
         return [q for q in questions if q.question_type in {"completeness", "project_related"}]
     if subset == "knownfail30":
         wanted = set(KNOWNFAIL_IDS)
+        return [q for q in questions if q.question_id in wanted]
+    if subset == "miss60":
+        wanted = set(MISS60_IDS)
         return [q for q in questions if q.question_id in wanted]
     if subset == "stratified60":
         return _stratified(questions, STRATIFIED60_COUNTS)
@@ -160,6 +227,8 @@ def body_for(args: argparse.Namespace, question: str) -> dict[str, Any]:
         body["expand"] = True
     if args.llm_rerank:
         body["llm_rerank"] = True
+    if args.research:
+        body["research"] = True
     if args.graph:
         body["graph"] = True
     return body
@@ -334,7 +403,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument(
         "--subset",
-        choices=("all", "stratified60", "weak60", "knownfail30", "dev100"),
+        choices=("all", "stratified60", "weak60", "knownfail30", "dev100", "miss60"),
         default="all",
     )
     ap.add_argument("--limit", type=int, default=0)
@@ -356,6 +425,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--exact-scan-max-chunks", type=int, default=None)
     ap.add_argument("--expand", action="store_true")
     ap.add_argument("--llm-rerank", action="store_true")
+    ap.add_argument("--research", action="store_true")
     ap.add_argument("--graph", action="store_true")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=900.0)

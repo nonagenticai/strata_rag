@@ -93,8 +93,12 @@ const LLM_RERANK_SCREEN_CONCURRENCY: usize = 1;
 const LLM_RERANK_MAX_TOKENS: u32 = 200;
 /// Output budget of one screening batch reply.
 const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 160;
-const LLM_RERANK_SCREEN_PROMPT: &str = "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to 6 document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); omit clearly unrelated documents. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
-const LLM_RERANK_PROMPT: &str = "You select and order the documents that answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that contain information needed to answer it completely, most relevant first. Include every document that supplies a needed fact or value — a question with several parts may need several documents — and omit unrelated documents; include at most 10. If none are relevant return an empty list. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
+const LLM_RERANK_SCREEN_PROMPT: &str = "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to 10 document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); omit clearly unrelated documents. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
+fn llm_rerank_prompt(max_pick: usize) -> String {
+    format!(
+        "You select and order the documents that answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that contain information needed to answer it completely, most relevant first. Include every document that supplies a needed fact or value — a question with several parts may need several documents — and omit unrelated documents; include at most {max_pick}. If none are relevant return an empty list. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
+    )
+}
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 8;
@@ -616,7 +620,15 @@ pub async fn search_groups_ef_with_pool(
             .enumerate()
             .map(|(i, (id, _))| (*id, i))
             .collect();
-        let fetch_cap = max_per_document;
+        // Keep a few extra chunks per document when the LLM selector or document-level rerank
+        // is active: the final selection below still enforces `max_per_document`, while the
+        // reranker/selector can now see a sibling chunk that actually answers the question
+        // instead of only the lowest-`ord` chunk a title/lexical hit maps to.
+        let fetch_cap = if max_per_document > 0 && (doc_rerank.enabled || llm_rerank) {
+            max_per_document.max(3)
+        } else {
+            max_per_document
+        };
         let mut selected: Option<HashSet<Uuid>> = None;
         if max_per_document > 0 {
             let mut per_doc_best: HashMap<Uuid, Vec<(usize, Uuid)>> = HashMap::new();
@@ -717,16 +729,17 @@ pub async fn search_groups_ef_with_pool(
         // two evidence excerpts: a short one to screen many documents and a longer one to order
         // the shortlisted few. The excerpt is centred on the question's own terms so the answer
         // sentence is visible even when it sits deep inside a long chunk.
-        let mut best_chunk: HashMap<Uuid, &ScoredChunk> = HashMap::new();
+        let mut by_doc: HashMap<Uuid, Vec<&ScoredChunk>> = HashMap::new();
         for c in &candidates {
-            let score = c.scores.dense.unwrap_or(f32::MIN);
-            let better = match best_chunk.get(&c.chunk.document_id) {
-                None => true,
-                Some(prev) => score > prev.scores.dense.unwrap_or(f32::MIN),
-            };
-            if better {
-                best_chunk.insert(c.chunk.document_id, c);
-            }
+            by_doc.entry(c.chunk.document_id).or_default().push(c);
+        }
+        for chunks in by_doc.values_mut() {
+            chunks.sort_by(|a, b| {
+                b.scores
+                    .dense
+                    .unwrap_or(f32::MIN)
+                    .total_cmp(&a.scores.dense.unwrap_or(f32::MIN))
+            });
         }
         let mut seen_docs: HashSet<Uuid> = HashSet::new();
         let mut docs = Vec::new();
@@ -734,12 +747,29 @@ pub async fn search_groups_ef_with_pool(
             if !seen_docs.insert(c.chunk.document_id) {
                 continue;
             }
-            let Some(best) = best_chunk.get(&c.chunk.document_id) else {
+            let Some(chunks) = by_doc.get(&c.chunk.document_id) else {
                 continue;
             };
+            let best = chunks[0];
             let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
-            let screen_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
-            let full_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS);
+            let mut screen_body =
+                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
+            let mut full_body =
+                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS);
+            if let Some(second) = chunks.get(1) {
+                screen_body.push_str(" … ");
+                screen_body.push_str(&evidence_snippet(
+                    &second.chunk.text,
+                    q_text,
+                    LLM_RERANK_SCREEN_CHARS / 2,
+                ));
+                full_body.push_str(" … ");
+                full_body.push_str(&evidence_snippet(
+                    &second.chunk.text,
+                    q_text,
+                    LLM_RERANK_SNIPPET_CHARS / 2,
+                ));
+            }
             let with_title = |body: &str| {
                 if title.is_empty() {
                     body.to_string()
@@ -770,22 +800,44 @@ pub async fn search_groups_ef_with_pool(
     if llm_rerank && !llm_shortlist.is_empty() {
         match llm_select_shortlist(inf, q_text, &llm_shortlist, top_k).await {
             Ok(selected) if !selected.is_empty() => {
-                let mut chosen_docs: Vec<Vec<usize>> = Vec::new();
+                let mut chosen_doc_ids: Vec<Uuid> = Vec::new();
                 for doc_id in selected {
-                    let idxs: Vec<usize> = candidates
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.chunk.document_id == doc_id)
-                        .map(|(i, _)| i)
-                        .collect();
-                    if !idxs.is_empty() {
-                        chosen_docs.push(idxs);
+                    let present = candidates.iter().any(|c| c.chunk.document_id == doc_id);
+                    if present && !chosen_doc_ids.contains(&doc_id) {
+                        chosen_doc_ids.push(doc_id);
                     }
-                    if chosen_docs.len() >= top_k {
+                    if chosen_doc_ids.len() >= top_k {
                         break;
                     }
                 }
-                if !chosen_docs.is_empty() {
+                // The selector may return fewer documents than top_k (it used to return one
+                // document on a quarter of the ERB rows). Backfill from the retrieval order so
+                // top_k is a ceiling, not an underfill; the relevance cutoff below can still drop
+                // low-scoring backfilled documents.
+                if chosen_doc_ids.len() < top_k {
+                    for c in &candidates {
+                        let doc_id = c.chunk.document_id;
+                        if !chosen_doc_ids.contains(&doc_id) {
+                            chosen_doc_ids.push(doc_id);
+                            if chosen_doc_ids.len() >= top_k {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !chosen_doc_ids.is_empty() {
+                    let chosen_docs: Vec<Vec<usize>> = chosen_doc_ids
+                        .iter()
+                        .map(|doc_id| {
+                            candidates
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| c.chunk.document_id == *doc_id)
+                                .map(|(i, _)| i)
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|idxs| !idxs.is_empty())
+                        .collect();
                     let flat: Vec<usize> = chosen_docs.iter().flatten().copied().collect();
                     let passages: Vec<String> = flat
                         .iter()
@@ -810,21 +862,44 @@ pub async fn search_groups_ef_with_pool(
                             "rerank of the selected documents failed; keeping dense order"
                         ),
                     }
-                    let mut ordered: Vec<ScoredChunk> = Vec::with_capacity(chosen_docs.len());
-                    for idxs in &chosen_docs {
-                        let best = idxs.iter().copied().max_by(|&a, &b| {
-                            let ra = candidates[a].scores.rerank.unwrap_or(f32::MIN);
-                            let rb = candidates[b].scores.rerank.unwrap_or(f32::MIN);
-                            ra.total_cmp(&rb).then_with(|| {
-                                candidates[a]
-                                    .scores
-                                    .dense
-                                    .unwrap_or(f32::MIN)
-                                    .total_cmp(&candidates[b].scores.dense.unwrap_or(f32::MIN))
-                            })
-                        });
-                        if let Some(i) = best {
-                            ordered.push(candidates[i].clone());
+                    // Order the selected documents by their best cross-encoder score; the
+                    // selector's order breaks ties. Without rerank scores the selector order is
+                    // kept (dense order breaks ties).
+                    let mut doc_best: Vec<(Uuid, f32, f32)> = chosen_docs
+                        .iter()
+                        .filter_map(|idxs| {
+                            let doc_id = candidates[*idxs.first()?].chunk.document_id;
+                            let best_rerank = idxs
+                                .iter()
+                                .filter_map(|&i| candidates[i].scores.rerank)
+                                .fold(f32::MIN, f32::max);
+                            let best_dense = idxs
+                                .iter()
+                                .filter_map(|&i| candidates[i].scores.dense)
+                                .fold(f32::MIN, f32::max);
+                            Some((doc_id, best_rerank, best_dense))
+                        })
+                        .collect();
+                    doc_best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+                    let mut ordered: Vec<ScoredChunk> = Vec::with_capacity(doc_best.len());
+                    for (doc_id, _, _) in doc_best {
+                        if let Some(idxs) = chosen_docs.iter().find(|idxs| {
+                            idxs.first()
+                                .is_some_and(|&i| candidates[i].chunk.document_id == doc_id)
+                        }) {
+                            let best =
+                                idxs.iter().copied().max_by(|&a, &b| {
+                                    let ra = candidates[a].scores.rerank.unwrap_or(f32::MIN);
+                                    let rb = candidates[b].scores.rerank.unwrap_or(f32::MIN);
+                                    ra.total_cmp(&rb).then_with(|| {
+                                        candidates[a].scores.dense.unwrap_or(f32::MIN).total_cmp(
+                                            &candidates[b].scores.dense.unwrap_or(f32::MIN),
+                                        )
+                                    })
+                                });
+                            if let Some(i) = best {
+                                ordered.push(candidates[i].clone());
+                            }
                         }
                     }
                     if !ordered.is_empty() {
@@ -898,6 +973,38 @@ pub async fn search_groups_ef_with_pool(
         // un-reranked tail) after the document refinement, before the top_k cut, so `top_k` is a
         // ceiling rather than a quota.
         candidates = retain_min_rerank(candidates, min_rerank_score);
+    }
+    if llm_chosen {
+        // The LLM-selected path must honour the same quality controls as the cross-encoder path:
+        // document-level refinement, the relevance cutoff and the per-document cap. The selected
+        // documents are the refinement window in selector/rerank order.
+        let retrieval_doc_order: Vec<Uuid> = {
+            let mut seen: HashSet<Uuid> = HashSet::new();
+            candidates
+                .iter()
+                .filter_map(|c| {
+                    seen.insert(c.chunk.document_id)
+                        .then_some(c.chunk.document_id)
+                })
+                .collect()
+        };
+        if doc_rerank.enabled && doc_rerank.docs > 0 && doc_rerank.chunks_per_doc > 1 {
+            candidates = doc_rerank_refine(
+                pool,
+                owners,
+                inf,
+                q_text,
+                candidates,
+                prec,
+                doc_rerank,
+                &retrieval_doc_order,
+            )
+            .await;
+        }
+        if candidates.iter().any(|c| c.scores.rerank.is_some()) {
+            candidates = retain_min_rerank(candidates, min_rerank_score);
+        }
+        candidates = select_document_ranked(candidates, top_k, max_per_document);
     }
     if doc_rerank.enabled && !llm_chosen {
         candidates = select_document_ranked(candidates, top_k, max_per_document);
@@ -1052,14 +1159,15 @@ async fn llm_select_shortlist(
     docs: &[LlmCandidate],
     top_k: usize,
 ) -> Result<Vec<Uuid>> {
-    let max_pick = top_k.max(10);
+    let max_pick = top_k.max(1);
+    let prompt = llm_rerank_prompt(max_pick);
     if docs.len() <= LLM_RERANK_BATCH_DOCS {
         let pairs: Vec<(Uuid, String)> = docs.iter().map(|d| (d.doc_id, d.full.clone())).collect();
         return llm_select_documents(
             inf,
             question,
             &pairs,
-            LLM_RERANK_PROMPT,
+            &prompt,
             LLM_RERANK_MAX_TOKENS,
             max_pick,
         )
@@ -1078,7 +1186,7 @@ async fn llm_select_shortlist(
                 batch,
                 LLM_RERANK_SCREEN_PROMPT,
                 LLM_RERANK_SCREEN_MAX_TOKENS,
-                6,
+                10,
             )
         }))
         .await;
@@ -1113,7 +1221,7 @@ async fn llm_select_shortlist(
         inf,
         question,
         &final_docs,
-        LLM_RERANK_PROMPT,
+        &prompt,
         LLM_RERANK_MAX_TOKENS,
         max_pick,
     )

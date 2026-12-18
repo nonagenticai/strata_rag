@@ -257,6 +257,8 @@ async fn ask_reports_the_expansion_it_searched_with() {
                 max_tokens: 100,
                 instructions: None,
                 strategy: None,
+
+                answer_mode: None,
             },
         )
         .await

@@ -70,6 +70,29 @@ Choose the span by these rules: \
 - Keep punctuation and spelling exactly as the source prints them (an ampersand stays an ampersand; a street number stays a number). \
 Omit that line only when you say that you do not know.";
 
+/// Enterprise synthesis contract (ERB): completeness is judged against atomic answer facts and
+/// correctness is binary, so the answer must commit to exact values and cover every subpart.
+const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
+Each source is one document and may hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
+Do not use outside knowledge. \
+Lead with the direct answer and the exact values, identifiers, names, numbers, dates and configuration keys the question asks for. \
+Then address every part of the question in order; do not omit a requested item, threshold, condition or exception, and check all sources when the question asks for all, every or a list. \
+When sources disagree or one is newer, commit to the single governing/current value using the document's date and authority (formal/approved documentation over drafts or chat); you may briefly note that an older value is superseded, but never offer two conflicting values as equally valid. \
+Reproduce exact quantities and identifiers from the source; never round, omit or replace them with synonyms. \
+If the sources do not contain the answer, state explicitly what is missing and that the corpus does not fully answer it; do not fabricate. \
+Answer decisively and do not end by promising to check or verify further.";
+
+/// Minimal-span contract (HotpotQA): the trailing span is scored by exact match, so it must be the
+/// shortest verbatim answer, not a full noun phrase or a sentence.
+const SPAN_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
+Cite the source of every statement with its number in square brackets, like [1] or [2]. Do not use outside knowledge. \
+If the sources do not contain the answer, say that you do not know. \
+Answer in one concise sentence. Then end with one final line of exactly this form: Short answer: <minimal answer span>. \
+The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
+Copy the span verbatim from the source text, using the exact surface form the source gives for the answer. \
+Keep it minimal: do not add a category noun the question already names, a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or extra modifiers that are not needed to identify the answer. \
+For a comparison asking which of two things is older, larger, more recent or otherwise preferred, answer with the winning entity, attribute or lowercase yes/no that the question asks for.";
+
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
 /// platform-knowledge §6.4).
 const PRECEDENCE_RULE: &str = " Each source is labelled tenant (the organisation's own knowledge) or platform \
@@ -78,6 +101,29 @@ overrides the platform source.";
 
 pub fn d_max_tokens() -> u32 {
     800
+}
+
+/// The answer contract requested by the caller. `Legacy` preserves the pre-existing prompt for
+/// every caller that does not ask for a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnswerMode {
+    #[default]
+    Legacy,
+    Synthesis,
+    Span,
+}
+
+impl AnswerMode {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::Legacy),
+            Some("synthesis") => Ok(Self::Synthesis),
+            Some("span") => Ok(Self::Span),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "answer_mode must be one of synthesis, span; got {other}"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -94,6 +140,10 @@ pub struct AskRequest {
     /// this request. Any other value is an invalid input.
     #[serde(default)]
     pub strategy: Option<String>,
+    /// Optional answer contract: `"synthesis"` (enterprise complete answer) or `"span"`
+    /// (minimal verbatim span for HotpotQA-style exact-match QA). Omit for the legacy prompt.
+    #[serde(default)]
+    pub answer_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -180,6 +230,8 @@ pub struct PreparedAsk {
     /// Whether the answer prompt carries every chunk of each retrieved document
     /// (`Config::ask_expand_documents`).
     pub(crate) expand_documents: bool,
+    /// Which answer contract the prompt was built for.
+    pub(crate) answer_mode: AnswerMode,
 }
 
 /// The retrieved chunks grouped by document: first-appearance order, each group in `ord` order.
@@ -362,17 +414,26 @@ fn source_label(
 /// The system message: the caller's instructions when given, then the fixed citation rules. Only
 /// when platform sources are present is the tenant-overrides-platform rule appended, so a
 /// tenant-only prompt with no instructions stays exactly as it was.
-fn system_prompt(instructions: Option<&str>, layered: bool) -> String {
+fn system_prompt_for(mode: AnswerMode, instructions: Option<&str>, layered: bool) -> String {
     let mut out = String::new();
     if let Some(i) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
         out.push_str(i);
         out.push_str("\n\n");
     }
-    out.push_str(SYSTEM_PROMPT);
+    out.push_str(match mode {
+        AnswerMode::Legacy => SYSTEM_PROMPT,
+        AnswerMode::Synthesis => SYNTHESIS_SYSTEM_PROMPT,
+        AnswerMode::Span => SPAN_SYSTEM_PROMPT,
+    });
     if layered {
         out.push_str(PRECEDENCE_RULE);
     }
     out
+}
+
+#[cfg(test)]
+fn system_prompt(instructions: Option<&str>, layered: bool) -> String {
+    system_prompt_for(AnswerMode::Legacy, instructions, layered)
 }
 
 /// The `Sources:` block of the user message: one `[n] (label)` block per document — its chunks
@@ -421,12 +482,22 @@ pub fn build_prompt(
     results: &[QueryResult],
     instructions: Option<&str>,
 ) -> Vec<ChatMessage> {
+    build_prompt_mode(AnswerMode::Legacy, query, results, instructions)
+}
+
+/// Like [`build_prompt`], with an explicit answer contract.
+pub fn build_prompt_mode(
+    mode: AnswerMode,
+    query: &str,
+    results: &[QueryResult],
+    instructions: Option<&str>,
+) -> Vec<ChatMessage> {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
     let user = assemble_user(&source_block(results), None, query);
     vec![
         ChatMessage {
             role: "system".to_string(),
-            content: system_prompt(instructions, layered),
+            content: system_prompt_for(mode, instructions, layered),
         },
         ChatMessage {
             role: "user".to_string(),
@@ -464,6 +535,19 @@ value: which province -> Verdan; which vessel -> Tarragon; what era -> quaternar
 pigment -> ochre. \
 - Keep punctuation and spelling exactly as the source prints them (an ampersand stays an \
 ampersand; an abbreviation like 5th stays 5th).";
+/// Minimal-span extraction prompt for the span answer mode (HotpotQA): unlike the legacy ERB
+/// "full noun phrase" rules, this asks for the shortest exact answer span and rejects extra
+/// category words, hedges and explanatory sentences.
+const SPAN_EXTRACT_PROMPT: &str = "You extract the minimal short answer span for a question from \
+numbered sources and an answer written from them. Output ONLY the span, copied verbatim from the \
+sources, with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when \
+the answer says the sources do not contain it. Prefer the shortest exact word or phrase that \
+answers the question: an entity name, a date, a number, or yes/no. Do not add a category noun the \
+question already names, a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or \
+extra modifiers not needed to identify the answer. For a comparison question, output the winning \
+entity or lowercase yes/no the question asks for. Keep the source's surface spelling and \
+punctuation.";
+
 /// Output budget of the span-extraction call: one short span plus a label at most.
 const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
@@ -702,6 +786,51 @@ pub async fn refine_short_answer(
     };
     match span {
         Some(span) => format!("{}\nShort answer: {span}", body.trim_end()),
+        None => raw_answer.to_string(),
+    }
+}
+
+/// Span-mode extraction: always run a minimal-span pass over the prose answer so the scored
+/// `Short answer:` line is copied verbatim from evidence rather than left as an overlong sentence.
+/// Fail-soft: a failed, timed-out, blank or NOT_FOUND reply keeps the original answer.
+pub async fn refine_span_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &str,
+) -> String {
+    let (body, _existing) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return raw_answer.to_string();
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: SPAN_EXTRACT_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("{sources}Question: {question}\n\nAnswer:\n{body}\n"),
+        },
+    ];
+    let reply = tokio::time::timeout(
+        SHORT_ANSWER_EXTRACT_TIMEOUT,
+        inf.chat(&messages, SHORT_ANSWER_EXTRACT_MAX_TOKENS),
+    )
+    .await;
+    let reply = match reply {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "span extraction failed; keeping the generated answer");
+            return raw_answer.to_string();
+        }
+        Err(_) => {
+            tracing::warn!("span extraction timed out; keeping the generated answer");
+            return raw_answer.to_string();
+        }
+    };
+    match parse_extracted_span(&reply) {
+        Some(span) => format!("{body}\n\nShort answer: {span}"),
         None => raw_answer.to_string(),
     }
 }
@@ -1002,13 +1131,19 @@ impl Engine {
             Some(raw) => scaffold::Strategy::parse(Some(raw))?,
             None => self.cfg.ask_strategy,
         };
+        let answer_mode = AnswerMode::parse(req.answer_mode.as_deref())?;
         let mut resp = self.query(tenant, &req.query).await?;
         if self.cfg.ask_expand_documents && !resp.results.is_empty() {
             resp.results = self.expand_document_evidence(tenant, resp.results).await?;
         }
         let documents = documents(&resp.results);
         let question = req.query.query.trim().to_string();
-        let messages = build_prompt(&question, &resp.results, req.instructions.as_deref());
+        let messages = build_prompt_mode(
+            answer_mode,
+            &question,
+            &resp.results,
+            req.instructions.as_deref(),
+        );
         Ok(PreparedAsk {
             inf,
             messages,
@@ -1021,6 +1156,7 @@ impl Engine {
             instructions: req.instructions.clone(),
             query: req.query.clone(),
             expand_documents: self.cfg.ask_expand_documents,
+            answer_mode,
         })
     }
 
@@ -1132,7 +1268,11 @@ impl Engine {
                             .any(|r| r.layer == Layer::Platform);
                         prepared.messages[0] = ChatMessage::new(
                             "system",
-                            system_prompt(prepared.instructions.as_deref(), layered),
+                            system_prompt_for(
+                                prepared.answer_mode,
+                                prepared.instructions.as_deref(),
+                                layered,
+                            ),
                         );
                     }
                 }
@@ -1173,11 +1313,17 @@ impl Engine {
             .inf
             .chat(&prepared.messages, prepared.max_tokens)
             .await?;
-        let answer = if self.cfg.short_answer_extract {
-            let sources = source_block(&prepared.resp.results);
-            refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await
-        } else {
-            answer
+        let answer = match prepared.answer_mode {
+            AnswerMode::Span => {
+                let sources = source_block(&prepared.resp.results);
+                refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+            }
+            AnswerMode::Synthesis => answer,
+            AnswerMode::Legacy if self.cfg.short_answer_extract => {
+                let sources = source_block(&prepared.resp.results);
+                refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+            }
+            AnswerMode::Legacy => answer,
         };
         Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
     }
@@ -1263,6 +1409,23 @@ mod tests {
             ord,
             ..result(text, path)
         }
+    }
+
+    #[test]
+    fn answer_mode_parse_and_prompts_are_distinct() {
+        assert_eq!(AnswerMode::parse(None).unwrap(), AnswerMode::Legacy);
+        assert_eq!(AnswerMode::parse(Some("span")).unwrap(), AnswerMode::Span);
+        assert_eq!(
+            AnswerMode::parse(Some("synthesis")).unwrap(),
+            AnswerMode::Synthesis
+        );
+        assert!(AnswerMode::parse(Some("bogus")).is_err());
+        let rs = vec![result("Photons are light [1].", &["leaf"])];
+        let synthesis = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
+        let span = build_prompt_mode(AnswerMode::Span, "q?", &rs, None);
+        assert!(synthesis[0].content.contains("governing/current value"));
+        assert!(span[0].content.contains("minimal answer span"));
+        assert_ne!(synthesis[0].content, span[0].content);
     }
 
     #[test]

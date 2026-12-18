@@ -137,6 +137,21 @@ pub enum Command {
         #[arg(long, default_value_t = crate::backfill::DEFAULT_BACKFILL_BATCH)]
         batch_size: usize,
     },
+    /// Backfill `documents.profile_embedding` (title + source + leading content) for existing
+    /// documents; resumable and idempotent. With `--refresh`, recompute existing profile vectors.
+    BackfillProfiles {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// Only this store's subtree: uuid or name path.
+        #[arg(long)]
+        store: Option<String>,
+        /// Documents embedded per provider call and per page.
+        #[arg(long, default_value_t = crate::backfill::DEFAULT_BACKFILL_BATCH)]
+        batch_size: usize,
+        /// Recompute profile vectors for documents that already have one.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Ensure the dense HNSW vector indexes exist (created concurrently when missing) and
     /// optionally drop legacy IVFFlat chunk-embedding indexes so the planner uses HNSW. Run on a
     /// database restored from a dump whose vector indexes do not match the migrations.

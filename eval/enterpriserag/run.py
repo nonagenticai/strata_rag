@@ -174,6 +174,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="ask-only: instructions prepended to the server's system prompt",
     )
     ap.add_argument(
+        "--answer-mode",
+        choices=("synthesis", "span"),
+        default=None,
+        help="ask-only: answer contract (AskRequest.answer_mode)",
+    )
+    ap.add_argument(
+        "--cited-docs-only",
+        action="store_true",
+        help=(
+            "ask-only: submit only documents cited in the answer "
+            "(falls back to all results when nothing is cited)"
+        ),
+    )
+    ap.add_argument(
         "--batch-size",
         type=int,
         default=1,
@@ -693,6 +707,7 @@ async def answer_one(
                 max_tokens=args.max_tokens,
                 instructions=args.instructions,
                 strategy=args.strategy,
+                answer_mode=getattr(args, "answer_mode", None),
                 **knobs,
             )
     except Exception as e:  # one failed question is a counted error row, never dropped
@@ -721,6 +736,21 @@ async def answer_one(
     else:
         answer = str(resp.get("answer") or "")
         citations = list(resp.get("citations") or [])
+    if not args.retrieval_only and getattr(args, "cited_docs_only", False) and citations:
+        cited = set(citations)
+        filtered = [r for r in results if r.get("chunk_id") in cited]
+        if filtered:
+            results = filtered
+            doc_ids = map_results_to_dsids(results, index, gold)
+            retrieved_set = set(doc_ids)
+            if gold_set:
+                matched = len(gold_set & retrieved_set)
+                recall = matched / len(gold_set)
+                invalid_extra = len(retrieved_set - gold_set)
+            else:
+                matched = 0
+                recall = None
+                invalid_extra = None
     timings = resp.get("timings_ms") or {}
     routing = resp.get("routing") if isinstance(resp.get("routing"), dict) else None
     row.update(

@@ -93,8 +93,8 @@ const TITLE_CASCADE_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('s
 // filters. The direct statement is for a small leaf set (the planner can exact-scan it); the global
 // statement is the unfiltered ANN inner scan + outer leaf/owner/filter scoping pattern of
 // `DENSE_GLOBAL_SQL`, for a corpus-wide leaf set. `NULL` title embeddings are skipped.
-const TITLE_DENSE_DIRECT_SQL: &str = "WITH r AS MATERIALIZED (SELECT d.id, d.title_embedding <=> $1 AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.title_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY d.title_embedding <=> $1 LIMIT $3) SELECT c.id, 1 - r.dist AS sim FROM r JOIN LATERAL (SELECT id FROM chunks WHERE document_id = r.id ORDER BY ord, id LIMIT 1) c ON true ORDER BY r.dist, c.id";
-const TITLE_DENSE_GLOBAL_SQL: &str = "WITH cand AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.metadata, d.title_embedding <=> $1 AS dist FROM documents d WHERE d.title_embedding IS NOT NULL ORDER BY d.title_embedding <=> $1 LIMIT $3) SELECT c.id, 1 - cand.dist AS sim FROM cand JOIN stores s ON s.id = cand.store_id JOIN LATERAL (SELECT id FROM chunks WHERE document_id = cand.id ORDER BY ord, id LIMIT 1) c ON true WHERE cand.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR cand.source_id = ANY($5)) AND ($6::jsonb IS NULL OR cand.metadata @> $6) ORDER BY cand.dist, c.id LIMIT $7";
+const TITLE_DENSE_DIRECT_SQL: &str = "WITH t AS MATERIALIZED (SELECT d.id, d.title_embedding <=> $1 AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.title_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY d.title_embedding <=> $1 LIMIT $3), p AS MATERIALIZED (SELECT d.id, d.profile_embedding <=> $1::halfvec AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.profile_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY d.profile_embedding <=> $1::halfvec LIMIT $3), r AS MATERIALIZED (SELECT id, min(dist) AS dist FROM (SELECT id, dist FROM t UNION ALL SELECT id, dist FROM p) u GROUP BY id ORDER BY min(dist) LIMIT $3) SELECT c.id, 1 - r.dist AS sim FROM r JOIN LATERAL (SELECT id FROM chunks WHERE document_id = r.id ORDER BY embedding <=> $1, ord, id LIMIT 1) c ON true ORDER BY r.dist, c.id";
+const TITLE_DENSE_GLOBAL_SQL: &str = "WITH tc AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.metadata, d.title_embedding <=> $1 AS dist FROM documents d WHERE d.title_embedding IS NOT NULL ORDER BY d.title_embedding <=> $1 LIMIT $3), pc AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.metadata, d.profile_embedding <=> $1::halfvec AS dist FROM documents d WHERE d.profile_embedding IS NOT NULL ORDER BY d.profile_embedding <=> $1::halfvec LIMIT $3), cand AS MATERIALIZED (SELECT id, store_id, source_id, metadata, min(dist) AS dist FROM (SELECT id, store_id, source_id, metadata, dist FROM tc UNION ALL SELECT id, store_id, source_id, metadata, dist FROM pc) u GROUP BY id, store_id, source_id, metadata ORDER BY min(dist) LIMIT $3) SELECT c.id, 1 - cand.dist AS sim FROM cand JOIN stores s ON s.id = cand.store_id JOIN LATERAL (SELECT id FROM chunks WHERE document_id = cand.id ORDER BY embedding <=> $1, ord, id LIMIT 1) c ON true WHERE cand.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR cand.source_id = ANY($5)) AND ($6::jsonb IS NULL OR cand.metadata @> $6) ORDER BY cand.dist, c.id LIMIT $7";
 
 // The chunk's document-level provenance rides along in the same query (no per-hit lookup), with
 // its store's owner and the document's `topic_keys` for precedence (`crate::precedence`).
@@ -697,7 +697,12 @@ pub async fn lexical_cascade_search(
         }
     }
     let owners = owners.into().ids();
-    for k in tries {
+    // Union the prefix levels instead of returning the first non-empty one: a tiny full-AND
+    // match (the most selective level) used to hide every broader partial match, which is exactly
+    // where a gold document with an extra/missing term lives. Higher-prefix levels get a mild
+    // weight bonus; the union is deduplicated and truncated to the requested limit.
+    let mut merged: HashMap<Uuid, f32> = HashMap::new();
+    for (level, k) in tries.into_iter().enumerate() {
         let query = lexemes[..k]
             .iter()
             .map(|l| format!("'{}'", l.replace('\\', "").replace('\'', "''")))
@@ -726,11 +731,21 @@ pub async fn lexical_cascade_search(
                 .bind(filter.exclude_chunks.as_slice());
         }
         let rows: Vec<(Uuid, f32)> = q.fetch_all(pool).await?;
-        if !rows.is_empty() {
-            return Ok(rows);
+        let weight = 1.0 / (level as f32 + 1.0);
+        for (id, score) in rows {
+            let entry = merged.entry(id).or_insert(0.0);
+            *entry += score.max(0.0) * weight + weight;
+        }
+        // Stop once a useful pool is assembled; the union exists to rescue a tiny full-AND
+        // hit, not to run every prefix level on a healthy query.
+        if merged.len() >= (limit as usize).clamp(1, 64) {
+            break;
         }
     }
-    Ok(Vec::new())
+    let mut out: Vec<(Uuid, f32)> = merged.into_iter().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(limit as usize);
+    Ok(out)
 }
 
 /// Ceiling on distinct content lexemes one pair search expands: 10 lexemes form at most 45 AND

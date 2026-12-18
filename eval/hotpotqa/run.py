@@ -111,6 +111,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--max-tokens", type=int, default=800)
     ap.add_argument(
+        "--answer-mode",
+        choices=("synthesis", "span"),
+        default=None,
+        help="answer contract sent as AskRequest.answer_mode",
+    )
+    ap.add_argument(
         "--instructions",
         default=None,
         help="ask-only: instruction text prepended to the server's system prompt "
@@ -300,6 +306,7 @@ async def score_one(
     min_score = getattr(args, "min_score", None)
     instructions = getattr(args, "instructions", None)
     strategy = getattr(args, "strategy", None)
+    answer_mode = getattr(args, "answer_mode", None)
     t0 = time.perf_counter()
     try:
         if retrieval_only:
@@ -329,6 +336,7 @@ async def score_one(
                 rerank_candidates=rerank_candidates,
                 instructions=instructions,
                 strategy=strategy,
+                answer_mode=answer_mode,
             )
     except Exception as e:  # one failed ask is a counted error row, never a dropped row
         row["error"] = f"{type(e).__name__}: {e}"[:500]

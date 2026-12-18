@@ -434,6 +434,8 @@ async fn query_and_ask_never_return_another_tenants_chunks() {
                         max_tokens: 50,
                         instructions: None,
                         strategy: None,
+
+                        answer_mode: None,
                     },
                 )
                 .await
