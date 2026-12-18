@@ -64,6 +64,11 @@ pub struct QueryRequest {
     /// promotes lexical candidates the cross-encoder misses). Requires a chat provider.
     #[serde(default)]
     pub llm_rerank: bool,
+    /// Opt-in corpus-vocabulary research: one bounded chat call reads the first-pass candidates
+    /// and adds short queries written in the corpus's own vocabulary to the dense/lexical lists.
+    /// Requires a chat provider; a failed call degrades to the single-pass search.
+    #[serde(default)]
+    pub research: bool,
     /// Only chunks of documents whose `source_id` is one of these (non-empty list).
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
@@ -126,6 +131,7 @@ impl QueryRequest {
             leaf_ids: None,
             expand: false,
             llm_rerank: false,
+            research: false,
             source_ids: None,
             metadata: None,
             supersedes: None,

@@ -29,6 +29,7 @@ pub mod query_cache;
 pub mod reembed;
 pub mod reembed_copy;
 pub mod relations;
+pub mod research;
 pub mod routing;
 pub mod scaffold;
 pub mod search;
