@@ -66,13 +66,24 @@ const PAIR_LIST_LIMIT: usize = 1000;
 const MAX_PAIR_QUERIES: usize = 3;
 /// Rows each expansion query's title-lexical list may contribute to fusion.
 const TITLE_QUERY_LIST_LIMIT: i64 = 128;
-/// Distinct fused-order documents shown to the optional listwise LLM selector.
-const LLM_RERANK_DOCS: usize = 300;
-/// Longest excerpt per document in the listwise selector prompt.
-const LLM_RERANK_SNIPPET_CHARS: usize = 220;
+/// Distinct candidate documents screened by the optional listwise LLM selector.
+const LLM_RERANK_DOCS: usize = 600;
+/// Documents per screening call; larger shortlists are screened in concurrent batches.
+const LLM_RERANK_BATCH_DOCS: usize = 200;
+/// Longest evidence excerpt per document in one screening batch prompt.
+const LLM_RERANK_SCREEN_CHARS: usize = 240;
+/// Longest evidence excerpt per document in the final ordering prompt.
+const LLM_RERANK_SNIPPET_CHARS: usize = 600;
+/// Documents sent to the final ordering call (the union of batch picks is capped to this).
+const LLM_RERANK_FINAL_DOCS: usize = 40;
+/// Concurrent screening calls one search may have in flight.
+const LLM_RERANK_SCREEN_CONCURRENCY: usize = 4;
 /// Output budget of the listwise selector's JSON reply.
 const LLM_RERANK_MAX_TOKENS: u32 = 200;
-const LLM_RERANK_PROMPT: &str = "You select documents that can help answer a question. Given the question and candidate documents (title and short excerpt), return the document numbers that contain information needed to answer it, most relevant first. Include a document when it answers the question fully or partially; omit unrelated documents; include at most 10. If none are relevant return an empty list. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
+/// Output budget of one screening batch reply.
+const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 120;
+const LLM_RERANK_SCREEN_PROMPT: &str = "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to 6 document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); omit clearly unrelated documents. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
+const LLM_RERANK_PROMPT: &str = "You select and order the documents that answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that contain information needed to answer it completely, most relevant first. Include every document that supplies a needed fact or value — a question with several parts may need several documents — and omit unrelated documents; include at most 10. If none are relevant return an empty list. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 8;
@@ -690,9 +701,11 @@ pub async fn search_groups_ef_with_pool(
         ));
     }
 
-    let llm_shortlist: Vec<(Uuid, String)> = if llm_rerank {
-        // One snippet per document, choosing the document's chunk with the best dense
-        // similarity rather than whichever chunk happened to fuse first.
+    let llm_shortlist: Vec<LlmCandidate> = if llm_rerank {
+        // One representative chunk per document (the one with the best dense similarity), with
+        // two evidence excerpts: a short one to screen many documents and a longer one to order
+        // the shortlisted few. The excerpt is centred on the question's own terms so the answer
+        // sentence is visible even when it sits deep inside a long chunk.
         let mut best_chunk: HashMap<Uuid, &ScoredChunk> = HashMap::new();
         for c in &candidates {
             let score = c.scores.dense.unwrap_or(f32::MIN);
@@ -714,14 +727,20 @@ pub async fn search_groups_ef_with_pool(
                 continue;
             };
             let title = best.chunk.title.as_deref().unwrap_or("").trim();
-            let body = best
-                .chunk
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let body: String = body.chars().take(LLM_RERANK_SNIPPET_CHARS).collect();
-            docs.push((c.chunk.document_id, format!("{title}\n{body}")));
+            let screen_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
+            let full_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS);
+            let with_title = |body: &str| {
+                if title.is_empty() {
+                    body.to_string()
+                } else {
+                    format!("{title}\n{body}")
+                }
+            };
+            docs.push(LlmCandidate {
+                doc_id: c.chunk.document_id,
+                screen: with_title(&screen_body),
+                full: with_title(&full_body),
+            });
             if docs.len() >= LLM_RERANK_DOCS {
                 break;
             }
@@ -791,7 +810,7 @@ pub async fn search_groups_ef_with_pool(
     candidates = retain_min_rerank(candidates, min_rerank_score);
     let mut llm_chosen = false;
     if llm_rerank && !llm_shortlist.is_empty() {
-        match llm_select_documents(inf, q_text, &llm_shortlist).await {
+        match llm_select_shortlist(inf, q_text, &llm_shortlist, top_k).await {
             Ok(selected) if !selected.is_empty() => {
                 let mut chosen: Vec<ScoredChunk> = Vec::new();
                 for doc_id in selected {
@@ -799,10 +818,14 @@ pub async fn search_groups_ef_with_pool(
                         .iter()
                         .filter(|c| c.chunk.document_id == doc_id)
                         .max_by(|a, b| {
-                            a.scores
-                                .rerank
-                                .unwrap_or(f32::MIN)
-                                .total_cmp(&b.scores.rerank.unwrap_or(f32::MIN))
+                            let ra = a.scores.rerank.unwrap_or(f32::MIN);
+                            let rb = b.scores.rerank.unwrap_or(f32::MIN);
+                            ra.total_cmp(&rb).then_with(|| {
+                                a.scores
+                                    .dense
+                                    .unwrap_or(f32::MIN)
+                                    .total_cmp(&b.scores.dense.unwrap_or(f32::MIN))
+                            })
                         })
                     {
                         chosen.push(best.clone());
@@ -837,13 +860,192 @@ pub async fn search_groups_ef_with_pool(
     ))
 }
 
-/// Ask the chat model to choose relevant documents from the fused-order shortlist. Returns the
-/// selected document ids in the model's order; an unparseable reply is an error (the caller keeps
-/// the cross-encoder result).
+/// One candidate document for the listwise LLM selector: its id plus the short screening excerpt
+/// and the longer excerpt used to order the shortlisted documents.
+struct LlmCandidate {
+    doc_id: Uuid,
+    screen: String,
+    full: String,
+}
+
+/// True for question words that must not anchor an evidence window (the phrase stopword list).
+fn is_question_stopword(word: &str) -> bool {
+    PHRASE_STOPWORDS.contains(&word)
+}
+
+/// The excerpt of `text` most likely to hold the answer: the whitespace-collapsed words of the
+/// longest window whose characters fit `max_chars` and which contains the most distinct content
+/// words of `question`. With no question term in the text the first `max_chars` characters are
+/// returned. Used to build the LLM selector's document excerpts from long chunks.
+fn evidence_snippet(text: &str, question: &str, max_chars: usize) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() || joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let terms: HashSet<String> = question
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3 && !is_question_stopword(w))
+        .collect();
+    if terms.is_empty() {
+        return joined.chars().take(max_chars).collect();
+    }
+    // Word byte spans and their normalised form (lowercase alphanumerics + underscore).
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut offset = 0usize;
+    for (i, word) in joined.split(' ').enumerate() {
+        if i > 0 {
+            offset += 1;
+        }
+        let start = offset;
+        offset += word.len();
+        let norm: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .to_lowercase();
+        spans.push((start, offset, norm));
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut distinct = 0usize;
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize, usize)> = None;
+    for right in 0..spans.len() {
+        let term = &spans[right].2;
+        if terms.contains(term) {
+            let entry = counts.entry(term.clone()).or_insert(0);
+            if *entry == 0 {
+                distinct += 1;
+            }
+            *entry += 1;
+        }
+        while left <= right && joined[spans[left].0..spans[right].1].chars().count() > max_chars {
+            let term = &spans[left].2;
+            if terms.contains(term)
+                && let Some(entry) = counts.get_mut(term)
+            {
+                *entry = entry.saturating_sub(1);
+                if *entry == 0 {
+                    distinct = distinct.saturating_sub(1);
+                }
+            }
+            left += 1;
+        }
+        if left <= right && best.is_none_or(|(most, _, _)| distinct > most) {
+            // A window with no question term is not better than the leading excerpt.
+            best = Some((distinct, spans[left].0, spans[right].1));
+        }
+    }
+    let (start, end) = match best {
+        Some((most, start, end)) if most > 0 => (start, end),
+        _ => {
+            let end = joined
+                .char_indices()
+                .nth(max_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(joined.len());
+            (0, end)
+        }
+    };
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(joined[start..end].trim());
+    if end < joined.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Select and order documents with the chat model. Short lists get one ordering call; a longer
+/// shortlist is first screened in concurrent batches (each asks for up to six possibly-relevant
+/// documents), then the union of the picks is ordered by a final call over the longer excerpts.
+async fn llm_select_shortlist(
+    inf: &InferenceHandle,
+    question: &str,
+    docs: &[LlmCandidate],
+    top_k: usize,
+) -> Result<Vec<Uuid>> {
+    let max_pick = top_k.max(10);
+    if docs.len() <= LLM_RERANK_BATCH_DOCS {
+        let pairs: Vec<(Uuid, String)> = docs.iter().map(|d| (d.doc_id, d.full.clone())).collect();
+        return llm_select_documents(
+            inf,
+            question,
+            &pairs,
+            LLM_RERANK_PROMPT,
+            LLM_RERANK_MAX_TOKENS,
+            max_pick,
+        )
+        .await;
+    }
+    let batches: Vec<Vec<(Uuid, String)>> = docs
+        .chunks(LLM_RERANK_BATCH_DOCS)
+        .map(|batch| batch.iter().map(|d| (d.doc_id, d.screen.clone())).collect())
+        .collect();
+    let mut picked: Vec<Uuid> = Vec::new();
+    for wave in batches.chunks(LLM_RERANK_SCREEN_CONCURRENCY) {
+        let results = futures_util::future::join_all(wave.iter().map(|batch| {
+            llm_select_documents(
+                inf,
+                question,
+                batch,
+                LLM_RERANK_SCREEN_PROMPT,
+                LLM_RERANK_SCREEN_MAX_TOKENS,
+                6,
+            )
+        }))
+        .await;
+        for result in results {
+            match result {
+                Ok(ids) => {
+                    for id in ids {
+                        if !picked.contains(&id) {
+                            picked.push(id);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "llm rerank screening batch failed; skipping it")
+                }
+            }
+        }
+    }
+    if picked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let final_docs: Vec<(Uuid, String)> = picked
+        .iter()
+        .filter_map(|id| {
+            docs.iter()
+                .find(|d| d.doc_id == *id)
+                .map(|d| (*id, d.full.clone()))
+        })
+        .take(LLM_RERANK_FINAL_DOCS)
+        .collect();
+    llm_select_documents(
+        inf,
+        question,
+        &final_docs,
+        LLM_RERANK_PROMPT,
+        LLM_RERANK_MAX_TOKENS,
+        max_pick,
+    )
+    .await
+}
+
+/// Ask the chat model to choose relevant documents from `docs` with `prompt`. Returns the selected
+/// document ids in the model's order, at most `max_pick`; an unparseable reply is an error (the
+/// caller keeps the cross-encoder result).
 async fn llm_select_documents(
     inf: &InferenceHandle,
     question: &str,
     docs: &[(Uuid, String)],
+    prompt: &str,
+    max_tokens: u32,
+    max_pick: usize,
 ) -> Result<Vec<Uuid>> {
     let mut user = format!("Question: {question}\n\nCandidate documents:\n");
     for (i, (_, snippet)) in docs.iter().enumerate() {
@@ -852,14 +1054,14 @@ async fn llm_select_documents(
     let messages = vec![
         ChatMessage {
             role: "system".to_string(),
-            content: LLM_RERANK_PROMPT.to_string(),
+            content: prompt.to_string(),
         },
         ChatMessage {
             role: "user".to_string(),
             content: user,
         },
     ];
-    let reply = inf.chat(&messages, LLM_RERANK_MAX_TOKENS).await?;
+    let reply = inf.chat(&messages, max_tokens).await?;
     let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
         return Err(StrataError::Model(
             "llm rerank: no JSON object in reply".to_string(),
@@ -879,6 +1081,9 @@ async fn llm_select_documents(
         .map_err(|e| StrataError::Model(format!("llm rerank decode: {e}")))?;
     let mut out: Vec<Uuid> = Vec::new();
     for n in raw.docs {
+        if out.len() >= max_pick {
+            break;
+        }
         if let Some((id, _)) = n.checked_sub(1).and_then(|i| docs.get(i))
             && !out.contains(id)
         {
@@ -2123,5 +2328,49 @@ mod tests {
         // winner, and duplicate doc 2 is not repeated.
         assert_eq!(picked, vec![id(1), id(2), id(3)]);
         assert_eq!(refine_doc_ids(&retrieval, &ranked, 0), Vec::<Uuid>::new());
+    }
+}
+
+#[cfg(test)]
+mod llm_snippet_tests {
+    use super::*;
+
+    #[test]
+    fn evidence_snippet_finds_the_question_terms_deep_in_a_long_chunk() {
+        let text = format!(
+            "{} the default kernel stability threshold is 0.92 (fraction of microbench runs that must pass) and the machine steps down from the safest numeric mode {}",
+            "intro filler words ".repeat(20),
+            "trailing unrelated material ".repeat(20)
+        );
+        let snippet = evidence_snippet(
+            &text,
+            "what default pass rate steps down from the safest numeric mode",
+            180,
+        );
+        assert!(snippet.contains("0.92"), "{snippet}");
+        assert!(
+            snippet.chars().count() <= 184,
+            "{}",
+            snippet.chars().count()
+        );
+    }
+
+    #[test]
+    fn evidence_snippet_keeps_short_text_whole_and_bounds_long_text() {
+        assert_eq!(evidence_snippet("hello world", "hello", 50), "hello world");
+        let long = "word ".repeat(100);
+        let snippet = evidence_snippet(&long, "nothing matches here xyz", 40);
+        assert!(snippet.chars().count() <= 42, "{}", snippet.chars().count());
+    }
+
+    #[test]
+    fn llm_candidate_batches_keep_the_screen_and_full_excerpts() {
+        let c = LlmCandidate {
+            doc_id: Uuid::nil(),
+            screen: "t".repeat(10),
+            full: "t".repeat(20),
+        };
+        assert!(c.screen.chars().count() <= LLM_RERANK_SCREEN_CHARS);
+        assert!(c.full.chars().count() <= LLM_RERANK_SNIPPET_CHARS);
     }
 }
