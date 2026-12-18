@@ -684,7 +684,11 @@ pub async fn lexical_cascade_search(
     lexemes.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.cmp(b)));
     let n = lexemes.len();
     let mut tries: Vec<usize> = Vec::new();
-    if n >= 2 {
+    if n == 1 {
+        // A single-lexeme question ("What is Dune?") has no AND pair: query it directly instead
+        // of returning an empty lexical list without running SQL.
+        tries.push(1);
+    } else if n >= 2 {
         tries.push(n);
     }
     for k in [6usize, 5, 4, 3, 2] {
@@ -835,15 +839,45 @@ pub async fn title_dense_search(
     limit: i64,
     filter: &ChunkFilter,
 ) -> Result<Vec<(Uuid, f32)>> {
+    title_dense_search_ef(
+        pool,
+        owners,
+        leaves,
+        q_vec,
+        limit,
+        filter,
+        DEFAULT_EF_SEARCH,
+        1,
+    )
+    .await
+}
+
+/// `title_dense_search` with an explicit HNSW `ef_search` and an outer overfetch factor for the
+/// global statement (the same `ceil(table_chunks / leaf_chunks)` factor `dense_global_search`
+/// uses, so a searched subset of leaves still receives `limit` title hits after scoping).
+#[allow(clippy::too_many_arguments)]
+pub async fn title_dense_search_ef(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    leaves: &[Uuid],
+    q_vec: &[f32],
+    limit: i64,
+    filter: &ChunkFilter,
+    ef_search: u32,
+    overfetch_factor: i64,
+) -> Result<Vec<(Uuid, f32)>> {
     if leaves.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
     let owners = owners.into().ids();
     let global = title_dense_scope(leaves.len()) == TitleDenseScope::Global;
     let mut tx = pool.begin().await?;
-    set_hnsw_scan(&mut tx, DEFAULT_EF_SEARCH).await?;
+    set_hnsw_scan(&mut tx, ef_search).await?;
     let rows: Vec<(Uuid, f64)> = if global {
-        let inner = limit.saturating_mul(2);
+        let inner = limit
+            .saturating_mul(overfetch_factor.max(1))
+            .saturating_mul(2)
+            .clamp(limit, 50_000);
         sqlx::query_as::<_, (Uuid, f64)>(TITLE_DENSE_GLOBAL_SQL)
             .bind(Vector::from(q_vec.to_vec()))
             .bind(leaves)
@@ -958,14 +992,16 @@ const TITLE_PHRASE_SQL: &str = "WITH phrases AS ( \
 ), scoped AS MATERIALIZED ( \
     SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4) \
 ), hits AS ( \
-    SELECT p.p, d.id, \
-           ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) AS r \
+    SELECT p.p, picked.id, picked.r \
     FROM phrases p CROSS JOIN LATERAL ( \
-        SELECT d.id FROM documents d \
+        SELECT d.id, \
+               ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) AS r \
+        FROM documents d \
         WHERE d.store_id IN (SELECT id FROM scoped) \
           AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', p.p) \
+        ORDER BY r DESC, d.id \
         LIMIT $5 \
-    ) picked JOIN documents d ON d.id = picked.id \
+    ) picked \
 ), ranked AS ( \
     SELECT id, row_number() OVER (PARTITION BY p ORDER BY r DESC, id) AS rn FROM hits \
 ), fused AS ( \
