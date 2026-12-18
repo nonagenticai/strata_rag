@@ -93,7 +93,7 @@ Answer in one concise sentence. Then end with one final line of exactly this for
 The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
 Copy the span verbatim from the source text, using the exact surface form the source gives for the answer. \
 Do not shorten a name, place, date, range or quantity that the source gives in full: for a person include all given names and any post-nominal letters the source states; for a place include the full place name with state/country if given; for a date or range include the full expression and its preposition; for a quantity include its unit and qualifier. \
-Do not add a generic category noun the question already names (e.g., 'city', 'film', 'band'), but keep proper-name parts of a full place or organisation name that the source gives (e.g., 'New York City' in 'Greenwich Village, New York City'); do not add a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or explanatory words absent from the source. \
+Do not add a generic category noun the question already names (e.g., 'city', 'film', 'band'), but keep proper-name parts of a full place or organisation name that the source gives (e.g., 'Harbour City' in 'Old Town, Harbour City'); do not add a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or explanatory words absent from the source. \
 For a comparison asking which of two things is older, larger, more recent or otherwise preferred, answer with the winning entity, attribute or lowercase yes/no that the question asks for.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
@@ -551,7 +551,7 @@ letters the source states; for a place include the full place name with state/co
 a date or range include the full expression and its preposition; for a quantity include its unit and \
 qualifier. Do not add a generic category noun the question already names (e.g., 'city', 'film', 'band'), \
 but keep proper-name parts of a full place or organisation name that the source gives (e.g., \
-'New York City' in 'Greenwich Village, New York City'); do not add a leading verb, pronoun or \
+'Harbour City' in 'Old Town, Harbour City'); do not add a leading verb, pronoun or \
 preposition, a parenthetical aside, a hedge, or explanatory words absent from the source. For a \
 comparison question, output the winning entity or lowercase yes/no the question asks for. Keep \
 the source's surface spelling and punctuation.";
