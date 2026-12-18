@@ -74,6 +74,7 @@ Omit that line only when you say that you do not know.";
 /// correctness is binary, so the answer must commit to exact values and cover every subpart.
 const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
 Each source is one document and may hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
+Cite only the sources that directly support a fact in your answer; do not cite unrelated, duplicate or merely background documents. \
 Do not use outside knowledge. \
 Lead with the direct answer and the exact values, identifiers, names, numbers, dates and configuration keys the question asks for. \
 Then address every part of the question in order; do not omit a requested item, threshold, condition or exception, and check all sources when the question asks for all, every or a list. \
