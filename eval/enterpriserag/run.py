@@ -182,7 +182,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--cited-docs-only",
         action="store_true",
-        help="ask-only: submit only documents cited in the answer (falls back to all results when nothing is cited)",
+        help=(
+            "ask-only: submit only documents cited in the answer "
+            "(falls back to all results when nothing is cited)"
+        ),
     )
     ap.add_argument(
         "--batch-size",
@@ -733,11 +736,7 @@ async def answer_one(
     else:
         answer = str(resp.get("answer") or "")
         citations = list(resp.get("citations") or [])
-    if (
-        not args.retrieval_only
-        and getattr(args, "cited_docs_only", False)
-        and citations
-    ):
+    if not args.retrieval_only and getattr(args, "cited_docs_only", False) and citations:
         cited = set(citations)
         filtered = [r for r in results if r.get("chunk_id") in cited]
         if filtered:
