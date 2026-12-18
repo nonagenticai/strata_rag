@@ -855,6 +855,7 @@ pub async fn title_dense_search(
 /// `title_dense_search` with an explicit HNSW `ef_search` and an outer overfetch factor for the
 /// global statement (the same `ceil(table_chunks / leaf_chunks)` factor `dense_global_search`
 /// uses, so a searched subset of leaves still receives `limit` title hits after scoping).
+#[allow(clippy::too_many_arguments)]
 pub async fn title_dense_search_ef(
     pool: &sqlx::PgPool,
     owners: impl Into<Owners>,

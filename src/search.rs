@@ -1614,7 +1614,7 @@ fn phrase_queries(text: &str) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .map(|w| w.to_lowercase())
         .collect();
-    let mut out: Vec<String> = Vec::new();
+    let mut candidates: Vec<(usize, String)> = Vec::new();
     for pair in words.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
         if a.len() < 2
@@ -1625,14 +1625,15 @@ fn phrase_queries(text: &str) -> Vec<String> {
             continue;
         }
         let phrase = format!("'{a}' <-> '{b}'");
-        if !out.contains(&phrase) {
-            out.push(phrase);
-            if out.len() >= 12 {
-                break;
-            }
+        if !candidates.iter().any(|(_, p)| *p == phrase) {
+            candidates.push((a.chars().count() + b.chars().count(), phrase));
         }
     }
-    out
+    // Prefer the longest content bigrams wherever they sit in the question: a long ERB question
+    // puts the entity/product phrase late, and the first 12 positional bigrams were often generic
+    // wording ("recent change", "default pass") that match thousands of titles.
+    candidates.sort_by(|x, y| y.0.cmp(&x.0));
+    candidates.into_iter().take(12).map(|(_, p)| p).collect()
 }
 
 /// One title-dense list per embedding-model group and query vector (the question plus every
