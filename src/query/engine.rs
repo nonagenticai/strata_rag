@@ -678,7 +678,7 @@ impl Engine {
         // expansion needs a chat provider: none configured (or an unusable registration) is the
         // caller's error, not a silent degrade (a configured provider that fails or is slow still
         // degrades, below)
-        if req.expand || req.llm_rerank {
+        if req.expand || req.llm_rerank || req.research {
             inf.require_chat()?;
         }
         let mut providers = StageProviders::of(&inf);
@@ -984,6 +984,111 @@ impl Engine {
             None
         };
 
+        // Corpus-vocabulary research: a cheap first pass (the original vector per model, no
+        // expansion lists) supplies titles/excerpts; one chat call turns them into extra queries
+        // in the corpus's own wording, embedded into every model group and prepended to the
+        // lexical queries so the title/pair/phrase lists use them first. Any failure degrades to
+        // the single-pass search.
+        let mut research_ms: u64 = 0;
+        if req.research && !leaves.is_empty() {
+            let t_research = Instant::now();
+            let phase0_q: Vec<Vec<Vec<f32>>> =
+                q_vecs.iter().map(|vecs| vec![vecs[0].clone()]).collect();
+            let phase0_groups: Vec<DenseGroup<'_>> = group_leaves
+                .iter()
+                .zip(&phase0_q)
+                .map(|(leaves, vecs)| DenseGroup {
+                    leaves: leaves.as_slice(),
+                    q_vecs: vecs.as_slice(),
+                })
+                .collect();
+            let ef = req
+                .ef_search
+                .map_or(self.cfg.hnsw_ef_search, |n| n.min(self.cfg.hnsw_ef_search));
+            let exact = req
+                .exact_scan_max_chunks
+                .map_or(self.cfg.exact_scan_max_chunks, |n| {
+                    n.min(self.cfg.exact_scan_max_chunks)
+                });
+            let phase0 = search_groups_ef_with_pool(
+                &self.pool,
+                owners,
+                &inf,
+                &phase0_groups,
+                text,
+                8,
+                20,
+                200,
+                1,
+                &filter,
+                ef,
+                exact,
+                self.cfg.lexical_stem,
+                precedence.as_ref(),
+                &[],
+                false,
+                crate::search::DocRerankOpts {
+                    enabled: false,
+                    docs: 0,
+                    chunks_per_doc: 1,
+                },
+                0.0,
+            )
+            .await;
+            match phase0 {
+                Ok((phase_hits, _, _)) => {
+                    let mut seen_docs: HashSet<Uuid> = HashSet::new();
+                    let mut cands = Vec::new();
+                    for hit in &phase_hits {
+                        if !seen_docs.insert(hit.chunk.document_id) {
+                            continue;
+                        }
+                        cands.push(crate::research::ResearchCandidate::from_raw(
+                            hit.chunk.title.as_deref(),
+                            &hit.chunk.text,
+                        ));
+                        if cands.len() >= crate::research::MAX_CANDIDATES {
+                            break;
+                        }
+                    }
+                    match crate::research::propose(&inf, text, &cands).await {
+                        Ok(queries) if !queries.is_empty() => {
+                            let variants =
+                                futures_util::future::try_join_all(groups.iter().map(|g| {
+                                    self.query_cache.embed_queries_for(
+                                        tenant,
+                                        g.owner,
+                                        &g.inf,
+                                        queries.clone(),
+                                    )
+                                }))
+                                .await;
+                            match variants {
+                                Ok(vecs) => {
+                                    for (group_vecs, more) in q_vecs.iter_mut().zip(vecs) {
+                                        group_vecs.extend(more);
+                                    }
+                                    let mut all_queries = queries;
+                                    all_queries.extend(lexical_queries.into_iter());
+                                    lexical_queries = all_queries;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "research queries embed failed; skipping them")
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(error = %err, "research query proposal failed; continuing")
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "research first pass failed; continuing")
+                }
+            }
+            research_ms = elapsed_ms(t_research);
+        }
         let dense_groups: Vec<DenseGroup<'_>> = group_leaves
             .iter()
             .zip(&q_vecs)
@@ -1131,7 +1236,7 @@ impl Engine {
             timings_ms: Timings {
                 embed,
                 route: route_ms,
-                search: st.search,
+                search: st.search + research_ms,
                 rerank: st.rerank,
                 total: elapsed_ms(t_total),
             },
