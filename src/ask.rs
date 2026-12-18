@@ -1428,7 +1428,7 @@ mod tests {
         let synthesis = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
         let span = build_prompt_mode(AnswerMode::Span, "q?", &rs, None);
         assert!(synthesis[0].content.contains("governing/current value"));
-        assert!(span[0].content.contains("minimal answer span"));
+        assert!(span[0].content.contains("post-nominal letters"));
         assert_ne!(synthesis[0].content, span[0].content);
     }
 
