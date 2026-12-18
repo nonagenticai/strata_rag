@@ -1752,7 +1752,7 @@ mod tests {
     fn step_scores_promote_a_step_retrieved_document_over_the_original_rerank() {
         let first = chunk_of(Uuid::now_v7(), "first retrieval", 0, &["x"]);
         let second_hop = chunk_of(Uuid::now_v7(), "step second hop", 0, &["x"]);
-        let (first_id, second_id) = (first.document_id, second.document_id);
+        let (first_id, second_id) = (first.document_id, second_hop.document_id);
         // The original-question rerank favors the first-hop document; the step query scored the
         // second-hop document high on its own sub-question.
         let reranked = apply_rerank_scores(vec![first.clone(), second_hop.clone()], &[0.95, 0.10]);
