@@ -137,7 +137,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--research",
         action="store_true",
-        help="corpus-vocabulary research queries (QueryRequest.research) on /api/query and /api/ask",
+        help="research queries (QueryRequest.research) on /api/query and /api/ask",
     )
     ap.add_argument(
         "--graph",

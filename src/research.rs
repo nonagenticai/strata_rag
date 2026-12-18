@@ -38,9 +38,9 @@ Question:
 The document that actually answers the question may use different wording from the question \
 (internal feature names, configuration keys, mechanism names, acronyms, slug-like titles, \
 component names). Study the candidate excerpts and write 4 short, diverse search queries (3-12 \
-words each) likely to appear verbatim in the answering document. Include concrete terms,
+words each) likely to appear verbatim in the answering document. Include concrete terms, \
 identifiers or phrases suggested by the candidates rather than repeating the question. Do not \
-invent company or product names. Reply with ONLY strict JSON: {{\"queries\":[\"...\"]}}.";
+invent company or product names. Reply with ONLY strict JSON: {\"queries\":[\"...\"]}.";
 
 /// One candidate document shown to the model: title (possibly blank) and excerpt.
 #[derive(Debug, Clone, PartialEq, Eq)]
