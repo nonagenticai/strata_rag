@@ -1,0 +1,79 @@
+{
+  "started_at": "2026-12-18T07:29:41.822564+00:00",
+  "base_url": "http://127.0.0.1:18095",
+  "scope": "leaf",
+  "route_mode": "hybrid",
+  "expand": false,
+  "top_k": 10,
+  "max_tokens": 1024,
+  "instructions": null,
+  "strategy_requested": "multi_hop",
+  "retrieval_only": false,
+  "max_chunks_per_document": null,
+  "rerank_candidates": 100,
+  "concurrency": 4,
+  "n_examples_corpus": 50,
+  "n_examples_asked": 50,
+  "judge": {
+    "judge_protocol": "vllm",
+    "judge_base_url": "http://127.0.0.1:18015",
+    "judge_model": "local-llm",
+    "judge_provider": null,
+    "judge_max_tokens": 900,
+    "judge_timeout_s": 120.0,
+    "judge_retries": 2,
+    "judge_call_budget_s": 300.0,
+    "verify_tls": true,
+    "token_file": "/Users/georgedekker/.config/strata-rag/licenses.env",
+    "token_key": "VLLM_LICENSE_TOKEN"
+  },
+  "auth": {
+    "bearer": false,
+    "tenant": "00000000-0000-7000-8000-0000000000d1"
+  },
+  "health": {
+    "db": "ok",
+    "embed": "ok",
+    "rerank": "ok",
+    "chat": "ok",
+    "laya": "down"
+  },
+  "store_id": "01a287b0-4c9e-70f2-8b2a-41642b278e2c",
+  "ingest": {
+    "n_passages": 492,
+    "n_documents": 491,
+    "created": 0,
+    "existing": 492,
+    "collision_docs": 1,
+    "collided_passages": 2,
+    "seconds": 22.8
+  },
+  "targets": {
+    "root_id": "01a287b0-4c9e-70f2-8b2a-41642b278e2c"
+  },
+  "n_rows": 50,
+  "n_errors": 0,
+  "n_expansion_fallbacks": 0,
+  "strategy": "multi_hop",
+  "finished_at": "2026-12-18T07:34:34.137863+00:00",
+  "judge_counters": {
+    "failures": 0,
+    "failed_attempts": 1,
+    "served_models": [
+      "local-llm"
+    ],
+    "served_providers": [
+      "vllm:http://127.0.0.1:18015"
+    ],
+    "last_error": "unparseable judge reply: '{\"correct\": true, \"reason\": \"The answer incorrectly identifies Shirley Temple as the actress who played Corliss Archer in Kiss and Tell (it was actually Shirley Booth), but it does mention Chief of Pr'"
+  },
+  "rejudged_at": "2026-12-18T07:36:03.621452+00:00",
+  "rejudge": {
+    "n_rows": 50,
+    "n_errors": 0,
+    "n_scored": 50,
+    "n_true_abstentions": 0,
+    "n_partial_context": 3,
+    "token_metric_drift": {}
+  }
+}

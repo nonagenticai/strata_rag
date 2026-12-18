@@ -1,0 +1,74 @@
+{
+  "date": "2026-12-18",
+  "main_commit": "f1434df",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-f1434df",
+  "stack": "bench stack strata-rag tenant b1, full ERB tree root 01a2798c-d01b-7746-8162-472cf1628159 (511k docs / 1772 leaves), 20-question hard/failing subset from data/questions.jsonl, flat route, top_k 10, max_chunks_per_document 1, rerank_candidates 800 (env STRATA_RERANK_CANDIDATES=800), candidate_pool 4000, expand true, strategy single, doc_rerank true (docs 20, chunks 10), min_rerank_score 0, ask_expand_documents true, document context max 120000 chars, max_tokens 2048, concurrency 3, DB ivfflat.probes=64, 0 errors",
+  "subset": "8 known-fail basic (qst_0032,0038,0041,0050,0056,0058,0061,0064) + 6 semantic (qst_0176-0181) + 3 project_related (0341-0343) + 3 conflicting_info (0411-0413)",
+  "aggregate": {
+    "total_questions": 20,
+    "completed_questions": 20,
+    "skipped_rows": 0,
+    "num_corrected_questions": 0,
+    "average_correctness_pct": 65.0,
+    "average_completeness_pct": 60.25,
+    "combined_correctness_completeness_score": 55.25,
+    "average_recall_pct": 59.58,
+    "average_invalid_extra_docs": 9.1
+  },
+  "question_type_stats": {
+    "basic": {
+      "count": 8,
+      "average_correctness_pct": 50.0,
+      "average_completeness_pct": 54.17,
+      "combined_correctness_completeness_score": 50.0,
+      "average_recall_pct": 50.0,
+      "average_invalid_extra_docs": 9.5
+    },
+    "semantic": {
+      "count": 6,
+      "average_correctness_pct": 50.0,
+      "average_completeness_pct": 56.95,
+      "combined_correctness_completeness_score": 45.83,
+      "average_recall_pct": 50.0,
+      "average_invalid_extra_docs": 9.5
+    },
+    "project_related": {
+      "count": 3,
+      "average_correctness_pct": 100.0,
+      "average_completeness_pct": 73.33,
+      "combined_correctness_completeness_score": 73.33,
+      "average_recall_pct": 63.89,
+      "average_invalid_extra_docs": 8.0
+    },
+    "conflicting_info": {
+      "count": 3,
+      "average_correctness_pct": 100.0,
+      "average_completeness_pct": 70.0,
+      "combined_correctness_completeness_score": 70.0,
+      "average_recall_pct": 100.0,
+      "average_invalid_extra_docs": 8.33
+    }
+  },
+  "paired_vs_phase2_14_overlap": {
+    "n": 14,
+    "phase2_combined": 33.93,
+    "phase2_correct": 5,
+    "new_combined": 48.21,
+    "new_correct": 7,
+    "gained": [
+      "qst_0038",
+      "qst_0050",
+      "qst_0061"
+    ],
+    "lost": [
+      "qst_0176"
+    ]
+  },
+  "retrieval_arms": {
+    "baseline_original_image_probes64_min0_10q": "4/10",
+    "retrieval_phase4_budget400_10q": "5/10",
+    "retrieval_phase4_budget800_10q": "6/10"
+  },
+  "judge": "local-llm via judge_shim.py on 127.0.0.1:18098 -> ir-proxy 18099; self-graded; official ERB scorer no_correction skip_citation_stripping",
+  "note": "NOT the full 500-question ERB leaderboard cell; a 20-question pilot scored by the official ERB scorer. invalid_extra_docs 9.1 because all top-10 returned documents are submitted (no cutoff)."
+}

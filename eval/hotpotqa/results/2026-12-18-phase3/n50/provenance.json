@@ -1,0 +1,66 @@
+{
+  "date": "2026-12-18",
+  "main_commit": "6c5540e",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-6c5540e",
+  "stack": "ephemeral bench stack strata-rag: merged main 6c5540e (prompt leak removed, rank-ordered evidence budget, rejudge short_answer), route hybrid, scope leaf, strategy multi_hop, concurrency 4, top_k 10, max_tokens 1024, rerank_candidates 100, short_answer_extract on, doc_rerank off",
+  "dataset": "data/n50.jsonl",
+  "metrics": {
+    "em": 0.66,
+    "f1": 0.8175,
+    "cover_em": 0.76,
+    "recall_at_5": 0.96,
+    "recall_at_10": 0.98,
+    "ndcg_at_10": 0.9499,
+    "mrr": 0.98,
+    "judge_correct": 0.92,
+    "n": 50,
+    "n_errors": 0,
+    "n_judged": 50,
+    "p50_e2e_ms": 16549.0
+  },
+  "paired_vs_phase2_c5d96ab": {
+    "em": {
+      "w": 3,
+      "l": 2,
+      "t": 45,
+      "sign_test_p": 1.0
+    },
+    "f1": {
+      "w": 5,
+      "l": 5,
+      "t": 40,
+      "sign_test_p": 1.0
+    },
+    "recall_at_5": {
+      "w": 0,
+      "l": 1,
+      "t": 49
+    },
+    "recall_at_10": {
+      "w": 0,
+      "l": 2,
+      "t": 48
+    }
+  },
+  "leakage_correction": "The 2026-12-18 pre-fix run (EM 0.74/F1 0.8539 n150, 0.62/0.766 n50) used prompts containing 20 fixture gold answers as examples and is withdrawn; this record is the clean rerun after replacing them with synthetic examples (PR #138).",
+  "judge": "local-llm via vllm protocol on local port-forward 18015, offline rejudge with short_answer span (PR #137); 0 failures, 0 token-metric drift; self-graded (local-llm is also the answer model)",
+  "note": "EM/F1 scored on server short_answer span; all rows short_answer; 0 errors",
+  "kag_full_20260902": {
+    "recall_at_5": {
+      "strata": 0.96,
+      "kag": 0.93
+    },
+    "judge_correct": {
+      "strata": 0.92,
+      "kag": 0.84
+    },
+    "cover_em": {
+      "strata": 0.76,
+      "kag": 0.78
+    },
+    "strata_em": 0.66,
+    "strata_f1": 0.8175,
+    "kag_em": 0.0,
+    "kag_f1": 0.1
+  }
+}
