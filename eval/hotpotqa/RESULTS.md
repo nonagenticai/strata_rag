@@ -1,3 +1,37 @@
+# Merged main `6c5540e` — 2026-12-18 (image `sha-6c5540e`, n=150 decision set and n=50 KAG set, clean rerun after prompt-leak removal)
+
+Merged main `6c5540e` (PR #138 removes benchmark gold answers that had been embedded as prompt
+examples; PR #140 rank-ordered evidence expansion + batched multi-hop merge rerank; PR #137
+rejudge `--data` + short_answer basis), image `ghcr.io/nonagenticai/strata-rag:sha-6c5540e`.
+Ephemeral bench stack in namespace `strata-rag`; tenant `…c1` (n150) / `…d1` (n50), reused stores,
+concurrency 4, top_k 10, hybrid leaf scope, max_tokens 1024, strategy `multi_hop`,
+rerank_candidates 100, short_answer_extract on, doc_rerank off, judge `local-llm` via vllm protocol
+on the local port-forward (offline rejudge, 0 failures, 0 token-metric drift; self-graded).
+Raw text-free rows and provenance: `results/2026-12-18-phase3/{n150,n50}/`.
+
+| cell | n | err | recall@5 | recall@10 | cover_em | judge_correct | EM | F1 | p50 e2e |
+|---|---|---|---|---|---|---|---|---|---|
+| n=150 decision set (`6c5540e`) | 150 | 0 | 0.9300 | 0.9533 | 0.8733 | **0.9400** (141/150) | **0.6733** | **0.8099** | 16,090 ms |
+| n=50 KAG set (`6c5540e`) | 50 | 0 | 0.9600 | 0.9800 | 0.7600 | **0.9200** (46/50) | **0.6600** | **0.8175** | 16,549 ms |
+
+- **Leakage withdrawal**: the 2026-12-18 pre-fix run (n150 EM 0.7400 / F1 0.8539; n50 0.6200 /
+  0.7660) used `SYSTEM_PROMPT` and `SHORT_ANSWER_EXTRACT_PROMPT` containing 20 fixture gold
+  answers as examples (audit finding). PR #138 replaced them with synthetic examples and added
+  `tests/test_prompt_leak.py`; the numbers above are the clean rerun. EM/F1 are scored on the
+  server `short_answer` span (150/150 and 50/50 rows; `scored_on=short_answer`), 0 errors.
+- Paired n=150 vs phase-2 `c5d96ab`: EM 15 W / 8 L / 127 T (sign p 0.21), F1 21 W / 13 L / 116 T
+  (p 0.23), recall@5 2 W / 2 L, recall@10 2 W / 11 L. Against the 2026-12-17 `6891330` record:
+  EM 0.5800 → 0.6733, F1 0.7538 → 0.8099.
+- Leaderboard reference (official HotpotQA top Answer): EM 67.46 / F1 80.52. Clean n=150 reaches
+  F1 80.99 (above) and EM 67.33 (0.13 pt below = 0.2 question); recall@5 0.930 is below the 0.97
+  target and judge 0.94 is below the 0.95 target.
+- KAG head-to-head (n=50, same questions; KAG promoted baseline `kag_n50_20260902` full):
+  judge 0.920 vs 0.840, recall@5 0.960 vs 0.930, cover_em 0.760 vs 0.780, EM 0.660 vs 0.000 and
+  F1 0.8175 vs 0.100 (KAG's baseline predates its short-answer scoring after its baseline row; it
+  is above strata here only on cover_em by 0.02). Against phase-2 n=50: EM 3 W / 2 L, F1 5 W / 5 L.
+
+---
+
 # Merged main `6891330` — 2026-12-17 (image `sha-6891330`, n=150 decision set and n=50 KAG set, official short-answer EM/F1)
 
 Merged main `6891330` (`#124` title-embedding retrieval leg, candidate pool ceiling 4000,

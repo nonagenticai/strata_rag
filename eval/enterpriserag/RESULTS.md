@@ -1,3 +1,61 @@
+# Retrieval-fix pilots — 2026-12-18 (image `sha-f1434df`, official ERB scorer, 20-question hard subset + 60-question stratified paired subset)
+
+Merged main `f1434df` (PR #141 retrieval-order document refinement, title-dense ef/overfetch/bounded
+concurrency, original-query dense weight 5, ranked title-phrase lateral; on top of #136 eight
+rewrites, #135 doc-chunk representative, #133 min_rerank_score, #131 doc_rerank, #139 ingest batch
+fix), image `ghcr.io/nonagenticai/strata-rag:sha-f1434df`. Bench stack in namespace `strata-rag`,
+existing 511,794-doc / 1,772-leaf / 2,511,180-chunk store root `01a2798c-d01b-7746-8162-472cf1628159`,
+tenant `…b1`; DB `ivfflat.probes=64`. Request config: `route_mode=flat`, `top_k=10`,
+`max_chunks_per_document=1`, `rerank_candidates=800` (`STRATA_RERANK_CANDIDATES=800`),
+`candidate_pool=4000`, `expand=true`, `strategy=single`, `doc_rerank=true` (docs 20, chunks 10),
+`min_rerank_score=0`, `ask_expand_documents=true`, document context max 120,000 chars,
+`max_tokens=2048`, concurrency 3 (ask20) / 2 (resume). Judge: `local-llm` via `judge_shim.py`
+(127.0.0.1:18098) -> `ir-proxy` 18099; official ERB scorer `--no-correction
+--skip-citation-stripping --parallelism 4`; self-graded.
+
+This is a **pilot subset, not the 500-question leaderboard cell**: 8 known-fail basic
+(`qst_0032,0038,0041,0050,0056,0058,0061,0064`) + 6 semantic (`qst_0176-0181`) + 3
+project_related (`qst_0341-0343`) + 3 conflicting_info (`qst_0411-0413`), 20 answers, 0 errors.
+
+| metric | ask20 (`f1434df`) | phase-2 `18635a2` on the 14 overlapping questions |
+|---|---:|---:|
+| average correctness | **65.00 %** | 35.71 % (5/14) |
+| average completeness | 60.25 % | — |
+| combined | **55.25** | **33.93** |
+| average document recall | 59.58 % | — |
+| average invalid extra docs | 9.10 | — |
+
+Paired on the 14 overlapping questions: combined **33.93 → 48.21** (+14.28, +42 % relative),
+correct 5 → 7 (gained `qst_0038`, `qst_0050`, `qst_0061`; lost `qst_0176`). By type (ask20):
+basic combined 50.00 (correct 50 %, recall 50 %), semantic 45.83 (50 % / 50 %), project_related
+73.33 (100 % / 63.9 %), conflicting_info 70.00 (100 % / 100 %). Extras remain 9.1 because every
+returned top-10 document is submitted (no relevance cutoff in this arm).
+
+Retrieval-only 10-question arm on the same known-fail slice: original image 3/10, probes64+min0
+without code fixes 4/10, retrieval-phase4 budget 400 **5/10**, budget 800 **6/10** (`qst_0032`
+recovered by the retrieval-order doc refinement; `qst_0041` at exact dense rank 144 recovered by
+the widened original-list quota). Remaining misses: `qst_0056` (gold doc rank 1 dense, but its
+answer chunk reranks below top-10), `qst_0058`, and semantic `qst_0178`/`qst_0180` (best dense
+rank 1271 across all 10 query variants — outside every quota).
+
+Stratified 60-question paired subset (40 basic + 20 semantic sampled seed 42 from the 175+26
+phase-2 scored rows; same image/config, concurrency 4 then 2 after a k3s control-plane restart,
+0 errors): correctness **63.33 %** (phase-2 65.0 %), completeness **68.02 %** (63.48 %), combined
+**62.17** (phase-2 61.42; paired 6 W / 6 L / 48 T), document recall **66.67 %** (66.67 %; basic
+82.5 % vs 80.0 %, semantic 35.0 % vs 40.0 %, 3 gained / 3 lost), extras 9.33. On this random slice
+the combined delta is +0.75 and recall is unchanged: the retrieval-fix gains observed on the hard
+known-fail pilots are not uniform across the corpus — semantic deep-rank misses remain the main
+gap (e.g. `qst_0178` best dense rank 1271 across 10 variants is outside every list quota) and the
+no-cutoff arm still returns 10 documents per question (extras 9.33).
+
+Raw text-free rows, meta, score and provenance:
+`results/2026-12-18-phase3/{ask20,ask60}/`. Full-500 rerun was not completed in this session
+(throughput ~33 s/question at concurrency 3-4 on the 6-CPU bench DB, ~4 h for 500); the earlier
+full-500 baseline (image `6891330`, 2026-12-17) was combined 53.95 / recall 50.50 / extras 9.29,
+so the ERB leaderboard bar (92.64; best 98.36) remains unmet.
+
+---
+
 # EnterpriseRAG-Bench full corpus — 2026-12-17 (image `sha-6891330`, official scorer, 500/500)
 
 Merged main `6891330` (`#124` document title-embedding retrieval leg, candidate pool ceiling
