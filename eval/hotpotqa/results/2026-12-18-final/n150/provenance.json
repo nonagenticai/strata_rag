@@ -1,0 +1,109 @@
+{
+  "date": "2026-12-18",
+  "main_commit": "296bd62",
+  "merged_prs": [
+    146,
+    147,
+    148,
+    149,
+    150,
+    151,
+    152
+  ],
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-296bd62",
+  "image_digest": "sha256:7a3278984f9997cde0419243b287ec10493e149c9e40425b80c250260806d98f",
+  "bench_stack": "ephemeral namespace strata-rag (benchmark stack): pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus + title_embedding backfill), strata-bench (this image), ir-proxy; auth off; tenant 00000000-0000-7000-8000-0000000000c1",
+  "db_settings": "ALTER DATABASE postgres SET ivfflat.probes=32; ivfflat.iterative_scan=relaxed_order; hnsw.ef_search=100; hnsw.iterative_scan=relaxed_order",
+  "providers": "embed bge-m3 vLLM pgx :8010 via emb_shim :8011 -> local tunnel 18010; rerank bge-reranker-v2-m3 :8012 -> 18012; chat Qwen4-35B-A3B local-llm pgx :8001 -> 18013; judge local-llm direct vllm tunnel 18015",
+  "server_env": {
+    "STRATA_ASK_STRATEGY": "single",
+    "STRATA_ASK_EXPAND_DOCUMENTS": "true",
+    "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS": "160000",
+    "STRATA_RERANK_CANDIDATES": "4000",
+    "STRATA_CANDIDATE_POOL": "4000",
+    "STRATA_REQUEST_TIMEOUT_MS": "300000",
+    "STRATA_DB_STATEMENT_TIMEOUT_MS": "180000",
+    "STRATA_DB_MAX_CONNECTIONS": "180",
+    "STRATA_DOC_RERANK": "false",
+    "STRATA_SHORT_ANSWER_EXTRACT": "true",
+    "STRATA_DOC_RERANK_DOCS": "20",
+    "STRATA_DOC_RERANK_CHUNKS": "10",
+    "STRATA_PROVIDER_BULK_CONCURRENCY": "32",
+    "STRATA_BULK_EMBED_BATCH": "32",
+    "STRATA_BIND": "127.0.0.1:8092",
+    "STRATA_PLATFORM_OWNER": "9b956984-81f7-4e3a-bb83-cf5d8d3610ed",
+    "STRATA_LAYA_URL": "https://api.nonagentic.ai/laya"
+  },
+  "judge": {
+    "protocol": "vllm",
+    "base_url": "http://127.0.0.1:18015",
+    "model": "local-llm",
+    "rubric": "qa.py _CORRECTNESS_SYSTEM short-answer rubric",
+    "note": "answer pass used --no-judge because run.py preflight prompt returns '!' from local-llm; offline rejudge.py re-scored every row from the same answers (0 failures, 0 token-metric drift, self-graded Qwen judge)",
+    "counters": {
+      "failures": 0,
+      "failed_attempts": 0,
+      "served_models": [
+        "local-llm"
+      ],
+      "served_providers": [
+        "vllm:http://127.0.0.1:18015"
+      ],
+      "last_error": null
+    },
+    "rejudge": {
+      "n_rows": 150,
+      "n_errors": 0,
+      "n_scored": 150,
+      "n_true_abstentions": 0,
+      "n_partial_context": 10,
+      "token_metric_drift": {}
+    }
+  },
+  "changes_vs_prior": "main 296bd62 = robust LLM selector reply parser (#147), LLM-selector fast path skips full cross-encoder on selected docs (#148), corpus-vocabulary research queries research:true (#149), multi-hop step-score promotion + restored full-phrase span prompt (#150), selector screening concurrency/snippet tuning (#151), selector title cap 140 chars (#152).",
+  "dataset": "data/n150.jsonl (n=150 decision set)",
+  "run": {
+    "scope": "leaf",
+    "route_mode": "hybrid",
+    "top_k": 10,
+    "max_tokens": 1024,
+    "strategy": "multi_hop",
+    "concurrency": 4,
+    "rerank_candidates": 100,
+    "expand": false,
+    "n_rows": 150,
+    "n_errors": 0,
+    "store_id": "01a27add-8bd9-765f-a08c-ba396dacce8b",
+    "started_at": "2026-12-18T11:59:34.670813+00:00",
+    "finished_at": "2026-12-18T12:11:44.671449+00:00",
+    "rejudged_at": "2026-12-18T12:13:36.745602+00:00"
+  },
+  "metrics": {
+    "recall_at_5": 0.97,
+    "recall_at_10": 0.9867,
+    "ndcg_at_10": 0.9565,
+    "mrr": 0.9713,
+    "judge_correct": 0.94,
+    "judge_correct_count": "141/150",
+    "cover_em": 0.8533,
+    "em": 0.66,
+    "f1": 0.8187,
+    "f1_ceiling": 0.9019,
+    "f1_attainment": 0.8839,
+    "abstain_rate": 0.0,
+    "scored_on": {
+      "short_answer": 150
+    },
+    "latency_ms_e2e_p50": 16102,
+    "latency_ms_e2e_p95": 28339
+  },
+  "paired_vs_2026_12_18_clean_6c5540e": {
+    "note": "clean rerun on image 6c5540e, same questions, same judge/rubric",
+    "em": "9W/11L/130T exact sign p=0.824",
+    "f1": "16W/13L p=0.711",
+    "recall_at_5": "11W/0L p=0.001",
+    "recall_at_10": "10W/0L p=0.002",
+    "cover_em": "4W/7L",
+    "judge_correct": "4W/4L"
+  }
+}

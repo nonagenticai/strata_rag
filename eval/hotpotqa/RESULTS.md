@@ -1,3 +1,38 @@
+# Merged main `296bd62` — 2026-12-18 final (image `sha-296bd62`, n=150 decision set and n=50 KAG set)
+
+Merged main `296bd62` (PR #148 LLM-selector fast path, #149 corpus-vocabulary research queries,
+#150 multi-hop step-score promotion + full-phrase span prompt restored, #151 screening
+concurrency/token tuning, #152 selector title cap), image
+`ghcr.io/nonagenticai/strata-rag:sha-296bd62`. Ephemeral bench stack in namespace `strata-rag`;
+tenants `…c1` (n150) / `…d1` (n50), reused stores, concurrency 4, top_k 10, hybrid leaf scope,
+max_tokens 1024, strategy `multi_hop`, rerank_candidates 100, short_answer_extract on, doc_rerank
+off, bench DB `ivfflat.probes=32`, judge `local-llm` via vllm protocol on the local port-forward
+(offline `rejudge.py`, 0 failures, 0 token-metric drift; self-graded). The run's answer pass used
+`--no-judge` because run.py's judge preflight prompt ("You are a grading API…") returns `!` from the
+local model while the actual qa.py rubric prompts grade normally; `rejudge.py` re-scored every row
+from the same answers. Raw text-free rows and provenance: `results/2026-12-18-final/{n150,n50}/`.
+
+| cell | n | err | recall@5 | recall@10 | cover_em | judge_correct | EM | F1 |
+|---|---|---|---|---|---|---|---|---|
+| n=150 decision set (`296bd62`) | 150 | 0 | **0.9700** | **0.9867** | 0.8533 | **0.9400** (141/150) | **0.6600** | **0.8187** |
+| n=50 KAG set (`296bd62`) | 50 | 0 | **0.9900** | **0.9900** | **0.8200** | **0.9000** (45/50) | **0.6600** | **0.7756** |
+
+- Paired n=150 vs the clean `6c5540e` record: EM 9 W / 11 L / 130 T (exact sign p 0.824), F1
+  16 W / 13 L (p 0.711), **recall@5 11 W / 0 L (p 0.001)**, **recall@10 10 W / 0 L (p 0.002)**,
+  cover_em 4 W / 7 L, judge 4 W / 4 L. Per type (n150): bridge n=127 EM 0.646 / F1 0.817 /
+  recall@5 0.965 / judge 0.937; comparison n=23 EM 0.739 / F1 0.826 / recall@5 1.000 / judge 0.957.
+- Leaderboard reference (official HotpotQA top Answer): EM 67.46 / F1 80.52. This run reaches
+  **F1 81.87** (above, +1.35) and **recall@5 0.97** (target ≥0.97 met), but **EM 66.00** is 1.46
+  pt below 67.46 (2.2 questions) and **judge 0.9400** is 1 point / 0.01 below the 0.95 target.
+  The span prompt revert restored the clean full-phrase contract (EM stayed within noise of
+  67.33), while step-score promotion fixed second-hop evidence: recall@5 rose 0.930 -> 0.970.
+- KAG head-to-head (n=50, same questions; KAG promoted baseline `kag_n50_20260902` full):
+  judge 0.900 vs 0.840, recall@5 0.990 vs 0.930, cover_em 0.820 vs 0.780, EM 0.660 vs 0.000, F1
+  0.7756 vs 0.100 — above KAG on every listed cell. Paired n=50 vs clean `6c5540e`: EM 2 W / 2 L,
+  F1 2 W / 3 L, recall@5 3 W / 0 L, judge 0 W / 1 L.
+
+---
+
 # Merged main `6c5540e` — 2026-12-18 (image `sha-6c5540e`, n=150 decision set and n=50 KAG set, clean rerun after prompt-leak removal)
 
 Merged main `6c5540e` (PR #138 removes benchmark gold answers that had been embedded as prompt
