@@ -29,7 +29,7 @@
       "title_index": "documents_title_embedding_hnsw (hnsw over documents.title_embedding)",
       "chunk_vector_index": "chunks_embedding_ivfflat (lists=512, DB default ivfflat.probes=32)"
     },
-    "providers": "embed bge-m3 vLLM pgx :8010 via emb_shim :8011 -> master tunnel 18010; rerank bge-reranker-v2-m3 mlx-api-text.internal:9131 -> master 18012; chat Qwen4-35B-A3B-FP8 local-llm pgx :8001 -> master 18013; judge local-llm via judge_shim.py 127.0.0.1:18098 -> 18013/v1/chat/completions"
+    "providers": "embed bge-m3 vLLM (pgx pooling server :8010 via emb_shim :8011 -> master tunnel 18010); rerank bge-reranker-v2-m3 via the MLX inference server (master tunnel 18012); chat Qwen4-35B-A3B-FP8 local-llm (pgx :8001 -> master tunnel 18013); judge local-llm via judge_shim.py 127.0.0.1:18098 -> 18013/v1/chat/completions"
   },
   "request_config": {
     "questions": 500,
