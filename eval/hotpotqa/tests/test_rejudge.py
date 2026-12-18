@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import rejudge
-from examples import load_examples
+from examples import DATA_FILE, load_examples
 
 
 class StubJudge:
@@ -82,3 +82,49 @@ def test_moved_treats_none_as_a_value() -> None:
     assert not rejudge._moved(None, None)  # pyright: ignore[reportPrivateUsage]
     assert rejudge._moved(None, 0.5)  # pyright: ignore[reportPrivateUsage]
     assert not rejudge._moved(1, 1.0)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_main_accepts_a_custom_data_fixture(tmp_path: Path) -> None:
+    row = json.loads(DATA_FILE.read_text().splitlines()[0])
+    row["id"] = "custom-1"
+    data_path = tmp_path / "custom.jsonl"
+    _write(data_path, [row])
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    _write(
+        run_dir / "results.jsonl",
+        [{"example_id": "custom-1", "n_citations": 0, "em": 0.0}],
+    )
+    _write(
+        run_dir / "answers.jsonl",
+        [{"example_id": "custom-1", "answer": f"Answer: {row['answer']} [1]"}],
+    )
+    assert rejudge.main([str(run_dir), "--no-judge", "--data", str(data_path)]) == 0
+    out = rejudge.read_jsonl(run_dir / "results.jsonl")
+    assert out[0]["example_id"] == "custom-1"
+    assert "error" not in out[0]
+
+
+def test_rejudge_scores_em_f1_on_the_short_answer_span(tmp_path: Path) -> None:
+    ex = load_examples()[:1]
+    _write(
+        tmp_path / "results.jsonl",
+        [{"example_id": ex[0].id, "n_citations": 1, "em": 0.0, "f1": 0.0}],
+    )
+    _write(
+        tmp_path / "answers.jsonl",
+        [
+            {
+                "example_id": ex[0].id,
+                "answer": "A long prose answer [1].",
+                "short_answer": ex[0].gold_answer,
+            }
+        ],
+    )
+    stats = asyncio.run(
+        rejudge.rejudge(tmp_path, judge=StubJudge())  # type: ignore[arg-type]
+    )
+    out = rejudge.read_jsonl(tmp_path / "results.jsonl")
+    assert out[0]["scored_on"] == "short_answer"
+    assert out[0]["em"] == 1.0
+    assert stats["n_rows"] == 1

@@ -120,6 +120,7 @@ the reply's `model` field.
 export STRATA_BENCH_JUDGE_PROTOCOL=vllm
 uv run python judge_controls.py --out runs/judge-controls.json   # exit 3 = instrument broken
 uv run python rejudge.py runs/leaf-embed runs/tree-hybrid        # --concurrency 1 (max 2)
+uv run python rejudge.py runs/n150 --data data/n150.jsonl      # non-default fixture
 ```
 
 `rejudge.py` backs up `results.jsonl` to `results.nojudge.jsonl` (and `meta.json` to

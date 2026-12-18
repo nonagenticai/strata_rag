@@ -508,7 +508,11 @@ impl Engine {
         }
         let mut prepared: Vec<Prepared> = Vec::with_capacity(docs.len());
         let mut first_of: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut texts: Vec<String> = Vec::new();
+        // Chunk texts and title texts are collected separately and concatenated (chunks first,
+        // titles second) before the single embed call, so the response slices at `owners.len()`
+        // align with their owners even with several documents in one batch.
+        let mut chunk_texts: Vec<String> = Vec::new();
+        let mut title_texts: Vec<String> = Vec::new();
         let mut owners: Vec<usize> = Vec::new();
         let mut title_owners: Vec<usize> = Vec::new();
         for doc in docs {
@@ -547,11 +551,11 @@ impl Engine {
             if !first_of.contains_key(&hash) {
                 first_of.insert(hash.clone(), idx);
                 for c in &chunks {
-                    texts.push(c.text.clone());
+                    chunk_texts.push(c.text.clone());
                     owners.push(idx);
                 }
                 if let Some(text) = title_text {
-                    texts.push(text);
+                    title_texts.push(text);
                     title_owners.push(idx);
                 }
             }
@@ -566,7 +570,9 @@ impl Engine {
                 title_embedding: None,
             });
         }
-        if !texts.is_empty() {
+        if !chunk_texts.is_empty() || !title_texts.is_empty() {
+            let mut texts = chunk_texts;
+            texts.extend(title_texts);
             let mut vectors = inf.embed(texts).await?;
             let chunk_vectors = owners.len();
             if vectors.len() != chunk_vectors + title_owners.len() {
