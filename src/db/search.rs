@@ -992,14 +992,16 @@ const TITLE_PHRASE_SQL: &str = "WITH phrases AS ( \
 ), scoped AS MATERIALIZED ( \
     SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4) \
 ), hits AS ( \
-    SELECT p.p, d.id, \
-           ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) AS r \
+    SELECT p.p, picked.id, picked.r \
     FROM phrases p CROSS JOIN LATERAL ( \
-        SELECT d.id FROM documents d \
+        SELECT d.id, \
+               ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', p.p)) AS r \
+        FROM documents d \
         WHERE d.store_id IN (SELECT id FROM scoped) \
           AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', p.p) \
+        ORDER BY r DESC, d.id \
         LIMIT $5 \
-    ) picked JOIN documents d ON d.id = picked.id \
+    ) picked \
 ), ranked AS ( \
     SELECT id, row_number() OVER (PARTITION BY p ORDER BY r DESC, id) AS rn FROM hits \
 ), fused AS ( \
