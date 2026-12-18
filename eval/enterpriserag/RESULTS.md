@@ -1,4 +1,4 @@
-# Retrieval-fix pilot — 2026-12-18 (image `sha-f1434df`, official ERB scorer, 20-question hard subset)
+# Retrieval-fix pilots — 2026-12-18 (image `sha-f1434df`, official ERB scorer, 20-question hard subset + 60-question stratified paired subset)
 
 Merged main `f1434df` (PR #141 retrieval-order document refinement, title-dense ef/overfetch/bounded
 concurrency, original-query dense weight 5, ranked title-phrase lateral; on top of #136 eight
@@ -38,10 +38,21 @@ the widened original-list quota). Remaining misses: `qst_0056` (gold doc rank 1 
 answer chunk reranks below top-10), `qst_0058`, and semantic `qst_0178`/`qst_0180` (best dense
 rank 1271 across all 10 query variants — outside every quota).
 
+Stratified 60-question paired subset (40 basic + 20 semantic sampled seed 42 from the 175+26
+phase-2 scored rows; same image/config, concurrency 4 then 2 after a k3s control-plane restart,
+0 errors): correctness **63.33 %** (phase-2 65.0 %), completeness **68.02 %** (63.48 %), combined
+**62.17** (phase-2 61.42; paired 6 W / 6 L / 48 T), document recall **66.67 %** (66.67 %; basic
+82.5 % vs 80.0 %, semantic 35.0 % vs 40.0 %, 3 gained / 3 lost), extras 9.33. On this random slice
+the combined delta is +0.75 and recall is unchanged: the retrieval-fix gains observed on the hard
+known-fail pilots are not uniform across the corpus — semantic deep-rank misses remain the main
+gap (e.g. `qst_0178` best dense rank 1271 across 10 variants is outside every list quota) and the
+no-cutoff arm still returns 10 documents per question (extras 9.33).
+
 Raw text-free rows, meta, score and provenance:
-`results/2026-12-18-phase3/ask20/`. Full-500 rerun was not completed in this session (throughput
-~33 s/question at concurrency 3-4 on the 6-CPU bench DB, ~4 h for 500); the earlier full-500
-baseline (image `6891330`, 2026-12-17) was combined 53.95 / recall 50.50 / extras 9.29.
+`results/2026-12-18-phase3/{ask20,ask60}/`. Full-500 rerun was not completed in this session
+(throughput ~33 s/question at concurrency 3-4 on the 6-CPU bench DB, ~4 h for 500); the earlier
+full-500 baseline (image `6891330`, 2026-12-17) was combined 53.95 / recall 50.50 / extras 9.29,
+so the ERB leaderboard bar (92.64; best 98.36) remains unmet.
 
 ---
 

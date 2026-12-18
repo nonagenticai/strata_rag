@@ -1,0 +1,50 @@
+{
+  "date": "2026-12-18",
+  "main_commit": "f1434df",
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-f1434df",
+  "stack": "bench stack strata-rag tenant b1, full ERB tree root 01a2798c-d01b-7746-8162-472cf1628159, 60-question stratified subset of the phase-2 scored 201 (40 basic + 20 semantic, seed 42), flat route, top_k 10, max_chunks_per_document 1, rerank_candidates 800, candidate_pool 4000, expand true, strategy single, doc_rerank true (docs 20, chunks 10), min_rerank_score 0, ask_expand_documents true, document context max 120000 chars, max_tokens 2048, concurrency 4 (first 36 rows, interrupted by k3s control-plane restart) then 2 (resume 24 rows), DB ivfflat.probes=64; 0 errors",
+  "aggregate": {
+    "total_questions": 60,
+    "completed_questions": 60,
+    "skipped_rows": 0,
+    "num_corrected_questions": 0,
+    "average_correctness_pct": 63.33,
+    "average_completeness_pct": 68.02,
+    "combined_correctness_completeness_score": 62.17,
+    "average_recall_pct": 66.67,
+    "average_invalid_extra_docs": 9.33
+  },
+  "question_type_stats": {
+    "basic": {
+      "count": 40,
+      "average_correctness_pct": 80.0,
+      "average_completeness_pct": 82.77,
+      "combined_correctness_completeness_score": 78.25,
+      "average_recall_pct": 82.5,
+      "average_invalid_extra_docs": 9.18
+    },
+    "semantic": {
+      "count": 20,
+      "average_correctness_pct": 30.0,
+      "average_completeness_pct": 38.5,
+      "combined_correctness_completeness_score": 30.0,
+      "average_recall_pct": 35.0,
+      "average_invalid_extra_docs": 9.65
+    }
+  },
+  "paired_vs_phase2_60": {
+    "combined": {
+      "w": 6,
+      "l": 6,
+      "t": 48,
+      "new": 62.17,
+      "old": 61.42
+    },
+    "correct_new": 38,
+    "correct_old": 39,
+    "recall_new": 66.67,
+    "recall_old": 66.67
+  },
+  "judge": "local-llm via judge_shim.py -> ir-proxy; official ERB scorer --no-correction --skip-citation-stripping --parallelism 4; self-graded",
+  "note": "Random stratified paired subset, NOT the full 500-question leaderboard cell. The hard 20-question pilot (results/2026-12-18-phase3/ask20) improved combined 33.93->48.21 on its 14 overlapping questions; on this random 60-question subset combined is 62.17 vs 61.42 and recall unchanged 66.67%, so the gains are concentrated in the previously zero-recall/hard subset rather than uniform."
+}
