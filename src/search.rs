@@ -70,14 +70,20 @@ const TITLE_QUERY_LIST_LIMIT: i64 = 128;
 const LLM_RERANK_DOCS: usize = 600;
 /// Documents per screening call; larger shortlists are screened in concurrent batches.
 const LLM_RERANK_BATCH_DOCS: usize = 200;
-/// Longest evidence excerpt per document in one screening batch prompt.
-const LLM_RERANK_SCREEN_CHARS: usize = 360;
+/// Longest evidence excerpt per document in one screening batch prompt. Measured on the ERB
+/// benchmark: 200 docs x 360 chars is ~13k prompt tokens per batch; 240 chars carries the terms
+/// that identify the answering document while cutting GPU prefill ~33%.
+const LLM_RERANK_SCREEN_CHARS: usize = 240;
 /// Longest evidence excerpt per document in the final ordering prompt.
-const LLM_RERANK_SNIPPET_CHARS: usize = 600;
+const LLM_RERANK_SNIPPET_CHARS: usize = 520;
 /// Documents sent to the final ordering call (the union of batch picks is capped to this).
-const LLM_RERANK_FINAL_DOCS: usize = 40;
-/// Concurrent screening calls one search may have in flight.
-const LLM_RERANK_SCREEN_CONCURRENCY: usize = 4;
+const LLM_RERANK_FINAL_DOCS: usize = 30;
+/// Concurrent screening calls one search may have in flight. One: vLLM serves 3 concurrent 12k
+/// prompts in ~3.6 s total but 8 concurrent in ~9.1 s, so letting each of several concurrent
+/// queries fan out its 3 batches to 9-12 in-flight calls thrashed the GPU (90 s rerank stage);
+/// sequential batches keep ~3 concurrent calls and cut the stage to ~13 s while the next query's
+/// batches overlap.
+const LLM_RERANK_SCREEN_CONCURRENCY: usize = 1;
 /// Output budget of the listwise selector's JSON reply.
 const LLM_RERANK_MAX_TOKENS: u32 = 200;
 /// Output budget of one screening batch reply.
