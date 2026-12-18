@@ -697,7 +697,12 @@ pub async fn lexical_cascade_search(
         }
     }
     let owners = owners.into().ids();
-    for k in tries {
+    // Union the prefix levels instead of returning the first non-empty one: a tiny full-AND
+    // match (the most selective level) used to hide every broader partial match, which is exactly
+    // where a gold document with an extra/missing term lives. Higher-prefix levels get a mild
+    // weight bonus; the union is deduplicated and truncated to the requested limit.
+    let mut merged: HashMap<Uuid, f32> = HashMap::new();
+    for (level, k) in tries.into_iter().enumerate() {
         let query = lexemes[..k]
             .iter()
             .map(|l| format!("'{}'", l.replace('\\', "").replace('\'', "''")))
@@ -726,11 +731,19 @@ pub async fn lexical_cascade_search(
                 .bind(filter.exclude_chunks.as_slice());
         }
         let rows: Vec<(Uuid, f32)> = q.fetch_all(pool).await?;
-        if !rows.is_empty() {
-            return Ok(rows);
+        let weight = 1.0 / (level as f32 + 1.0);
+        for (id, score) in rows {
+            let entry = merged.entry(id).or_insert(0.0);
+            *entry += score.max(0.0) * weight + weight;
+        }
+        if merged.len() >= (limit as usize).saturating_mul(2) {
+            break;
         }
     }
-    Ok(Vec::new())
+    let mut out: Vec<(Uuid, f32)> = merged.into_iter().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(limit as usize);
+    Ok(out)
 }
 
 /// Ceiling on distinct content lexemes one pair search expands: 10 lexemes form at most 45 AND

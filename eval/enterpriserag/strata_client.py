@@ -178,6 +178,7 @@ class StrataClient:
         max_leaves: int | None = None,
         instructions: str | None = None,
         strategy: str | None = None,
+        answer_mode: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "query": question,
@@ -209,6 +210,8 @@ class StrataClient:
             body["instructions"] = instructions
         if strategy is not None:
             body["strategy"] = strategy
+        if answer_mode is not None:
+            body["answer_mode"] = answer_mode
         return (await self._req("POST", "/api/ask", json=body)).json()
 
     async def query(

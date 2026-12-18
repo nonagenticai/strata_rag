@@ -971,6 +971,7 @@ fn ask(expand: bool) -> strata_rag::ask::AskRequest {
         max_tokens: 64,
         instructions: None,
         strategy: None,
+        answer_mode: None,
     }
 }
 

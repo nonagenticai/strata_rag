@@ -191,6 +191,8 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
         max_tokens: 800,
         instructions: None,
         strategy: None,
+
+        answer_mode: None,
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
     assert_eq!(resp.strategy, "single");
@@ -285,6 +287,8 @@ async fn ask_cites_a_web_document_by_its_url() {
         max_tokens: 800,
         instructions: None,
         strategy: None,
+
+        answer_mode: None,
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
     assert_eq!(
@@ -373,6 +377,8 @@ async fn ask_prepared_streams_content_deltas_and_returns_the_same_answer() {
         max_tokens: 800,
         instructions: None,
         strategy: None,
+
+        answer_mode: None,
     };
     let prepared = engine.prepare_ask(tn(), &req).await.unwrap();
     let mut deltas: Vec<String> = Vec::new();
@@ -649,6 +655,8 @@ async fn ask_without_a_chat_provider_is_409_provider_not_configured() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: None,
+
+                answer_mode: None,
             },
         )
         .await
@@ -681,6 +689,8 @@ async fn ask_with_chat_down_is_generation_unavailable_but_query_still_works() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: None,
+
+                answer_mode: None,
             },
         )
         .await
@@ -783,6 +793,8 @@ async fn ask_rejects_zero_max_tokens() {
                 max_tokens: 0,
                 instructions: None,
                 strategy: None,
+
+                answer_mode: None,
             },
         )
         .await
@@ -868,6 +880,8 @@ async fn ask_scaffold_plans_then_answers() {
         max_tokens: 800,
         instructions: None,
         strategy: Some("scaffold".to_string()),
+
+        answer_mode: None,
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
     assert_eq!(resp.strategy, "scaffold");
@@ -965,6 +979,8 @@ async fn ask_scaffold_falls_back_to_single_pass() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: Some("scaffold".to_string()),
+
+                answer_mode: None,
             },
         )
         .await
@@ -1012,6 +1028,8 @@ async fn ask_unknown_strategy_is_invalid_input() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: Some("bogus".to_string()),
+
+                answer_mode: None,
             },
         )
         .await
@@ -1042,6 +1060,8 @@ async fn ask_single_strategy_matches_absent_strategy() {
                     max_tokens: 800,
                     instructions: None,
                     strategy,
+
+                    answer_mode: None,
                 },
             )
             .await
@@ -1178,6 +1198,8 @@ async fn ask_scaffold_with_no_results_skips_the_plan() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: Some("scaffold".to_string()),
+
+                answer_mode: None,
             },
         )
         .await
@@ -1214,6 +1236,8 @@ async fn ask_scaffold_single_path() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: None,
+
+                answer_mode: None,
             },
         )
         .await
@@ -1263,6 +1287,8 @@ async fn ask_multi_hop_retrieves_a_missing_source() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: Some("multi_hop".to_string()),
+
+                answer_mode: None,
             },
         )
         .await
@@ -1346,6 +1372,8 @@ async fn ask_scaffold_does_not_requery() {
                 max_tokens: 800,
                 instructions: None,
                 strategy: Some("scaffold".to_string()),
+
+                answer_mode: None,
             },
         )
         .await
@@ -1442,6 +1470,8 @@ async fn ask_expands_each_retrieved_document_to_all_its_chunks() {
         max_tokens: 400,
         instructions: None,
         strategy: None,
+
+        answer_mode: None,
     };
     let resp = engine.ask(tn(), &req).await.unwrap();
     assert_eq!(resp.documents.len(), 1);

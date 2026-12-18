@@ -242,6 +242,8 @@ async fn ask_meters_its_generation_as_chat() {
                 max_tokens: 100,
                 instructions: None,
                 strategy: None,
+
+                answer_mode: None,
             },
         )
         .await

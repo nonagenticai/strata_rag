@@ -160,6 +160,8 @@ def body_for(args: argparse.Namespace, question: str) -> dict[str, Any]:
         body["expand"] = True
     if args.llm_rerank:
         body["llm_rerank"] = True
+    if args.research:
+        body["research"] = True
     if args.graph:
         body["graph"] = True
     return body
@@ -356,6 +358,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--exact-scan-max-chunks", type=int, default=None)
     ap.add_argument("--expand", action="store_true")
     ap.add_argument("--llm-rerank", action="store_true")
+    ap.add_argument("--research", action="store_true")
     ap.add_argument("--graph", action="store_true")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=900.0)

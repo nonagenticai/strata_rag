@@ -174,6 +174,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="ask-only: instructions prepended to the server's system prompt",
     )
     ap.add_argument(
+        "--answer-mode",
+        choices=("synthesis", "span"),
+        default=None,
+        help="ask-only: answer contract (AskRequest.answer_mode)",
+    )
+    ap.add_argument(
         "--batch-size",
         type=int,
         default=1,
@@ -693,6 +699,7 @@ async def answer_one(
                 max_tokens=args.max_tokens,
                 instructions=args.instructions,
                 strategy=args.strategy,
+                answer_mode=args.answer_mode,
                 **knobs,
             )
     except Exception as e:  # one failed question is a counted error row, never dropped
