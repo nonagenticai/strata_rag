@@ -750,93 +750,76 @@ pub async fn search_groups_ef_with_pool(
         Vec::new()
     };
     let t_rerank = Instant::now();
-    // Prefix a passage with its document title (when it has one): the cross-encoder then sees the
-    // document's name as well as its text, and title matches lift the right document.
-    let passages: Vec<String> = candidates[..n_rerank]
-        .iter()
-        .map(|c| rerank_passage(c.chunk.title.as_deref(), &c.chunk.text))
-        .collect();
-    let scores = rerank_batched(inf, q_text, &passages).await?;
-    if scores.len() != n_rerank {
-        return Err(StrataError::Model(format!(
-            "reranker returned {} scores for {} passages",
-            scores.len(),
-            n_rerank
-        )));
-    }
-    for (c, s) in candidates.iter_mut().zip(scores) {
-        c.scores.rerank = Some(s);
-    }
-    // The candidate order before the rerank sort is the retrieval order: per-list quota heads
-    // round-robin (every dense rewrite, lexical, title, title-dense, pair and phrase list's best
-    // rows) followed by the fused tail. Keep it for document-level refinement: a document found
-    // through a summary/header chunk can rank poorly on that one chunk while another chunk of
-    // the same document answers the question, and the retrieval position is what places it in
-    // the refinement window.
-    let retrieval_doc_order: Vec<Uuid> = {
-        let mut seen: HashSet<Uuid> = HashSet::new();
-        candidates
-            .iter()
-            .filter_map(|c| {
-                seen.insert(c.chunk.document_id)
-                    .then_some(c.chunk.document_id)
-            })
-            .collect()
-    };
-    // stable: rerank ties keep RRF order; the un-reranked tail is untouched
-    candidates[..n_rerank].sort_by(|a, b| {
-        let (a, b) = (
-            a.scores.rerank.unwrap_or(f32::MIN),
-            b.scores.rerank.unwrap_or(f32::MIN),
-        );
-        b.total_cmp(&a)
-    });
-    if doc_rerank.enabled && doc_rerank.docs > 0 && doc_rerank.chunks_per_doc > 1 {
-        candidates = doc_rerank_refine(
-            pool,
-            owners,
-            inf,
-            q_text,
-            candidates,
-            prec,
-            doc_rerank,
-            &retrieval_doc_order,
-        )
-        .await;
-    }
-    // Relevance cutoff (`min_rerank_score`): drop candidates below the threshold (and the
-    // un-reranked tail) after the document refinement, before the top_k cut, so `top_k` is a
-    // ceiling rather than a quota.
-    candidates = retain_min_rerank(candidates, min_rerank_score);
     let mut llm_chosen = false;
+    // Listwise LLM selection first: when the chat model picks the answering documents from the
+    // retrieval-order shortlist, only those documents' candidate chunks are cross-encoded. The
+    // full-budget cross-encoder pass (and document refinement) runs only when LLM selection is
+    // off or fails, which keeps the single-pass path unchanged and cuts the query's rerank cost
+    // from the whole budget to at most `top_k` documents.
     if llm_rerank && !llm_shortlist.is_empty() {
         match llm_select_shortlist(inf, q_text, &llm_shortlist, top_k).await {
             Ok(selected) if !selected.is_empty() => {
-                let mut chosen: Vec<ScoredChunk> = Vec::new();
+                let mut chosen_docs: Vec<Vec<usize>> = Vec::new();
                 for doc_id in selected {
-                    if let Some(best) = candidates
+                    let idxs: Vec<usize> = candidates
                         .iter()
-                        .filter(|c| c.chunk.document_id == doc_id)
-                        .max_by(|a, b| {
-                            let ra = a.scores.rerank.unwrap_or(f32::MIN);
-                            let rb = b.scores.rerank.unwrap_or(f32::MIN);
-                            ra.total_cmp(&rb).then_with(|| {
-                                a.scores
-                                    .dense
-                                    .unwrap_or(f32::MIN)
-                                    .total_cmp(&b.scores.dense.unwrap_or(f32::MIN))
-                            })
-                        })
-                    {
-                        chosen.push(best.clone());
+                        .enumerate()
+                        .filter(|(_, c)| c.chunk.document_id == doc_id)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if !idxs.is_empty() {
+                        chosen_docs.push(idxs);
                     }
-                    if chosen.len() >= top_k {
+                    if chosen_docs.len() >= top_k {
                         break;
                     }
                 }
-                if !chosen.is_empty() {
-                    candidates = chosen;
-                    llm_chosen = true;
+                if !chosen_docs.is_empty() {
+                    let flat: Vec<usize> = chosen_docs.iter().flatten().copied().collect();
+                    let passages: Vec<String> = flat
+                        .iter()
+                        .map(|&i| {
+                            rerank_passage(
+                                candidates[i].chunk.title.as_deref(),
+                                &candidates[i].chunk.text,
+                            )
+                        })
+                        .collect();
+                    match rerank_batched(inf, q_text, &passages).await {
+                        Ok(scores) if scores.len() == flat.len() => {
+                            for (k, &i) in flat.iter().enumerate() {
+                                candidates[i].scores.rerank = Some(scores[k]);
+                            }
+                        }
+                        Ok(_) => tracing::warn!(
+                            "reranker returned a mismatched score count for the selected documents; keeping dense order"
+                        ),
+                        Err(err) => tracing::warn!(
+                            error = %err,
+                            "rerank of the selected documents failed; keeping dense order"
+                        ),
+                    }
+                    let mut ordered: Vec<ScoredChunk> = Vec::with_capacity(chosen_docs.len());
+                    for idxs in &chosen_docs {
+                        let best = idxs.iter().copied().max_by(|&a, &b| {
+                            let ra = candidates[a].scores.rerank.unwrap_or(f32::MIN);
+                            let rb = candidates[b].scores.rerank.unwrap_or(f32::MIN);
+                            ra.total_cmp(&rb).then_with(|| {
+                                candidates[a]
+                                    .scores
+                                    .dense
+                                    .unwrap_or(f32::MIN)
+                                    .total_cmp(&candidates[b].scores.dense.unwrap_or(f32::MIN))
+                            })
+                        });
+                        if let Some(i) = best {
+                            ordered.push(candidates[i].clone());
+                        }
+                    }
+                    if !ordered.is_empty() {
+                        candidates = ordered;
+                        llm_chosen = true;
+                    }
                 }
             }
             Ok(_) => {}
@@ -844,6 +827,66 @@ pub async fn search_groups_ef_with_pool(
                 tracing::warn!(error = %err, "llm rerank failed; keeping the cross-encoder order")
             }
         }
+    }
+    if !llm_chosen {
+        // Prefix a passage with its document title (when it has one): the cross-encoder then sees
+        // the document's name as well as its text, and title matches lift the right document.
+        let passages: Vec<String> = candidates[..n_rerank]
+            .iter()
+            .map(|c| rerank_passage(c.chunk.title.as_deref(), &c.chunk.text))
+            .collect();
+        let scores = rerank_batched(inf, q_text, &passages).await?;
+        if scores.len() != n_rerank {
+            return Err(StrataError::Model(format!(
+                "reranker returned {} scores for {} passages",
+                scores.len(),
+                n_rerank
+            )));
+        }
+        for (c, s) in candidates.iter_mut().zip(scores) {
+            c.scores.rerank = Some(s);
+        }
+        // The candidate order before the rerank sort is the retrieval order: per-list quota heads
+        // round-robin (every dense rewrite, lexical, title, title-dense, pair and phrase list's best
+        // rows) followed by the fused tail. Keep it for document-level refinement: a document found
+        // through a summary/header chunk can rank poorly on that one chunk while another chunk of
+        // the same document answers the question, and the retrieval position is what places it in
+        // the refinement window.
+        let retrieval_doc_order: Vec<Uuid> = {
+            let mut seen: HashSet<Uuid> = HashSet::new();
+            candidates
+                .iter()
+                .filter_map(|c| {
+                    seen.insert(c.chunk.document_id)
+                        .then_some(c.chunk.document_id)
+                })
+                .collect()
+        };
+        // stable: rerank ties keep RRF order; the un-reranked tail is untouched
+        candidates[..n_rerank].sort_by(|a, b| {
+            let (a, b) = (
+                a.scores.rerank.unwrap_or(f32::MIN),
+                b.scores.rerank.unwrap_or(f32::MIN),
+            );
+            b.total_cmp(&a)
+        });
+        if doc_rerank.enabled && doc_rerank.docs > 0 && doc_rerank.chunks_per_doc > 1 {
+            candidates = doc_rerank_refine(
+                pool,
+                owners,
+                inf,
+                q_text,
+                candidates,
+                prec,
+                doc_rerank,
+                &retrieval_doc_order,
+            )
+            .await;
+        }
+        // Relevance cutoff (`min_rerank_score`): drop candidates below the threshold (and the
+        // un-reranked tail) after the document refinement, before the top_k cut, so `top_k` is a
+        // ceiling rather than a quota.
+        candidates = retain_min_rerank(candidates, min_rerank_score);
     }
     if doc_rerank.enabled && !llm_chosen {
         candidates = select_document_ranked(candidates, top_k, max_per_document);
