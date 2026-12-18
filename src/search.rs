@@ -1652,7 +1652,7 @@ async fn title_dense_lists(
     // Bounded concurrency (4): the 10 expansion vectors used to run one after another (~40
     // sequential transactions dominated flat-search latency), while launching all of them at once
     // exhausted the connection pool under concurrent ask traffic.
-    let queries: Vec<(&[Uuid], &[f32])> = groups
+    let queries: Vec<(&[Uuid], &Vec<f32>)> = groups
         .iter()
         .flat_map(|g| g.q_vecs.iter().map(move |q| (g.leaves, *q)))
         .collect();
@@ -1663,7 +1663,7 @@ async fn title_dense_lists(
                     pool,
                     owners,
                     leaves,
-                    q_vec,
+                    q_vec.as_slice(),
                     limit,
                     filter,
                     ef_search,
@@ -1676,7 +1676,7 @@ async fn title_dense_lists(
             .collect::<Vec<_>>()
             .await
             .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>>>()?;
     indexed.sort_by_key(|(i, _)| *i);
     Ok(indexed
         .into_iter()
