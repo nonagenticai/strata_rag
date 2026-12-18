@@ -81,7 +81,7 @@ const LLM_RERANK_SCREEN_CONCURRENCY: usize = 4;
 /// Output budget of the listwise selector's JSON reply.
 const LLM_RERANK_MAX_TOKENS: u32 = 200;
 /// Output budget of one screening batch reply.
-const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 120;
+const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 160;
 const LLM_RERANK_SCREEN_PROMPT: &str = "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to 6 document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); omit clearly unrelated documents. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
 const LLM_RERANK_PROMPT: &str = "You select and order the documents that answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that contain information needed to answer it completely, most relevant first. Include every document that supplies a needed fact or value — a question with several parts may need several documents — and omit unrelated documents; include at most 10. If none are relevant return an empty list. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
@@ -1050,6 +1050,65 @@ async fn llm_select_shortlist(
     .await
 }
 
+/// Parse the selector reply: the `{"docs":[numbers]}` object the prompt asks for, a bare JSON
+/// array of numbers, or a bare list of numbers (no words). The model sometimes answers with a
+/// JSON array or a plain list instead of the object; a numeric selection is still usable, so only
+/// a reply carrying no document numbers (or prose with stray digits) is an error.
+fn parse_doc_selection(reply: &str) -> Result<Vec<usize>> {
+    let trimmed = reply.trim();
+    let fenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed);
+    let fenced = fenced.strip_suffix("```").unwrap_or(fenced).trim();
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        #[serde(default)]
+        docs: Vec<usize>,
+    }
+    if let (Some(start), Some(end)) = (fenced.find('{'), fenced.rfind('}'))
+        && end >= start
+        && let Ok(raw) = serde_json::from_str::<Raw>(&fenced[start..=end])
+    {
+        return Ok(raw.docs);
+    }
+    if let (Some(start), Some(end)) = (fenced.find('['), fenced.rfind(']'))
+        && end > start
+        && let Ok(docs) = serde_json::from_str::<Vec<usize>>(&fenced[start..=end])
+    {
+        return Ok(docs);
+    }
+    // Only a reply made of digits and separators (no words) is read as a bare number list.
+    if reply.chars().any(|c| c.is_alphabetic()) {
+        return Err(StrataError::Model(
+            "llm rerank: no JSON object in reply".to_string(),
+        ));
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut digits = String::new();
+    for ch in reply.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            if let Ok(n) = digits.parse::<usize>() {
+                out.push(n);
+            }
+            digits.clear();
+        }
+    }
+    if !digits.is_empty()
+        && let Ok(n) = digits.parse::<usize>()
+    {
+        out.push(n);
+    }
+    if out.is_empty() {
+        return Err(StrataError::Model(
+            "llm rerank: no document selection in reply".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
 /// Ask the chat model to choose relevant documents from `docs` with `prompt`. Returns the selected
 /// document ids in the model's order, at most `max_pick`; an unparseable reply is an error (the
 /// caller keeps the cross-encoder result).
@@ -1076,25 +1135,9 @@ async fn llm_select_documents(
         },
     ];
     let reply = inf.chat(&messages, max_tokens).await?;
-    let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
-        return Err(StrataError::Model(
-            "llm rerank: no JSON object in reply".to_string(),
-        ));
-    };
-    if end < start {
-        return Err(StrataError::Model(
-            "llm rerank: malformed JSON reply".to_string(),
-        ));
-    }
-    #[derive(serde::Deserialize)]
-    struct Raw {
-        #[serde(default)]
-        docs: Vec<usize>,
-    }
-    let raw: Raw = serde_json::from_str(&reply[start..=end])
-        .map_err(|e| StrataError::Model(format!("llm rerank decode: {e}")))?;
+    let selected = parse_doc_selection(&reply)?;
     let mut out: Vec<Uuid> = Vec::new();
-    for n in raw.docs {
+    for n in selected {
         if out.len() >= max_pick {
             break;
         }
@@ -2386,5 +2429,44 @@ mod llm_snippet_tests {
         };
         assert!(c.screen.chars().count() <= LLM_RERANK_SCREEN_CHARS);
         assert!(c.full.chars().count() <= LLM_RERANK_SNIPPET_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod llm_parse_tests {
+    use super::*;
+
+    #[test]
+    fn parse_doc_selection_accepts_object_array_fence_and_bare_list() {
+        assert_eq!(
+            parse_doc_selection(r#"{"docs":[3,1]}"#).unwrap(),
+            vec![3, 1]
+        );
+        assert_eq!(
+            parse_doc_selection("```json\n{\"docs\":[2]}\n```").unwrap(),
+            vec![2]
+        );
+        assert_eq!(
+            parse_doc_selection("Answer: [4, 5] done").unwrap(),
+            vec![4, 5]
+        );
+        assert_eq!(parse_doc_selection("1, 4, 7").unwrap(), vec![1, 4, 7]);
+        assert_eq!(
+            parse_doc_selection(r#"{"docs":[]}"#).unwrap(),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn parse_doc_selection_rejects_replies_without_a_numeric_selection() {
+        for reply in [
+            "",
+            "   ",
+            "I am not sure which documents help.",
+            "Document one looks relevant (see 3).",
+            "{\"docs\":\"none\"}",
+        ] {
+            assert!(parse_doc_selection(reply).is_err(), "{reply:?}");
+        }
     }
 }
