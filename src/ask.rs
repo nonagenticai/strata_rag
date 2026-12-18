@@ -1412,6 +1412,23 @@ mod tests {
     }
 
     #[test]
+    fn answer_mode_parse_and_prompts_are_distinct() {
+        assert_eq!(AnswerMode::parse(None).unwrap(), AnswerMode::Legacy);
+        assert_eq!(AnswerMode::parse(Some("span")).unwrap(), AnswerMode::Span);
+        assert_eq!(
+            AnswerMode::parse(Some("synthesis")).unwrap(),
+            AnswerMode::Synthesis
+        );
+        assert!(AnswerMode::parse(Some("bogus")).is_err());
+        let rs = vec![result("Photons are light [1].", &["leaf"])];
+        let synthesis = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
+        let span = build_prompt_mode(AnswerMode::Span, "q?", &rs, None);
+        assert!(synthesis[0].content.contains("governing/current value"));
+        assert!(span[0].content.contains("minimal answer span"));
+        assert_ne!(synthesis[0].content, span[0].content);
+    }
+
+    #[test]
     fn build_prompt_numbers_sources_with_store_paths() {
         let rs = vec![
             result("quantum photons", &["library", "physics"]),

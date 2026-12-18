@@ -704,7 +704,7 @@ async def answer_one(
                 max_tokens=args.max_tokens,
                 instructions=args.instructions,
                 strategy=args.strategy,
-                answer_mode=args.answer_mode,
+                answer_mode=getattr(args, "answer_mode", None),
                 **knobs,
             )
     except Exception as e:  # one failed question is a counted error row, never dropped

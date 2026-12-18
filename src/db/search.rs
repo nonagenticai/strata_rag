@@ -736,7 +736,9 @@ pub async fn lexical_cascade_search(
             let entry = merged.entry(id).or_insert(0.0);
             *entry += score.max(0.0) * weight + weight;
         }
-        if merged.len() >= (limit as usize).saturating_mul(2) {
+        // Stop once a useful pool is assembled; the union exists to rescue a tiny full-AND
+        // hit, not to run every prefix level on a healthy query.
+        if merged.len() >= (limit as usize).min(64).max(1) {
             break;
         }
     }
