@@ -16,8 +16,13 @@ use crate::inference::InferenceHandle;
 pub const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// RRF weight of the original query's dense list among the variants. KAG measured that at 1.0 the
-/// four generated variants hold 4 of 5 votes, so a drifted HyDE passage can outvote the user's words.
-pub const ORIGINAL_QUERY_WEIGHT: f32 = 2.0;
+/// four generated variants hold 4 of 5 votes, so a drifted HyDE passage can outvote the user's
+/// words. The per-list rerank quota is proportional to this weight: at 2.0 the original dense list
+/// received only ~1/10 of a 400-row rerank window (36 rows on ERB), so a gold chunk at exact dense
+/// rank 144-600 never reached the cross-encoder even though it was in the 4000-chunk candidate
+/// pool. At 5.0 the original list's share rises to ~25% and every rewrite/lexical list still gets a
+/// wider absolute quota than before once `STRATA_RERANK_CANDIDATES` is 800.
+pub const ORIGINAL_QUERY_WEIGHT: f32 = 5.0;
 
 pub const MAX_REWRITES: usize = 8;
 
@@ -221,7 +226,7 @@ mod tests {
     #[test]
     fn dense_weights_only_boost_the_original_when_variants_exist() {
         assert_eq!(dense_weights(1), [1.0]);
-        assert_eq!(dense_weights(5), [2.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(dense_weights(5), [5.0, 1.0, 1.0, 1.0, 1.0]);
         assert!(dense_weights(0).is_empty());
     }
 }
