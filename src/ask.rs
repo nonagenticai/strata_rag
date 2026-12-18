@@ -63,11 +63,11 @@ End the answer with one final line of exactly this form: Short answer: <minimal 
 The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
 Copy the span verbatim from the source text (the exact name, title, date, number, or short phrase the source uses); do not paraphrase, expand, or add qualifiers. \
 Choose the span by these rules: \
-- Copy the source's full noun phrase for the answer, with the modifiers the source gives it: a person's full given name as the source first states it (no honorifics, post-nominal letters or quoted nicknames), an organisation's full name (including a legal suffix such as Ltd. or the words Railway Company), a full place name (including state or country), a quantity with its unit (e.g. 14 crates, 9 hectares), and the head noun the source uses (e.g. Tarragon-class ferry, the Quiet Harbour initiative, multiple honours). \
-- Do not shorten the source's full name to a common nickname or abbreviation, and do not switch to a synonym or alternative name: copy the form the source sentence gives for the answer. \
-- Do not include a leading verb, pronoun or preposition (write multiple honours, not They received multiple honours), a parenthetical aside (write $11.7 million, not $11.7 million (USD 9 million)), a comparison hedge (write 310, not more than 310), or extra coordinated items that were not asked for. \
-- When the question already names the kind of thing asked for (what season, which river, which empire, what century, which brand), do not repeat that noun after the value: write quaternary, not quaternary period; Verdan, not Verdan province; Kestrel, not Kestrel vessel. \
-- Keep punctuation and spelling exactly as the source prints them (an ampersand stays an ampersand; a street number stays a number). \
+- Output the shortest contiguous phrase from the source that completely answers the question — a name, a date, a number, yes/no, or a short noun phrase; never a clause or a descriptive sentence. \
+- Use the commonly used name, and drop generic category words, legal suffixes and trailing qualifiers the question already supplies or does not ask for: write Verdan, not Verdan province; write Kestrel, not Kestrel vessel; write Northwind, not Northwind Railway Company; write Acme, not Acme Corporation; write 310, not more than 310; write 9 hectares, not nearly 9 hectares; write 14, not the 14 crates that arrived. \
+- For a person write the name without middle names, honorific titles, quoted nicknames or post-nominal letters: write Mirelle Thorne, not Mirelle Danika Thorne. \
+- Do not include a leading verb, pronoun or preposition (write multiple honours, not They received multiple honours), anything in parentheses (write $11.7 million, not $11.7 million (USD 9 million)), a leading location qualifier (downtown, the corner of), or extra coordinated items that were not asked for. \
+- Keep a unit the question asks for (9 hectares, 12 km), and keep punctuation and spelling exactly as the source prints them (an ampersand stays an ampersand; a street number stays a number). \
 Omit that line only when you say that you do not know.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
@@ -419,26 +419,22 @@ const SHORT_ANSWER_EXTRACT_PROMPT: &str = "You extract the short answer span for
 numbered sources and an answer written from them. Output ONLY the span, copied verbatim from the \
 sources, with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when \
 the answer says the sources do not contain it. The answer text only tells you which fact is \
-wanted: find the exact phrase for it in the SOURCES and copy that phrase. Follow these rules: \
-- Copy the source sentence's full noun phrase for the answer, with the modifiers the source gives \
-it: a person's full given name as the source first states it (no honorifics, post-nominal letters \
-or quoted nicknames), an organisation's full name (including a legal suffix such as Ltd. or the \
-words Football Club), a full place name (including state or country), a quantity with its unit \
-(e.g. 14 crates, 9 hectares), and the head noun the source uses (e.g. Tarragon-class ferry, the \
-Quiet Harbour initiative, multiple honours). \
-- Prefer the source's own form over the answer's shorthand: write Mirelle Danika Thorne, not \
-Miri Thorne; write Veyra & Lonn, not Veyra and Lonn; write 3187 Halcyon Row, not 3187 Halcyon \
-Road. Do not substitute a synonym or alternative name. \
-- Do not include a leading verb, pronoun or preposition (output multiple honours, not They received \
-multiple honours), anything in parentheses (output Northwind Railway Company, not Northwind \
-Railway Company (NRC)), a comparison hedge before a number (output 9 hectares, not nearly 9 \
-hectares; output 310, not more than 310), or extra coordinated items or other names that were \
-not asked for. \
-- When the question already names the kind of thing asked for, do not repeat that noun after the \
-value: which province -> Verdan; which vessel -> Tarragon; what era -> quaternary; which \
-pigment -> ochre. \
-- Keep punctuation and spelling exactly as the source prints them (an ampersand stays an \
-ampersand; an abbreviation like 5th stays 5th).";
+wanted: find the phrase for it in the SOURCES and copy that phrase. Follow these rules: \
+- Output the shortest contiguous phrase from the source that completely answers the question — a \
+name, a date, a number, yes/no, or a short noun phrase; never a clause or a descriptive sentence. \
+- Use the commonly used name, and drop generic category words, legal suffixes and trailing \
+qualifiers the question already supplies or does not ask for: which province -> Verdan, not Verdan \
+province; which vessel -> Kestrel, not Kestrel vessel; which company -> Northwind, not Northwind \
+Railway Company; how many -> 310, not more than 310; how long -> 9 hectares, not nearly 9 \
+hectares; what dollar amount -> $11.7 million, not $11.7 million (USD 9 million). \
+- For a person write the name without middle names, honorific titles, quoted nicknames or \
+post-nominal letters: write Mirelle Thorne, not Mirelle Danika Thorne. \
+- Do not include a leading verb, pronoun or preposition (output multiple honours, not They \
+received multiple honours), anything in parentheses, a comparison hedge (more than, nearly, \
+about, around, approximately, up to, at least), a leading location qualifier (downtown, the \
+corner of), or extra coordinated items that were not asked for. \
+- Keep a unit the question asks for (9 hectares) and keep punctuation and spelling exactly as the \
+source prints them (an ampersand stays an ampersand; an abbreviation like 5th stays 5th).";
 /// Output budget of the span-extraction call: one short span plus a label at most.
 const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
@@ -477,6 +473,90 @@ fn strip_citation_markers_for_span(text: &str) -> String {
     out
 }
 
+/// Remove balanced parenthetical groups `(...)` (an acronym or an alternate-unit aside) from a
+/// span. An unbalanced parenthesis pair leaves the text unchanged.
+fn strip_parentheticals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                if depth == 0 {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    if depth == 0 { out } else { text.to_string() }
+}
+
+/// Drop a leading comparison hedge before a number ("more than 310" -> "310", "nearly 12 km" ->
+/// "12 km"). Only numeric remainders are changed, so an ordinary "about the team" span is kept.
+fn strip_numeric_hedge(span: &str) -> String {
+    const HEDGES: &[&str] = &[
+        "more than ",
+        "nearly ",
+        "about ",
+        "around ",
+        "approximately ",
+        "roughly ",
+        "up to ",
+        "at least ",
+        "almost ",
+        "over ",
+        "under ",
+    ];
+    for hedge in HEDGES {
+        if let Some(prefix) = span.get(..hedge.len())
+            && prefix.eq_ignore_ascii_case(hedge)
+        {
+            let rest = span[hedge.len()..].trim();
+            if rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '$')
+            {
+                return rest.to_string();
+            }
+        }
+    }
+    span.to_string()
+}
+
+/// Clean a raw span: remove parenthetical asides, markdown emphasis, wrapping quotes, a trailing
+/// period and a leading numeric hedge, in any order until stable.
+fn cleanup_span(raw: &str) -> String {
+    let mut span = raw.to_string();
+    loop {
+        let before = span.clone();
+        span = strip_parentheticals(&span);
+        span = span.trim().trim_matches(['*', '_', '`']).trim().to_string();
+        span = span.trim_end_matches('.').trim().to_string();
+        if span.chars().count() >= 2 && span.starts_with(['"', '\'']) && span.ends_with(['"', '\''])
+        {
+            let start = span.chars().next().map_or(0, char::len_utf8);
+            let end = span
+                .len()
+                .saturating_sub(span.chars().last().map_or(0, char::len_utf8));
+            span = span[start..end].trim().to_string();
+        }
+        span = strip_numeric_hedge(&span);
+        span = span.trim().to_string();
+        if span == before {
+            break;
+        }
+    }
+    span
+}
+
 /// Split a trailing `Short answer: <span>` line off a synthesis answer.
 ///
 /// The last matching line wins (the prompt asks for it at the end). Every such line is removed
@@ -499,15 +579,7 @@ pub fn split_short_answer(text: &str) -> (String, Option<String>) {
         return (text.to_string(), None);
     };
     let mut span = strip_citation_markers_for_span(&raw_span);
-    span = span.trim().trim_matches(['*', '_', '`']).trim().to_string();
-    if span.chars().count() >= 2 && span.starts_with(['"', '\'']) && span.ends_with(['"', '\'']) {
-        let start = span.chars().next().map_or(0, char::len_utf8);
-        let end = span
-            .len()
-            .saturating_sub(span.chars().last().map_or(0, char::len_utf8));
-        span = span[start..end].trim().to_string();
-    }
-    span = span.trim().trim_end_matches('.').trim().to_string();
+    span = cleanup_span(&span);
     if span.chars().count() > SHORT_ANSWER_MAX_CHARS {
         return (text.to_string(), None);
     }
@@ -545,28 +617,11 @@ pub fn parse_extracted_span(reply: &str) -> Option<String> {
     } else {
         line
     };
-    let mut span = strip_citation_markers_for_span(line);
-    // Strip emphasis, a trailing period and one wrapping quote pair in any order until none
-    // applies: "**multiple honours** [2]." must end as `multiple honours`, while an internal quoted
-    // phrase (`"Quiet Harbour" initiative`) keeps its quotes.
-    loop {
-        let before = span.len();
-        span = span.trim().trim_matches(['*', '_', '`']).trim().to_string();
-        span = span.trim_end_matches('.').trim().to_string();
-        if span.chars().count() >= 2 && span.starts_with(['"', '\'']) && span.ends_with(['"', '\''])
-        {
-            let start = span.chars().next().map_or(0, char::len_utf8);
-            let end = span
-                .len()
-                .saturating_sub(span.chars().last().map_or(0, char::len_utf8));
-            span = span[start..end].trim().to_string();
-        }
-        if span.len() == before {
-            break;
-        }
-    }
+    let span = strip_citation_markers_for_span(line);
+    let span = cleanup_span(&span);
     let lower = span.to_ascii_lowercase();
     if span.is_empty()
+        || !span.chars().any(|c| c.is_alphanumeric())
         || matches!(lower.as_str(), "not_found" | "not found" | "none")
         || span.chars().count() > SHORT_ANSWER_MAX_CHARS
     {
@@ -1723,13 +1778,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_extracted_span_tidies_parentheticals_hedges_and_empty_spans() {
+        assert_eq!(
+            parse_extracted_span("Northwind Broadcasting Company (NBC)").as_deref(),
+            Some("Northwind Broadcasting Company")
+        );
+        assert_eq!(
+            parse_extracted_span("more than 310").as_deref(),
+            Some("310")
+        );
+        assert_eq!(
+            parse_extracted_span("nearly 12 km").as_deref(),
+            Some("12 km")
+        );
+        assert_eq!(
+            parse_extracted_span("about the team").as_deref(),
+            Some("about the team")
+        );
+        assert_eq!(parse_extracted_span("( )"), None);
+        assert_eq!(parse_extracted_span("()"), None);
+    }
+
+    #[test]
     fn system_prompt_states_the_span_conventions() {
         let prompt = system_prompt(None, false);
         for needle in [
-            "full noun phrase for the answer",
-            "no honorifics, post-nominal letters or quoted nicknames",
+            "shortest contiguous phrase from the source",
+            "without middle names, honorific titles, quoted nicknames or post-nominal letters",
             "write multiple honours, not They received multiple honours",
-            "write quaternary, not quaternary period",
+            "write Verdan, not Verdan province",
             "an ampersand stays an ampersand",
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}");
@@ -1740,11 +1817,11 @@ mod tests {
     fn extraction_prompt_prefers_the_sources_full_form() {
         for needle in [
             "copied verbatim from the sources",
-            "find the exact phrase for it in the SOURCES and copy that phrase",
-            "Mirelle Danika Thorne, not Miri Thorne",
-            "which province -> Verdan",
-            "output Northwind Railway Company, not Northwind Railway Company (NRC)",
-            "output 9 hectares, not nearly 9 hectares",
+            "find the phrase for it in the SOURCES and copy that phrase",
+            "write Mirelle Thorne, not Mirelle Danika Thorne",
+            "which province -> Verdan, not Verdan province",
+            "which company -> Northwind, not Northwind Railway Company",
+            "$11.7 million, not $11.7 million (USD 9 million)",
         ] {
             assert!(
                 SHORT_ANSWER_EXTRACT_PROMPT.contains(needle),
