@@ -19,17 +19,29 @@ pub const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// four generated variants hold 4 of 5 votes, so a drifted HyDE passage can outvote the user's words.
 pub const ORIGINAL_QUERY_WEIGHT: f32 = 2.0;
 
-pub const MAX_REWRITES: usize = 5;
+pub const MAX_REWRITES: usize = 8;
 
-/// HyDE paragraph + 3 short rewrites, as JSON; generous so the object is never cut mid-string.
-pub const EXPAND_MAX_TOKENS: u32 = 600;
+/// HyDE paragraph + 8 short rewrites, as JSON; generous so the object is never cut mid-string.
+/// The measured 2026-12 EnterpriseRAG semantic misses turned on whether one rewrite happened to
+/// name the document's own vocabulary (e.g. a snake_case config key); more diverse rewrites give
+/// each concept several chances to land inside a dense/title list's head.
+pub const EXPAND_MAX_TOKENS: u32 = 900;
 
 /// Longest accepted variant, in chars: a runaway generation must not become a 10k-token embed.
 pub const MAX_VARIANT_CHARS: usize = 2000;
 
 const EXPAND_PROMPT: &str = "Given a user search query, output a JSON object with:
   \"hyde_passage\": a short hypothetical excerpt from a document that directly answers the query, written in likely document vocabulary (names, configuration keys, regions, dates).
-  \"rewrites\": five diverse short keyword search queries (5-14 words each) that a document answering the query would contain. Vary the wording: use technical synonyms, likely configuration keys and field names, exact terms from the query, and one plausible document title. Do not invent product or company names that are not in the query; when unsure of a name, describe the concept instead.
+  \"rewrites\": eight diverse short keyword search queries (5-14 words each) that a document answering the query would contain. Cover different angles, one per rewrite:
+    - the exact terms of the query restated with likely internal jargon, with acronyms abbreviated or spelled out;
+    - likely configuration keys, feature-flag names, metric names or field names the document may define, written in the code style the query implies (e.g. retry_backoff_ms, stream_timeout, feature_flag);
+    - a plausible document title as a GitHub pull request, Jira ticket, incident report or design document would be titled;
+    - technical synonyms for each key concept in the query;
+    - a natural-language sentence the answering document might contain, in the present tense;
+    - the question rephrased from the opposite direction (answer first, then the question it resolves);
+    - the concrete entities named in the query plus the action or state the query asks about;
+    - a shorter, more general query that would still find the topic when the specific wording is wrong.
+  Do not invent product or company names that are not in the query; when unsure of a name, describe the concept instead.
 
 Output strict JSON. No prose outside the JSON object.
 
@@ -146,7 +158,7 @@ mod tests {
         );
         assert!(
             m[0].content
-                .contains("five diverse short keyword search queries")
+                .contains("eight diverse short keyword search queries")
         );
         assert!(m[0].content.ends_with("Query: who wrote Dune?\n"));
     }
@@ -169,10 +181,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_drops_blank_rewrites_and_caps_at_five() {
-        let e = parse(r#"{"hyde_passage":"p","rewrites":["", " a ","b","  ","c","d","e","f"]}"#)
-            .unwrap();
-        assert_eq!(e.rewrites, ["a", "b", "c", "d", "e"]);
+    fn parse_drops_blank_rewrites_and_caps_at_eight() {
+        let e = parse(
+            r#"{"hyde_passage":"p","rewrites":["", " a ","b","  ","c","d","e","f","g","h","i","j"]}"#,
+        )
+        .unwrap();
+        assert_eq!(e.rewrites, ["a", "b", "c", "d", "e", "f", "g", "h"]);
         let none = parse(r#"{"hyde_passage":"p"}"#).unwrap();
         assert!(none.rewrites.is_empty());
     }
