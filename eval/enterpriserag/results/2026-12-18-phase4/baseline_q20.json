@@ -1,0 +1,407 @@
+{
+ "date": "2026-12-18",
+ "set": "ask60 zero-recall ids (20)",
+ "config": "flat full-corpus 511,794-doc store, expand=true, rerank_candidates=800, candidate_pool=4000, max_chunks_per_document=1, doc_rerank on (20 docs / 10 chunks), top_k=10, image f1434df",
+ "rows": [
+  {
+   "question_id": "qst_0051",
+   "question_type": "basic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.7852,
+   "returned_max_rerank": 0.9655,
+   "gold_best_rerank": 0.7531,
+   "gold_chunks": 5,
+   "latency_ms": 49400,
+   "timings_ms": {
+    "embed": 9836,
+    "route": 0,
+    "search": 28661,
+    "rerank": 10700,
+    "total": 49211
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0056",
+   "question_type": "basic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.7952,
+   "returned_max_rerank": 0.9263,
+   "gold_best_rerank": 0.7561,
+   "gold_chunks": 3,
+   "latency_ms": 52000,
+   "timings_ms": {
+    "embed": 10163,
+    "route": 0,
+    "search": 29665,
+    "rerank": 11959,
+    "total": 51798
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0058",
+   "question_type": "basic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.9503,
+   "returned_max_rerank": 0.981,
+   "gold_best_rerank": 0.9737,
+   "gold_chunks": 10,
+   "latency_ms": 54500,
+   "timings_ms": {
+    "embed": 8389,
+    "route": 0,
+    "search": 34181,
+    "rerank": 11688,
+    "total": 54268
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0140",
+   "question_type": "basic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.6628,
+   "returned_max_rerank": 0.7856,
+   "gold_best_rerank": 0.9735,
+   "gold_chunks": 6,
+   "latency_ms": 51200,
+   "timings_ms": {
+    "embed": 7725,
+    "route": 1,
+    "search": 31913,
+    "rerank": 11373,
+    "total": 51023
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0155",
+   "question_type": "basic",
+   "doc_hit": true,
+   "rank": 1,
+   "n_results": 10,
+   "returned_min_rerank": 0.4697,
+   "returned_max_rerank": 0.9698,
+   "gold_best_rerank": 0.9698,
+   "gold_chunks": 7,
+   "latency_ms": 52100,
+   "timings_ms": {
+    "embed": 8108,
+    "route": 0,
+    "search": 32279,
+    "rerank": 11579,
+    "total": 51979
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0168",
+   "question_type": "basic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.8936,
+   "returned_max_rerank": 0.9722,
+   "gold_best_rerank": 0.8087,
+   "gold_chunks": 6,
+   "latency_ms": 50900,
+   "timings_ms": {
+    "embed": 7091,
+    "route": 0,
+    "search": 32470,
+    "rerank": 11173,
+    "total": 50743
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0173",
+   "question_type": "basic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.9294,
+   "returned_max_rerank": 0.9823,
+   "gold_best_rerank": 0.9863,
+   "gold_chunks": 3,
+   "latency_ms": 47700,
+   "timings_ms": {
+    "embed": 9592,
+    "route": 0,
+    "search": 27659,
+    "rerank": 10269,
+    "total": 47540
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0178",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.0572,
+   "returned_max_rerank": 0.2398,
+   "gold_best_rerank": 0.011,
+   "gold_chunks": 6,
+   "latency_ms": 42100,
+   "timings_ms": {
+    "embed": 7857,
+    "route": 0,
+    "search": 24448,
+    "rerank": 9610,
+    "total": 41942
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0180",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.5918,
+   "returned_max_rerank": 0.7789,
+   "gold_best_rerank": 0.4157,
+   "gold_chunks": 7,
+   "latency_ms": 62700,
+   "timings_ms": {
+    "embed": 10500,
+    "route": 0,
+    "search": 41309,
+    "rerank": 10664,
+    "total": 62500
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0182",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.2225,
+   "returned_max_rerank": 0.4206,
+   "gold_best_rerank": 0.9053,
+   "gold_chunks": 7,
+   "latency_ms": 59400,
+   "timings_ms": {
+    "embed": 7456,
+    "route": 0,
+    "search": 39777,
+    "rerank": 11970,
+    "total": 59217
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0184",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.9665,
+   "returned_max_rerank": 0.9894,
+   "gold_best_rerank": 0.5659,
+   "gold_chunks": 7,
+   "latency_ms": 65500,
+   "timings_ms": {
+    "embed": 8402,
+    "route": 1,
+    "search": 41993,
+    "rerank": 14906,
+    "total": 65308
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0185",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.5791,
+   "returned_max_rerank": 0.8626,
+   "gold_best_rerank": 0.5199,
+   "gold_chunks": 5,
+   "latency_ms": 59400,
+   "timings_ms": {
+    "embed": 9095,
+    "route": 0,
+    "search": 36600,
+    "rerank": 13521,
+    "total": 59230
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0187",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.6048,
+   "returned_max_rerank": 0.8269,
+   "gold_best_rerank": 0.9753,
+   "gold_chunks": 5,
+   "latency_ms": 64900,
+   "timings_ms": {
+    "embed": 11278,
+    "route": 0,
+    "search": 41483,
+    "rerank": 11982,
+    "total": 64751
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0188",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.478,
+   "returned_max_rerank": 0.769,
+   "gold_best_rerank": 0.4206,
+   "gold_chunks": 9,
+   "latency_ms": 60700,
+   "timings_ms": {
+    "embed": 8379,
+    "route": 0,
+    "search": 40576,
+    "rerank": 11616,
+    "total": 60579
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0189",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.3687,
+   "returned_max_rerank": 0.7791,
+   "gold_best_rerank": 0.3685,
+   "gold_chunks": 6,
+   "latency_ms": 47400,
+   "timings_ms": {
+    "embed": 10072,
+    "route": 0,
+    "search": 25505,
+    "rerank": 11697,
+    "total": 47284
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0190",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.8498,
+   "returned_max_rerank": 0.9322,
+   "gold_best_rerank": 0.6555,
+   "gold_chunks": 9,
+   "latency_ms": 47200,
+   "timings_ms": {
+    "embed": 9242,
+    "route": 1,
+    "search": 26314,
+    "rerank": 11403,
+    "total": 46969
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0191",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.3152,
+   "returned_max_rerank": 0.7432,
+   "gold_best_rerank": 0.0491,
+   "gold_chunks": 6,
+   "latency_ms": 55300,
+   "timings_ms": {
+    "embed": 9997,
+    "route": 0,
+    "search": 33415,
+    "rerank": 11681,
+    "total": 55101
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0193",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.2126,
+   "returned_max_rerank": 0.5774,
+   "gold_best_rerank": 0.5684,
+   "gold_chunks": 8,
+   "latency_ms": 56200,
+   "timings_ms": {
+    "embed": 6931,
+    "route": 0,
+    "search": 37095,
+    "rerank": 11988,
+    "total": 56023
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0198",
+   "question_type": "semantic",
+   "doc_hit": true,
+   "rank": 1,
+   "n_results": 10,
+   "returned_min_rerank": 0.6123,
+   "returned_max_rerank": 0.8761,
+   "gold_best_rerank": 0.8761,
+   "gold_chunks": 6,
+   "latency_ms": 51300,
+   "timings_ms": {
+    "embed": 9254,
+    "route": 0,
+    "search": 30378,
+    "rerank": 11268,
+    "total": 50926
+   },
+   "error": null
+  },
+  {
+   "question_id": "qst_0200",
+   "question_type": "semantic",
+   "doc_hit": false,
+   "rank": null,
+   "n_results": 10,
+   "returned_min_rerank": 0.8454,
+   "returned_max_rerank": 0.9198,
+   "gold_best_rerank": 0.7447,
+   "gold_chunks": 7,
+   "latency_ms": 48300,
+   "timings_ms": {
+    "embed": 9706,
+    "route": 0,
+    "search": 26672,
+    "rerank": 11689,
+    "total": 48089
+   },
+   "error": null
+  }
+ ]
+}
