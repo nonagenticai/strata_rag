@@ -63,11 +63,11 @@ End the answer with one final line of exactly this form: Short answer: <minimal 
 The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
 Copy the span verbatim from the source text (the exact name, title, date, number, or short phrase the source uses); do not paraphrase, expand, or add qualifiers. \
 Choose the span by these rules: \
-- Output the shortest contiguous phrase from the source that completely answers the question — a name, a date, a number, yes/no, or a short noun phrase; never a clause or a descriptive sentence. \
-- Use the commonly used name, and drop generic category words, legal suffixes and trailing qualifiers the question already supplies or does not ask for: write Verdan, not Verdan province; write Kestrel, not Kestrel vessel; write Northwind, not Northwind Railway Company; write Acme, not Acme Corporation; write 310, not more than 310; write 9 hectares, not nearly 9 hectares; write 14, not the 14 crates that arrived. \
-- For a person write the name without middle names, honorific titles, quoted nicknames or post-nominal letters: write Mirelle Thorne, not Mirelle Danika Thorne. \
-- Do not include a leading verb, pronoun or preposition (write multiple honours, not They received multiple honours), anything in parentheses (write $11.7 million, not $11.7 million (USD 9 million)), a leading location qualifier (downtown, the corner of), or extra coordinated items that were not asked for. \
-- Keep a unit the question asks for (9 hectares, 12 km), and keep punctuation and spelling exactly as the source prints them (an ampersand stays an ampersand; a street number stays a number). \
+- Copy the source's full noun phrase for the answer, with the modifiers the source gives it: a person's full given name as the source first states it (no honorifics, post-nominal letters or quoted nicknames), an organisation's full name (including a legal suffix such as Ltd. or the words Railway Company), a full place name (including state or country), a quantity with its unit (e.g. 14 crates, 9 hectares), and the head noun the source uses (e.g. Tarragon-class ferry, the Quiet Harbour initiative, multiple honours). \
+- Do not shorten the source's full name to a common nickname or abbreviation, and do not switch to a synonym or alternative name: copy the form the source sentence gives for the answer. \
+- Do not include a leading verb, pronoun or preposition (write multiple honours, not They received multiple honours), a parenthetical aside (write $11.7 million, not $11.7 million (USD 9 million)), a comparison hedge (write 310, not more than 310), or extra coordinated items that were not asked for. \
+- When the question already names the kind of thing asked for (what season, which river, which empire, what century, which brand), do not repeat that noun after the value: write quaternary, not quaternary period; Verdan, not Verdan province; Kestrel, not Kestrel vessel. \
+- Keep punctuation and spelling exactly as the source prints them (an ampersand stays an ampersand; a street number stays a number). \
 Omit that line only when you say that you do not know.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
@@ -288,6 +288,31 @@ async fn rerank_merged(
     }
 }
 
+/// Raises each result's rerank score to the best step-query score that found its chunk and sorts
+/// stably by score. The original question often paraphrases an intermediate entity the step query
+/// names outright (a bridge question's second hop), so the original-question rerank scores the
+/// answering document low; a document highly relevant to any sub-question is relevant to the
+/// multi-hop question, so it keeps the stronger of the two scores.
+fn promote_step_scores(
+    mut results: Vec<QueryResult>,
+    step_best: &HashMap<Uuid, f32>,
+) -> Vec<QueryResult> {
+    for r in &mut results {
+        if let Some(&step_score) = step_best.get(&r.chunk_id)
+            && r.scores.rerank.is_none_or(|cur| step_score > cur)
+        {
+            r.scores.rerank = Some(step_score);
+        }
+    }
+    results.sort_by(|a, b| {
+        b.scores
+            .rerank
+            .unwrap_or(f32::MIN)
+            .total_cmp(&a.scores.rerank.unwrap_or(f32::MIN))
+    });
+    results
+}
+
 /// Sets each result's rerank score from `scores` (one per result, in input order) and sorts by it,
 /// stably: equal scores keep the merged order.
 fn apply_rerank_scores(mut results: Vec<QueryResult>, scores: &[f32]) -> Vec<QueryResult> {
@@ -419,22 +444,26 @@ const SHORT_ANSWER_EXTRACT_PROMPT: &str = "You extract the short answer span for
 numbered sources and an answer written from them. Output ONLY the span, copied verbatim from the \
 sources, with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when \
 the answer says the sources do not contain it. The answer text only tells you which fact is \
-wanted: find the phrase for it in the SOURCES and copy that phrase. Follow these rules: \
-- Output the shortest contiguous phrase from the source that completely answers the question — a \
-name, a date, a number, yes/no, or a short noun phrase; never a clause or a descriptive sentence. \
-- Use the commonly used name, and drop generic category words, legal suffixes and trailing \
-qualifiers the question already supplies or does not ask for: which province -> Verdan, not Verdan \
-province; which vessel -> Kestrel, not Kestrel vessel; which company -> Northwind, not Northwind \
-Railway Company; how many -> 310, not more than 310; how long -> 9 hectares, not nearly 9 \
-hectares; what dollar amount -> $11.7 million, not $11.7 million (USD 9 million). \
-- For a person write the name without middle names, honorific titles, quoted nicknames or \
-post-nominal letters: write Mirelle Thorne, not Mirelle Danika Thorne. \
-- Do not include a leading verb, pronoun or preposition (output multiple honours, not They \
-received multiple honours), anything in parentheses, a comparison hedge (more than, nearly, \
-about, around, approximately, up to, at least), a leading location qualifier (downtown, the \
-corner of), or extra coordinated items that were not asked for. \
-- Keep a unit the question asks for (9 hectares) and keep punctuation and spelling exactly as the \
-source prints them (an ampersand stays an ampersand; an abbreviation like 5th stays 5th).";
+wanted: find the exact phrase for it in the SOURCES and copy that phrase. Follow these rules: \
+- Copy the source sentence's full noun phrase for the answer, with the modifiers the source gives \
+it: a person's full given name as the source first states it (no honorifics, post-nominal letters \
+or quoted nicknames), an organisation's full name (including a legal suffix such as Ltd. or the \
+words Football Club), a full place name (including state or country), a quantity with its unit \
+(e.g. 14 crates, 9 hectares), and the head noun the source uses (e.g. Tarragon-class ferry, the \
+Quiet Harbour initiative, multiple honours). \
+- Prefer the source's own form over the answer's shorthand: write Mirelle Danika Thorne, not \
+Miri Thorne; write Veyra & Lonn, not Veyra and Lonn; write 3187 Halcyon Row, not 3187 Halcyon \
+Road. Do not substitute a synonym or alternative name. \
+- Do not include a leading verb, pronoun or preposition (output multiple honours, not They received \
+multiple honours), anything in parentheses (output Northwind Railway Company, not Northwind \
+Railway Company (NRC)), a comparison hedge before a number (output 9 hectares, not nearly 9 \
+hectares; output 310, not more than 310), or extra coordinated items or other names that were \
+not asked for. \
+- When the question already names the kind of thing asked for, do not repeat that noun after the \
+value: which province -> Verdan; which vessel -> Tarragon; what era -> quaternary; which \
+pigment -> ochre. \
+- Keep punctuation and spelling exactly as the source prints them (an ampersand stays an \
+ampersand; an abbreviation like 5th stays 5th).";
 /// Output budget of the span-extraction call: one short span plus a label at most.
 const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
@@ -1038,6 +1067,7 @@ impl Engine {
                     let mut merged = prepared.resp.results.clone();
                     let original_len = merged.len();
                     let mut leaves_used = prepared.resp.routing.leaves.clone();
+                    let mut step_best: HashMap<Uuid, f32> = HashMap::new();
                     for step in &plan.steps {
                         let mut sub = prepared.query.clone();
                         sub.query = step.question.clone();
@@ -1052,6 +1082,14 @@ impl Engine {
                                 for leaf in &r.routing.leaves {
                                     if !leaves_used.contains(leaf) {
                                         leaves_used.push(*leaf);
+                                    }
+                                }
+                                for hit in &r.results {
+                                    if let Some(score) = hit.scores.rerank {
+                                        let entry = step_best.entry(hit.chunk_id).or_insert(score);
+                                        if score > *entry {
+                                            *entry = score;
+                                        }
                                     }
                                 }
                                 let (next, added) =
@@ -1075,6 +1113,7 @@ impl Engine {
                     // their precedence order.
                     if merged.len() != original_len {
                         merged = rerank_merged(&prepared.inf, &prepared.question, merged).await;
+                        merged = promote_step_scores(merged, &step_best);
                         if prepared.expand_documents {
                             match self.expand_document_evidence(tenant, merged.clone()).await {
                                 Ok(expanded) => merged = expanded,
@@ -1710,6 +1749,30 @@ mod tests {
     }
 
     #[test]
+    fn step_scores_promote_a_step_retrieved_document_over_the_original_rerank() {
+        let first = chunk_of(Uuid::now_v7(), "first retrieval", 0, &["x"]);
+        let second_hop = chunk_of(Uuid::now_v7(), "step second hop", 0, &["x"]);
+        let (first_id, second_id) = (first.document_id, second_hop.document_id);
+        // The original-question rerank favors the first-hop document; the step query scored the
+        // second-hop document high on its own sub-question.
+        let reranked = apply_rerank_scores(vec![first.clone(), second_hop.clone()], &[0.80, 0.10]);
+        assert_eq!(reranked[0].document_id, first_id);
+        let mut step_best = HashMap::new();
+        step_best.insert(second_hop.chunk_id, 0.9);
+        let promoted = promote_step_scores(reranked, &step_best);
+        assert_eq!(promoted[0].document_id, second_id);
+        assert_eq!(promoted[0].scores.rerank, Some(0.9));
+        assert_eq!(promoted[1].document_id, first_id);
+        assert_eq!(promoted[1].scores.rerank, Some(0.80));
+        // A lower step score never weakens the original question's score.
+        let mut low = HashMap::new();
+        low.insert(second_hop.chunk_id, 0.05);
+        let kept = promote_step_scores(promoted, &low);
+        assert_eq!(kept[0].document_id, second_id);
+        assert_eq!(kept[0].scores.rerank, Some(0.9));
+    }
+
+    #[test]
     fn apply_rerank_scores_keeps_order_on_equal_scores_and_length_mismatch() {
         let mut a = chunk_of(Uuid::now_v7(), "a", 0, &["x"]);
         let mut b = chunk_of(Uuid::now_v7(), "b", 0, &["x"]);
@@ -1803,10 +1866,10 @@ mod tests {
     fn system_prompt_states_the_span_conventions() {
         let prompt = system_prompt(None, false);
         for needle in [
-            "shortest contiguous phrase from the source",
-            "without middle names, honorific titles, quoted nicknames or post-nominal letters",
+            "full noun phrase for the answer",
+            "no honorifics, post-nominal letters or quoted nicknames",
             "write multiple honours, not They received multiple honours",
-            "write Verdan, not Verdan province",
+            "write quaternary, not quaternary period",
             "an ampersand stays an ampersand",
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}");
@@ -1817,11 +1880,11 @@ mod tests {
     fn extraction_prompt_prefers_the_sources_full_form() {
         for needle in [
             "copied verbatim from the sources",
-            "find the phrase for it in the SOURCES and copy that phrase",
-            "write Mirelle Thorne, not Mirelle Danika Thorne",
-            "which province -> Verdan, not Verdan province",
-            "which company -> Northwind, not Northwind Railway Company",
-            "$11.7 million, not $11.7 million (USD 9 million)",
+            "find the exact phrase for it in the SOURCES and copy that phrase",
+            "Mirelle Danika Thorne, not Miri Thorne",
+            "which province -> Verdan",
+            "output Northwind Railway Company, not Northwind Railway Company (NRC)",
+            "output 9 hectares, not nearly 9 hectares",
         ] {
             assert!(
                 SHORT_ANSWER_EXTRACT_PROMPT.contains(needle),
