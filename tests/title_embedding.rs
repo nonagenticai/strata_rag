@@ -345,3 +345,39 @@ async fn backfill_titles_fills_null_rows_and_is_idempotent() {
     assert_eq!(second.stores, 0);
     assert_eq!(second.skipped, 0);
 }
+
+#[tokio::test]
+async fn backfill_profiles_writes_halfvec_profile_and_refresh_is_idempotent() {
+    let (engine, db, leaf) = tree().await;
+    engine
+        .ingest(
+            tn(),
+            leaf,
+            "notes/profile.md".to_string(),
+            Some("Profile One".to_string()),
+            "alpha profile content about a quasar beacon",
+        )
+        .await
+        .expect("ingest");
+    let first = engine
+        .backfill_profiles(tn(), Some(leaf), 8, false)
+        .await
+        .expect("backfill profiles");
+    assert_eq!(first.documents, 1);
+    let stored: bool =
+        sqlx::query_scalar("SELECT profile_embedding IS NOT NULL FROM documents LIMIT 1")
+            .fetch_one(&db.pool)
+            .await
+            .expect("read profile embedding flag");
+    assert!(stored, "profile vector written");
+    let second = engine
+        .backfill_profiles(tn(), Some(leaf), 8, false)
+        .await
+        .expect("second backfill");
+    assert_eq!(second.documents, 0, "only NULL profiles are touched");
+    let refreshed = engine
+        .backfill_profiles(tn(), Some(leaf), 8, true)
+        .await
+        .expect("refresh profiles");
+    assert_eq!(refreshed.documents, 1);
+}
