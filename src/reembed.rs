@@ -391,6 +391,15 @@ impl Engine {
             .execute(&mut *tx)
             .await?;
         }
+        // Document profile vectors live in the same embedding space as chunks/titles; a model
+        // switch leaves them in the old space, so clear them until `backfill-profiles` reruns.
+        sqlx::query(
+            "UPDATE documents SET profile_text = NULL, profile_embedding = NULL \
+             WHERE store_id = ANY($1) AND profile_embedding IS NOT NULL",
+        )
+        .bind(member_ids.as_slice())
+        .execute(&mut *tx)
+        .await?;
         if u64::try_from(staged_titles).unwrap_or(u64::MAX) != updated_titles {
             return Err(changed_meanwhile(format!(
                 "the document titles under {root}"

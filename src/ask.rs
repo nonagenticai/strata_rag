@@ -74,6 +74,7 @@ Omit that line only when you say that you do not know.";
 /// correctness is binary, so the answer must commit to exact values and cover every subpart.
 const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
 Each source is one document and may hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
+Cite only the sources that directly support a fact in your answer; do not cite unrelated, duplicate or merely background documents. \
 Do not use outside knowledge. \
 Lead with the direct answer and the exact values, identifiers, names, numbers, dates and configuration keys the question asks for. \
 Then address every part of the question in order; do not omit a requested item, threshold, condition or exception, and check all sources when the question asks for all, every or a list. \
@@ -87,10 +88,11 @@ Answer decisively and do not end by promising to check or verify further.";
 const SPAN_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
 Cite the source of every statement with its number in square brackets, like [1] or [2]. Do not use outside knowledge. \
 If the sources do not contain the answer, say that you do not know. \
-Answer in one concise sentence. Then end with one final line of exactly this form: Short answer: <minimal answer span>. \
+Answer in one concise sentence. Then end with one final line of exactly this form: Short answer: <answer span>. \
 The span is only the answer itself — an entity name, a date, a number, or yes/no — with no citation markers and no full sentence. \
 Copy the span verbatim from the source text, using the exact surface form the source gives for the answer. \
-Keep it minimal: do not add a category noun the question already names, a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or extra modifiers that are not needed to identify the answer. \
+Do not shorten a name, place, date, range or quantity that the source gives in full: for a person include all given names and any post-nominal letters the source states; for a place include the full place name with state/country if given; for a date or range include the full expression and its preposition; for a quantity include its unit and qualifier. \
+Do not add a category noun the question already names, a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or explanatory words absent from the source. \
 For a comparison asking which of two things is older, larger, more recent or otherwise preferred, answer with the winning entity, attribute or lowercase yes/no that the question asks for.";
 
 /// Appended to `SYSTEM_PROMPT` when platform sources are among the sources (spec
@@ -538,15 +540,18 @@ ampersand; an abbreviation like 5th stays 5th).";
 /// Minimal-span extraction prompt for the span answer mode (HotpotQA): unlike the legacy ERB
 /// "full noun phrase" rules, this asks for the shortest exact answer span and rejects extra
 /// category words, hedges and explanatory sentences.
-const SPAN_EXTRACT_PROMPT: &str = "You extract the minimal short answer span for a question from \
+const SPAN_EXTRACT_PROMPT: &str = "You extract the short answer span for a question from \
 numbered sources and an answer written from them. Output ONLY the span, copied verbatim from the \
 sources, with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when \
-the answer says the sources do not contain it. Prefer the shortest exact word or phrase that \
-answers the question: an entity name, a date, a number, or yes/no. Do not add a category noun the \
-question already names, a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or \
-extra modifiers not needed to identify the answer. For a comparison question, output the winning \
-entity or lowercase yes/no the question asks for. Keep the source's surface spelling and \
-punctuation.";
+the answer says the sources do not contain it. Use the exact word or phrase that answers the \
+question: an entity name, a date, a number, or yes/no. Do not shorten a name, place, date, range or \
+quantity that the source gives in full: for a person include all given names and any post-nominal \
+letters the source states; for a place include the full place name with state/country if given; for \
+a date or range include the full expression and its preposition; for a quantity include its unit and \
+qualifier. Do not add a category noun the question already names, a leading verb, pronoun or \
+preposition, a parenthetical aside, a hedge, or explanatory words absent from the source. For a \
+comparison question, output the winning entity or lowercase yes/no the question asks for. Keep \
+the source's surface spelling and punctuation.";
 
 /// Output budget of the span-extraction call: one short span plus a label at most.
 const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
@@ -1424,7 +1429,7 @@ mod tests {
         let synthesis = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
         let span = build_prompt_mode(AnswerMode::Span, "q?", &rs, None);
         assert!(synthesis[0].content.contains("governing/current value"));
-        assert!(span[0].content.contains("minimal answer span"));
+        assert!(span[0].content.contains("post-nominal letters"));
         assert_ne!(synthesis[0].content, span[0].content);
     }
 

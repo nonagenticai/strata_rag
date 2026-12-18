@@ -67,7 +67,7 @@ const MAX_PAIR_QUERIES: usize = 3;
 /// Rows each expansion query's title-lexical list may contribute to fusion.
 const TITLE_QUERY_LIST_LIMIT: i64 = 128;
 /// Distinct candidate documents screened by the optional listwise LLM selector.
-const LLM_RERANK_DOCS: usize = 600;
+const LLM_RERANK_DOCS: usize = 200;
 /// Documents per screening call; larger shortlists are screened in concurrent batches.
 const LLM_RERANK_BATCH_DOCS: usize = 200;
 /// Longest evidence excerpt per document in one screening batch prompt. Measured on the ERB
