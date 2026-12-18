@@ -279,7 +279,7 @@ async fn rerank_merged(
             },
         )
         .collect();
-    match inf.rerank(question.to_string(), passages).await {
+    match crate::search::rerank_batched(inf, question, &passages).await {
         Ok(scores) => apply_rerank_scores(results, &scores),
         Err(e) => {
             tracing::warn!(error = %e, "multi-hop merge rerank failed; keeping the merged order");
@@ -820,7 +820,7 @@ impl Engine {
         let mut have: HashSet<(Uuid, i32)> = HashSet::new();
         let mut chars: usize = 0;
         for r in &results {
-            chars = chars.saturating_add(r.text.len());
+            chars = chars.saturating_add(r.text.chars().count());
             have.insert((r.document_id, r.ord));
             if seen_documents.insert(r.document_id) {
                 document_ids.push(r.document_id);
@@ -833,38 +833,53 @@ impl Engine {
         };
         let fetched =
             crate::db::search::fetch_document_chunks(&self.pool, owners, &document_ids).await?;
+        // fetch_document_chunks orders by document_id, ord; regroup in result rank order so the
+        // budget is spent on the highest-ranked documents first, and keep each document's added
+        // chunks a contiguous prefix (a chunk that does not fit ends that document's expansion
+        // rather than letting a later, smaller chunk leave a gap).
+        let mut by_document: HashMap<Uuid, Vec<crate::db::search::ChunkText>> = HashMap::new();
         for c in fetched {
-            if !have.insert((c.document_id, c.ord)) {
-                continue;
-            }
-            let Some(t) = templates.get(&c.document_id) else {
+            by_document.entry(c.document_id).or_default().push(c);
+        }
+        for document_id in &document_ids {
+            let Some(mut chunks) = by_document.remove(document_id) else {
                 continue;
             };
-            if chars.saturating_add(c.text.len()) > self.cfg.ask_document_context_max_chars {
-                continue;
+            chunks.sort_by_key(|c| (c.ord, c.chunk_id));
+            for c in chunks {
+                if !have.insert((c.document_id, c.ord)) {
+                    continue;
+                }
+                let Some(t) = templates.get(&c.document_id) else {
+                    continue;
+                };
+                let len = c.text.chars().count();
+                if chars.saturating_add(len) > self.cfg.ask_document_context_max_chars {
+                    break;
+                }
+                chars = chars.saturating_add(len);
+                results.push(QueryResult {
+                    chunk_id: c.chunk_id,
+                    document_id: c.document_id,
+                    store_path: t.store_path.clone(),
+                    layer: t.layer,
+                    pack: t.pack.clone(),
+                    ord: c.ord,
+                    text: c.text,
+                    page_start: c.page_start,
+                    page_end: c.page_end,
+                    source: c.source,
+                    title: c.title,
+                    scores: Scores {
+                        dense: None,
+                        lexical: None,
+                        rerank: None,
+                    },
+                    source_id: c.source_id,
+                    source_run: c.source_run,
+                    metadata: c.metadata,
+                });
             }
-            chars = chars.saturating_add(c.text.len());
-            results.push(QueryResult {
-                chunk_id: c.chunk_id,
-                document_id: c.document_id,
-                store_path: t.store_path.clone(),
-                layer: t.layer,
-                pack: t.pack.clone(),
-                ord: c.ord,
-                text: c.text,
-                page_start: c.page_start,
-                page_end: c.page_end,
-                source: c.source,
-                title: c.title,
-                scores: Scores {
-                    dense: None,
-                    lexical: None,
-                    rerank: None,
-                },
-                source_id: c.source_id,
-                source_run: c.source_run,
-                metadata: c.metadata,
-            });
         }
         Ok(results)
     }

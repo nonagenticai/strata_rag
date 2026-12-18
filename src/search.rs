@@ -1616,7 +1616,7 @@ pub fn search_budget(
 /// Scores every passage, splitting a budget wider than `RERANK_BATCH_SIZE` into bounded provider
 /// calls (at most `RERANK_BATCH_CONCURRENCY` in flight, input order preserved). A budget within
 /// one batch is exactly the single pre-existing `inf.rerank` call.
-async fn rerank_batched(
+pub(crate) async fn rerank_batched(
     inf: &InferenceHandle,
     query: &str,
     passages: &[String],
