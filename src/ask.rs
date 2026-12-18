@@ -1781,7 +1781,7 @@ mod tests {
     fn parse_extracted_span_tidies_parentheticals_hedges_and_empty_spans() {
         assert_eq!(
             parse_extracted_span("Northwind Broadcasting Company (NBC)").as_deref(),
-            Some("National Broadcasting Company")
+            Some("Northwind Broadcasting Company")
         );
         assert_eq!(
             parse_extracted_span("more than 310").as_deref(),
