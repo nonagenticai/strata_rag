@@ -352,13 +352,14 @@ def test_collision_falls_back_to_document_id_inverse(tmp_path: Path) -> None:
         body = json.loads(request.content)
         target = gold_dsid if body["query"] == row["question"] else other_dsid
         if target == other_dsid:
-            # no source_id in this reply: the inverse document_id -> dsids must credit it
+            # the server stores the first ingest's source_id for a deduplicated document; the
+            # inverse document_id -> dsids must still credit the collided gold dsid
             return httpx.Response(
                 200,
                 json={
                     "answer": "Second [1].",
                     "citations": ["c1"],
-                    "results": [{"chunk_id": "c1", "document_id": "doc-1"}],
+                    "results": [{"chunk_id": "c1", "document_id": "doc-1", "source_id": gold_dsid}],
                     "timings_ms": {"total": 1, "generate": 1},
                 },
             )

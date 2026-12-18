@@ -14,7 +14,7 @@ use crate::db::search::{
     ChunkFilter, ChunkText, DEFAULT_EF_SEARCH, DEFAULT_EXACT_SCAN_MAX_CHUNKS, DensePath, Owners,
     choose_dense_path, dense_global_search, dense_search_path, exact_buckets, fetch_chunks,
     leaf_chunk_counts, leaf_set_chunks, lexical_cascade_search, lexical_pair_search,
-    lexical_search, lexical_stem_search, title_dense_search, title_lexical_search,
+    lexical_search, lexical_stem_search, title_dense_search_ef, title_lexical_search,
     title_phrase_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
@@ -748,6 +748,22 @@ pub async fn search_groups_ef_with_pool(
     for (c, s) in candidates.iter_mut().zip(scores) {
         c.scores.rerank = Some(s);
     }
+    // The candidate order before the rerank sort is the retrieval order: per-list quota heads
+    // round-robin (every dense rewrite, lexical, title, title-dense, pair and phrase list's best
+    // rows) followed by the fused tail. Keep it for document-level refinement: a document found
+    // through a summary/header chunk can rank poorly on that one chunk while another chunk of
+    // the same document answers the question, and the retrieval position is what places it in
+    // the refinement window.
+    let retrieval_doc_order: Vec<Uuid> = {
+        let mut seen: HashSet<Uuid> = HashSet::new();
+        candidates
+            .iter()
+            .filter_map(|c| {
+                seen.insert(c.chunk.document_id)
+                    .then_some(c.chunk.document_id)
+            })
+            .collect()
+    };
     // stable: rerank ties keep RRF order; the un-reranked tail is untouched
     candidates[..n_rerank].sort_by(|a, b| {
         let (a, b) = (
@@ -757,8 +773,17 @@ pub async fn search_groups_ef_with_pool(
         b.total_cmp(&a)
     });
     if doc_rerank.enabled && doc_rerank.docs > 0 && doc_rerank.chunks_per_doc > 1 {
-        candidates =
-            doc_rerank_refine(pool, owners, inf, q_text, candidates, prec, doc_rerank).await;
+        candidates = doc_rerank_refine(
+            pool,
+            owners,
+            inf,
+            q_text,
+            candidates,
+            prec,
+            doc_rerank,
+            &retrieval_doc_order,
+        )
+        .await;
     }
     // Relevance cutoff (`min_rerank_score`): drop candidates below the threshold (and the
     // un-reranked tail) after the document refinement, before the top_k cut, so `top_k` is a
@@ -872,11 +897,39 @@ fn rerank_passage(title: Option<&str>, text: &str) -> String {
     }
 }
 
-/// Document-level rerank refinement (see [`DocRerankOpts`]): for the top `docs` documents by their
-/// current best-chunk rerank score, fetch the document's chunks, cross-encode up to
-/// `chunks_per_doc` chunks of it in total (the ones already scored count toward the cap), add the
-/// newly scored chunks to `candidates`, and leave `candidates` in chunk-score order. Fail-soft: a
-/// failed fetch or rerank call logs a warning and keeps the chunk-level result unchanged.
+/// The documents one refinement pass re-scores: the first `docs` by retrieval order (per-list
+/// quota and fused order before the chunk-score sort) union the top `docs` by current best-chunk
+/// rerank score, de-duplicated and capped at `2 * docs`. Retrieval order keeps a document whose
+/// first candidate chunk is a summary/header (low rerank score) in the window, so its answering
+/// chunk can be scored; rerank order keeps the chunk-level winners refined.
+fn refine_doc_ids(
+    retrieval_doc_order: &[Uuid],
+    ranked_docs: &[(Uuid, f32)],
+    docs: usize,
+) -> Vec<Uuid> {
+    let mut doc_ids: Vec<Uuid> = Vec::with_capacity(docs.saturating_mul(2));
+    let mut selected: HashSet<Uuid> = HashSet::new();
+    for id in retrieval_doc_order.iter().take(docs) {
+        if selected.insert(*id) {
+            doc_ids.push(*id);
+        }
+    }
+    for (id, _) in ranked_docs.iter().take(docs) {
+        if selected.insert(*id) {
+            doc_ids.push(*id);
+        }
+    }
+    doc_ids
+}
+
+/// Document-level rerank refinement (see [`DocRerankOpts`]): for the top `docs` documents by
+/// retrieval position (`retrieval_doc_order`, the per-list quota and fused order before the
+/// chunk-score sort) union the top `docs` documents by current best-chunk rerank score, fetch the
+/// document's chunks, cross-encode up to `chunks_per_doc` chunks of it in total (the ones already
+/// scored count toward the cap), add the newly scored chunks to `candidates`, and leave
+/// `candidates` in chunk-score order. Fail-soft: a failed fetch or rerank call logs a warning and
+/// keeps the chunk-level result unchanged.
+#[allow(clippy::too_many_arguments)]
 async fn doc_rerank_refine(
     pool: &sqlx::PgPool,
     owners: Owners,
@@ -885,6 +938,7 @@ async fn doc_rerank_refine(
     mut candidates: Vec<ScoredChunk>,
     prec: Option<&Precedence>,
     opts: DocRerankOpts,
+    retrieval_doc_order: &[Uuid],
 ) -> Vec<ScoredChunk> {
     let mut best_by_doc: HashMap<Uuid, f32> = HashMap::new();
     for c in &candidates {
@@ -899,11 +953,7 @@ async fn doc_rerank_refine(
     }
     let mut ranked_docs: Vec<(Uuid, f32)> = best_by_doc.into_iter().collect();
     ranked_docs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let doc_ids: Vec<Uuid> = ranked_docs
-        .into_iter()
-        .take(opts.docs)
-        .map(|(id, _)| id)
-        .collect();
+    let doc_ids = refine_doc_ids(retrieval_doc_order, &ranked_docs, opts.docs);
     if doc_ids.is_empty() {
         return candidates;
     }
@@ -917,19 +967,22 @@ async fn doc_rerank_refine(
             return candidates;
         }
     };
-    // Every chunk already in `candidates` (scored or in the un-reranked tail) is skipped so a
-    // chunk can never appear twice in the candidate list; only already-SCORED chunks count
-    // toward the per-document cap.
-    let mut already_present: HashSet<Uuid> = candidates.iter().map(|c| c.chunk.chunk_id).collect();
+    // Only already-SCORED chunks are skipped; an un-scored chunk of a refined document that sits
+    // in the un-reranked tail is scored in place (never duplicated). Only already-SCORED chunks
+    // count toward the per-document cap.
+    let mut already_scored: HashSet<Uuid> = HashSet::new();
+    let mut position: HashMap<Uuid, usize> = HashMap::new();
     let mut scored_per_doc: HashMap<Uuid, usize> = HashMap::new();
-    for c in &candidates {
+    for (i, c) in candidates.iter().enumerate() {
+        position.entry(c.chunk.chunk_id).or_insert(i);
         if c.scores.rerank.is_some() {
+            already_scored.insert(c.chunk.chunk_id);
             *scored_per_doc.entry(c.chunk.document_id).or_insert(0) += 1;
         }
     }
     let mut to_score: Vec<ChunkText> = Vec::new();
     for chunk in fetched {
-        if already_present.contains(&chunk.chunk_id) {
+        if already_scored.contains(&chunk.chunk_id) {
             continue;
         }
         let n = scored_per_doc.entry(chunk.document_id).or_insert(0);
@@ -937,7 +990,7 @@ async fn doc_rerank_refine(
             continue;
         }
         *n += 1;
-        already_present.insert(chunk.chunk_id);
+        already_scored.insert(chunk.chunk_id);
         to_score.push(chunk);
     }
     if to_score.is_empty() {
@@ -966,6 +1019,10 @@ async fn doc_rerank_refine(
         }
     };
     for (chunk, score) in to_score.into_iter().zip(scores) {
+        if let Some(&idx) = position.get(&chunk.chunk_id) {
+            candidates[idx].scores.rerank = Some(score);
+            continue;
+        }
         let layer = owners.layer_of(chunk.owner);
         if prec.is_some_and(|p| {
             layer == Layer::Platform && precedence::shadowed(&chunk.topic_keys, &p.shadow)
@@ -1311,7 +1368,15 @@ async fn search_pass(
     };
     // Document-title dense list(s): each embedding-model group's original query vector against its
     // leaves' `documents.title_embedding` (migration 0036). Empty lists are dropped.
-    let title_dense_fut = title_dense_lists(pool, owners, groups, title_limit, filter);
+    let title_dense_fut = title_dense_lists(
+        pool,
+        owners,
+        groups,
+        title_limit,
+        filter,
+        ef_search,
+        overfetch_factor,
+    );
     // Expansion search queries become selective pair-AND lexical lists on a large corpus.
     let pair_limit = limit.min(PAIR_LIST_LIMIT as i64);
     let pair_lists_fut = async {
@@ -1549,7 +1614,7 @@ fn phrase_queries(text: &str) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .map(|w| w.to_lowercase())
         .collect();
-    let mut out: Vec<String> = Vec::new();
+    let mut candidates: Vec<(usize, String)> = Vec::new();
     for pair in words.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
         if a.len() < 2
@@ -1560,14 +1625,15 @@ fn phrase_queries(text: &str) -> Vec<String> {
             continue;
         }
         let phrase = format!("'{a}' <-> '{b}'");
-        if !out.contains(&phrase) {
-            out.push(phrase);
-            if out.len() >= 12 {
-                break;
-            }
+        if !candidates.iter().any(|(_, p)| *p == phrase) {
+            candidates.push((a.chars().count() + b.chars().count(), phrase));
         }
     }
-    out
+    // Prefer the longest content bigrams wherever they sit in the question: a long ERB question
+    // puts the entity/product phrase late, and the first 12 positional bigrams were often generic
+    // wording ("recent change", "default pass") that match thousands of titles.
+    candidates.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
+    candidates.into_iter().take(12).map(|(_, p)| p).collect()
 }
 
 /// One title-dense list per embedding-model group and query vector (the question plus every
@@ -1580,19 +1646,47 @@ async fn title_dense_lists(
     groups: &[DenseGroup<'_>],
     limit: i64,
     filter: &ChunkFilter,
+    ef_search: u32,
+    overfetch_factor: i64,
 ) -> Result<Vec<Vec<(Uuid, f32)>>> {
-    let mut lists = Vec::new();
-    // Sequential: one small HNSW query per vector; parallelising all seven variants exhausted
-    // the connection pool under concurrent ask traffic.
-    for g in groups {
-        for q_vec in g.q_vecs {
-            let list = title_dense_search(pool, owners, g.leaves, q_vec, limit, filter).await?;
-            if !list.is_empty() {
-                lists.push(list);
-            }
-        }
+    // Bounded concurrency (4): the 10 expansion vectors used to run one after another (~40
+    // sequential transactions dominated flat-search latency), while launching all of them at once
+    // exhausted the connection pool under concurrent ask traffic. Chunked `try_join_all` (not a
+    // buffered stream: its closure does not satisfy the higher-ranked `Send` bound of API callers).
+    let queries: Vec<(&[Uuid], &[f32])> = groups
+        .iter()
+        .flat_map(|g| g.q_vecs.iter().map(move |q| (g.leaves, q.as_slice())))
+        .collect();
+    let mut indexed: Vec<(usize, Vec<(Uuid, f32)>)> = Vec::with_capacity(queries.len());
+    for (chunk_start, chunk) in queries.chunks(4).enumerate() {
+        let part = futures_util::future::try_join_all(chunk.iter().enumerate().map(
+            |(j, (leaves, q_vec))| {
+                let i = chunk_start * 4 + j;
+                async move {
+                    let list = title_dense_search_ef(
+                        pool,
+                        owners,
+                        leaves,
+                        q_vec,
+                        limit,
+                        filter,
+                        ef_search,
+                        overfetch_factor,
+                    )
+                    .await?;
+                    Ok::<_, StrataError>((i, list))
+                }
+            },
+        ))
+        .await?;
+        indexed.extend(part);
     }
-    Ok(lists)
+    indexed.sort_by_key(|(i, _)| *i);
+    Ok(indexed
+        .into_iter()
+        .map(|(_, list)| list)
+        .filter(|l| !l.is_empty())
+        .collect())
 }
 
 /// The rerank budget and candidate pool of one search: `(rerank_budget, candidate_pool)`.
@@ -1616,7 +1710,7 @@ pub fn search_budget(
 /// Scores every passage, splitting a budget wider than `RERANK_BATCH_SIZE` into bounded provider
 /// calls (at most `RERANK_BATCH_CONCURRENCY` in flight, input order preserved). A budget within
 /// one batch is exactly the single pre-existing `inf.rerank` call.
-async fn rerank_batched(
+pub(crate) async fn rerank_batched(
     inf: &InferenceHandle,
     query: &str,
     passages: &[String],
@@ -2016,5 +2110,18 @@ mod tests {
             "the value equal to the cutoff is kept"
         );
         assert!(retain_min_rerank(candidates, 0.95).is_empty());
+    }
+
+    #[test]
+    fn refine_doc_ids_takes_retrieval_order_heads_and_rerank_heads() {
+        // Retrieval order: doc 1 found through a weak summary chunk, doc 2, doc 3, doc 4.
+        let retrieval = vec![id(1), id(2), id(3), id(4)];
+        // Rerank order: doc 2 (0.9), doc 3 (0.8), doc 5 (0.7).
+        let ranked = vec![(id(2), 0.9), (id(3), 0.8), (id(5), 0.7)];
+        let picked = refine_doc_ids(&retrieval, &ranked, 2);
+        // retrieval head: 1, 2; rerank head (top 2): 2, 3; doc 1 stays despite not being a rerank
+        // winner, and duplicate doc 2 is not repeated.
+        assert_eq!(picked, vec![id(1), id(2), id(3)]);
+        assert_eq!(refine_doc_ids(&retrieval, &ranked, 0), Vec::<Uuid>::new());
     }
 }

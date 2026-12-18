@@ -136,7 +136,7 @@ async def score(
     )
     row["f1"] = best_f1
     row["f1_ceiling"] = best_ceiling
-    row["f1_attainment"] = metrics.token_f1_attainment(answer, best_alias)
+    row["f1_attainment"] = metrics.token_f1_attainment(scored, best_alias)
 
     if judge is not None:
         # Only a TRUE abstention short-circuits the judge. Forcing

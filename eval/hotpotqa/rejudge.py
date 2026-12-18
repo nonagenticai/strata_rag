@@ -2,6 +2,7 @@
 
     STRATA_BENCH_JUDGE_PROTOCOL=vllm uv run python rejudge.py runs/leaf-embed
     uv run python rejudge.py runs/leaf-embed --no-judge   # abstention + token metrics only
+    uv run python rejudge.py runs/n150 --data data/n150.jsonl   # non-default fixture
 
 Reads ``answers.jsonl`` (the answer text) and ``results.jsonl`` (``n_citations`` and every
 retrieval/latency field), recomputes ``abstained`` / ``abstain_reason`` with
@@ -76,13 +77,25 @@ def _moved(old: object, new: object) -> bool:
 
 
 async def rescore_row(
-    row: dict[str, Any], ex: Example, answer: str, judge: Judge | None
+    row: dict[str, Any],
+    ex: Example,
+    answer: str,
+    judge: Judge | None,
+    *,
+    short_answer: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The re-scored row plus the token metrics that moved (must be empty)."""
     out = {k: v for k, v in row.items() if k not in JUDGE_FIELDS}
     abstained, reason = persisted(answer, int(row.get("n_citations") or 0))
     out["abstained"], out["abstain_reason"] = abstained, reason
-    scored = await qa.score(ex, answer, judge=judge, abstained=abstained, abstain_reason=reason)
+    scored = await qa.score(
+        ex,
+        answer,
+        judge=judge,
+        abstained=abstained,
+        abstain_reason=reason,
+        short_answer=short_answer,
+    )
     drift = [k for k in TOKEN_METRICS if k in row and k in scored and _moved(row[k], scored[k])]
     out.update(scored)
     if judge is not None and "judge_correct" not in out:
@@ -110,15 +123,20 @@ async def rejudge(
         ans = answers.get(eid)
         if ans is None or "answer" not in ans:
             raise RuntimeError(f"{run_dir}: no answer text for {eid}")
+        raw_short = ans.get("short_answer")
+        short = raw_short if isinstance(raw_short, str) and raw_short.strip() else None
         async with sem:
-            new, drift = await rescore_row(row, examples[eid], str(ans["answer"]), judge)
+            new, drift = await rescore_row(
+                row, examples[eid], str(ans["answer"]), judge, short_answer=short
+            )
         if drift:
             drifted[eid] = drift
         log(f"{run_dir.name} {i + 1}/{len(rows)} {eid} judge={new.get('judge_correct')}")
         return new
 
     new_rows = list(await asyncio.gather(*(one(i, r) for i, r in enumerate(rows))))
-    write_jsonl_atomic(run_dir / "results.jsonl", new_rows)
+    if not drifted:
+        write_jsonl_atomic(run_dir / "results.jsonl", new_rows)
     return {
         "n_rows": len(new_rows),
         "n_errors": sum(1 for r in new_rows if "error" in r),
@@ -156,7 +174,9 @@ async def main_async(args: argparse.Namespace) -> int:
     judge, http = make_judge(cfg) if cfg is not None else (None, None)
     try:
         for run_dir in args.runs:
-            stats = await rejudge(run_dir, judge=judge, concurrency=args.concurrency)
+            stats = await rejudge(
+                run_dir, judge=judge, concurrency=args.concurrency, data=args.data
+            )
             update_meta(run_dir, cfg, judge, stats)
             log(f"{run_dir}: {json.dumps(stats)}")
             if stats["token_metric_drift"]:
@@ -173,6 +193,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("runs", nargs="+", type=Path)
     ap.add_argument("--concurrency", type=int, default=1, choices=range(1, MAX_CONCURRENCY + 1))
     ap.add_argument("--no-judge", action="store_true", help="recompute abstention/token metrics")
+    ap.add_argument(
+        "--data",
+        type=Path,
+        default=DATA_FILE,
+        help="question fixture the run answered (default: the n=50 KAG set, data/n50.jsonl)",
+    )
     return asyncio.run(main_async(ap.parse_args(argv)))
 
 
