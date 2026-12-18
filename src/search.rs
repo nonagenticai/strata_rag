@@ -2119,9 +2119,9 @@ mod tests {
         // Rerank order: doc 2 (0.9), doc 3 (0.8), doc 5 (0.7).
         let ranked = vec![(id(2), 0.9), (id(3), 0.8), (id(5), 0.7)];
         let picked = refine_doc_ids(&retrieval, &ranked, 2);
-        // retrieval head: 1, 2; rerank head adds 3 and 5; doc 1 stays despite not being a rerank
+        // retrieval head: 1, 2; rerank head (top 2): 2, 3; doc 1 stays despite not being a rerank
         // winner, and duplicate doc 2 is not repeated.
-        assert_eq!(picked, vec![id(1), id(2), id(3), id(5)]);
+        assert_eq!(picked, vec![id(1), id(2), id(3)]);
         assert_eq!(refine_doc_ids(&retrieval, &ranked, 0), Vec::<Uuid>::new());
     }
 }
