@@ -235,3 +235,94 @@ async fn concurrent_batches_under_one_root_do_not_deadlock() {
     let root_view = engine.get_store(tn(), root).await.unwrap();
     assert!(root_view.chunk_count >= 24);
 }
+
+async fn stored_vectors(
+    pool: &sqlx::PgPool,
+    store: Uuid,
+    source_id: &str,
+) -> (Vec<String>, Option<String>) {
+    let chunks: Vec<String> = sqlx::query_scalar(
+        "SELECT c.embedding::text FROM chunks c JOIN documents d ON d.id = c.document_id \
+         WHERE c.store_id = $1 AND d.source_id = $2 ORDER BY c.ord",
+    )
+    .bind(store)
+    .bind(source_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let title: Option<String> = sqlx::query_scalar(
+        "SELECT title_embedding::text FROM documents WHERE store_id = $1 AND source_id = $2",
+    )
+    .bind(store)
+    .bind(source_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    .flatten();
+    (chunks, title)
+}
+
+#[tokio::test]
+async fn batch_embeddings_align_with_their_own_documents_across_a_multi_document_batch() {
+    let (engine, db) = test_engine().await;
+    let (root, single_leaf) = tree(&engine).await;
+    let batch_leaf = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "batch-leaf".to_string(),
+                description: "batch leaf".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    for (source, title, text) in [
+        ("alpha", "alpha title", "alpha body text one"),
+        ("beta", "beta title", "beta body text two"),
+    ] {
+        engine
+            .ingest(
+                tn(),
+                single_leaf,
+                source.to_string(),
+                Some(title.to_string()),
+                text,
+            )
+            .await
+            .unwrap();
+    }
+    engine
+        .ingest_batch(
+            tn(),
+            batch_leaf,
+            vec![
+                BatchDocument {
+                    source: "alpha".to_string(),
+                    title: Some("alpha title".to_string()),
+                    text: "alpha body text one".to_string(),
+                    tag: SourceTag::default(),
+                    knowledge: KnowledgeTag::default(),
+                },
+                BatchDocument {
+                    source: "beta".to_string(),
+                    title: Some("beta title".to_string()),
+                    text: "beta body text two".to_string(),
+                    tag: SourceTag::default(),
+                    knowledge: KnowledgeTag::default(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    for source in ["alpha", "beta"] {
+        let single = stored_vectors(&db.pool, single_leaf, source).await;
+        let batched = stored_vectors(&db.pool, batch_leaf, source).await;
+        assert_eq!(
+            batched, single,
+            "batch ingest must store the same chunk/title vectors as one-by-one ingest for {source}"
+        );
+    }
+}
