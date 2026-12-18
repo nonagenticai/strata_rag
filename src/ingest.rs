@@ -37,6 +37,29 @@ pub const TITLE_EMBED_MAX_CHARS: usize = 500;
 /// source label joined by a space, trimmed and cut to `TITLE_EMBED_MAX_CHARS` characters. A blank
 /// or absent title falls back to the source label alone; `None` when both are blank (no embed
 /// call; the document keeps a NULL vector and the title-dense search skips it).
+/// Longest document-profile embedding text, in chars. The profile gives the document-level
+/// dense index the title, source label and leading content so a semantic question can find a
+/// long document whose answering sentence is not in its title.
+pub const PROFILE_EMBED_MAX_CHARS: usize = 1200;
+
+/// The text embedded for `documents.profile_embedding`: title, source label and the leading
+/// content joined with newlines, whitespace-collapsed and cut to [`PROFILE_EMBED_MAX_CHARS`].
+/// Returns `None` when there is no title, source or content to embed.
+pub fn profile_embed_text(title: Option<&str>, source: &str, content: &str) -> Option<String> {
+    let body = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = format!(
+        "{}\n{}\n{}",
+        title.unwrap_or("").trim(),
+        source.trim(),
+        body
+    );
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(PROFILE_EMBED_MAX_CHARS).collect())
+}
+
 pub fn title_embed_text(title: Option<&str>, source: &str) -> Option<String> {
     let joined = format!("{} {}", title.unwrap_or(""), source);
     let trimmed = joined.trim();

@@ -326,6 +326,25 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::BackfillProfiles {
+            tenant: TenantArg { tenant },
+            store,
+            batch_size,
+            refresh,
+        } => {
+            let store_id = match store {
+                Some(r) => Some(resolve_store_ref(&engine.store_tree(tenant).await?, &r)?),
+                None => None,
+            };
+            let report = engine
+                .backfill_profiles(tenant, store_id, batch_size, refresh)
+                .await?;
+            println!(
+                "backfilled {} document profile(s) in {} store(s) ({} skipped)",
+                report.documents, report.stores, report.skipped
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::EnsureIndexes { drop_ivfflat } => {
             let pool = crate::db::connect_with(
                 &engine.cfg.database_url,
