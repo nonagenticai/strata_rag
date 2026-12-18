@@ -76,6 +76,11 @@ const LLM_RERANK_BATCH_DOCS: usize = 200;
 const LLM_RERANK_SCREEN_CHARS: usize = 240;
 /// Longest evidence excerpt per document in the final ordering prompt.
 const LLM_RERANK_SNIPPET_CHARS: usize = 520;
+/// Longest document title included in a selector excerpt. Some corpus documents carry a title of
+/// several thousand characters (measured: 325 of the 512 top title-lexical hits for an ERB question
+/// had titles over 1,000 chars, ~1.5M chars in all), which made one screening prompt ~100k tokens;
+/// collapsing whitespace and capping the title keeps the prompt bounded while retaining the head.
+const LLM_RERANK_TITLE_CHARS: usize = 140;
 /// Documents sent to the final ordering call (the union of batch picks is capped to this).
 const LLM_RERANK_FINAL_DOCS: usize = 30;
 /// Concurrent screening calls one search may have in flight. One: vLLM serves 3 concurrent 12k
@@ -732,7 +737,7 @@ pub async fn search_groups_ef_with_pool(
             let Some(best) = best_chunk.get(&c.chunk.document_id) else {
                 continue;
             };
-            let title = best.chunk.title.as_deref().unwrap_or("").trim();
+            let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
             let screen_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
             let full_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS);
             let with_title = |body: &str| {
@@ -907,6 +912,22 @@ pub async fn search_groups_ef_with_pool(
         },
         group_searches,
     ))
+}
+
+/// Collapse a title's whitespace to one line and cap it at `max_chars` characters with an
+/// ellipsis, so one anomalous long title cannot dominate a selector prompt.
+fn selector_title(title: Option<&str>, max_chars: usize) -> String {
+    let flat = title
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(max_chars).collect();
+    cut.push('…');
+    cut
 }
 
 /// One candidate document for the listwise LLM selector: its id plus the short screening excerpt
@@ -2467,6 +2488,17 @@ mod llm_snippet_tests {
         let long = "word ".repeat(100);
         let snippet = evidence_snippet(&long, "nothing matches here xyz", 40);
         assert!(snippet.chars().count() <= 42, "{}", snippet.chars().count());
+    }
+
+    #[test]
+    fn selector_title_collapses_whitespace_and_caps_long_titles() {
+        assert_eq!(selector_title(Some("  a\n  b  "), 20), "a b");
+        assert_eq!(selector_title(None, 20), "");
+        let long = "word ".repeat(100);
+        let capped = selector_title(Some(&long), 20);
+        assert_eq!(capped.chars().count(), 21);
+        assert!(capped.ends_with('…'));
+        assert!(selector_title(Some("short"), 20) == "short");
     }
 
     #[test]
