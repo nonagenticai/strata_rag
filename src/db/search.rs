@@ -738,7 +738,7 @@ pub async fn lexical_cascade_search(
         }
         // Stop once a useful pool is assembled; the union exists to rescue a tiny full-AND
         // hit, not to run every prefix level on a healthy query.
-        if merged.len() >= (limit as usize).min(64).max(1) {
+        if merged.len() >= (limit as usize).clamp(1, 64) {
             break;
         }
     }
