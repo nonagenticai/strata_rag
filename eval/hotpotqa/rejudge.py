@@ -135,7 +135,8 @@ async def rejudge(
         return new
 
     new_rows = list(await asyncio.gather(*(one(i, r) for i, r in enumerate(rows))))
-    write_jsonl_atomic(run_dir / "results.jsonl", new_rows)
+    if not drifted:
+        write_jsonl_atomic(run_dir / "results.jsonl", new_rows)
     return {
         "n_rows": len(new_rows),
         "n_errors": sum(1 for r in new_rows if "error" in r),

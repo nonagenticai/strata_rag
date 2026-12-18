@@ -371,32 +371,40 @@ def map_results_to_dsids(
 ) -> list[str]:
     """Map retrieved ``results[]`` (rank order) to unique ERB dsids.
 
-    ``results[].source_id`` is the dsid set on ingest and is preferred. For a server/result
-    without it, fall back to the ``document_id -> dsids`` inverse, preferring a not-yet-credited
-    gold dsid when a collision shares one document between several dsids. One document fills at
-    most one slot; chunks of the same document are deduplicated.
+    Strata deduplicates identical documents and stores the first ingest's ``source_id``, so a
+    ``document_id`` can stand for several collided dsids. Resolve every result through the
+    ``document_id -> dsids`` inverse first and prefer a not-yet-credited gold dsid for that
+    document; otherwise keep the server's ``source_id`` when it belongs to the document, then the
+    first uncredited dsid. Results without a mapped document fall back to ``source_id``. One
+    document fills at most one slot; chunks of the same document are deduplicated.
     """
     gold_set = set(gold)
     out: list[str] = []
     credited: set[str] = set()
     seen_docs: set[str] = set()
     for r in results:
-        src = r.get("source_id")
-        if isinstance(src, str) and src.strip():
-            dsid = src.strip()
-        else:
-            doc = str(r.get("document_id") or "")
-            if not doc or doc in seen_docs:
+        raw_src = r.get("source_id")
+        src = raw_src.strip() if isinstance(raw_src, str) and raw_src.strip() else None
+        doc = str(r.get("document_id") or "")
+        if doc:
+            if doc in seen_docs:
                 continue
             seen_docs.add(doc)
             dsids = index.sources.get(doc) or []
-            if not dsids:
-                dsid = f"doc:{doc}"
-            else:
-                dsid = next(
-                    (d for d in dsids if d in gold_set and d not in credited),
-                    dsids[0],
-                )
+        else:
+            dsids = []
+        if dsids:
+            dsid = next((d for d in dsids if d in gold_set and d not in credited), None)
+            if dsid is None and src in dsids and src not in credited:
+                dsid = src
+            if dsid is None:
+                dsid = next((d for d in dsids if d not in credited), dsids[0])
+        elif src is not None:
+            dsid = src
+        elif doc:
+            dsid = f"doc:{doc}"
+        else:
+            continue
         if dsid in credited:
             continue
         credited.add(dsid)

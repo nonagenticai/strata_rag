@@ -109,7 +109,7 @@ def test_rejudge_scores_em_f1_on_the_short_answer_span(tmp_path: Path) -> None:
     ex = load_examples()[:1]
     _write(
         tmp_path / "results.jsonl",
-        [{"example_id": ex[0].id, "n_citations": 1, "em": 0.0, "f1": 0.0}],
+        [{"example_id": ex[0].id, "n_citations": 1, "em": 1.0, "f1": 1.0}],
     )
     _write(
         tmp_path / "answers.jsonl",
@@ -128,3 +128,16 @@ def test_rejudge_scores_em_f1_on_the_short_answer_span(tmp_path: Path) -> None:
     assert out[0]["scored_on"] == "short_answer"
     assert out[0]["em"] == 1.0
     assert stats["n_rows"] == 1
+
+
+def test_rejudge_leaves_the_live_results_untouched_when_token_metrics_drift(tmp_path: Path) -> None:
+    ex = load_examples()[:1]
+    original = [{"example_id": ex[0].id, "n_citations": 1, "em": 0.0, "f1": 0.0}]
+    _write(tmp_path / "results.jsonl", original)
+    _write(
+        tmp_path / "answers.jsonl",
+        [{"example_id": ex[0].id, "answer": f"Short answer: {ex[0].gold_answer}."}],
+    )
+    stats = asyncio.run(rejudge.rejudge(tmp_path, judge=StubJudge()))  # type: ignore[arg-type]
+    assert stats["token_metric_drift"], "stale token metrics must be reported as drift"
+    assert rejudge.read_jsonl(tmp_path / "results.jsonl") == original
