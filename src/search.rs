@@ -620,7 +620,15 @@ pub async fn search_groups_ef_with_pool(
             .enumerate()
             .map(|(i, (id, _))| (*id, i))
             .collect();
-        let fetch_cap = max_per_document;
+        // Keep a few extra chunks per document when the LLM selector or document-level rerank
+        // is active: the final selection below still enforces `max_per_document`, while the
+        // reranker/selector can now see a sibling chunk that actually answers the question
+        // instead of only the lowest-`ord` chunk a title/lexical hit maps to.
+        let fetch_cap = if max_per_document > 0 && (doc_rerank.enabled || llm_rerank) {
+            max_per_document.max(3)
+        } else {
+            max_per_document
+        };
         let mut selected: Option<HashSet<Uuid>> = None;
         if max_per_document > 0 {
             let mut per_doc_best: HashMap<Uuid, Vec<(usize, Uuid)>> = HashMap::new();
@@ -721,16 +729,17 @@ pub async fn search_groups_ef_with_pool(
         // two evidence excerpts: a short one to screen many documents and a longer one to order
         // the shortlisted few. The excerpt is centred on the question's own terms so the answer
         // sentence is visible even when it sits deep inside a long chunk.
-        let mut best_chunk: HashMap<Uuid, &ScoredChunk> = HashMap::new();
+        let mut by_doc: HashMap<Uuid, Vec<&ScoredChunk>> = HashMap::new();
         for c in &candidates {
-            let score = c.scores.dense.unwrap_or(f32::MIN);
-            let better = match best_chunk.get(&c.chunk.document_id) {
-                None => true,
-                Some(prev) => score > prev.scores.dense.unwrap_or(f32::MIN),
-            };
-            if better {
-                best_chunk.insert(c.chunk.document_id, c);
-            }
+            by_doc.entry(c.chunk.document_id).or_default().push(c);
+        }
+        for chunks in by_doc.values_mut() {
+            chunks.sort_by(|a, b| {
+                b.scores
+                    .dense
+                    .unwrap_or(f32::MIN)
+                    .total_cmp(&a.scores.dense.unwrap_or(f32::MIN))
+            });
         }
         let mut seen_docs: HashSet<Uuid> = HashSet::new();
         let mut docs = Vec::new();
@@ -738,12 +747,29 @@ pub async fn search_groups_ef_with_pool(
             if !seen_docs.insert(c.chunk.document_id) {
                 continue;
             }
-            let Some(best) = best_chunk.get(&c.chunk.document_id) else {
+            let Some(chunks) = by_doc.get(&c.chunk.document_id) else {
                 continue;
             };
+            let best = chunks[0];
             let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
-            let screen_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
-            let full_body = evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS);
+            let mut screen_body =
+                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
+            let mut full_body =
+                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS);
+            if let Some(second) = chunks.get(1) {
+                screen_body.push_str(" … ");
+                screen_body.push_str(&evidence_snippet(
+                    &second.chunk.text,
+                    q_text,
+                    LLM_RERANK_SCREEN_CHARS / 2,
+                ));
+                full_body.push_str(" … ");
+                full_body.push_str(&evidence_snippet(
+                    &second.chunk.text,
+                    q_text,
+                    LLM_RERANK_SNIPPET_CHARS / 2,
+                ));
+            }
             let with_title = |body: &str| {
                 if title.is_empty() {
                     body.to_string()

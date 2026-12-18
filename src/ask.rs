@@ -431,6 +431,7 @@ fn system_prompt_for(mode: AnswerMode, instructions: Option<&str>, layered: bool
     out
 }
 
+#[cfg(test)]
 fn system_prompt(instructions: Option<&str>, layered: bool) -> String {
     system_prompt_for(AnswerMode::Legacy, instructions, layered)
 }
@@ -534,6 +535,19 @@ value: which province -> Verdan; which vessel -> Tarragon; what era -> quaternar
 pigment -> ochre. \
 - Keep punctuation and spelling exactly as the source prints them (an ampersand stays an \
 ampersand; an abbreviation like 5th stays 5th).";
+/// Minimal-span extraction prompt for the span answer mode (HotpotQA): unlike the legacy ERB
+/// "full noun phrase" rules, this asks for the shortest exact answer span and rejects extra
+/// category words, hedges and explanatory sentences.
+const SPAN_EXTRACT_PROMPT: &str = "You extract the minimal short answer span for a question from \
+numbered sources and an answer written from them. Output ONLY the span, copied verbatim from the \
+sources, with no explanation, quotes, citation markers or trailing period; output NOT_FOUND when \
+the answer says the sources do not contain it. Prefer the shortest exact word or phrase that \
+answers the question: an entity name, a date, a number, or yes/no. Do not add a category noun the \
+question already names, a leading verb, pronoun or preposition, a parenthetical aside, a hedge, or \
+extra modifiers not needed to identify the answer. For a comparison question, output the winning \
+entity or lowercase yes/no the question asks for. Keep the source's surface spelling and \
+punctuation.";
+
 /// Output budget of the span-extraction call: one short span plus a label at most.
 const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
@@ -772,6 +786,51 @@ pub async fn refine_short_answer(
     };
     match span {
         Some(span) => format!("{}\nShort answer: {span}", body.trim_end()),
+        None => raw_answer.to_string(),
+    }
+}
+
+/// Span-mode extraction: always run a minimal-span pass over the prose answer so the scored
+/// `Short answer:` line is copied verbatim from evidence rather than left as an overlong sentence.
+/// Fail-soft: a failed, timed-out, blank or NOT_FOUND reply keeps the original answer.
+pub async fn refine_span_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &str,
+) -> String {
+    let (body, _existing) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return raw_answer.to_string();
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: SPAN_EXTRACT_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("{sources}Question: {question}\n\nAnswer:\n{body}\n"),
+        },
+    ];
+    let reply = tokio::time::timeout(
+        SHORT_ANSWER_EXTRACT_TIMEOUT,
+        inf.chat(&messages, SHORT_ANSWER_EXTRACT_MAX_TOKENS),
+    )
+    .await;
+    let reply = match reply {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "span extraction failed; keeping the generated answer");
+            return raw_answer.to_string();
+        }
+        Err(_) => {
+            tracing::warn!("span extraction timed out; keeping the generated answer");
+            return raw_answer.to_string();
+        }
+    };
+    match parse_extracted_span(&reply) {
+        Some(span) => format!("{body}\n\nShort answer: {span}"),
         None => raw_answer.to_string(),
     }
 }
@@ -1254,13 +1313,18 @@ impl Engine {
             .inf
             .chat(&prepared.messages, prepared.max_tokens)
             .await?;
-        let answer =
-            if self.cfg.short_answer_extract && prepared.answer_mode != AnswerMode::Synthesis {
+        let answer = match prepared.answer_mode {
+            AnswerMode::Span => {
+                let sources = source_block(&prepared.resp.results);
+                refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+            }
+            AnswerMode::Synthesis => answer,
+            AnswerMode::Legacy if self.cfg.short_answer_extract => {
                 let sources = source_block(&prepared.resp.results);
                 refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await
-            } else {
-                answer
-            };
+            }
+            AnswerMode::Legacy => answer,
+        };
         Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
     }
 
