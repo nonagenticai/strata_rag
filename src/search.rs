@@ -1632,7 +1632,7 @@ fn phrase_queries(text: &str) -> Vec<String> {
     // Prefer the longest content bigrams wherever they sit in the question: a long ERB question
     // puts the entity/product phrase late, and the first 12 positional bigrams were often generic
     // wording ("recent change", "default pass") that match thousands of titles.
-    candidates.sort_by(|x, y| y.0.cmp(&x.0));
+    candidates.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
     candidates.into_iter().take(12).map(|(_, p)| p).collect()
 }
 
