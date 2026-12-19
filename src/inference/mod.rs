@@ -235,9 +235,11 @@ impl RerankLane {
     }
 }
 
-/// A handle's metering: the emitter and who its calls are billed to.
+/// A handle's billing identity and (when metering is on) its cost-event emitter.
 struct Meter {
-    metering: Arc<Metering>,
+    /// `None`: the tenant and caller identity are known (routed chat names them to the router),
+    /// but this process does not record cost events (metering off).
+    metering: Option<Arc<Metering>>,
     attr: Attribution,
     /// The platform pays these calls (`ProviderMeta::platform_funded`), see
     /// [`InferenceHandle::platform_funded`].
@@ -269,7 +271,8 @@ pub struct InferenceHandle {
     embed_fault: Option<LaneFault>,
     rerank_fault: Option<LaneFault>,
     chat_fault: Option<LaneFault>,
-    /// `None`: calls are not metered (metering off, health probes, tests).
+    /// `None`: no tenant identity is known for this handle (health probes, tests). `Some` with
+    /// `metering: None` is an attributed handle whose calls are not metered.
     meter: Option<Arc<Meter>>,
 }
 
@@ -359,7 +362,7 @@ impl std::fmt::Debug for InferenceHandle {
             .field("embed_fault", &self.embed_fault)
             .field("rerank_fault", &self.rerank_fault)
             .field("chat_fault", &self.chat_fault)
-            .field("metered", &self.meter.is_some())
+            .field("metered", &self.is_metered())
             .finish()
     }
 }
@@ -456,6 +459,13 @@ impl InferenceHandle {
     }
     /// The same providers, with every embed / rerank / chat call metered to `attr` (probes excepted).
     pub fn metered(self, metering: Arc<Metering>, attr: Attribution) -> Self {
+        self.attributed(Some(metering), attr)
+    }
+
+    /// The same providers attributed to `attr`, metering cost events only when `metering` is
+    /// `Some`. The attribution is independent of metering: routed chat names the tenant, project,
+    /// app, actor and licence to the inference-router either way.
+    pub fn attributed(self, metering: Option<Arc<Metering>>, attr: Attribution) -> Self {
         Self {
             meter: Some(Arc::new(Meter {
                 metering,
@@ -472,7 +482,7 @@ impl InferenceHandle {
     pub fn platform_funded(self) -> Self {
         let meter = self.meter.as_deref().map(|m| {
             Arc::new(Meter {
-                metering: Arc::clone(&m.metering),
+                metering: m.metering.as_ref().map(Arc::clone),
                 attr: m.attr.clone(),
                 platform_funded: true,
             })
@@ -481,7 +491,7 @@ impl InferenceHandle {
     }
 
     pub fn is_metered(&self) -> bool {
-        self.meter.is_some()
+        self.meter.as_deref().is_some_and(|m| m.metering.is_some())
     }
 
     /// Provider / model / funding of the embed lane (`None` = not configured).
@@ -565,8 +575,9 @@ impl InferenceHandle {
                 ));
             }
         };
-        // a routed lane names the billed tenant, project and the caller's app / actor to the
-        // router; an unmetered call (no tenant to bill) names none
+        // a routed lane names the billed tenant, project and the caller's app / actor / licence
+        // to the router from the handle's attribution; a handle with no tenant (health probes,
+        // tests) names none. Independent of whether strata records its own cost event.
         let routed = if lane.routed {
             self.meter
                 .as_deref()
@@ -575,6 +586,7 @@ impl InferenceHandle {
                     project: m.attr.project_id(),
                     app: m.attr.caller.app_id.clone(),
                     actor: m.attr.caller.actor_id,
+                    license_id: m.attr.caller.license_id,
                 })
         } else {
             None
@@ -594,17 +606,16 @@ impl InferenceHandle {
         // would bill it twice
         if !lane.routed
             && let Some(m) = self.meter.as_deref()
+            && let Some(metering) = m.metering.as_deref()
         {
             // the chat client returns no provider usage: tokens counted here
-            m.metering.emit(
+            metering.emit(
                 &m.attr,
                 &m.meta(&lane.meta),
                 Usage {
                     call: CallKind::Chat,
-                    input: m
-                        .metering
-                        .tokens(messages.iter().map(|msg| msg.content.as_str())),
-                    output: m.metering.tokens([reply.as_str()]),
+                    input: metering.tokens(messages.iter().map(|msg| msg.content.as_str())),
+                    output: metering.tokens([reply.as_str()]),
                     unit: QuantityUnit::Tokens,
                     latency_ms: elapsed_ms(t),
                     extra: meter_extra(&[("max_tokens", json!(max_tokens))], true),
@@ -634,6 +645,7 @@ impl InferenceHandle {
                 ));
             }
         };
+        // same identity as `chat`: the tenant, project, app, actor and licence from the handle
         let routed = if lane.routed {
             self.meter
                 .as_deref()
@@ -642,6 +654,7 @@ impl InferenceHandle {
                     project: m.attr.project_id(),
                     app: m.attr.caller.app_id.clone(),
                     actor: m.attr.caller.actor_id,
+                    license_id: m.attr.caller.license_id,
                 })
         } else {
             None
@@ -660,16 +673,15 @@ impl InferenceHandle {
         })?;
         if !lane.routed
             && let Some(m) = self.meter.as_deref()
+            && let Some(metering) = m.metering.as_deref()
         {
-            m.metering.emit(
+            metering.emit(
                 &m.attr,
                 &m.meta(&lane.meta),
                 Usage {
                     call: CallKind::Chat,
-                    input: m
-                        .metering
-                        .tokens(messages.iter().map(|msg| msg.content.as_str())),
-                    output: m.metering.tokens([reply.as_str()]),
+                    input: metering.tokens(messages.iter().map(|msg| msg.content.as_str())),
+                    output: metering.tokens([reply.as_str()]),
                     unit: QuantityUnit::Tokens,
                     latency_ms: elapsed_ms(t),
                     extra: meter_extra(&[("max_tokens", json!(max_tokens))], true),
@@ -735,13 +747,15 @@ impl InferenceHandle {
             .and_then(|vectors| check_vectors(vectors, texts.len()));
         crate::metrics::record_provider("embed", t.elapsed(), result.is_ok());
         let vectors = result?;
-        if let Some(m) = meter {
-            m.metering.emit(
+        if let Some(m) = meter
+            && let Some(metering) = m.metering.as_deref()
+        {
+            metering.emit(
                 &m.attr,
                 &m.meta(&lane.meta),
                 Usage {
                     call: CallKind::Embed,
-                    input: m.metering.tokens(texts.iter().map(String::as_str)),
+                    input: metering.tokens(texts.iter().map(String::as_str)),
                     output: 0,
                     unit: QuantityUnit::Tokens,
                     latency_ms: elapsed_ms(t),
@@ -868,11 +882,12 @@ impl InferenceHandle {
             });
         crate::metrics::record_provider("rerank", t.elapsed(), result.is_ok());
         let scores = result?;
-        if let Some(m) = self.meter.as_deref() {
-            let tokens = m
-                .metering
+        if let Some(m) = self.meter.as_deref()
+            && let Some(metering) = m.metering.as_deref()
+        {
+            let tokens = metering
                 .tokens(std::iter::once(query.as_str()).chain(passages.iter().map(String::as_str)));
-            m.metering.emit(
+            metering.emit(
                 &m.attr,
                 &m.meta(&lane.meta),
                 Usage {

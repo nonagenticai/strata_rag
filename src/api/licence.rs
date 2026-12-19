@@ -1,9 +1,10 @@
 //! Licence-token auth (`STRATA_LICENSE_INTROSPECT_URL`): a bearer that matches no
 //! `STRATA_API_TOKENS` entry is sent to the licences service's `POST /license/introspect`
-//! (`{"token": "..."}` in, `{"active", "tenant_id", "app": {"key", "revoked"}, ...}` out) and
-//! accepted when the licence is active, its app is not revoked and its app key is one of
+//! (`{"token": "..."}` in, `{"active", "tenant_id", "license_id", "app": {"key", "revoked"}, ...}`
+//! out) and accepted when the licence is active, its app is not revoked and its app key is one of
 //! `STRATA_LICENSE_APP_KEYS`. The caller then acts for the licence's tenant, exactly like a
-//! tenant-pinned `<tenant>:<token>` entry.
+//! tenant-pinned `<tenant>:<token>` entry, and the introspected `license_id` is carried onto the
+//! request's cost-event and routed-router attribution.
 //!
 //! Accepted tokens are cached by SHA-256 digest (never the token) for `STRATA_LICENSE_CACHE_S`
 //! (at most 60 s, so a revoked licence stops working within a minute), in a bounded LRU. Rejections
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use lru::LruCache;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::error::{Result, StrataError};
@@ -26,11 +28,20 @@ use crate::tenant::Tenant;
 /// Most accepted tokens remembered at once.
 pub const LICENCE_CACHE_CAPACITY: usize = 4096;
 
+/// What a verified licence token proves: the tenant it acts for and the licence it belongs to.
+/// `licence_id` is the licences service's own answer, never inferred from the token or headers;
+/// `None` when the answer omitted it or it was not a non-nil uuid (an absence, never a guess).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptedLicence {
+    pub tenant: Tenant,
+    pub licence_id: Option<Uuid>,
+}
+
 /// What the licences service said about a presented token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LicenceCheck {
-    /// An active licence of an accepted app: act for this tenant.
-    Accepted(Tenant),
+    /// An active licence of an accepted app: act for this tenant, attributed to this licence.
+    Accepted(AcceptedLicence),
     /// Not a usable licence (unknown, inactive, app revoked, no tenant): 401.
     Rejected,
     /// An active licence of an app not in `STRATA_LICENSE_APP_KEYS`: 403.
@@ -44,6 +55,7 @@ struct IntrospectBody {
     #[serde(default)]
     active: bool,
     tenant_id: Option<String>,
+    license_id: Option<String>,
     app: Option<IntrospectApp>,
 }
 
@@ -53,8 +65,8 @@ struct IntrospectApp {
     revoked: Option<bool>,
 }
 
-/// Accepted licences: SHA-256 of the token → (tenant, cached at).
-type LicenceCache = Mutex<LruCache<[u8; 32], (Tenant, Instant)>>;
+/// Accepted licences: SHA-256 of the token → (identity, cached at).
+type LicenceCache = Mutex<LruCache<[u8; 32], (AcceptedLicence, Instant)>>;
 
 pub struct LicenceIntrospector {
     http: reqwest::Client,
@@ -125,15 +137,15 @@ impl LicenceIntrospector {
 
     pub async fn check(&self, token: &str) -> LicenceCheck {
         let key = digest(token);
-        if let Some(tenant) = self.cached(&key) {
-            return LicenceCheck::Accepted(tenant);
+        if let Some(accepted) = self.cached(&key) {
+            return LicenceCheck::Accepted(accepted);
         }
         match self.introspect(token).await {
-            Ok(Ok(tenant)) => {
+            Ok(Ok(accepted)) => {
                 if let Some(c) = &self.cache {
-                    lock(c).put(key, (tenant, Instant::now() + self.ttl));
+                    lock(c).put(key, (accepted, Instant::now() + self.ttl));
                 }
-                LicenceCheck::Accepted(tenant)
+                LicenceCheck::Accepted(accepted)
             }
             Ok(Err(refused)) => refused,
             Err(why) => {
@@ -143,11 +155,11 @@ impl LicenceIntrospector {
         }
     }
 
-    fn cached(&self, key: &[u8; 32]) -> Option<Tenant> {
+    fn cached(&self, key: &[u8; 32]) -> Option<AcceptedLicence> {
         let mut c = lock(self.cache.as_ref()?);
         let hit = c.get(key).copied();
         match hit {
-            Some((tenant, until)) if Instant::now() < until => Some(tenant),
+            Some((accepted, until)) if Instant::now() < until => Some(accepted),
             Some(_) => {
                 c.pop(key);
                 None
@@ -162,7 +174,7 @@ impl LicenceIntrospector {
     async fn introspect(
         &self,
         token: &str,
-    ) -> std::result::Result<std::result::Result<Tenant, LicenceCheck>, String> {
+    ) -> std::result::Result<std::result::Result<AcceptedLicence, LicenceCheck>, String> {
         let resp = self
             .http
             .post(&self.url)
@@ -187,7 +199,7 @@ impl LicenceIntrospector {
         Ok(self.accept(&body))
     }
 
-    fn accept(&self, b: &IntrospectBody) -> std::result::Result<Tenant, LicenceCheck> {
+    fn accept(&self, b: &IntrospectBody) -> std::result::Result<AcceptedLicence, LicenceCheck> {
         let rejected = LicenceCheck::Rejected;
         if !b.active {
             return Err(rejected);
@@ -202,7 +214,16 @@ impl LicenceIntrospector {
             return Err(LicenceCheck::AppNotAllowed);
         }
         let tenant = b.tenant_id.as_deref().ok_or(rejected)?;
-        Tenant::parse(tenant).map_err(|_| rejected)
+        let tenant = Tenant::parse(tenant).map_err(|_| rejected)?;
+        // Attribution only: the licence id never gates the request, so a missing or malformed
+        // value is dropped (an absence) rather than refusing a verified licence.
+        let licence_id = b
+            .license_id
+            .as_deref()
+            .map(str::trim)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .filter(|id| !id.is_nil());
+        Ok(AcceptedLicence { tenant, licence_id })
     }
 }
 
@@ -221,12 +242,13 @@ pub(crate) mod tests {
     use crate::clients::testutil::spawn;
 
     pub(crate) const TENANT: &str = "0192f0c8-0000-7000-8000-00000000000a";
+    pub(crate) const LICENCE_ID: &str = "0192f0c8-0000-7000-8000-0000000000b1";
 
     pub(crate) fn active(app_key: &str) -> Value {
         json!({
             "active": true,
             "tenant_id": TENANT,
-            "license_id": "l-1",
+            "license_id": LICENCE_ID,
             "app": {"id": "a-1", "key": app_key, "revoked": false},
             "status": "active",
         })
@@ -258,6 +280,13 @@ pub(crate) mod tests {
 
     fn tenant() -> Tenant {
         Tenant::parse(TENANT).unwrap()
+    }
+
+    fn accepted() -> AcceptedLicence {
+        AcceptedLicence {
+            tenant: tenant(),
+            licence_id: Some(Uuid::parse_str(LICENCE_ID).unwrap()),
+        }
     }
 
     #[tokio::test]
@@ -293,7 +322,7 @@ pub(crate) mod tests {
         })
         .await;
         let l = introspector(&url, 30);
-        assert_eq!(l.check("good").await, LicenceCheck::Accepted(tenant()));
+        assert_eq!(l.check("good").await, LicenceCheck::Accepted(accepted()));
         assert_eq!(l.check("other-app").await, LicenceCheck::AppNotAllowed);
         for bad in [
             "inactive",
@@ -351,7 +380,7 @@ pub(crate) mod tests {
         .await;
         let l = introspector(&url, 30);
         for _ in 0..3 {
-            assert_eq!(l.check("good").await, LicenceCheck::Accepted(tenant()));
+            assert_eq!(l.check("good").await, LicenceCheck::Accepted(accepted()));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         for _ in 0..2 {
@@ -375,11 +404,11 @@ pub(crate) mod tests {
         );
         let key = digest("good");
         let c = l.cache.as_ref().unwrap();
-        lock(c).put(key, (tenant(), Instant::now() - Duration::from_secs(1)));
+        lock(c).put(key, (accepted(), Instant::now() - Duration::from_secs(1)));
         assert_eq!(l.cached(&key), None);
         assert!(lock(c).is_empty());
-        lock(c).put(key, (tenant(), Instant::now() + Duration::from_secs(10)));
-        assert_eq!(l.cached(&key), Some(tenant()));
+        lock(c).put(key, (accepted(), Instant::now() + Duration::from_secs(10)));
+        assert_eq!(l.cached(&key), Some(accepted()));
     }
 
     #[test]
@@ -388,12 +417,13 @@ pub(crate) mod tests {
         let body = |revoked: Option<bool>| IntrospectBody {
             active: true,
             tenant_id: Some(TENANT.to_string()),
+            license_id: Some(LICENCE_ID.to_string()),
             app: Some(IntrospectApp {
                 key: Some("strata-rag".to_string()),
                 revoked,
             }),
         };
-        assert_eq!(l.accept(&body(Some(false))), Ok(tenant()));
+        assert_eq!(l.accept(&body(Some(false))), Ok(accepted()));
         assert_eq!(l.accept(&body(Some(true))), Err(LicenceCheck::Rejected));
         assert_eq!(
             l.accept(&body(None)),
@@ -403,9 +433,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_licence_id_is_carried_when_well_formed_and_dropped_when_not() {
+        let l = introspector("http://127.0.0.1:1/license/introspect", 0);
+        let body = |license_id: Option<&str>| IntrospectBody {
+            active: true,
+            tenant_id: Some(TENANT.to_string()),
+            license_id: license_id.map(str::to_owned),
+            app: Some(IntrospectApp {
+                key: Some("strata-rag".to_string()),
+                revoked: Some(false),
+            }),
+        };
+        let ok = l.accept(&body(Some(LICENCE_ID))).unwrap();
+        assert_eq!(ok.tenant, tenant());
+        assert_eq!(ok.licence_id, Some(Uuid::parse_str(LICENCE_ID).unwrap()));
+        let nil = Uuid::nil().to_string();
+        for bad in [None, Some(""), Some("l-1"), Some(nil.as_str())] {
+            let got = l.accept(&body(bad)).unwrap();
+            assert_eq!(got.tenant, tenant(), "{bad:?}");
+            assert_eq!(got.licence_id, None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn debug_never_shows_tokens() {
         let l = introspector("http://127.0.0.1:1/license/introspect", 30);
-        lock(l.cache.as_ref().unwrap()).put(digest("s3cret"), (tenant(), Instant::now()));
+        lock(l.cache.as_ref().unwrap()).put(digest("s3cret"), (accepted(), Instant::now()));
         assert!(!format!("{l:?}").contains("s3cret"));
     }
 }
