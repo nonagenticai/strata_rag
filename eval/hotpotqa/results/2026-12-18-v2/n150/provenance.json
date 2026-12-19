@@ -9,7 +9,7 @@
   "image": "ghcr.io/nonagenticai/strata-rag:sha-8cd7c39",
   "image_digest": "sha256:5ace661620003cf67e76f856162fc7c0267d8d6a7e3eeca390641d425215e49b",
   "setting": "HotpotQA local distractor validation (10 paragraphs per question; not fullwiki)",
-  "bench_stack": "ephemeral namespace strata-rag: pg-bench on strato-server, strata-bench (this image), ir-proxy; providers embed bge-m3 pgx:8010 (shim 8011), rerank bge-reranker-v2-m3 vLLM classify pgx:8012 (--max-model-len 8192), chat Qwen4-35B-A3B-FP8 local-llm pgx:8001",
+  "bench_stack": "ephemeral namespace strata-rag: pg-bench (restored full ERB corpus), strata-bench (this image), ir-proxy; providers embed bge-m3 pgx:8010 (shim 8011), rerank bge-reranker-v2-m3 vLLM classify pgx:8012 (--max-model-len 8192), chat Qwen4-35B-A3B-FP8 local-llm pgx:8001",
   "request_config": {
     "route_mode": "hybrid",
     "scope": "leaf",
