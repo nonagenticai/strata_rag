@@ -54,16 +54,21 @@ pub const PROJECT_ID_HEADER: &str = "x-project-id";
 pub const APP_ID_HEADER: &str = "x-app-id";
 /// The Keycloak `sub` that acted, relayed from the caller; never defaulted.
 pub const ACTOR_ID_HEADER: &str = "x-actor-id";
+/// The licence the call is billed to: introspected from the caller's licence token, else relayed
+/// from the caller's header; never invented.
+pub const LICENSE_ID_HEADER: &str = "x-license-id";
 
-/// What a routed call tells the inference-router about who it is for. `app` / `actor` are `None`
-/// when the caller sent none: the header is then omitted (the router counts the gap) rather than
-/// filled in with strata's own identity, which would hide the caller's gap.
+/// What a routed call tells the inference-router about who it is for. `app` / `actor` /
+/// `license_id` are `None` when the caller presented none: the header is then omitted (the
+/// router counts the gap) rather than filled in with strata's own identity, which would hide
+/// the caller's gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterIdentity {
     pub tenant: Uuid,
     pub project: Uuid,
     pub app: Option<String>,
     pub actor: Option<Uuid>,
+    pub license_id: Option<Uuid>,
 }
 
 impl RouterIdentity {
@@ -86,6 +91,9 @@ impl RouterIdentity {
         }
         if let Some(actor) = self.actor {
             put(ACTOR_ID_HEADER, &actor.hyphenated().to_string())?;
+        }
+        if let Some(license_id) = self.license_id {
+            put(LICENSE_ID_HEADER, &license_id.hyphenated().to_string())?;
         }
         Ok(h)
     }
@@ -122,8 +130,9 @@ pub struct ChatClient {
     model: String,
     options: ChatOptions,
     /// The lane's configured `[default.chat] routed` flag: the thinking switch's SPELLING comes
-    /// from here, while [`RouterIdentity`] (the headers) is a per-call value that is absent when
-    /// metering is off. Conflating the two sent the vLLM spelling to the router (2026-12-14 400).
+    /// from here, while [`RouterIdentity`] (the headers) is a per-call value that is absent only
+    /// when no tenant is known. Conflating the two sent the vLLM spelling to the router
+    /// (2026-12-14 400).
     routed: bool,
 }
 
@@ -565,6 +574,7 @@ mod tests {
             project: Uuid::parse_str("00000000-0000-7000-8000-0000000000b2").unwrap(),
             app: None,
             actor: None,
+            license_id: None,
         }
     }
 

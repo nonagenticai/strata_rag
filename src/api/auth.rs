@@ -30,8 +30,9 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use uuid::Uuid;
 
-use super::licence::{LicenceCheck, LicenceIntrospector};
+use super::licence::{AcceptedLicence, LicenceCheck, LicenceIntrospector};
 use crate::config::{ApiToken, Config, TokenScope};
 use crate::error::StrataError;
 use crate::tenant::{Tenant, resolve_tenant};
@@ -52,6 +53,13 @@ const UNAUTHORIZED_MESSAGE: &str = "missing or invalid bearer token";
 const LICENCE_UNAVAILABLE_MESSAGE: &str = "the licence service could not verify the token; retry";
 const LICENCE_APP_NOT_ALLOWED_MESSAGE: &str =
     "this licence is for an app this service does not accept";
+
+/// What a valid bearer proves: its tenant scope, and for a licence token the verified licence id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Authenticated {
+    scope: TokenScope,
+    licence_id: Option<Uuid>,
+}
 
 /// Digests of the accepted tokens with their scopes, plus the licence introspector when licence
 /// auth is on. Neither = auth off (loopback-only, enforced at serve start).
@@ -108,11 +116,15 @@ impl ApiTokens {
         !self.entries.is_empty() || self.licences.is_some()
     }
 
-    /// The presented token's scope: a static entry's, else (licence auth on) the licence tenant's.
-    async fn authenticate(&self, presented: Option<&str>) -> Result<TokenScope, Refusal> {
+    /// The presented token's scope: a static entry's, else (licence auth on) the licence's
+    /// tenant and licence id.
+    async fn authenticate(&self, presented: Option<&str>) -> Result<Authenticated, Refusal> {
         let presented = presented.ok_or(Refusal::Unauthorized)?;
         if let Some(scope) = self.accepts(presented) {
-            return Ok(scope);
+            return Ok(Authenticated {
+                scope,
+                licence_id: None,
+            });
         }
         match &self.licences {
             None => Err(Refusal::Unauthorized),
@@ -125,7 +137,12 @@ impl ApiTokens {
                 let checked = l.check(presented).await;
                 drop(slot);
                 match checked {
-                    LicenceCheck::Accepted(tenant) => Ok(TokenScope::Tenant(tenant)),
+                    LicenceCheck::Accepted(AcceptedLicence { tenant, licence_id }) => {
+                        Ok(Authenticated {
+                            scope: TokenScope::Tenant(tenant),
+                            licence_id,
+                        })
+                    }
                     LicenceCheck::Rejected => Err(Refusal::Unauthorized),
                     LicenceCheck::AppNotAllowed => Err(Refusal::AppNotAllowed),
                     LicenceCheck::Unavailable => Err(Refusal::LicenceUnavailable),
@@ -230,15 +247,15 @@ pub async fn require_token(
         return next.run(req).await;
     }
     // `None` = auth off (loopback only)
-    let scope = if tokens.is_enabled() {
+    let (scope, licence_id) = if tokens.is_enabled() {
         // owned: no borrow of the (non-`Sync`) request is held across the introspect await
         let presented = bearer(req.headers()).map(str::to_owned);
         match tokens.authenticate(presented.as_deref()).await {
-            Ok(scope) => Some(scope),
+            Ok(auth) => (Some(auth.scope), auth.licence_id),
             Err(refusal) => return refusal.response(),
         }
     } else {
-        None
+        (None, None)
     };
     let tenant = match tenant_header(req.headers()).and_then(|h| resolve_tenant(scope, h)) {
         Ok(t) => t,
@@ -246,7 +263,12 @@ pub async fn require_token(
     };
     req.extensions_mut().insert(tenant);
     // the caller's attribution headers, for the cost events of this request's provider calls
-    let caller = crate::metering::Caller::from_headers(req.headers());
+    let mut caller = crate::metering::Caller::from_headers(req.headers());
+    // A licence token's introspected licence id is the server-vouched fact; it wins over any
+    // caller-supplied X-License-Id. A static token has none, so a relayed header still stands.
+    if licence_id.is_some() {
+        caller.license_id = licence_id;
+    }
     crate::metering::with_caller(caller, next.run(req)).await
 }
 
@@ -504,7 +526,13 @@ mod tests {
             Err(Refusal::Unauthorized)
         );
         assert_eq!(t.authenticate(None).await, Err(Refusal::Unauthorized));
-        assert_eq!(t.authenticate(Some("tok")).await, Ok(TokenScope::AnyTenant));
+        assert_eq!(
+            t.authenticate(Some("tok")).await,
+            Ok(Authenticated {
+                scope: TokenScope::AnyTenant,
+                licence_id: None,
+            })
+        );
         // licence auth alone turns auth on
         let cfg = Config::from_map(&std::collections::HashMap::from([(
             "STRATA_LICENSE_INTROSPECT_URL".to_string(),
@@ -512,5 +540,62 @@ mod tests {
         )]))
         .unwrap();
         assert!(ApiTokens::from_config(&cfg).unwrap().is_enabled());
+    }
+
+    /// A licence token's introspected licence id lands on the request's Caller (so cost events
+    /// and routed-router calls assert it) and wins over a caller-supplied X-License-Id; a static
+    /// token has no introspected licence, so a relayed header still stands.
+    #[tokio::test]
+    async fn introspected_licence_id_lands_on_the_caller_and_wins_over_the_header() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        use crate::api::licence::tests::{LICENCE_ID, TENANT, active, mock};
+
+        let (url, _) = mock(|token| match token {
+            "lic-good" => Json(active("strata-rag")).into_response(),
+            _ => Json(json!({"active": false})).into_response(),
+        })
+        .await;
+        let licences =
+            LicenceIntrospector::new(&url, &["strata-rag".to_string()], 0, 2000).unwrap();
+        let tokens = ApiTokens::new(&[ApiToken::new(TokenScope::AnyTenant, "static")])
+            .with_licences(licences);
+        let app = Router::new()
+            .fallback(|| async {
+                Json(json!({"license_id": crate::metering::current_caller().license_id}))
+            })
+            .layer(axum::middleware::from_fn_with_state(tokens, require_token));
+        let call = |bearer: &'static str, licence: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut b = Request::builder()
+                    .uri("/api/stores")
+                    .header(AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(TENANT_HEADER, TENANT);
+                if let Some(l) = licence {
+                    b = b.header("x-license-id", l);
+                }
+                let resp = app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = http_body_util::BodyExt::collect(resp.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["license_id"].clone()
+            }
+        };
+        let other = uuid::Uuid::now_v7().to_string();
+        // introspected licence id wins even when a different header is presented
+        assert_eq!(
+            call("lic-good", Some(other.clone())).await,
+            json!(LICENCE_ID)
+        );
+        assert_eq!(call("lic-good", None).await, json!(LICENCE_ID));
+        // a static token has no introspected licence: the relayed header stands
+        assert_eq!(call("static", Some(other.clone())).await, json!(other));
+        assert_eq!(call("static", None).await, serde_json::Value::Null);
     }
 }

@@ -353,12 +353,14 @@ pub(crate) struct SeenIdentity {
     pub project: Option<String>,
     pub app: Option<String>,
     pub actor: Option<String>,
+    pub license: Option<String>,
 }
 
 /// A chat server recording each request's router identity headers.
 pub(crate) async fn tenant_header_mock() -> (String, Arc<Mutex<Vec<SeenIdentity>>>) {
     use crate::clients::chat::{
-        ACTOR_ID_HEADER, APP_ID_HEADER, EFFECTIVE_TENANT_HEADER, PROJECT_ID_HEADER,
+        ACTOR_ID_HEADER, APP_ID_HEADER, EFFECTIVE_TENANT_HEADER, LICENSE_ID_HEADER,
+        PROJECT_ID_HEADER,
     };
     use axum::http::HeaderMap;
     use axum::routing::post;
@@ -375,6 +377,7 @@ pub(crate) async fn tenant_header_mock() -> (String, Arc<Mutex<Vec<SeenIdentity>
                     project: get(PROJECT_ID_HEADER),
                     app: get(APP_ID_HEADER),
                     actor: get(ACTOR_ID_HEADER),
+                    license: get(LICENSE_ID_HEADER),
                 });
                 axum::Json(json!({"choices": [{"message": {"content": "an answer"}}]}))
             }
@@ -389,6 +392,7 @@ pub(crate) async fn tenant_header_mock() -> (String, Arc<Mutex<Vec<SeenIdentity>
 const ROUTED_TENANT: &str = "0195f48b-d000-7000-8000-000000000177";
 const CALLER_PROJECT: &str = "0195f48b-d000-7000-8000-0000000001a1";
 const CALLER_ACTOR: &str = "0195f48b-d000-7000-8000-0000000001a2";
+const CALLER_LICENSE: &str = "0195f48b-d000-7000-8000-0000000001a3";
 
 /// The attribution an agent request to `/api/ask` carries.
 fn agent_caller() -> crate::metering::Caller {
@@ -396,7 +400,7 @@ fn agent_caller() -> crate::metering::Caller {
         project_id: Some(CALLER_PROJECT.parse().unwrap()),
         app_id: Some("agent".to_string()),
         actor_id: Some(CALLER_ACTOR.parse().unwrap()),
-        license_id: None,
+        license_id: Some(CALLER_LICENSE.parse().unwrap()),
     }
 }
 
@@ -458,6 +462,7 @@ async fn a_routed_chat_names_the_tenant_and_relays_the_callers_identity() {
             project: Some(CALLER_PROJECT.to_string()),
             app: Some("agent".to_string()),
             actor: Some(CALLER_ACTOR.to_string()),
+            license: Some(CALLER_LICENSE.to_string()),
         }]
     );
     assert!(
@@ -484,17 +489,56 @@ async fn a_routed_chat_for_a_bare_caller_sends_the_tenant_level_project_and_no_a
             project: Some(crate::metering::tenant_level_project_id(tenant).to_string()),
             app: None,
             actor: None,
+            license: None,
         }]
     );
 }
 
-/// Routed but unmetered (no tenant to bill): no identity header at all.
+/// A routed handle with no tenant known (health probes, tests): no identity header at all.
 #[tokio::test]
-async fn an_unmetered_routed_chat_sends_no_tenant_header() {
+async fn a_routed_chat_with_no_tenant_sends_no_identity_header() {
     let (base, seen) = tenant_header_mock().await;
     let (h, _rx) = chat_handle(&base, true, None);
     h.chat(&ask(), 16).await.unwrap();
     assert_eq!(seen.lock().unwrap().clone(), vec![SeenIdentity::default()]);
+}
+
+/// Metering off does NOT drop attribution: an attributed handle (a CLI/eval engine with no
+/// metering) still names the billed tenant, caller project/app/actor and licence to the router,
+/// and records no strata cost event.
+#[tokio::test]
+async fn an_unmetered_attributed_routed_chat_names_its_identity() {
+    let (base, seen) = tenant_header_mock().await;
+    let client = crate::clients::chat::ChatClient::new(
+        &base,
+        None,
+        "local-llm",
+        2000,
+        crate::clients::chat::ChatOptions::default(),
+    )
+    .unwrap();
+    let lane = ChatLane::new(Arc::new(client), 2)
+        .with_meta(ProviderMeta::deployment_default(&base, "local-llm"))
+        .with_routed(true);
+    let h = InferenceHandle::from_lanes(None, None, Some(Arc::new(lane))).attributed(
+        None,
+        Attribution {
+            tenant: crate::tenant::Tenant::parse(ROUTED_TENANT).unwrap(),
+            caller: agent_caller(),
+        },
+    );
+    assert!(!h.is_metered(), "no metering sink, only identity");
+    assert_eq!(h.chat(&ask(), 16).await.unwrap(), "an answer");
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![SeenIdentity {
+            tenant: Some(ROUTED_TENANT.to_string()),
+            project: Some(CALLER_PROJECT.to_string()),
+            app: Some("agent".to_string()),
+            actor: Some(CALLER_ACTOR.to_string()),
+            license: Some(CALLER_LICENSE.to_string()),
+        }]
+    );
 }
 
 /// Not routed (regression guard): none of the router's identity headers reach the provider, even

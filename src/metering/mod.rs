@@ -42,11 +42,12 @@
 //!   registered as a tenant), while `tenant_id` stays the calling tenant.
 //! - `tenant_id` = the request's tenant; `project_id` = `X-Project-Id` when the caller sent one,
 //!   else the tenant-level project id ([`tenant_level_project_id`], billing's owner ruling
-//!   2026-10-07 for project-less callers); `actor_id` / `license_id` from `X-Actor-Id` /
-//!   `X-License-Id` when present (uuids; anything else is dropped, never guessed); `app_id` from
-//!   `X-App-Id`: the calling app's licences-registry key (`agent`, `care-bus`), relayed verbatim
-//!   after a header-safety screen, never defaulted and never strata's own (billing resolves a key
-//!   or a uuid, `license_resolver.split_asserted_app`).
+//!   2026-10-07 for project-less callers); `actor_id` from `X-Actor-Id`; `license_id` from the
+//!   licence token the request authenticated with (introspected, server-vouched), else the
+//!   caller's `X-License-Id` header on a static-token path; all uuids, anything else is dropped,
+//!   never guessed; `app_id` from `X-App-Id`: the calling app's licences-registry key (`agent`,
+//!   `care-bus`), relayed verbatim after a header-safety screen, never defaulted and never
+//!   strata's own (billing resolves a key or a uuid, `license_resolver.split_asserted_app`).
 //! - `input_tokens` / `output_tokens` + `quantity_unit`: embed and chat count `tokens` (with
 //!   strata's bge-m3 tokenizer; `usage_extra.tokens_counted_by` says so: providers do not report
 //!   usage through these clients), rerank counts `passages` (`usage_extra.tokens` adds the token

@@ -570,9 +570,10 @@ impl Engine {
     }
 
     /// `tenant`'s providers for one request (registration → dev default → unconfigured; a call
-    /// needing an unconfigured capability fails with 409 `provider_not_configured`). With metering
-    /// on, every call through the handle emits a cost event billed to `tenant` and the running
-    /// request's caller headers (`metering::current_caller`).
+    /// needing an unconfigured capability fails with 409 `provider_not_configured`). The handle
+    /// always knows the billing tenant and the running request's caller headers
+    /// (`metering::current_caller`), so routed chat names them to the inference-router; with
+    /// metering on, every call also emits a cost event billed to them.
     pub async fn inference(&self, tenant: Tenant) -> Result<InferenceHandle> {
         self.inference_for(tenant, None).await
     }
@@ -603,18 +604,17 @@ impl Engine {
         Ok(self.metered(caller, inf).platform_funded())
     }
 
-    /// `inf` with metering on when the engine meters (see [`Engine::inference`]).
+    /// `inf` with its billing identity attached and metering on when the engine meters (see
+    /// [`Engine::inference`]). The identity — tenant and caller headers — is attached even when
+    /// metering is off: attribution to the router does not depend on strata recording an event.
     pub fn metered(&self, tenant: Tenant, inf: InferenceHandle) -> InferenceHandle {
-        match &self.metering {
-            Some(m) => inf.metered(
-                Arc::clone(m),
-                Attribution {
-                    tenant,
-                    caller: current_caller(),
-                },
-            ),
-            None => inf,
-        }
+        inf.attributed(
+            self.metering.clone(),
+            Attribution {
+                tenant,
+                caller: current_caller(),
+            },
+        )
     }
 
     pub fn with_metering(self, metering: Arc<Metering>) -> Self {
