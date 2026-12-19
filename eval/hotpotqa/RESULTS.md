@@ -1,3 +1,31 @@
+# HotpotQA local distractor validation — 2026-12-19 v2 (image `sha-8cd7c39`, n=150 and n=50, 0 errors)
+
+Merged main `8cd7c39` (image `ghcr.io/nonagenticai/strata-rag:sha-8cd7c39`,
+`sha256:5ace661620003cf67e76f856162fc7c0267d8d6a7e3eeca390641d425215e49b`). Ephemeral bench stack in namespace `strata-rag`; tenants `…c1` (n150, store
+`01a28a56-f7fa-7198-ae75-73c3e651015b`) / `…d1` (n50, store `01a287b0-4c9e-70f2-8b2a-41642b278e2c`); **local distractor validation** (10 paragraphs per question, not fullwiki);
+hybrid leaf scope, top_k 10, max_tokens 1024, strategy `multi_hop`, answer_mode `span`, rerank_candidates 100, expand off, concurrency 4 (n150) / 3 (n50). Judge: offline `rejudge.py`
+with `STRATA_BENCH_JUDGE_PROTOCOL=vllm`, `STRATA_BENCH_JUDGE_URL=http://127.0.0.1:18015` -> master chat 18013/v1, model `local-llm`, concurrency 2; self-graded. After the 18:29–18:40 UTC
+datacenter outage and master k3s upgrade/restart, bench tunnels and pgx embed/rerank vLLM were recreated; rerank ran with `--max-model-len 8192` (the 1024 context had returned HTTP 400 on
+1025-token passages). Both runs finished with 0 errors.
+
+| cell | n | err | recall@5 | recall@10 | cover_em | judge | EM | F1 |
+|---|---|---|---|---|---|---|---|---|
+| n=150 decision set (`8cd7c39`) | 150 | 0 | **0.9733** | **0.9867** | 0.8000 | 0.9306 (134/144 scored; 1 abstention, 5 partial context) | **0.6467** | **0.8013** |
+| n=50 KAG set (`8cd7c39`) | 50 | 0 | **0.9900** | **0.9900** | 0.7800 | 0.9400 (47/50) | **0.6800** | **0.7884** |
+
+- Paired n=150 vs committed `296bd62` baseline: EM **11 W / 13 L / 126 T** (0.6600 → 0.6467, −1.33 pt); F1 14 W / 18 L (0.8187 → 0.8013, −1.74 pt);
+  recall@5 0.9700 → 0.9733; cover_em 0.8533 → 0.8000; judge 0.9400 (141/150) → 0.9306 (134/144 scored). Per type (n150): bridge n=127 EM 0.6378 / F1 0.7931 /
+  recall@5 0.9685 / cover_em 0.8504; comparison n=23 EM 0.6957 / F1 0.8466 / recall@5 1.0000 / cover_em 0.5217.
+- Paired n=50 vs `296bd62`: EM **2 W / 1 L / 47 T** (0.6600 → 0.6800, +2.00 pt); F1 2 W / 4 L (0.7756 → 0.7884, +1.28 pt); judge 0.9000 (45/50) → 0.9400 (47/50).
+  An intermediate n50 run on image `sha-f8c0fc4` (before the #156 span proper-name qualifier rule) scored EM 0.7200 / F1 0.8329; the final merged image scored 0.6800 / 0.7884.
+- **Leaderboard gap:** local distractor top Beam Retrieval is EM 72.69 / F1 85.04; n150 is below by 8.02 EM / 4.91 F1 (and slightly below our `296bd62` baseline), judge target 0.95
+  missed by 0.0194 (134/144), recall@5 target ≥0.97 met (0.9733). No fullwiki run was made, so the fullwiki leaderboard numbers (AISO 67.46 / 80.52) are **not** claimed or compared as a like-for-like result.
+  The span-extraction changes helped n50 but did not hold on n150; true span-surface misses remain.
+
+Raw text-free rows, meta and provenance: `results/2026-12-18-v2/{n150,n50}/`.
+
+---
+
 # Merged main `296bd62` — 2026-12-18 final (image `sha-296bd62`, n=150 decision set and n=50 KAG set)
 
 Merged main `296bd62` (PR #148 LLM-selector fast path, #149 corpus-vocabulary research queries,
