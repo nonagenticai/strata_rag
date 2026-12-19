@@ -1,0 +1,66 @@
+{
+  "date": "2026-12-19",
+  "main_commit": "8cd7c39",
+  "merged_prs": [
+    154,
+    155,
+    156
+  ],
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-8cd7c39",
+  "image_digest": "sha256:5ace661620003cf67e76f856162fc7c0267d8d6a7e3eeca390641d425215e49b",
+  "setting": "HotpotQA local distractor validation (10 paragraphs per question; not fullwiki)",
+  "bench_stack": "ephemeral namespace strata-rag: pg-bench on strato-server, strata-bench (this image), ir-proxy; providers embed bge-m3 pgx:8010 (shim 8011), rerank bge-reranker-v2-m3 vLLM classify pgx:8012 (--max-model-len 8192), chat Qwen4-35B-A3B-FP8 local-llm pgx:8001",
+  "request_config": {
+    "route_mode": "hybrid",
+    "scope": "leaf",
+    "top_k": 10,
+    "max_tokens": 1024,
+    "strategy": "multi_hop",
+    "answer_mode": "span",
+    "expand": false,
+    "rerank_candidates": 100
+  },
+  "judge": "offline rejudge.py with STRATA_BENCH_JUDGE_PROTOCOL=vllm, STRATA_BENCH_JUDGE_URL=http://127.0.0.1:18015 -> master chat 18013/v1, model local-llm, concurrency 2; self-graded",
+  "incident_note": "Runs were completed after the 18:29-18:40 UTC datacenter outage and master k3s upgrade/restart; master tunnels and pgx embed/rerank vLLM were recreated (rerank requires --max-model-len 8192 for long passages). Both runs finished with 0 errors.",
+  "run": "n150",
+  "tenant": "00000000-0000-7000-8000-0000000000c1",
+  "store_id": "01a28a56-f7fa-7198-ae75-73c3e651015b",
+  "concurrency": 4,
+  "n_rows": 150,
+  "n_errors": 0,
+  "metrics": {
+    "EM": 0.6467,
+    "F1": 0.8013,
+    "recall_at_5": 0.9733,
+    "recall_at_10": 0.9867,
+    "cover_em": 0.8,
+    "judge_correct_scored": 0.9306,
+    "judge_scored_rows": 144,
+    "true_abstentions": 1,
+    "partial_context_rows": 5
+  },
+  "by_type": {
+    "bridge": {
+      "n": 127,
+      "EM": 0.6378,
+      "F1": 0.7931,
+      "recall_at_5": 0.9685,
+      "cover_em": 0.8504
+    },
+    "comparison": {
+      "n": 23,
+      "EM": 0.6957,
+      "F1": 0.8466,
+      "recall_at_5": 1.0,
+      "cover_em": 0.5217
+    }
+  },
+  "paired_vs_2026_12_18_296bd62": {
+    "EM": "0.6600 -> 0.6467 (-1.33 pt), 11 W / 13 L / 126 T",
+    "F1": "0.8187 -> 0.8013 (-1.74 pt), 14 W / 18 L",
+    "recall_at_5": "0.9700 -> 0.9733, 1 W / 0 L",
+    "cover_em": "0.8533 -> 0.8000",
+    "judge": "0.9400 (141/150) -> 0.9306 (134/144 scored)"
+  },
+  "leaderboard_gap": "Below local distractor top Beam Retrieval (EM 72.69 / F1 85.04) by 8.02 EM / 4.91 F1; judge target 0.95 missed by 0.0194; recall@5 target >=0.97 met."
+}

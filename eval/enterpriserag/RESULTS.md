@@ -1,3 +1,52 @@
+# EnterpriseRAG-Bench full corpus — 2026-12-19 v2 (image `sha-8cd7c39`, official scorer, 500/500)
+
+Merged main `8cd7c39` (#154 selector/ranking/cascade/profile fixes, #155 span full-form + reembed profile clear + selector 200, #156 synthesis superseded-value/self-check contract + synthetic span qualifier rule), image
+`ghcr.io/nonagenticai/strata-rag:sha-8cd7c39` (`sha256:5ace661620003cf67e76f856162fc7c0267d8d6a7e3eeca390641d425215e49b`). Ephemeral bench stack
+namespace `strata-rag`: `pg-bench` (restored 511,794-doc / 1,772-leaf / 2,511,180-chunk store `01a2798c-d01b-7746-8162-472cf1628159`, tenant `00000000-0000-7000-8000-0000000000b1`),
+`strata-bench`, `ir-proxy`; providers bge-m3 (vLLM pgx :8010), bge-reranker-v2-m3 (vLLM classify pgx :8012, max-model-len 8192), Qwen4-35B-A3B-FP8 `local-llm` (pgx :8001). No re-ingest:
+511,957 checkpoint records resumed, 0 newly created, 511,794 documents indexed. `documents.profile_text` / `profile_embedding` were backfilled for **511,794/511,794** root-tree documents
+(200-character title + source + leading-chunk profile text embedded with bge-m3; `documents_profile_embedding_hnsw` on halfvec(1024)), alongside the existing title-embedding HNSW index.
+
+Request config: 500 questions, `route_mode=flat`, `top_k=20`, `max_chunks_per_document=1`, `candidate_pool=800` (server ceiling 4000), `rerank_candidates=800`, `strategy=single`,
+`max_tokens=2048`, `expand=true`, `llm_rerank=true`, `research=true`, `answer_mode=synthesis`, `cited_docs_only=true`, `graph=false`, document-context expansion on (cap 160,000 chars),
+server `STRATA_DOC_RERANK=true` (docs 20, chunks 10), `STRATA_DB_MAX_CONNECTIONS=180`, `STRATA_REQUEST_TIMEOUT_MS=600000`, concurrency 6. Judge: `local-llm` via `judge_shim.py`
+(127.0.0.1:18096) -> bench chat tunnel -> vLLM `/v1/chat/completions`; official ERB scorer `--no-correction --skip-citation-stripping --parallelism 8`; self-graded. The 21:47–02:24 UTC run completed
+499/500 rows with 1 error (`qst_0226`, DB statement timeout at 365 s). A resumed run at 02:24 UTC with the eval client read timeout raised from 300 s to 900 s (`eval/enterpriserag/strata_client.py`)
+skipped the 499 completed rows, retried `qst_0226`, and completed 500/500 rows with 0 errors; `results.jsonl` holds all 500 rows and `score.json` scores all 500.
+
+| metric | prior full corpus `sha-296bd62` (2026-12-18) | this run `8cd7c39` | delta |
+|---|---:|---:|---:|
+| average correctness | 69.80 % | **77.00 %** | +7.20 |
+| average completeness | 70.89 % | **79.80 %** | +8.91 |
+| combined (Overall Score) | 65.17 | **73.69** | **+8.52** |
+| average document recall | 65.33 % | **75.64 %** | +10.31 |
+| average invalid extra docs | 4.33 | **2.29** | −2.04 |
+
+- Paired per question vs `296bd62`: combined **99 W / 51 L / 350 T** (+8.52); answer correct 66 W / 30 L / 404 T; document recall (470 gold rows) 88 W / 26 L / 356 T;
+  invalid extra docs (470 gold rows, lower better) 66 W / 281 L / 123 T.
+- Latency (concurrency 6, 6-CPU bench DB with full profile index): e2e p50 190.0 s, p95 253.9 s; median stage times embed 12.7 s, search 75.7 s, rerank 34.2 s, generate 56.6 s.
+- **Leaderboard gap:** combined 73.69 remains below the 92.64 end-to-end target and 98.36 codos.ai leaderboard best (correctness 99.2, completeness 98.54, recall 98.12, extras 0.87).
+  Every question type improved except completeness combined (46.38 → 37.24; recall 47.08 → 51.17). The weakest areas remain semantic (combined 56.09, recall 55.20),
+  completeness (37.24, recall 51.17) and project_related (63.46, recall 74.39). **The bar is not met**; this is a +8.52 combined / +10.31 recall improvement over the
+  same 500 questions and official scorer, self-graded.
+
+| question type | n | correct % | complete % | combined | recall % | extra docs |
+|---|---:|---:|---:|---:|---:|---:|
+| basic | 175 | 81.71 | 84.51 | 79.58 | 82.29 | 1.94 |
+| semantic | 125 | 58.40 | 62.77 | 56.09 | 55.20 | 2.88 |
+| intra_document_reasoning | 40 | 92.50 | 92.77 | 92.14 | 92.50 | 0.60 |
+| project_related | 40 | 77.50 | 75.84 | 63.46 | 74.39 | 5.22 |
+| constrained | 30 | 96.67 | 96.32 | 93.94 | 98.33 | 0.57 |
+| conflicting_info | 20 | 85.00 | 84.84 | 78.45 | 80.00 | 0.90 |
+| completeness | 20 | 45.00 | 55.43 | 37.24 | 51.17 | 5.10 |
+| miscellaneous | 20 | 90.00 | 92.50 | 87.50 | 100.00 | 0.25 |
+| high_level | 10 | 80.00 | 97.50 | 80.00 | n/a (no gold) | 0.00 |
+| info_not_found | 20 | 100.00 | 100.00 | 100.00 | n/a (no gold) | 0.00 |
+
+Raw text-free rows, meta, score and provenance: `results/2026-12-18-v2/full-500/`.
+
+---
+
 # EnterpriseRAG-Bench full corpus — 2026-12-18 final (image `sha-296bd62`, official scorer, 500/500)
 
 Merged main `296bd62` (PR #147 robust LLM-selector reply parser, #148 LLM-selector fast path that

@@ -1,0 +1,48 @@
+{
+  "date": "2026-12-19",
+  "main_commit": "8cd7c39",
+  "merged_prs": [
+    154,
+    155,
+    156
+  ],
+  "image": "ghcr.io/nonagenticai/strata-rag:sha-8cd7c39",
+  "image_digest": "sha256:5ace661620003cf67e76f856162fc7c0267d8d6a7e3eeca390641d425215e49b",
+  "setting": "HotpotQA local distractor validation (10 paragraphs per question; not fullwiki)",
+  "bench_stack": "ephemeral namespace strata-rag: pg-bench on strato-server, strata-bench (this image), ir-proxy; providers embed bge-m3 pgx:8010 (shim 8011), rerank bge-reranker-v2-m3 vLLM classify pgx:8012 (--max-model-len 8192), chat Qwen4-35B-A3B-FP8 local-llm pgx:8001",
+  "request_config": {
+    "route_mode": "hybrid",
+    "scope": "leaf",
+    "top_k": 10,
+    "max_tokens": 1024,
+    "strategy": "multi_hop",
+    "answer_mode": "span",
+    "expand": false,
+    "rerank_candidates": 100
+  },
+  "judge": "offline rejudge.py with STRATA_BENCH_JUDGE_PROTOCOL=vllm, STRATA_BENCH_JUDGE_URL=http://127.0.0.1:18015 -> master chat 18013/v1, model local-llm, concurrency 2; self-graded",
+  "incident_note": "Runs were completed after the 18:29-18:40 UTC datacenter outage and master k3s upgrade/restart; master tunnels and pgx embed/rerank vLLM were recreated (rerank requires --max-model-len 8192 for long passages). Both runs finished with 0 errors.",
+  "run": "n50",
+  "tenant": "00000000-0000-7000-8000-0000000000d1",
+  "store_id": "01a287b0-4c9e-70f2-8b2a-41642b278e2c",
+  "concurrency": 3,
+  "n_rows": 50,
+  "n_errors": 0,
+  "metrics": {
+    "EM": 0.68,
+    "F1": 0.7884,
+    "recall_at_5": 0.99,
+    "recall_at_10": 0.99,
+    "cover_em": 0.78,
+    "judge_correct_scored": 0.94,
+    "judge_scored_rows": 50,
+    "true_abstentions": 0,
+    "partial_context_rows": 2
+  },
+  "paired_vs_2026_12_18_296bd62": {
+    "EM": "0.6600 -> 0.6800 (+2.00 pt), 2 W / 1 L / 47 T",
+    "F1": "0.7756 -> 0.7884 (+1.28 pt), 2 W / 4 L",
+    "judge": "0.9000 (45/50) -> 0.9400 (47/50)"
+  },
+  "note": "An earlier n50 run on image sha-f8c0fc4 scored EM 0.7200 / F1 0.8329; the final merged image sha-8cd7c39 includes the #156 span proper-name qualifier rule and scored EM 0.6800 / F1 0.7884."
+}

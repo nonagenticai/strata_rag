@@ -61,7 +61,7 @@ class StrataClient:
         self,
         base_url: str,
         *,
-        timeout_s: float = 300.0,
+        timeout_s: float = 900.0,
         token: str | None = None,
         tenant: str | None = None,
     ) -> None:
