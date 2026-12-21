@@ -64,7 +64,7 @@ petgraph = "0.8.3"
 leiden-rs = { version = "0.8.1", default-features = false, features = ["rayon"] }
 
 [dev-dependencies]
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis"] }
+testcontainers-modules = { version = "0.16.0", features = ["postgres", "redis"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"
 libc = "0.2.190"
