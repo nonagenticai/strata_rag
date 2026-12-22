@@ -24,6 +24,9 @@ pub const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// wider absolute quota than before once `STRATA_RERANK_CANDIDATES` is 800.
 pub const ORIGINAL_QUERY_WEIGHT: f32 = 5.0;
 
+/// RRF weight of the first dense variant (the HyDE passage) among the variants.
+pub const HYDE_QUERY_WEIGHT: f32 = 2.0;
+
 pub const MAX_REWRITES: usize = 8;
 
 /// HyDE paragraph + 8 short rewrites, as JSON; generous so the object is never cut mid-string.
@@ -140,10 +143,15 @@ pub async fn expand(inf: &InferenceHandle, query: &str) -> Result<Expansion> {
 
 /// Per-list RRF weights for `n_dense` dense lists (list 0 = original query): the original gets
 /// `ORIGINAL_QUERY_WEIGHT` only when variants exist, so a non-expanded query is byte-identical.
+/// The first variant (the HyDE passage, when expansion ran) gets `HYDE_QUERY_WEIGHT`: measured on
+/// the 94 zero-recall ERB rows it was the best variant on 88 of 94 (its exact gold similarity beat
+/// the original question's top-163 threshold on 35 of 45 rows), and at weight 1 its dense list's
+/// candidate quota was too shallow to carry its head into the pool.
 pub fn dense_weights(n_dense: usize) -> Vec<f32> {
     let mut w = vec![1.0; n_dense];
     if n_dense > 1 {
         w[0] = ORIGINAL_QUERY_WEIGHT;
+        w[1] = HYDE_QUERY_WEIGHT;
     }
     w
 }
@@ -224,9 +232,13 @@ mod tests {
     }
 
     #[test]
-    fn dense_weights_only_boost_the_original_when_variants_exist() {
+    fn dense_weights_boost_the_original_and_the_hyde_variant_only() {
         assert_eq!(dense_weights(1), [1.0]);
-        assert_eq!(dense_weights(5), [5.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            dense_weights(5),
+            [ORIGINAL_QUERY_WEIGHT, HYDE_QUERY_WEIGHT, 1.0, 1.0, 1.0]
+        );
+        assert_eq!(dense_weights(2), [ORIGINAL_QUERY_WEIGHT, HYDE_QUERY_WEIGHT]);
         assert!(dense_weights(0).is_empty());
     }
 }

@@ -66,12 +66,20 @@ const PAIR_LIST_LIMIT: usize = 1000;
 const MAX_PAIR_QUERIES: usize = 3;
 /// Rows each expansion query's title-lexical list may contribute to fusion.
 const TITLE_QUERY_LIST_LIMIT: i64 = 128;
-/// Distinct candidate documents screened by the optional listwise LLM selector.
-const LLM_RERANK_DOCS: usize = 200;
+/// Distinct candidate documents screened by the optional listwise LLM selector. Measured on the 94
+/// zero-recall ERB rows: with 200 documents the gold document reached the shortlist for 27% of the
+/// rows and the selector picked it for 91% of those, so shortlist coverage, not selection, was the
+/// bottleneck. The answer model's context is 1M tokens and the single ordering call prefills the
+/// shortlist once, so the shortlist is 400 documents (the 200-document build's prompt was ~50k
+/// tokens; this one is ~100k).
+const LLM_RERANK_DOCS: usize = 400;
 /// Of the `LLM_RERANK_DOCS` shortlist slots, how many are filled rank-major from the head of every
-/// retrieval list (rank 0 of each list, then rank 1, ...): the top ~7 entries of each dense,
-/// lexical, title, title-dense, phrase and pair list.
-const LLM_RERANK_HEAD_DOCS: usize = 120;
+/// retrieval list (rank 0 of each list, then rank 1, ...): the top ~9 entries of each dense,
+/// lexical, title, title-dense, phrase and pair list. The auxiliary lists (title, title-dense,
+/// phrase, pair) merge their per-query variants by rank sum, so a document at rank 4 of the
+/// original question's title-dense list can sit past the first ~5 entries of the merged list;
+/// covering rank 0..9 restores what the 200-document retrieval-order shortlist reached.
+const LLM_RERANK_HEAD_DOCS: usize = 200;
 /// Of the `LLM_RERANK_DOCS` shortlist slots, how many the selector shortlist then takes from the
 /// deep head of the original dense list and, after it, of the first dense variant (the HyDE
 /// passage), each in its own rank order. Dense similarity is not comparable across query vectors
@@ -80,9 +88,11 @@ const LLM_RERANK_HEAD_DOCS: usize = 120;
 /// the original question's own dense head (rank 12..200) out of it. Measured on the 94 zero-recall
 /// ERB rows: 20 gold documents sat at dense rank 1..200 of the original question vector, and the
 /// HyDE variant's gold similarity beat the original question's top-163 threshold on 35 of 45 rows.
-const LLM_RERANK_DENSE_HEAD_DOCS: usize = 40;
-/// Documents per screening call; larger shortlists are screened in concurrent batches.
-const LLM_RERANK_BATCH_DOCS: usize = 200;
+const LLM_RERANK_DENSE_HEAD_DOCS: usize = 100;
+/// Documents per screening call; larger shortlists are screened in concurrent batches. Equals
+/// `LLM_RERANK_DOCS` so a full shortlist is ordered in one call (the batch screen asks for only
+/// up to 10 picks per batch and is the fallback for shortlists larger than this).
+const LLM_RERANK_BATCH_DOCS: usize = 400;
 /// Longest evidence excerpt per document in one screening batch prompt. Measured on the ERB
 /// benchmark: 200 docs x 360 chars is ~13k prompt tokens per batch; 240 chars carries the terms
 /// that identify the answering document while cutting GPU prefill ~33%.
