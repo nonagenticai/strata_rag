@@ -1201,7 +1201,9 @@ fn selector_doc_order(
         if order.len() >= limit {
             break;
         }
-        order.push(doc);
+        if seen.insert(doc) {
+            order.push(doc);
+        }
     }
     // 3. Fill the rest in retrieval order.
     for c in candidates {
