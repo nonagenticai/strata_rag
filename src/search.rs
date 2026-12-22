@@ -789,8 +789,8 @@ pub async fn search_groups_ef_with_pool(
             LLM_RERANK_DENSE_HEAD_DOCS,
         );
         let mut docs = Vec::with_capacity(doc_order.len());
-        for doc_id in doc_order {
-            let Some(chunks) = by_doc.get(&doc_id) else {
+        for doc_id in &doc_order {
+            let Some(chunks) = by_doc.get(doc_id) else {
                 continue;
             };
             let best = chunks[0];
@@ -821,7 +821,7 @@ pub async fn search_groups_ef_with_pool(
                 }
             };
             docs.push(LlmCandidate {
-                doc_id,
+                doc_id: *doc_id,
                 screen: with_title(&screen_body),
                 full: with_title(&full_body),
             });
@@ -861,17 +861,34 @@ pub async fn search_groups_ef_with_pool(
                     }
                 }
                 // The selector may return fewer documents than top_k (it used to return one
-                // document on a quarter of the ERB rows). Backfill from the retrieval order so
-                // top_k is a ceiling, not an underfill; the relevance cutoff below can still drop
-                // low-scoring backfilled documents.
+                // document on a quarter of the ERB rows, and returns a handful from a 400-document
+                // shortlist). Backfill from the deep dense heads first (the original question's
+                // dense list, then the HyDE variant's), then the rest of the shortlist order, then
+                // the retrieval order, so top_k is a ceiling, not an underfill; the relevance
+                // cutoff below can still drop low-scoring backfilled documents.
                 if chosen_doc_ids.len() < top_k {
+                    let dense_head = dense_head_docs(
+                        &candidates,
+                        &selector_lists,
+                        selector_dense_list_count,
+                        LLM_RERANK_DENSE_HEAD_DOCS,
+                        &HashSet::new(),
+                    );
+                    for doc_id in dense_head.iter().chain(doc_order.iter()) {
+                        if chosen_doc_ids.len() >= top_k {
+                            break;
+                        }
+                        if !chosen_doc_ids.contains(doc_id) {
+                            chosen_doc_ids.push(*doc_id);
+                        }
+                    }
                     for c in &candidates {
+                        if chosen_doc_ids.len() >= top_k {
+                            break;
+                        }
                         let doc_id = c.chunk.document_id;
                         if !chosen_doc_ids.contains(&doc_id) {
                             chosen_doc_ids.push(doc_id);
-                            if chosen_doc_ids.len() >= top_k {
-                                break;
-                            }
                         }
                     }
                 }
@@ -1177,21 +1194,11 @@ fn selector_doc_order(
         }
     }
     // 2. Deep head of the original dense list, then of the first dense variant.
-    for list in lists.iter().take(dense_list_count.min(2)) {
+    for doc in dense_head_docs(candidates, lists, dense_list_count, dense_head_slots, &seen) {
         if order.len() >= limit {
             break;
         }
-        let target = order.len().saturating_add(dense_head_slots).min(limit);
-        for chunk in list {
-            if let Some(doc) = doc_of.get(chunk)
-                && seen.insert(*doc)
-            {
-                order.push(*doc);
-                if order.len() >= target {
-                    break;
-                }
-            }
-        }
+        order.push(doc);
     }
     // 3. Fill the rest in retrieval order.
     for c in candidates {
@@ -1203,6 +1210,42 @@ fn selector_doc_order(
         }
     }
     order
+}
+
+/// The deep head of the original dense list and then of the first dense variant (the HyDE
+/// passage), each in its own rank order, up to `per_list` distinct candidate documents per list
+/// that are not already in `exclude`. This is the backfill priority when the selector returns
+/// fewer documents than `top_k`: the selector sometimes answers with a handful of picks from a
+/// large shortlist, and the retrieval order alone reaches only the first ranks of each list (gold
+/// documents at original dense rank 14 and 45 were in the 400-document shortlist yet never
+/// backfilled).
+fn dense_head_docs(
+    candidates: &[ScoredChunk],
+    lists: &[Vec<Uuid>],
+    dense_list_count: usize,
+    per_list: usize,
+    exclude: &HashSet<Uuid>,
+) -> Vec<Uuid> {
+    let doc_of: HashMap<Uuid, Uuid> = candidates
+        .iter()
+        .map(|c| (c.chunk.chunk_id, c.chunk.document_id))
+        .collect();
+    let mut seen: HashSet<Uuid> = exclude.clone();
+    let mut out: Vec<Uuid> = Vec::new();
+    for list in lists.iter().take(dense_list_count.min(2)) {
+        let target = out.len().saturating_add(per_list);
+        for chunk in list {
+            if let Some(doc) = doc_of.get(chunk)
+                && seen.insert(*doc)
+            {
+                out.push(*doc);
+                if out.len() >= target {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The excerpt of `text` most likely to hold the answer: the whitespace-collapsed words of the
@@ -2886,6 +2929,30 @@ mod llm_snippet_tests {
         assert_eq!(
             selector_doc_order(&[], 5, 3, &lists, 1, 1),
             Vec::<Uuid>::new()
+        );
+    }
+
+    #[test]
+    fn dense_head_docs_lists_the_original_then_the_variant_head_and_honours_exclude() {
+        let candidates = vec![
+            selector_candidate(1, 10, None, "a"),
+            selector_candidate(2, 20, None, "b"),
+            selector_candidate(3, 30, None, "c"),
+            selector_candidate(4, 40, None, "d"),
+        ];
+        let lists = vec![
+            vec![Uuid::from_u128(20), Uuid::from_u128(10)],
+            vec![Uuid::from_u128(40), Uuid::from_u128(30)],
+        ];
+        assert_eq!(
+            dense_head_docs(&candidates, &lists, 2, 1, &HashSet::new()),
+            vec![Uuid::from_u128(2), Uuid::from_u128(4)]
+        );
+        let mut exclude = HashSet::new();
+        exclude.insert(Uuid::from_u128(2));
+        assert_eq!(
+            dense_head_docs(&candidates, &lists, 2, 1, &exclude),
+            vec![Uuid::from_u128(1), Uuid::from_u128(4)]
         );
     }
 
