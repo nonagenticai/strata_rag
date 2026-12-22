@@ -755,6 +755,8 @@ pub async fn search_groups_ef_with_pool(
         ));
     }
 
+    // The shortlist document order, kept for the selector shortfall backfill.
+    let mut shortlist_doc_order: Vec<Uuid> = Vec::new();
     let llm_shortlist: Vec<LlmCandidate> = if llm_rerank {
         // One representative chunk per document, with two evidence excerpts: a short one to screen
         // many documents and a longer one to order the shortlisted few. The excerpt is centred on
@@ -788,6 +790,7 @@ pub async fn search_groups_ef_with_pool(
             selector_dense_list_count,
             LLM_RERANK_DENSE_HEAD_DOCS,
         );
+        shortlist_doc_order = doc_order.clone();
         let mut docs = Vec::with_capacity(doc_order.len());
         for doc_id in &doc_order {
             let Some(chunks) = by_doc.get(doc_id) else {
@@ -874,7 +877,7 @@ pub async fn search_groups_ef_with_pool(
                         LLM_RERANK_DENSE_HEAD_DOCS,
                         &HashSet::new(),
                     );
-                    for doc_id in dense_head.iter().chain(doc_order.iter()) {
+                    for doc_id in dense_head.iter().chain(shortlist_doc_order.iter()) {
                         if chosen_doc_ids.len() >= top_k {
                             break;
                         }
