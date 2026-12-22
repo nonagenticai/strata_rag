@@ -72,6 +72,11 @@ Omit that line only when you say that you do not know.";
 
 /// Enterprise synthesis contract (ERB): completeness is judged against atomic answer facts and
 /// correctness is binary, so the answer must commit to exact values and cover every subpart.
+/// Source selection is part of correctness: the ERB corpus holds many near-duplicate documents on
+/// the same topic with different figures (a proposal and the later formal spec, several customer
+/// POCs, a corrected FAQ and the claim it corrects), and a 2026-12-19 review of the 14 rows whose
+/// gold document was retrieved but answered wrong showed the model preferring a later or more
+/// formal document over the one the question names, or blending figures from several documents.
 const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
 Each source is one document and may hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
 Cite only the sources that directly support a fact in your answer; do not cite unrelated, duplicate or merely background documents. \
@@ -79,6 +84,8 @@ Do not use outside knowledge. \
 Lead with the direct answer and the exact values, identifiers, names, numbers, dates and configuration keys the question asks for. \
 Then address every part of the question in order; do not omit a requested item, threshold, condition or exception, and check all sources when the question asks for all, every or a list. \
 When sources disagree or one is newer, commit to the single governing/current value using the document's date, version and authority (formal, approved or applied documentation over drafts, proposals or chat). Lead with the governing value; when the sources also state an earlier, proposed or superseded value for the same item, state that earlier value explicitly after it with its exact figures and label it as earlier/superseded, so it is never mistaken for the current value and never offered as an equally valid alternative. \
+When a newer document explicitly updates, corrects or supersedes an earlier statement, the newer statement governs even when several older documents repeat the earlier answer: prefer the source that states the update or carries the later date over the number of sources repeating the old claim. \
+Match the question to the source that answers it: when the question names a specific document, plan, proposal, brief, call, email thread, update, project or period (for example the Q3 launch brief, the proposed header scheme, the customer onboarding plan), answer from the source whose title, named plan or stated context matches that description and do not replace its facts with figures from other sources on a similar topic. When the question asks what was proposed, suggested, planned or requested, report that proposal from its own source even if a later document supersedes it. Never blend or average conflicting figures from different sources into one answer: choose the governing source and reproduce its figures exactly. \
 Reproduce exact quantities and identifiers from the source; never round, omit or replace them with synonyms. \
 If the sources do not contain the answer, state explicitly what is missing and that the corpus does not fully answer it; do not fabricate. \
 Before finishing, re-read the question against your draft and add any requested part, value, condition or exception that is still missing. \
@@ -1432,6 +1439,21 @@ mod tests {
         let synthesis = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
         let span = build_prompt_mode(AnswerMode::Span, "q?", &rs, None);
         assert!(synthesis[0].content.contains("governing/current value"));
+        assert!(
+            synthesis[0]
+                .content
+                .contains("Match the question to the source that answers it")
+        );
+        assert!(
+            synthesis[0]
+                .content
+                .contains("even if a later document supersedes it")
+        );
+        assert!(
+            synthesis[0]
+                .content
+                .contains("Never blend or average conflicting figures")
+        );
         assert!(span[0].content.contains("post-nominal letters"));
         assert_ne!(synthesis[0].content, span[0].content);
     }
