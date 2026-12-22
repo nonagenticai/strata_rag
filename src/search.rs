@@ -68,6 +68,14 @@ const MAX_PAIR_QUERIES: usize = 3;
 const TITLE_QUERY_LIST_LIMIT: i64 = 128;
 /// Distinct candidate documents screened by the optional listwise LLM selector.
 const LLM_RERANK_DOCS: usize = 200;
+/// Of the `LLM_RERANK_DOCS` shortlist slots, how many go to the documents with the best dense
+/// similarity (the maximum over every query vector: the question and its expansion variants);
+/// the remaining slots follow the retrieval order (the per-list quota heads: lexical, title,
+/// title-dense, phrase and pair lists). The retrieval order is rank-major across every list, so
+/// a shortlist cut from it alone only reaches the first ~12 entries of each list: on the 94
+/// zero-recall ERB rows, 20 gold documents sat at dense rank 1..200 of the original question
+/// vector (4 at rank 101..200), past those heads.
+const LLM_RERANK_DENSE_DOCS: usize = 120;
 /// Documents per screening call; larger shortlists are screened in concurrent batches.
 const LLM_RERANK_BATCH_DOCS: usize = 200;
 /// Longest evidence excerpt per document in one screening batch prompt. Measured on the ERB
@@ -725,29 +733,34 @@ pub async fn search_groups_ef_with_pool(
     }
 
     let llm_shortlist: Vec<LlmCandidate> = if llm_rerank {
-        // One representative chunk per document (the one with the best dense similarity), with
-        // two evidence excerpts: a short one to screen many documents and a longer one to order
-        // the shortlisted few. The excerpt is centred on the question's own terms so the answer
-        // sentence is visible even when it sits deep inside a long chunk.
+        // One representative chunk per document, with two evidence excerpts: a short one to screen
+        // many documents and a longer one to order the shortlisted few. The excerpt is centred on
+        // the question's own terms so the answer sentence is visible even when it sits deep
+        // inside a long chunk. The representative chunks are the document's candidate chunks with
+        // the most distinct question terms in their text (ties by dense similarity), so the
+        // selector reads the section that carries the question's vocabulary, not only the
+        // dense-nearest section.
+        let terms = question_terms(q_text);
         let mut by_doc: HashMap<Uuid, Vec<&ScoredChunk>> = HashMap::new();
         for c in &candidates {
             by_doc.entry(c.chunk.document_id).or_default().push(c);
         }
         for chunks in by_doc.values_mut() {
             chunks.sort_by(|a, b| {
-                b.scores
-                    .dense
-                    .unwrap_or(f32::MIN)
-                    .total_cmp(&a.scores.dense.unwrap_or(f32::MIN))
+                let oa = question_term_overlap(&a.chunk.text, &terms);
+                let ob = question_term_overlap(&b.chunk.text, &terms);
+                ob.cmp(&oa).then_with(|| {
+                    b.scores
+                        .dense
+                        .unwrap_or(f32::MIN)
+                        .total_cmp(&a.scores.dense.unwrap_or(f32::MIN))
+                })
             });
         }
-        let mut seen_docs: HashSet<Uuid> = HashSet::new();
-        let mut docs = Vec::new();
-        for c in &candidates {
-            if !seen_docs.insert(c.chunk.document_id) {
-                continue;
-            }
-            let Some(chunks) = by_doc.get(&c.chunk.document_id) else {
+        let doc_order = selector_doc_order(&candidates, LLM_RERANK_DOCS, LLM_RERANK_DENSE_DOCS);
+        let mut docs = Vec::with_capacity(doc_order.len());
+        for doc_id in doc_order {
+            let Some(chunks) = by_doc.get(&doc_id) else {
                 continue;
             };
             let best = chunks[0];
@@ -778,13 +791,10 @@ pub async fn search_groups_ef_with_pool(
                 }
             };
             docs.push(LlmCandidate {
-                doc_id: c.chunk.document_id,
+                doc_id,
                 screen: with_title(&screen_body),
                 full: with_title(&full_body),
             });
-            if docs.len() >= LLM_RERANK_DOCS {
-                break;
-            }
         }
         docs
     } else {
@@ -1050,6 +1060,87 @@ fn is_question_stopword(word: &str) -> bool {
     PHRASE_STOPWORDS.contains(&word)
 }
 
+/// The content words of `question`: lowercased alphanumeric/underscore tokens of at least three
+/// characters that are not question stopwords.
+fn question_terms(question: &str) -> HashSet<String> {
+    question
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3 && !is_question_stopword(w))
+        .collect()
+}
+
+/// Number of distinct terms of `terms` that occur as words in `text` (the same word
+/// normalisation as `evidence_snippet`). Used to pick a document's representative chunk for the
+/// LLM selector: the section that carries the question's vocabulary is the one to show.
+fn question_term_overlap(text: &str, terms: &HashSet<String>) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    for word in text.split_whitespace() {
+        let norm: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .to_lowercase();
+        if !norm.is_empty() && terms.contains(&norm) {
+            seen.insert(norm);
+        }
+    }
+    seen.len()
+}
+
+/// The document order for the listwise LLM selector: up to `dense_slots` documents with the best
+/// dense similarity (the maximum over every query vector, ties by document id), then the rest in
+/// retrieval order (the per-list quota heads: lexical, title, title-dense, phrase and pair lists),
+/// deduplicated and capped at `limit`. A document with no dense score is only placed by the
+/// retrieval order.
+fn selector_doc_order(candidates: &[ScoredChunk], limit: usize, dense_slots: usize) -> Vec<Uuid> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut best_dense: HashMap<Uuid, f32> = HashMap::new();
+    for c in candidates {
+        let d = c.scores.dense.unwrap_or(f32::MIN);
+        let entry = best_dense.entry(c.chunk.document_id).or_insert(f32::MIN);
+        if d > *entry {
+            *entry = d;
+        }
+    }
+    let mut dense_ranked: Vec<(Uuid, f32)> = best_dense
+        .iter()
+        .filter(|(_, d)| **d > f32::MIN)
+        .map(|(id, d)| (*id, *d))
+        .collect();
+    dense_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut order: Vec<Uuid> = Vec::with_capacity(limit.min(best_dense.len()));
+    for (doc, _) in dense_ranked.iter().take(dense_slots.min(limit)) {
+        if seen.insert(*doc) {
+            order.push(*doc);
+        }
+    }
+    for c in candidates {
+        if order.len() >= limit {
+            break;
+        }
+        if seen.insert(c.chunk.document_id) {
+            order.push(c.chunk.document_id);
+        }
+    }
+    for (doc, _) in &dense_ranked {
+        if order.len() >= limit {
+            break;
+        }
+        if seen.insert(*doc) {
+            order.push(*doc);
+        }
+    }
+    order
+}
+
 /// The excerpt of `text` most likely to hold the answer: the whitespace-collapsed words of the
 /// longest window whose characters fit `max_chars` and which contains the most distinct content
 /// words of `question`. With no question term in the text the first `max_chars` characters are
@@ -1059,12 +1150,7 @@ fn evidence_snippet(text: &str, question: &str, max_chars: usize) -> String {
     if joined.is_empty() || joined.chars().count() <= max_chars {
         return joined;
     }
-    let terms: HashSet<String> = question
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
-        .filter(|w| w.chars().count() >= 3 && !is_question_stopword(w))
-        .collect();
+    let terms = question_terms(question);
     if terms.is_empty() {
         return joined.chars().take(max_chars).collect();
     }
@@ -2618,6 +2704,97 @@ mod llm_snippet_tests {
         };
         assert!(c.screen.chars().count() <= LLM_RERANK_SCREEN_CHARS);
         assert!(c.full.chars().count() <= LLM_RERANK_SNIPPET_CHARS);
+    }
+
+    fn selector_candidate(doc: u128, chunk: u128, dense: Option<f32>, text: &str) -> ScoredChunk {
+        ScoredChunk {
+            chunk: ChunkText {
+                chunk_id: Uuid::from_u128(chunk),
+                document_id: Uuid::from_u128(doc),
+                store_id: Uuid::from_u128(9),
+                owner: Uuid::from_u128(10),
+                ord: 0,
+                text: text.to_string(),
+                page_start: None,
+                page_end: None,
+                source: "test".to_string(),
+                title: None,
+                source_id: None,
+                source_run: None,
+                metadata: serde_json::Map::new(),
+                topic_keys: Vec::new(),
+            },
+            scores: Scores {
+                dense,
+                lexical: None,
+                rerank: None,
+            },
+            layer: Layer::Tenant,
+        }
+    }
+
+    #[test]
+    fn selector_doc_order_puts_the_dense_head_first_then_retrieval_order() {
+        // Retrieval order: D (no dense), B, C, A. Dense: A 0.9, C 0.7, B 0.5.
+        let candidates = vec![
+            selector_candidate(4, 40, None, "d"),
+            selector_candidate(2, 20, Some(0.5), "b"),
+            selector_candidate(3, 30, Some(0.7), "c"),
+            selector_candidate(1, 10, Some(0.9), "a"),
+        ];
+        let order = selector_doc_order(&candidates, 4, 2);
+        assert_eq!(
+            order,
+            vec![
+                Uuid::from_u128(1),
+                Uuid::from_u128(3),
+                Uuid::from_u128(4),
+                Uuid::from_u128(2)
+            ]
+        );
+    }
+
+    #[test]
+    fn selector_doc_order_dedups_documents_and_respects_the_limit() {
+        // Two chunks of doc 1 (the second is its best dense chunk) and one of doc 2.
+        let candidates = vec![
+            selector_candidate(2, 20, Some(0.4), "b"),
+            selector_candidate(1, 11, Some(0.3), "a1"),
+            selector_candidate(1, 12, Some(0.8), "a2"),
+        ];
+        let order = selector_doc_order(&candidates, 2, 1);
+        assert_eq!(order, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
+        assert_eq!(selector_doc_order(&candidates, 0, 1), Vec::<Uuid>::new());
+        assert_eq!(selector_doc_order(&[], 5, 3), Vec::<Uuid>::new());
+    }
+
+    #[test]
+    fn selector_doc_order_never_fills_the_dense_head_with_dense_less_documents() {
+        // One dense document (doc 2) with dense_slots 3: the dense-less documents keep their
+        // retrieval order after it instead of entering the dense head by f32::MIN tie order.
+        let candidates = vec![
+            selector_candidate(3, 30, None, "c"),
+            selector_candidate(1, 10, None, "a"),
+            selector_candidate(2, 20, Some(0.6), "b"),
+        ];
+        let order = selector_doc_order(&candidates, 3, 3);
+        assert_eq!(
+            order,
+            vec![Uuid::from_u128(2), Uuid::from_u128(3), Uuid::from_u128(1)]
+        );
+    }
+
+    #[test]
+    fn question_term_overlap_counts_distinct_question_terms() {
+        let terms = question_terms("What is the default timeout for the cache?");
+        assert!(terms.contains("default"));
+        assert!(terms.contains("timeout"));
+        assert!(!terms.contains("what"));
+        assert!(!terms.contains("the"));
+        let text = "the default cache eviction timeout is 30 seconds; default cache timeout";
+        assert_eq!(question_term_overlap(text, &terms), 3);
+        assert_eq!(question_term_overlap("unrelated words", &terms), 0);
+        assert_eq!(question_term_overlap(text, &HashSet::new()), 0);
     }
 }
 
