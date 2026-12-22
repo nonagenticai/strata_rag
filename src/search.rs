@@ -68,14 +68,19 @@ const MAX_PAIR_QUERIES: usize = 3;
 const TITLE_QUERY_LIST_LIMIT: i64 = 128;
 /// Distinct candidate documents screened by the optional listwise LLM selector.
 const LLM_RERANK_DOCS: usize = 200;
-/// Of the `LLM_RERANK_DOCS` shortlist slots, how many go to the documents with the best dense
-/// similarity (the maximum over every query vector: the question and its expansion variants);
-/// the remaining slots follow the retrieval order (the per-list quota heads: lexical, title,
-/// title-dense, phrase and pair lists). The retrieval order is rank-major across every list, so
-/// a shortlist cut from it alone only reaches the first ~12 entries of each list: on the 94
-/// zero-recall ERB rows, 20 gold documents sat at dense rank 1..200 of the original question
-/// vector (4 at rank 101..200), past those heads.
-const LLM_RERANK_DENSE_DOCS: usize = 120;
+/// Of the `LLM_RERANK_DOCS` shortlist slots, how many are filled rank-major from the head of every
+/// retrieval list (rank 0 of each list, then rank 1, ...): the top ~7 entries of each dense,
+/// lexical, title, title-dense, phrase and pair list.
+const LLM_RERANK_HEAD_DOCS: usize = 120;
+/// Of the `LLM_RERANK_DOCS` shortlist slots, how many the selector shortlist then takes from the
+/// deep head of the original dense list and, after it, of the first dense variant (the HyDE
+/// passage), each in its own rank order. Dense similarity is not comparable across query vectors
+/// (a HyDE passage scores almost every document higher than the question does), so ranking the
+/// shortlist by a single maximum-similarity score put HyDE-scale documents in the head and pushed
+/// the original question's own dense head (rank 12..200) out of it. Measured on the 94 zero-recall
+/// ERB rows: 20 gold documents sat at dense rank 1..200 of the original question vector, and the
+/// HyDE variant's gold similarity beat the original question's top-163 threshold on 35 of 45 rows.
+const LLM_RERANK_DENSE_HEAD_DOCS: usize = 40;
 /// Documents per screening call; larger shortlists are screened in concurrent batches.
 const LLM_RERANK_BATCH_DOCS: usize = 200;
 /// Longest evidence excerpt per document in one screening batch prompt. Measured on the ERB
@@ -539,6 +544,10 @@ pub async fn search_groups_ef_with_pool(
     let mut pass_filter = filter.clone();
     let mut candidates: Vec<ScoredChunk> = Vec::new();
     let mut per_doc: HashMap<Uuid, usize> = HashMap::new();
+    // The first pass' lists in their own rank order, kept for the LLM selector shortlist (which
+    // takes the deep head of the original dense list and its first variant by list rank).
+    let mut selector_lists: Vec<Vec<Uuid>> = Vec::new();
+    let mut selector_dense_list_count: usize = 0;
     let mut pass_no: usize = 0;
     loop {
         // Stop before a pass would exceed the cumulative row budget and clamp the last pass to
@@ -570,6 +579,10 @@ pub async fn search_groups_ef_with_pool(
         if pass_no == 1 {
             group_searches = pass.group_searches;
             paths = Some(pass.paths);
+            if llm_rerank {
+                selector_lists = pass.lists.clone();
+                selector_dense_list_count = pass.dense_list_count;
+            }
         }
         let fused = rrf_weighted(&pass.lists, &pass.weights, RRF_K)?;
         let take = if max_per_document == 0 {
@@ -757,7 +770,14 @@ pub async fn search_groups_ef_with_pool(
                 })
             });
         }
-        let doc_order = selector_doc_order(&candidates, LLM_RERANK_DOCS, LLM_RERANK_DENSE_DOCS);
+        let doc_order = selector_doc_order(
+            &candidates,
+            LLM_RERANK_DOCS,
+            LLM_RERANK_HEAD_DOCS,
+            &selector_lists,
+            selector_dense_list_count,
+            LLM_RERANK_DENSE_HEAD_DOCS,
+        );
         let mut docs = Vec::with_capacity(doc_order.len());
         for doc_id in doc_order {
             let Some(chunks) = by_doc.get(&doc_id) else {
@@ -810,6 +830,16 @@ pub async fn search_groups_ef_with_pool(
     if llm_rerank && !llm_shortlist.is_empty() {
         match llm_select_shortlist(inf, q_text, &llm_shortlist, top_k).await {
             Ok(selected) if !selected.is_empty() => {
+                // Diagnostic (RUST_LOG=strata::selector=debug): the shortlist handed to the
+                // selector and the documents it chose, so a missed document can be traced to the
+                // shortlist or to the selector's pick.
+                tracing::debug!(
+                    target: "strata::selector",
+                    question = %q_text,
+                    shortlist = ?llm_shortlist.iter().map(|d| d.doc_id).collect::<Vec<_>>(),
+                    chosen = ?selected,
+                    "llm selector shortlist"
+                );
                 let mut chosen_doc_ids: Vec<Uuid> = Vec::new();
                 for doc_id in selected {
                     let present = candidates.iter().any(|c| c.chunk.document_id == doc_id);
@@ -1092,50 +1122,74 @@ fn question_term_overlap(text: &str, terms: &HashSet<String>) -> usize {
     seen.len()
 }
 
-/// The document order for the listwise LLM selector: up to `dense_slots` documents with the best
-/// dense similarity (the maximum over every query vector, ties by document id), then the rest in
-/// retrieval order (the per-list quota heads: lexical, title, title-dense, phrase and pair lists),
-/// deduplicated and capped at `limit`. A document with no dense score is only placed by the
-/// retrieval order.
-fn selector_doc_order(candidates: &[ScoredChunk], limit: usize, dense_slots: usize) -> Vec<Uuid> {
+/// The document order for the listwise LLM selector, deduplicated and capped at `limit`:
+/// 1. the head of every retrieval list, rank-major (rank 0 of each list, then rank 1, ...), up to
+///    `head_slots` documents;
+/// 2. the deep head of the original dense list, then of the first dense variant (the HyDE passage
+///    when expansion ran), each in its own rank order for up to `dense_head_slots` documents;
+/// 3. the remaining candidate documents in retrieval order.
+///
+/// Only documents with a fetched candidate chunk (in `candidates`) are placed; a list's chunk id
+/// that was not fetched is skipped. `lists` are the retrieval lists in their own rank order and
+/// `dense_list_count` is how many of the leading lists are dense (original question vector first,
+/// then its variants).
+fn selector_doc_order(
+    candidates: &[ScoredChunk],
+    limit: usize,
+    head_slots: usize,
+    lists: &[Vec<Uuid>],
+    dense_list_count: usize,
+    dense_head_slots: usize,
+) -> Vec<Uuid> {
     if limit == 0 || candidates.is_empty() {
         return Vec::new();
     }
-    let mut best_dense: HashMap<Uuid, f32> = HashMap::new();
-    for c in candidates {
-        let d = c.scores.dense.unwrap_or(f32::MIN);
-        let entry = best_dense.entry(c.chunk.document_id).or_insert(f32::MIN);
-        if d > *entry {
-            *entry = d;
-        }
-    }
-    let mut dense_ranked: Vec<(Uuid, f32)> = best_dense
+    let doc_of: HashMap<Uuid, Uuid> = candidates
         .iter()
-        .filter(|(_, d)| **d > f32::MIN)
-        .map(|(id, d)| (*id, *d))
+        .map(|c| (c.chunk.chunk_id, c.chunk.document_id))
         .collect();
-    dense_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut seen: HashSet<Uuid> = HashSet::new();
-    let mut order: Vec<Uuid> = Vec::with_capacity(limit.min(best_dense.len()));
-    for (doc, _) in dense_ranked.iter().take(dense_slots.min(limit)) {
-        if seen.insert(*doc) {
-            order.push(*doc);
+    let mut order: Vec<Uuid> = Vec::with_capacity(limit.min(candidates.len()));
+    // 1. Rank-major head of every list.
+    let head_limit = head_slots.min(limit);
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+    'head: for rank in 0..longest {
+        for list in lists {
+            if let Some(chunk) = list.get(rank)
+                && let Some(doc) = doc_of.get(chunk)
+                && seen.insert(*doc)
+            {
+                order.push(*doc);
+                if order.len() >= head_limit {
+                    break 'head;
+                }
+            }
         }
     }
+    // 2. Deep head of the original dense list, then of the first dense variant.
+    for list in lists.iter().take(dense_list_count.min(2)) {
+        if order.len() >= limit {
+            break;
+        }
+        let target = order.len().saturating_add(dense_head_slots).min(limit);
+        for chunk in list {
+            if let Some(doc) = doc_of.get(chunk)
+                && seen.insert(*doc)
+            {
+                order.push(*doc);
+                if order.len() >= target {
+                    break;
+                }
+            }
+        }
+    }
+    // 3. Fill the rest in retrieval order.
     for c in candidates {
         if order.len() >= limit {
             break;
         }
         if seen.insert(c.chunk.document_id) {
             order.push(c.chunk.document_id);
-        }
-    }
-    for (doc, _) in &dense_ranked {
-        if order.len() >= limit {
-            break;
-        }
-        if seen.insert(*doc) {
-            order.push(*doc);
         }
     }
     order
@@ -1636,6 +1690,9 @@ struct PassResult {
     paths: Vec<DensePath>,
     lists: Vec<Vec<Uuid>>,
     weights: Vec<f32>,
+    /// How many leading `lists` are dense lists: the original question vector first, then its
+    /// expansion/research variants, before the lexical, title and auxiliary lists.
+    dense_list_count: usize,
     dense_by: HashMap<Uuid, f32>,
     lexical_by: HashMap<Uuid, f32>,
     /// Every list held fewer than the pass' `limit` rows: excluding more chunks cannot find any.
@@ -2036,6 +2093,9 @@ async fn search_pass(
         group_searches.push(*group);
         paths_used.push(group.path);
     }
+    // How many leading `lists` are dense lists (the original question vector first, then its
+    // expansion/research variants), before the lexical, title and auxiliary lists.
+    let dense_list_count = lists.len();
     all_short &= (lexical.len() as i64) < limit;
     let dense_lists: Vec<&Vec<(Uuid, f32)>> =
         dense_groups.iter().flat_map(|(l, _)| l.iter()).collect();
@@ -2113,6 +2173,7 @@ async fn search_pass(
         paths: paths_used,
         lists,
         weights,
+        dense_list_count,
         dense_by,
         lexical_by,
         all_short,
@@ -2734,53 +2795,87 @@ mod llm_snippet_tests {
     }
 
     #[test]
-    fn selector_doc_order_puts_the_dense_head_first_then_retrieval_order() {
-        // Retrieval order: D (no dense), B, C, A. Dense: A 0.9, C 0.7, B 0.5.
+    fn selector_doc_order_takes_the_rank_major_head_of_every_list_first() {
+        // Retrieval order: D, C, B, A. List 0: chunk of A, then B; list 1: chunk of C, then A.
+        // Head slots 3: rank 0 of both lists (A, C) then rank 1 (B).
         let candidates = vec![
             selector_candidate(4, 40, None, "d"),
-            selector_candidate(2, 20, Some(0.5), "b"),
-            selector_candidate(3, 30, Some(0.7), "c"),
-            selector_candidate(1, 10, Some(0.9), "a"),
+            selector_candidate(3, 30, None, "c"),
+            selector_candidate(2, 20, None, "b"),
+            selector_candidate(1, 10, None, "a"),
         ];
-        let order = selector_doc_order(&candidates, 4, 2);
+        let lists = vec![
+            vec![Uuid::from_u128(10), Uuid::from_u128(20)],
+            vec![Uuid::from_u128(30), Uuid::from_u128(10)],
+        ];
+        let order = selector_doc_order(&candidates, 4, 3, &lists, 0, 0);
         assert_eq!(
             order,
             vec![
                 Uuid::from_u128(1),
                 Uuid::from_u128(3),
-                Uuid::from_u128(4),
-                Uuid::from_u128(2)
+                Uuid::from_u128(2),
+                Uuid::from_u128(4)
             ]
         );
     }
 
     #[test]
-    fn selector_doc_order_dedups_documents_and_respects_the_limit() {
-        // Two chunks of doc 1 (the second is its best dense chunk) and one of doc 2.
+    fn selector_doc_order_takes_deep_dense_heads_by_list_rank_not_similarity() {
+        // Retrieval order: E, D, C, B, A. Original dense list (list 0): A, B, C. First variant
+        // (list 1): D, E. Head slots 2: A (list 0 rank 0), D (list 1 rank 0). Deep head slots 1
+        // each: B (list 0 rank 1), E (list 1 rank 1). Then retrieval order fills: C.
         let candidates = vec![
-            selector_candidate(2, 20, Some(0.4), "b"),
-            selector_candidate(1, 11, Some(0.3), "a1"),
-            selector_candidate(1, 12, Some(0.8), "a2"),
+            selector_candidate(5, 50, Some(0.9), "e"),
+            selector_candidate(4, 40, Some(0.8), "d"),
+            selector_candidate(3, 30, Some(0.1), "c"),
+            selector_candidate(2, 20, Some(0.2), "b"),
+            selector_candidate(1, 10, Some(0.3), "a"),
         ];
-        let order = selector_doc_order(&candidates, 2, 1);
-        assert_eq!(order, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
-        assert_eq!(selector_doc_order(&candidates, 0, 1), Vec::<Uuid>::new());
-        assert_eq!(selector_doc_order(&[], 5, 3), Vec::<Uuid>::new());
+        let lists = vec![
+            vec![
+                Uuid::from_u128(10),
+                Uuid::from_u128(20),
+                Uuid::from_u128(30),
+            ],
+            vec![Uuid::from_u128(40), Uuid::from_u128(50)],
+        ];
+        let order = selector_doc_order(&candidates, 5, 2, &lists, 2, 1);
+        assert_eq!(
+            order,
+            vec![
+                Uuid::from_u128(1),
+                Uuid::from_u128(4),
+                Uuid::from_u128(2),
+                Uuid::from_u128(5),
+                Uuid::from_u128(3)
+            ]
+        );
     }
 
     #[test]
-    fn selector_doc_order_never_fills_the_dense_head_with_dense_less_documents() {
-        // One dense document (doc 2) with dense_slots 3: the dense-less documents keep their
-        // retrieval order after it instead of entering the dense head by f32::MIN tie order.
+    fn selector_doc_order_skips_unfetched_chunks_dedups_and_respects_the_limit() {
+        // Two chunks of doc 1 and one of doc 2; list chunk 99 was never fetched.
         let candidates = vec![
-            selector_candidate(3, 30, None, "c"),
-            selector_candidate(1, 10, None, "a"),
-            selector_candidate(2, 20, Some(0.6), "b"),
+            selector_candidate(2, 20, None, "b"),
+            selector_candidate(1, 11, None, "a1"),
+            selector_candidate(1, 12, None, "a2"),
         ];
-        let order = selector_doc_order(&candidates, 3, 3);
+        let lists = vec![vec![
+            Uuid::from_u128(99),
+            Uuid::from_u128(12),
+            Uuid::from_u128(11),
+            Uuid::from_u128(20),
+        ]];
+        let order = selector_doc_order(&candidates, 2, 1, &lists, 1, 1);
+        assert_eq!(order, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
         assert_eq!(
-            order,
-            vec![Uuid::from_u128(2), Uuid::from_u128(3), Uuid::from_u128(1)]
+            selector_doc_order(&candidates, 0, 1, &lists, 1, 1),
+            Vec::<Uuid>::new()
+        );
+        assert_eq!(
+            selector_doc_order(&[], 5, 3, &lists, 1, 1),
+            Vec::<Uuid>::new()
         );
     }
 
