@@ -122,6 +122,14 @@ fn llm_rerank_prompt(max_pick: usize) -> String {
         "You select and order the documents that answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that contain information needed to answer it completely, most relevant first. Include every document that supplies a needed fact or value — a question with several parts may need several documents — and omit unrelated documents; include at most {max_pick}. If none are relevant return an empty list. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
     )
 }
+/// Retry prompt after the selector answered an empty list on a non-empty shortlist (the model
+/// sometimes refuses the whole shortlist although the candidate documents are on-topic). One
+/// retry only; the caller falls back to the cross-encoder screen order when it is still empty.
+fn llm_rerank_strict_prompt(max_pick: usize) -> String {
+    format!(
+        "You select and order the documents that answer a question. The candidate documents below were retrieved for this question and are on topic, so you MUST choose at least one and at most {max_pick} documents: the documents that contain the facts needed to answer it, most relevant first. Never return an empty list. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
+    )
+}
 /// Concurrent rerank batches one search may have in flight (bounded so one wide query does not
 /// take every query slot of the provider).
 const RERANK_BATCH_CONCURRENCY: usize = 8;
@@ -148,6 +156,54 @@ pub const DOC_RERANK_MAX_DOCS: usize = 200;
 /// Ceiling on `DocRerankOpts::chunks_per_doc`: one document cannot turn the refinement into an
 /// unbounded rerank of its whole text.
 pub const DOC_RERANK_MAX_CHUNKS: usize = 64;
+
+/// Cross-encoder screening of the candidate documents before the listwise LLM selector
+/// (`STRATA_LLM_RERANK_SCREEN_DOCS`, default 0 = off, the pre-existing retrieval-order shortlist).
+/// Measured on the 94 zero-recall EnterpriseRAG-Bench rows: the candidate pool (1,600 chunks,
+/// ≈ 1,400 documents) holds the gold document for 65 % of the rows, but the 400-document
+/// retrieval-order shortlist only reached 37.5 % of them (its 200 rank-major head slots cover
+/// ranks ~0–13 of each list and its deep-head slots only the original and HyDE dense lists). The
+/// same rerank model that orders the final passages ranks the gold document near the top when it
+/// scores every candidate document on a short passage (title + evidence excerpt): `qst_0002`
+/// ranked #2 of 1,436. The screen scores the first `docs` candidate documents in retrieval order,
+/// and the selector shortlist becomes the union of the screen's top `shortlist_docs` and the
+/// rank-major list-head documents (`head_docs`), so a document whose excerpt is uninformative but
+/// which sits at the head of a retrieval list (the `qst_0033` case) stays in the shortlist.
+pub const SCREEN_MAX_DOCS: usize = 4000;
+/// Default shortlist size taken from the cross-encoder screen ranking.
+pub const SCREEN_DEFAULT_SHORTLIST_DOCS: usize = 40;
+/// Default number of rank-major list-head documents added to the screened shortlist.
+pub const SCREEN_DEFAULT_HEAD_DOCS: usize = 30;
+/// Default length of the evidence excerpt of one screening passage.
+pub const SCREEN_DEFAULT_CHARS: usize = 240;
+/// Passages per rerank provider call for the screening pass. A local rerank service serialises
+/// concurrent calls (measured: ~31 docs/s for 60-token passages at one call in flight, ~11 docs/s
+/// at 4 and ~6 docs/s at 8), so the screen runs sequential batches of this size.
+pub const SCREEN_BATCH_SIZE: usize = 64;
+
+/// Cross-encoder screening settings for one search; `docs == 0` turns the screen off and keeps
+/// the pre-existing retrieval-order shortlist byte-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenOpts {
+    /// Most candidate documents (in retrieval order) scored by the screen; 0 = off.
+    pub docs: usize,
+    /// How many of the screen's top documents enter the LLM selector shortlist.
+    pub shortlist_docs: usize,
+    /// How many rank-major list-head documents are added to the shortlist.
+    pub head_docs: usize,
+    /// Evidence excerpt length of one screening passage (0 = [`LLM_RERANK_SCREEN_CHARS`]).
+    pub chars: usize,
+}
+
+impl ScreenOpts {
+    /// The pre-existing behaviour: no screen.
+    pub const OFF: Self = Self {
+        docs: 0,
+        shortlist_docs: 0,
+        head_docs: 0,
+        chars: 0,
+    };
+}
 
 /// Document-level rerank refinement settings for one search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +520,7 @@ pub async fn search_groups_ef(
         prec,
         &[],
         false,
+        ScreenOpts::OFF,
         DocRerankOpts::OFF,
         0.0,
     )
@@ -492,6 +549,7 @@ pub async fn search_groups_ef_with_pool(
     prec: Option<&Precedence>,
     lexical_queries: &[String],
     llm_rerank: bool,
+    screen: ScreenOpts,
     doc_rerank: DocRerankOpts,
     min_rerank_score: f32,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
@@ -757,6 +815,10 @@ pub async fn search_groups_ef_with_pool(
 
     // The shortlist document order, kept for the selector shortfall backfill.
     let mut shortlist_doc_order: Vec<Uuid> = Vec::new();
+    // Documents ranked by the cross-encoder screen, best first (empty when the screen is off or
+    // failed). Drives the selector shortlist, the shortfall backfill and the selector-failure
+    // fallback.
+    let mut screened_order: Vec<Uuid> = Vec::new();
     let llm_shortlist: Vec<LlmCandidate> = if llm_rerank {
         // One representative chunk per document, with two evidence excerpts: a short one to screen
         // many documents and a longer one to order the shortlisted few. The excerpt is centred on
@@ -782,14 +844,102 @@ pub async fn search_groups_ef_with_pool(
                 })
             });
         }
-        let doc_order = selector_doc_order(
-            &candidates,
-            LLM_RERANK_DOCS,
-            LLM_RERANK_HEAD_DOCS,
-            &selector_lists,
-            selector_dense_list_count,
-            LLM_RERANK_DENSE_HEAD_DOCS,
-        );
+        let doc_order = if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
+            // Cross-encoder screen of the candidate documents (retrieval order), then the
+            // shortlist is the union of the screen's top documents and the rank-major list head.
+            let mut candidate_docs: Vec<Uuid> = Vec::new();
+            {
+                let mut seen_docs: HashSet<Uuid> = HashSet::new();
+                for c in &candidates {
+                    if seen_docs.insert(c.chunk.document_id) {
+                        candidate_docs.push(c.chunk.document_id);
+                    }
+                }
+            }
+            let n = screen.docs.min(candidate_docs.len());
+            let chars = if screen.chars == 0 {
+                LLM_RERANK_SCREEN_CHARS
+            } else {
+                screen.chars
+            };
+            let mut ids: Vec<Uuid> = Vec::with_capacity(n);
+            let mut passages: Vec<String> = Vec::with_capacity(n);
+            for doc_id in &candidate_docs[..n] {
+                let Some(chunks) = by_doc.get(doc_id) else {
+                    continue;
+                };
+                let best = chunks[0];
+                let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
+                let body = evidence_snippet(&best.chunk.text, q_text, chars);
+                passages.push(if title.is_empty() {
+                    body
+                } else {
+                    format!("{title}\n{body}")
+                });
+                ids.push(*doc_id);
+            }
+            let screened: Vec<Uuid> = match rerank_screen(inf, q_text, &passages).await {
+                Ok(scores) if scores.len() == ids.len() => {
+                    let mut ranked: Vec<(Uuid, f32)> = ids.iter().copied().zip(scores).collect();
+                    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    ranked.into_iter().map(|(id, _)| id).collect()
+                }
+                Ok(scores) => {
+                    tracing::warn!(
+                        got = scores.len(),
+                        want = ids.len(),
+                        "cross-encoder screen returned a mismatched score count; using the retrieval-order shortlist"
+                    );
+                    Vec::new()
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "cross-encoder screen failed; using the retrieval-order shortlist"
+                    );
+                    Vec::new()
+                }
+            };
+            if screened.is_empty() {
+                selector_doc_order(
+                    &candidates,
+                    LLM_RERANK_DOCS,
+                    LLM_RERANK_HEAD_DOCS,
+                    &selector_lists,
+                    selector_dense_list_count,
+                    LLM_RERANK_DENSE_HEAD_DOCS,
+                )
+            } else {
+                tracing::debug!(
+                    target: "strata::selector",
+                    question = %q_text,
+                    screened = screened.len(),
+                    top = ?screened.iter().take(10).collect::<Vec<_>>(),
+                    "cross-encoder screen"
+                );
+                screened_order = screened.clone();
+                // Union: the screen's top `shortlist_docs`, then the rank-major list head (documents
+                // whose excerpt may be uninformative but which sit at the head of a retrieval
+                // list), capped at shortlist_docs + head_docs — never the whole candidate pool.
+                let head = rank_major_head_docs(&candidates, &selector_lists, screen.head_docs);
+                screened_shortlist(
+                    &screened_order,
+                    &head,
+                    screen.shortlist_docs,
+                    screen.head_docs,
+                    LLM_RERANK_DOCS,
+                )
+            }
+        } else {
+            selector_doc_order(
+                &candidates,
+                LLM_RERANK_DOCS,
+                LLM_RERANK_HEAD_DOCS,
+                &selector_lists,
+                selector_dense_list_count,
+                LLM_RERANK_DENSE_HEAD_DOCS,
+            )
+        };
         shortlist_doc_order = doc_order.clone();
         let mut docs = Vec::with_capacity(doc_order.len());
         for doc_id in &doc_order {
@@ -836,12 +986,34 @@ pub async fn search_groups_ef_with_pool(
     let t_rerank = Instant::now();
     let mut llm_chosen = false;
     // Listwise LLM selection first: when the chat model picks the answering documents from the
-    // retrieval-order shortlist, only those documents' candidate chunks are cross-encoded. The
-    // full-budget cross-encoder pass (and document refinement) runs only when LLM selection is
-    // off or fails, which keeps the single-pass path unchanged and cuts the query's rerank cost
-    // from the whole budget to at most `top_k` documents.
+    // shortlist, only those documents' candidate chunks are cross-encoded. The full-budget
+    // cross-encoder pass (and document refinement) runs only when LLM selection is off or fails,
+    // which keeps the single-pass path unchanged and cuts the query's rerank cost from the whole
+    // budget to at most `top_k` documents.
+    let mut chosen_doc_ids: Vec<Uuid> = Vec::new();
     if llm_rerank && !llm_shortlist.is_empty() {
-        match llm_select_shortlist(inf, q_text, &llm_shortlist, top_k).await {
+        let max_pick = top_k.max(1);
+        let mut selection = llm_select_shortlist(
+            inf,
+            q_text,
+            &llm_shortlist,
+            top_k,
+            &llm_rerank_prompt(max_pick),
+        )
+        .await;
+        if matches!(&selection, Ok(selected) if selected.is_empty()) {
+            // One retry with a stricter prompt: the model sometimes answers an empty list for a
+            // shortlist of on-topic documents. Past it, the cross-encoder screen order is used.
+            selection = llm_select_shortlist(
+                inf,
+                q_text,
+                &llm_shortlist,
+                top_k,
+                &llm_rerank_strict_prompt(max_pick),
+            )
+            .await;
+        }
+        match selection {
             Ok(selected) if !selected.is_empty() => {
                 // Diagnostic (RUST_LOG=strata::selector=debug): the shortlist handed to the
                 // selector and the documents it chose, so a missed document can be traced to the
@@ -853,7 +1025,6 @@ pub async fn search_groups_ef_with_pool(
                     chosen = ?selected,
                     "llm selector shortlist"
                 );
-                let mut chosen_doc_ids: Vec<Uuid> = Vec::new();
                 for doc_id in selected {
                     let present = candidates.iter().any(|c| c.chunk.document_id == doc_id);
                     if present && !chosen_doc_ids.contains(&doc_id) {
@@ -863,125 +1034,146 @@ pub async fn search_groups_ef_with_pool(
                         break;
                     }
                 }
-                // The selector may return fewer documents than top_k (it used to return one
-                // document on a quarter of the ERB rows, and returns a handful from a 400-document
-                // shortlist). Backfill from the deep dense heads first (the original question's
-                // dense list, then the HyDE variant's), then the rest of the shortlist order, then
-                // the retrieval order, so top_k is a ceiling, not an underfill; the relevance
-                // cutoff below can still drop low-scoring backfilled documents.
-                if chosen_doc_ids.len() < top_k {
-                    let dense_head = dense_head_docs(
-                        &candidates,
-                        &selector_lists,
-                        selector_dense_list_count,
-                        LLM_RERANK_DENSE_HEAD_DOCS,
-                        &HashSet::new(),
-                    );
-                    for doc_id in dense_head.iter().chain(shortlist_doc_order.iter()) {
-                        if chosen_doc_ids.len() >= top_k {
-                            break;
-                        }
-                        if !chosen_doc_ids.contains(doc_id) {
-                            chosen_doc_ids.push(*doc_id);
-                        }
-                    }
-                    for c in &candidates {
-                        if chosen_doc_ids.len() >= top_k {
-                            break;
-                        }
-                        let doc_id = c.chunk.document_id;
-                        if !chosen_doc_ids.contains(&doc_id) {
-                            chosen_doc_ids.push(doc_id);
-                        }
-                    }
+            }
+            Ok(_) => tracing::warn!(
+                "llm selector returned an empty selection; using the cross-encoder screen order"
+            ),
+            Err(err) => tracing::warn!(
+                error = %err,
+                "llm rerank failed; using the cross-encoder screen order"
+            ),
+        }
+    }
+    // Screen fallback: when the selector failed and the screen ranked the documents, take the
+    // screen's top documents instead of cross-encoding the whole candidate pool.
+    if chosen_doc_ids.is_empty() && !screened_order.is_empty() {
+        for doc_id in &screened_order {
+            if chosen_doc_ids.len() >= top_k {
+                break;
+            }
+            if candidates.iter().any(|c| c.chunk.document_id == *doc_id)
+                && !chosen_doc_ids.contains(doc_id)
+            {
+                chosen_doc_ids.push(*doc_id);
+            }
+        }
+    }
+    if !chosen_doc_ids.is_empty() {
+        // The selector may return fewer documents than top_k (it used to return one document on a
+        // quarter of the ERB rows). Backfill from the screen ranking first (when the screen ran),
+        // then the deep dense heads (the original question's dense list, then the HyDE variant's),
+        // then the rest of the shortlist order, then the retrieval order, so top_k is a ceiling,
+        // not an underfill; the relevance cutoff below can still drop low-scoring backfilled
+        // documents.
+        if chosen_doc_ids.len() < top_k {
+            let dense_head = dense_head_docs(
+                &candidates,
+                &selector_lists,
+                selector_dense_list_count,
+                LLM_RERANK_DENSE_HEAD_DOCS,
+                &HashSet::new(),
+            );
+            for doc_id in screened_order
+                .iter()
+                .chain(dense_head.iter())
+                .chain(shortlist_doc_order.iter())
+            {
+                if chosen_doc_ids.len() >= top_k {
+                    break;
                 }
-                if !chosen_doc_ids.is_empty() {
-                    let chosen_docs: Vec<Vec<usize>> = chosen_doc_ids
-                        .iter()
-                        .map(|doc_id| {
-                            candidates
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, c)| c.chunk.document_id == *doc_id)
-                                .map(|(i, _)| i)
-                                .collect::<Vec<_>>()
-                        })
-                        .filter(|idxs| !idxs.is_empty())
-                        .collect();
-                    let flat: Vec<usize> = chosen_docs.iter().flatten().copied().collect();
-                    let passages: Vec<String> = flat
-                        .iter()
-                        .map(|&i| {
-                            rerank_passage(
-                                candidates[i].chunk.title.as_deref(),
-                                &candidates[i].chunk.text,
-                            )
-                        })
-                        .collect();
-                    match rerank_batched(inf, q_text, &passages).await {
-                        Ok(scores) if scores.len() == flat.len() => {
-                            for (k, &i) in flat.iter().enumerate() {
-                                candidates[i].scores.rerank = Some(scores[k]);
-                            }
-                        }
-                        Ok(_) => tracing::warn!(
-                            "reranker returned a mismatched score count for the selected documents; keeping dense order"
-                        ),
-                        Err(err) => tracing::warn!(
-                            error = %err,
-                            "rerank of the selected documents failed; keeping dense order"
-                        ),
-                    }
-                    // Order the selected documents by their best cross-encoder score; the
-                    // selector's order breaks ties. Without rerank scores the selector order is
-                    // kept (dense order breaks ties).
-                    let mut doc_best: Vec<(Uuid, f32, f32)> = chosen_docs
-                        .iter()
-                        .filter_map(|idxs| {
-                            let doc_id = candidates[*idxs.first()?].chunk.document_id;
-                            let best_rerank = idxs
-                                .iter()
-                                .filter_map(|&i| candidates[i].scores.rerank)
-                                .fold(f32::MIN, f32::max);
-                            let best_dense = idxs
-                                .iter()
-                                .filter_map(|&i| candidates[i].scores.dense)
-                                .fold(f32::MIN, f32::max);
-                            Some((doc_id, best_rerank, best_dense))
-                        })
-                        .collect();
-                    doc_best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
-                    let mut ordered: Vec<ScoredChunk> = Vec::with_capacity(doc_best.len());
-                    for (doc_id, _, _) in doc_best {
-                        if let Some(idxs) = chosen_docs.iter().find(|idxs| {
-                            idxs.first()
-                                .is_some_and(|&i| candidates[i].chunk.document_id == doc_id)
-                        }) {
-                            let best =
-                                idxs.iter().copied().max_by(|&a, &b| {
-                                    let ra = candidates[a].scores.rerank.unwrap_or(f32::MIN);
-                                    let rb = candidates[b].scores.rerank.unwrap_or(f32::MIN);
-                                    ra.total_cmp(&rb).then_with(|| {
-                                        candidates[a].scores.dense.unwrap_or(f32::MIN).total_cmp(
-                                            &candidates[b].scores.dense.unwrap_or(f32::MIN),
-                                        )
-                                    })
-                                });
-                            if let Some(i) = best {
-                                ordered.push(candidates[i].clone());
-                            }
-                        }
-                    }
-                    if !ordered.is_empty() {
-                        candidates = ordered;
-                        llm_chosen = true;
-                    }
+                if !chosen_doc_ids.contains(doc_id) {
+                    chosen_doc_ids.push(*doc_id);
                 }
             }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "llm rerank failed; keeping the cross-encoder order")
+            for c in &candidates {
+                if chosen_doc_ids.len() >= top_k {
+                    break;
+                }
+                let doc_id = c.chunk.document_id;
+                if !chosen_doc_ids.contains(&doc_id) {
+                    chosen_doc_ids.push(doc_id);
+                }
             }
+        }
+        let chosen_docs: Vec<Vec<usize>> = chosen_doc_ids
+            .iter()
+            .map(|doc_id| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.chunk.document_id == *doc_id)
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|idxs| !idxs.is_empty())
+            .collect();
+        let flat: Vec<usize> = chosen_docs.iter().flatten().copied().collect();
+        let passages: Vec<String> = flat
+            .iter()
+            .map(|&i| {
+                rerank_passage(
+                    candidates[i].chunk.title.as_deref(),
+                    &candidates[i].chunk.text,
+                )
+            })
+            .collect();
+        match rerank_batched(inf, q_text, &passages).await {
+            Ok(scores) if scores.len() == flat.len() => {
+                for (k, &i) in flat.iter().enumerate() {
+                    candidates[i].scores.rerank = Some(scores[k]);
+                }
+            }
+            Ok(_) => tracing::warn!(
+                "reranker returned a mismatched score count for the selected documents; keeping dense order"
+            ),
+            Err(err) => tracing::warn!(
+                error = %err,
+                "rerank of the selected documents failed; keeping dense order"
+            ),
+        }
+        // Order the selected documents by their best cross-encoder score; the selector's order
+        // breaks ties. Without rerank scores the selector order is kept (dense order breaks ties).
+        let mut doc_best: Vec<(Uuid, f32, f32)> = chosen_docs
+            .iter()
+            .filter_map(|idxs| {
+                let doc_id = candidates[*idxs.first()?].chunk.document_id;
+                let best_rerank = idxs
+                    .iter()
+                    .filter_map(|&i| candidates[i].scores.rerank)
+                    .fold(f32::MIN, f32::max);
+                let best_dense = idxs
+                    .iter()
+                    .filter_map(|&i| candidates[i].scores.dense)
+                    .fold(f32::MIN, f32::max);
+                Some((doc_id, best_rerank, best_dense))
+            })
+            .collect();
+        doc_best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+        let mut ordered: Vec<ScoredChunk> = Vec::with_capacity(doc_best.len());
+        for (doc_id, _, _) in doc_best {
+            if let Some(idxs) = chosen_docs.iter().find(|idxs| {
+                idxs.first()
+                    .is_some_and(|&i| candidates[i].chunk.document_id == doc_id)
+            }) {
+                let best = idxs.iter().copied().max_by(|&a, &b| {
+                    let ra = candidates[a].scores.rerank.unwrap_or(f32::MIN);
+                    let rb = candidates[b].scores.rerank.unwrap_or(f32::MIN);
+                    ra.total_cmp(&rb).then_with(|| {
+                        candidates[a]
+                            .scores
+                            .dense
+                            .unwrap_or(f32::MIN)
+                            .total_cmp(&candidates[b].scores.dense.unwrap_or(f32::MIN))
+                    })
+                });
+                if let Some(i) = best {
+                    ordered.push(candidates[i].clone());
+                }
+            }
+        }
+        if !ordered.is_empty() {
+            candidates = ordered;
+            llm_chosen = true;
         }
     }
     if !llm_chosen {
@@ -1163,6 +1355,73 @@ fn question_term_overlap(text: &str, terms: &HashSet<String>) -> usize {
 /// that was not fetched is skipped. `lists` are the retrieval lists in their own rank order and
 /// `dense_list_count` is how many of the leading lists are dense (original question vector first,
 /// then its variants).
+///
+/// [`rank_major_head_docs`] is the rank-major head alone (step 1), used to keep list-head
+/// documents in the shortlist alongside the cross-encoder screen's top documents.
+///
+/// [`screened_shortlist`] builds that shortlist: the screen's top `shortlist_docs` documents, then
+/// the rank-major head, deduplicated and capped at `shortlist_docs + head_docs` (never more than
+/// `limit`).
+fn screened_shortlist(
+    screened: &[Uuid],
+    head: &[Uuid],
+    shortlist_docs: usize,
+    head_docs: usize,
+    limit: usize,
+) -> Vec<Uuid> {
+    let cap = shortlist_docs
+        .saturating_add(head_docs)
+        .clamp(shortlist_docs, limit);
+    let mut order: Vec<Uuid> = Vec::with_capacity(cap.min(screened.len() + head.len()));
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for doc_id in screened.iter().take(shortlist_docs) {
+        if seen.insert(*doc_id) {
+            order.push(*doc_id);
+        }
+    }
+    for doc_id in head {
+        if order.len() >= cap {
+            break;
+        }
+        if seen.insert(*doc_id) {
+            order.push(*doc_id);
+        }
+    }
+    order.truncate(cap);
+    order
+}
+
+fn rank_major_head_docs(
+    candidates: &[ScoredChunk],
+    lists: &[Vec<Uuid>],
+    slots: usize,
+) -> Vec<Uuid> {
+    if slots == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let doc_of: HashMap<Uuid, Uuid> = candidates
+        .iter()
+        .map(|c| (c.chunk.chunk_id, c.chunk.document_id))
+        .collect();
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut out: Vec<Uuid> = Vec::with_capacity(slots.min(candidates.len()));
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+    'head: for rank in 0..longest {
+        for list in lists {
+            if let Some(chunk) = list.get(rank)
+                && let Some(doc) = doc_of.get(chunk)
+                && seen.insert(*doc)
+            {
+                out.push(*doc);
+                if out.len() >= slots {
+                    break 'head;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn selector_doc_order(
     candidates: &[ScoredChunk],
     limit: usize,
@@ -1356,16 +1615,16 @@ async fn llm_select_shortlist(
     question: &str,
     docs: &[LlmCandidate],
     top_k: usize,
+    prompt: &str,
 ) -> Result<Vec<Uuid>> {
     let max_pick = top_k.max(1);
-    let prompt = llm_rerank_prompt(max_pick);
     if docs.len() <= LLM_RERANK_BATCH_DOCS {
         let pairs: Vec<(Uuid, String)> = docs.iter().map(|d| (d.doc_id, d.full.clone())).collect();
         return llm_select_documents(
             inf,
             question,
             &pairs,
-            &prompt,
+            prompt,
             LLM_RERANK_MAX_TOKENS,
             max_pick,
         )
@@ -1419,7 +1678,7 @@ async fn llm_select_shortlist(
         inf,
         question,
         &final_docs,
-        &prompt,
+        prompt,
         LLM_RERANK_MAX_TOKENS,
         max_pick,
     )
@@ -2379,6 +2638,30 @@ pub(crate) async fn rerank_batched(
     Ok(scores)
 }
 
+/// Scores the candidate-document screening passages: sequential provider calls of at most
+/// [`SCREEN_BATCH_SIZE`] passages (input order preserved). A local rerank service serialises
+/// concurrent calls and is 2–5× slower with 4–8 in flight, so one batch at a time keeps it at
+/// full throughput; the caller's error handling treats a failed screen as "no screen".
+async fn rerank_screen(
+    inf: &InferenceHandle,
+    query: &str,
+    passages: &[String],
+) -> Result<Vec<f32>> {
+    let mut scores = Vec::with_capacity(passages.len());
+    for batch in passages.chunks(SCREEN_BATCH_SIZE) {
+        let part = inf.rerank(query.to_string(), batch.to_vec()).await?;
+        if part.len() != batch.len() {
+            return Err(StrataError::Model(format!(
+                "reranker returned {} scores for {} passages",
+                part.len(),
+                batch.len()
+            )));
+        }
+        scores.extend(part);
+    }
+    Ok(scores)
+}
+
 /// Orders one document's candidate chunks for the per-document cap and returns the chunk ids.
 /// Without document-level rerank, by fused position (the pre-existing choice). With
 /// `prefer_dense` (document-level rerank), a chunk with a dense similarity comes first, highest
@@ -2958,6 +3241,50 @@ mod llm_snippet_tests {
         assert_eq!(
             dense_head_docs(&candidates, &lists, 2, 1, &exclude),
             vec![Uuid::from_u128(1), Uuid::from_u128(4)]
+        );
+    }
+
+    #[test]
+    fn screened_shortlist_unions_screen_top_with_the_rank_major_head() {
+        let screened = vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)];
+        let head = vec![Uuid::from_u128(2), Uuid::from_u128(4), Uuid::from_u128(5)];
+        assert_eq!(
+            screened_shortlist(&screened, &head, 2, 2, 400),
+            vec![
+                Uuid::from_u128(3),
+                Uuid::from_u128(2),
+                Uuid::from_u128(4),
+                Uuid::from_u128(5)
+            ]
+        );
+        assert_eq!(
+            screened_shortlist(&screened, &head, 2, 0, 400),
+            vec![Uuid::from_u128(3), Uuid::from_u128(2)]
+        );
+        assert_eq!(
+            screened_shortlist(&screened, &head, 2, 2, 3),
+            vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(4)]
+        );
+    }
+
+    #[test]
+    fn rank_major_head_docs_takes_rank_zero_of_every_list_then_rank_one() {
+        let candidates = vec![
+            selector_candidate(1, 10, None, "a"),
+            selector_candidate(2, 20, None, "b"),
+            selector_candidate(3, 30, None, "c"),
+        ];
+        let lists = vec![
+            vec![Uuid::from_u128(20), Uuid::from_u128(10)],
+            vec![Uuid::from_u128(30), Uuid::from_u128(20)],
+        ];
+        assert_eq!(
+            rank_major_head_docs(&candidates, &lists, 3),
+            vec![Uuid::from_u128(2), Uuid::from_u128(3), Uuid::from_u128(1)]
+        );
+        assert_eq!(
+            rank_major_head_docs(&candidates, &lists, 0),
+            Vec::<Uuid>::new()
         );
     }
 

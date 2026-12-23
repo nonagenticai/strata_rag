@@ -752,3 +752,42 @@ fn short_answer_extract_defaults_off_and_parses() {
     assert!(cfg.short_answer_extract);
     assert!(Config::from_map(&map(&[("STRATA_SHORT_ANSWER_EXTRACT", "maybe")])).is_err());
 }
+
+#[test]
+fn llm_rerank_screen_defaults_off_and_validate_bounds() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.llm_rerank_screen_docs, 0);
+    assert_eq!(
+        cfg.llm_rerank_shortlist_docs,
+        crate::search::SCREEN_DEFAULT_SHORTLIST_DOCS
+    );
+    assert_eq!(
+        cfg.llm_rerank_head_docs,
+        crate::search::SCREEN_DEFAULT_HEAD_DOCS
+    );
+    assert_eq!(
+        cfg.llm_rerank_screen_chars,
+        crate::search::SCREEN_DEFAULT_CHARS
+    );
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_LLM_RERANK_SCREEN_DOCS", "1000"),
+        ("STRATA_LLM_RERANK_SHORTLIST_DOCS", "40"),
+        ("STRATA_LLM_RERANK_HEAD_DOCS", "30"),
+        ("STRATA_LLM_RERANK_SCREEN_CHARS", "240"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.llm_rerank_screen_docs, 1000);
+    assert_eq!(cfg.llm_rerank_shortlist_docs, 40);
+    assert_eq!(cfg.llm_rerank_head_docs, 30);
+    assert_eq!(cfg.llm_rerank_screen_chars, 240);
+    for bad in [
+        map(&[("STRATA_LLM_RERANK_SCREEN_DOCS", "4001")]),
+        map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "0")]),
+        map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "401")]),
+        map(&[("STRATA_LLM_RERANK_HEAD_DOCS", "401")]),
+        map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "39")]),
+        map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "1001")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}

@@ -193,6 +193,22 @@ pub struct Config {
     /// extracts the minimal short-answer span from the prose answer
     /// (`crate::ask::refine_short_answer`); the prose body is always kept.
     pub short_answer_extract: bool,
+    /// `STRATA_LLM_RERANK_SCREEN_DOCS` (default 0 = off): when above 0 and a request sets
+    /// `llm_rerank`, the first this-many candidate documents (retrieval order) are scored by the
+    /// rerank provider on a short passage (title + evidence excerpt) before the listwise LLM
+    /// selector, and the selector shortlist becomes the union of the screen's top documents and
+    /// the rank-major list head (`crate::search::ScreenOpts`). 0 keeps the pre-existing
+    /// retrieval-order shortlist unchanged.
+    pub llm_rerank_screen_docs: usize,
+    /// `STRATA_LLM_RERANK_SHORTLIST_DOCS` (default 40, 1..=400): how many of the screen's top
+    /// documents enter the LLM selector shortlist when the screen is on.
+    pub llm_rerank_shortlist_docs: usize,
+    /// `STRATA_LLM_RERANK_HEAD_DOCS` (default 30, 0..=400): how many rank-major list-head
+    /// documents are added to the screened shortlist.
+    pub llm_rerank_head_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_CHARS` (default 240, 40..=1000): evidence excerpt length of one
+    /// screening passage.
+    pub llm_rerank_screen_chars: usize,
 }
 
 impl fmt::Debug for Config {
@@ -259,6 +275,10 @@ impl fmt::Debug for Config {
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
             .field("short_answer_extract", &self.short_answer_extract)
+            .field("llm_rerank_screen_docs", &self.llm_rerank_screen_docs)
+            .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
+            .field("llm_rerank_head_docs", &self.llm_rerank_head_docs)
+            .field("llm_rerank_screen_chars", &self.llm_rerank_screen_chars)
             .finish()
     }
 }
@@ -404,6 +424,22 @@ impl Config {
                 &crate::search::DOC_RERANK_DEFAULT_CHUNKS.to_string(),
             )?,
             short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
+            llm_rerank_screen_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DOCS", "0")?,
+            llm_rerank_shortlist_docs: parse(
+                env,
+                "STRATA_LLM_RERANK_SHORTLIST_DOCS",
+                &crate::search::SCREEN_DEFAULT_SHORTLIST_DOCS.to_string(),
+            )?,
+            llm_rerank_head_docs: parse(
+                env,
+                "STRATA_LLM_RERANK_HEAD_DOCS",
+                &crate::search::SCREEN_DEFAULT_HEAD_DOCS.to_string(),
+            )?,
+            llm_rerank_screen_chars: parse(
+                env,
+                "STRATA_LLM_RERANK_SCREEN_CHARS",
+                &crate::search::SCREEN_DEFAULT_CHARS.to_string(),
+            )?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -466,6 +502,31 @@ impl Config {
                 "STRATA_DOC_RERANK_CHUNKS must be within [1, {}], got {}",
                 crate::search::DOC_RERANK_MAX_CHUNKS,
                 self.doc_rerank_chunks
+            )));
+        }
+        if self.llm_rerank_screen_docs > crate::search::SCREEN_MAX_DOCS {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_DOCS must be within [0, {}], got {}",
+                crate::search::SCREEN_MAX_DOCS,
+                self.llm_rerank_screen_docs
+            )));
+        }
+        if self.llm_rerank_shortlist_docs == 0 || self.llm_rerank_shortlist_docs > 400 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SHORTLIST_DOCS must be within [1, 400], got {}",
+                self.llm_rerank_shortlist_docs
+            )));
+        }
+        if self.llm_rerank_head_docs > 400 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_HEAD_DOCS must be within [0, 400], got {}",
+                self.llm_rerank_head_docs
+            )));
+        }
+        if !(40..=1000).contains(&self.llm_rerank_screen_chars) {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_CHARS must be within [40, 1000], got {}",
+                self.llm_rerank_screen_chars
             )));
         }
         if self.leaf_max_tokens < 1 {
