@@ -92,7 +92,7 @@ const LLM_RERANK_DENSE_HEAD_DOCS: usize = 100;
 /// Documents per screening call; larger shortlists are screened in concurrent batches. Equals
 /// `LLM_RERANK_DOCS` so a full shortlist is ordered in one call (the batch screen asks for only
 /// up to 10 picks per batch and is the fallback for shortlists larger than this).
-const LLM_RERANK_BATCH_DOCS: usize = 400;
+pub(crate) const LLM_RERANK_BATCH_DOCS: usize = 400;
 /// Longest evidence excerpt per document in one screening batch prompt. Measured on the ERB
 /// benchmark: 200 docs x 360 chars is ~13k prompt tokens per batch; 240 chars carries the terms
 /// that identify the answering document while cutting GPU prefill ~33%.
@@ -103,9 +103,9 @@ const LLM_RERANK_SNIPPET_CHARS: usize = 520;
 /// several thousand characters (measured: 325 of the 512 top title-lexical hits for an ERB question
 /// had titles over 1,000 chars, ~1.5M chars in all), which made one screening prompt ~100k tokens;
 /// collapsing whitespace and capping the title keeps the prompt bounded while retaining the head.
-const LLM_RERANK_TITLE_CHARS: usize = 140;
+pub(crate) const LLM_RERANK_TITLE_CHARS: usize = 140;
 /// Documents sent to the final ordering call (the union of batch picks is capped to this).
-const LLM_RERANK_FINAL_DOCS: usize = 120;
+pub(crate) const LLM_RERANK_FINAL_DOCS: usize = 120;
 /// Concurrent screening calls one search may have in flight. One: vLLM serves 3 concurrent 12k
 /// prompts in ~3.6 s total but 8 concurrent in ~9.1 s, so letting each of several concurrent
 /// queries fan out its 3 batches to 9-12 in-flight calls thrashed the GPU (90 s rerank stage);
@@ -113,18 +113,35 @@ const LLM_RERANK_FINAL_DOCS: usize = 120;
 /// batches overlap.
 const LLM_RERANK_SCREEN_CONCURRENCY: usize = 1;
 /// Output budget of the listwise selector's JSON reply.
-const LLM_RERANK_MAX_TOKENS: u32 = 200;
+pub(crate) const LLM_RERANK_MAX_TOKENS: u32 = 200;
 /// Output budget of one screening batch reply.
-const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 220;
+pub(crate) const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 220;
 /// Document numbers one 400-document screen batch may return. Measured on the pilot of the 94
 /// zero-recall ERB rows: with 10 picks per batch the screen surfaced the gold document for 6 of
 /// 9 in-pool rows; the batch prompt asks for up to 20 inclusive picks so the union reaching the
 /// final selection covers more of the gold documents.
-const LLM_RERANK_SCREEN_PICK: usize = 20;
-const LLM_RERANK_SCREEN_PROMPT: &str = "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to 20 document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); when unsure, include it; omit only clearly unrelated documents. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
+pub(crate) const LLM_RERANK_SCREEN_PICK: usize = 20;
+/// Screening batch prompt asking for up to `pick` inclusive picks. The pick count is formatted
+/// from `LLM_RERANK_SCREEN_PICK` (or `STRATA_LLM_RERANK_SCREEN_PICK`) so a raised pick cap is
+/// not undercut by a prompt that still says 20.
+fn llm_screen_prompt(pick: usize) -> String {
+    format!(
+        "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to {pick} document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); when unsure, include it; omit only clearly unrelated documents. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
+    )
+}
 fn llm_rerank_prompt(max_pick: usize) -> String {
     format!(
         "You select and order the documents that answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that contain information needed to answer it completely, most relevant first. Include every document that supplies a needed fact or value — a question with several parts may need several documents — and omit unrelated documents; include at most {max_pick}. If none are relevant return an empty list. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
+    )
+}
+/// Inclusive final-selection prompt (`STRATA_LLM_RERANK_FINAL_INCLUSIVE=true`): the screening
+/// batch wording ("include partial or related documents, when unsure include it") instead of
+/// the exclusive "omit unrelated documents" wording of [`llm_rerank_prompt`]. Measured on the
+/// 6 in-pool zero-recall ERB rows: the exclusive final prompt returned 30-56 numbers per call
+/// (ignoring the cap) and still omitted the gold document on 2 of 4 rows the screen had picked.
+fn llm_rerank_inclusive_prompt(max_pick: usize) -> String {
+    format!(
+        "You select and order the documents that could help answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that could help answer it, most relevant first. Include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); when unsure, include it; omit only clearly unrelated documents; include at most {max_pick}. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
     )
 }
 /// Retry prompt after the selector answered an empty list on a non-empty shortlist (the model
@@ -217,6 +234,36 @@ pub struct ScreenOpts {
     /// gold 0.03-0.10 against 0.8-0.98 for the top), while the LLM screening the same pool picked
     /// the gold document on 4-5 of the 6 (including one the cross-encoder ranked 369th).
     pub llm_docs: usize,
+    /// `STRATA_LLM_RERANK_BATCH_DOCS` (0 = [`LLM_RERANK_BATCH_DOCS`]): documents per LLM
+    /// screening batch.
+    pub llm_batch_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_PICK` (0 = [`LLM_RERANK_SCREEN_PICK`]): picks each screening
+    /// batch may return.
+    pub llm_screen_pick: usize,
+    /// `STRATA_LLM_RERANK_FINAL_DOCS` (0 = [`LLM_RERANK_FINAL_DOCS`]): most screening picks
+    /// passed to the final ordering call. A 3,000-document shortlist screens in 8 batches of
+    /// 400 x 20 picks = 160 picks; with the 120 cap the last two batches' picks were truncated
+    /// away before the final selection, so a gold document in those batches (dense rank > 2400)
+    /// could never be chosen.
+    pub llm_final_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_MAX_TOKENS` (0 = [`LLM_RERANK_SCREEN_MAX_TOKENS`]): output
+    /// budget of one screening batch reply.
+    pub llm_screen_max_tokens: u32,
+    /// `STRATA_LLM_RERANK_MAX_TOKENS` (0 = [`LLM_RERANK_MAX_TOKENS`]): output budget of the
+    /// final ordering call's reply.
+    pub llm_max_tokens: u32,
+    /// `STRATA_LLM_RERANK_TITLE_CHARS` (0 = [`LLM_RERANK_TITLE_CHARS`]): longest title shown in
+    /// one selector excerpt.
+    pub llm_title_chars: usize,
+    /// `STRATA_LLM_RERANK_FINAL_INCLUSIVE`: use [`llm_rerank_inclusive_prompt`] (the inclusive
+    /// screening wording) for the final ordering call instead of [`llm_rerank_prompt`].
+    pub llm_final_inclusive: bool,
+    /// `STRATA_LLM_RERANK_SKIP_FINAL` (default false): skip the final LLM ordering call and
+    /// hand the screening picks (capped by `llm_final_docs`) straight to the cross-encoder
+    /// rerank, which then selects the top `top_k` documents by rerank score. Removes the final
+    /// selector's pick loss and saves its prompt tokens at the cost of reranking the picks'
+    /// chunks.
+    pub llm_skip_final: bool,
 }
 
 impl ScreenOpts {
@@ -228,6 +275,14 @@ impl ScreenOpts {
         chars: 0,
         full_chars: 0,
         llm_docs: 0,
+        llm_batch_docs: 0,
+        llm_screen_pick: 0,
+        llm_final_docs: 0,
+        llm_screen_max_tokens: 0,
+        llm_max_tokens: 0,
+        llm_title_chars: 0,
+        llm_final_inclusive: false,
+        llm_skip_final: false,
     };
 }
 
@@ -869,6 +924,11 @@ pub async fn search_groups_ef_with_pool(
     // failed). Drives the selector shortlist, the shortfall backfill and the selector-failure
     // fallback.
     let mut screened_order: Vec<Uuid> = Vec::new();
+    let title_chars = if screen.llm_title_chars == 0 {
+        LLM_RERANK_TITLE_CHARS
+    } else {
+        screen.llm_title_chars
+    };
     let llm_shortlist: Vec<LlmCandidate> = if llm_rerank {
         // One representative chunk per document, with two evidence excerpts: a short one to screen
         // many documents and a longer one to order the shortlisted few. The excerpt is centred on
@@ -928,7 +988,7 @@ pub async fn search_groups_ef_with_pool(
                     continue;
                 };
                 let best = chunks[0];
-                let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
+                let title = selector_title(best.chunk.title.as_deref(), title_chars);
                 let body = evidence_snippet_terms(&best.chunk.text, &terms, chars);
                 passages.push(if title.is_empty() {
                     body
@@ -1006,7 +1066,7 @@ pub async fn search_groups_ef_with_pool(
                 continue;
             };
             let best = chunks[0];
-            let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
+            let title = selector_title(best.chunk.title.as_deref(), title_chars);
             let screen_chars = if screen.chars == 0 {
                 LLM_RERANK_SCREEN_CHARS
             } else {
@@ -1072,14 +1132,13 @@ pub async fn search_groups_ef_with_pool(
     let mut chosen_doc_ids: Vec<Uuid> = Vec::new();
     if llm_rerank && !llm_shortlist.is_empty() {
         let max_pick = top_k.max(1);
-        let mut selection = llm_select_shortlist(
-            inf,
-            q_text,
-            &llm_shortlist,
-            top_k,
-            &llm_rerank_prompt(max_pick),
-        )
-        .await;
+        let final_prompt = if screen.llm_final_inclusive {
+            llm_rerank_inclusive_prompt(max_pick)
+        } else {
+            llm_rerank_prompt(max_pick)
+        };
+        let mut selection =
+            llm_select_shortlist(inf, q_text, &llm_shortlist, top_k, &final_prompt, screen).await;
         if matches!(&selection, Ok(selected) if selected.is_empty()) {
             // One retry with a stricter prompt: the model sometimes answers an empty list for a
             // shortlist of on-topic documents. Past it, the cross-encoder screen order is used.
@@ -1089,6 +1148,7 @@ pub async fn search_groups_ef_with_pool(
                 &llm_shortlist,
                 top_k,
                 &llm_rerank_strict_prompt(max_pick),
+                screen,
             )
             .await;
         }
@@ -1104,12 +1164,20 @@ pub async fn search_groups_ef_with_pool(
                     chosen = ?selected,
                     "llm selector shortlist"
                 );
+                // With `llm_skip_final` the "selected" list is the screening picks themselves
+                // (capped by `llm_final_docs`), all of which are reranked and the top_k kept by
+                // rerank score; the pre-existing path keeps the selector's top_k picks only.
+                let chosen_cap = if screen.llm_skip_final {
+                    usize::MAX
+                } else {
+                    top_k
+                };
                 for doc_id in selected {
                     let present = candidates.iter().any(|c| c.chunk.document_id == doc_id);
                     if present && !chosen_doc_ids.contains(&doc_id) {
                         chosen_doc_ids.push(doc_id);
                     }
-                    if chosen_doc_ids.len() >= top_k {
+                    if chosen_doc_ids.len() >= chosen_cap {
                         break;
                     }
                 }
@@ -1697,32 +1765,51 @@ fn evidence_snippet_terms(text: &str, terms: &HashSet<String>, max_chars: usize)
 }
 
 /// Select and order documents with the chat model. Short lists get one ordering call; a longer
-/// shortlist is first screened in concurrent batches (each asks for up to six possibly-relevant
-/// documents), then the union of the picks is ordered by a final call over the longer excerpts.
+/// shortlist is first screened in batches (each asks for up to `screen_pick` inclusive picks),
+/// then the union of the picks is ordered by a final call over the longer excerpts.
 async fn llm_select_shortlist(
     inf: &InferenceHandle,
     question: &str,
     docs: &[LlmCandidate],
     top_k: usize,
     prompt: &str,
+    screen: ScreenOpts,
 ) -> Result<Vec<Uuid>> {
     let max_pick = top_k.max(1);
-    if docs.len() <= LLM_RERANK_BATCH_DOCS {
+    let batch_docs = if screen.llm_batch_docs == 0 {
+        LLM_RERANK_BATCH_DOCS
+    } else {
+        screen.llm_batch_docs
+    };
+    let screen_pick = if screen.llm_screen_pick == 0 {
+        LLM_RERANK_SCREEN_PICK
+    } else {
+        screen.llm_screen_pick
+    };
+    let screen_max_tokens = if screen.llm_screen_max_tokens == 0 {
+        LLM_RERANK_SCREEN_MAX_TOKENS
+    } else {
+        screen.llm_screen_max_tokens
+    };
+    let max_tokens = if screen.llm_max_tokens == 0 {
+        LLM_RERANK_MAX_TOKENS
+    } else {
+        screen.llm_max_tokens
+    };
+    let final_cap = if screen.llm_final_docs == 0 {
+        LLM_RERANK_FINAL_DOCS
+    } else {
+        screen.llm_final_docs
+    };
+    if docs.len() <= batch_docs {
         let pairs: Vec<(Uuid, String)> = docs.iter().map(|d| (d.doc_id, d.full.clone())).collect();
-        return llm_select_documents(
-            inf,
-            question,
-            &pairs,
-            prompt,
-            LLM_RERANK_MAX_TOKENS,
-            max_pick,
-        )
-        .await;
+        return llm_select_documents(inf, question, &pairs, prompt, max_tokens, max_pick).await;
     }
     let batches: Vec<Vec<(Uuid, String)>> = docs
-        .chunks(LLM_RERANK_BATCH_DOCS)
+        .chunks(batch_docs)
         .map(|batch| batch.iter().map(|d| (d.doc_id, d.screen.clone())).collect())
         .collect();
+    let screen_prompt = llm_screen_prompt(screen_pick);
     let mut picked: Vec<Uuid> = Vec::new();
     for wave in batches.chunks(LLM_RERANK_SCREEN_CONCURRENCY) {
         let results = futures_util::future::join_all(wave.iter().map(|batch| {
@@ -1730,9 +1817,9 @@ async fn llm_select_shortlist(
                 inf,
                 question,
                 batch,
-                LLM_RERANK_SCREEN_PROMPT,
-                LLM_RERANK_SCREEN_MAX_TOKENS,
-                LLM_RERANK_SCREEN_PICK,
+                &screen_prompt,
+                screen_max_tokens,
+                screen_pick,
             )
         }))
         .await;
@@ -1754,24 +1841,39 @@ async fn llm_select_shortlist(
     if picked.is_empty() {
         return Ok(Vec::new());
     }
-    let final_docs: Vec<(Uuid, String)> = picked
+    let final_docs: Vec<(Uuid, String)> = final_selection_docs(docs, &picked, final_cap);
+    if screen.llm_skip_final {
+        // No final ordering call: the screening picks are the chosen documents and the
+        // cross-encoder rerank selects the top_k by score.
+        return Ok(final_docs.into_iter().map(|(id, _)| id).collect());
+    }
+    llm_select_documents(inf, question, &final_docs, prompt, max_tokens, max_pick).await
+}
+
+/// The `(doc_id, full excerpt)` pairs the final ordering call reads: the screening picks in
+/// screening order (batch order, reply order within a batch), capped at `final_cap` picks.
+/// Kept as a pure helper so the cap (a 3,000-document shortlist screens into up to 160 picks;
+/// the old 120 cap silently dropped the last two batches' picks) is unit-tested without a
+/// model. `final_cap == 0` keeps every pick.
+fn final_selection_docs(
+    docs: &[LlmCandidate],
+    picked: &[Uuid],
+    final_cap: usize,
+) -> Vec<(Uuid, String)> {
+    let cap = if final_cap == 0 {
+        usize::MAX
+    } else {
+        final_cap
+    };
+    picked
         .iter()
         .filter_map(|id| {
             docs.iter()
                 .find(|d| d.doc_id == *id)
                 .map(|d| (*id, d.full.clone()))
         })
-        .take(LLM_RERANK_FINAL_DOCS)
-        .collect();
-    llm_select_documents(
-        inf,
-        question,
-        &final_docs,
-        prompt,
-        LLM_RERANK_MAX_TOKENS,
-        max_pick,
-    )
-    .await
+        .take(cap)
+        .collect()
 }
 
 /// Parse the selector reply: the `{"docs":[numbers]}` object the prompt asks for, a bare JSON
@@ -3197,6 +3299,44 @@ mod llm_snippet_tests {
         };
         assert!(c.screen.chars().count() <= LLM_RERANK_SCREEN_CHARS);
         assert!(c.full.chars().count() <= LLM_RERANK_SNIPPET_CHARS);
+    }
+
+    #[test]
+    fn final_selection_docs_keep_every_pick_when_the_cap_allows() {
+        let docs: Vec<LlmCandidate> = (0..160u128)
+            .map(|i| LlmCandidate {
+                doc_id: Uuid::from_u128(i + 1),
+                screen: format!("s{i}"),
+                full: format!("f{i}"),
+            })
+            .collect();
+        let picked: Vec<Uuid> = docs.iter().map(|d| d.doc_id).collect();
+        // A 3,000-document shortlist screens in 8 batches of 400 x 20 = 160 picks. The old 120
+        // cap silently dropped the last two batches' picks before the final selection.
+        assert_eq!(final_selection_docs(&docs, &picked, 120).len(), 120);
+        let all = final_selection_docs(&docs, &picked, 200);
+        assert_eq!(all.len(), 160);
+        assert_eq!(all[159].0, picked[159]);
+        assert_eq!(all[159].1, "f159");
+        // 0 = no cap.
+        assert_eq!(final_selection_docs(&docs, &picked, 0).len(), 160);
+        // Unknown ids are skipped; order is the screening order.
+        let mut with_unknown = picked.clone();
+        with_unknown.insert(0, Uuid::from_u128(999));
+        let out = final_selection_docs(&docs, &with_unknown, 200);
+        assert_eq!(out.len(), 160);
+        assert_eq!(out[0].0, picked[0]);
+    }
+
+    #[test]
+    fn screen_and_inclusive_final_prompts_state_their_pick_cap() {
+        let p = llm_screen_prompt(30);
+        assert!(p.contains("List up to 30 document numbers"));
+        assert!(p.contains("when unsure, include it"));
+        let p = llm_rerank_inclusive_prompt(30);
+        assert!(p.contains("include at most 30"));
+        assert!(p.contains("when unsure, include it"));
+        assert!(llm_rerank_prompt(30).contains("include at most 30"));
     }
 
     fn selector_candidate(doc: u128, chunk: u128, dense: Option<f32>, text: &str) -> ScoredChunk {
