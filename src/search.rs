@@ -105,7 +105,7 @@ const LLM_RERANK_SNIPPET_CHARS: usize = 520;
 /// collapsing whitespace and capping the title keeps the prompt bounded while retaining the head.
 const LLM_RERANK_TITLE_CHARS: usize = 140;
 /// Documents sent to the final ordering call (the union of batch picks is capped to this).
-const LLM_RERANK_FINAL_DOCS: usize = 80;
+const LLM_RERANK_FINAL_DOCS: usize = 120;
 /// Concurrent screening calls one search may have in flight. One: vLLM serves 3 concurrent 12k
 /// prompts in ~3.6 s total but 8 concurrent in ~9.1 s, so letting each of several concurrent
 /// queries fan out its 3 batches to 9-12 in-flight calls thrashed the GPU (90 s rerank stage);
@@ -115,8 +115,13 @@ const LLM_RERANK_SCREEN_CONCURRENCY: usize = 1;
 /// Output budget of the listwise selector's JSON reply.
 const LLM_RERANK_MAX_TOKENS: u32 = 200;
 /// Output budget of one screening batch reply.
-const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 160;
-const LLM_RERANK_SCREEN_PROMPT: &str = "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to 10 document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); omit clearly unrelated documents. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
+const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 220;
+/// Document numbers one 400-document screen batch may return. Measured on the pilot of the 94
+/// zero-recall ERB rows: with 10 picks per batch the screen surfaced the gold document for 6 of
+/// 9 in-pool rows; the batch prompt asks for up to 20 inclusive picks so the union reaching the
+/// final selection covers more of the gold documents.
+const LLM_RERANK_SCREEN_PICK: usize = 20;
+const LLM_RERANK_SCREEN_PROMPT: &str = "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to 20 document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); when unsure, include it; omit only clearly unrelated documents. Reply with ONLY strict JSON: {\"docs\":[numbers]}.";
 fn llm_rerank_prompt(max_pick: usize) -> String {
     format!(
         "You select and order the documents that answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that contain information needed to answer it completely, most relevant first. Include every document that supplies a needed fact or value — a question with several parts may need several documents — and omit unrelated documents; include at most {max_pick}. If none are relevant return an empty list. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
@@ -1727,7 +1732,7 @@ async fn llm_select_shortlist(
                 batch,
                 LLM_RERANK_SCREEN_PROMPT,
                 LLM_RERANK_SCREEN_MAX_TOKENS,
-                10,
+                LLM_RERANK_SCREEN_PICK,
             )
         }))
         .await;

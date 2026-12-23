@@ -92,6 +92,7 @@ When the question asks what was proposed, suggested, planned or requested, repor
 Read the matching source's sentence carefully and copy its values exactly as written; do not swap numbers, names or labels between categories (a value stated for one group is not the value for another). \
 Never blend or average conflicting figures from different sources into one answer: choose the governing source and reproduce its figures exactly. \
 Reproduce exact quantities and identifiers from the source; never round, omit or replace them with synonyms. \
+Before concluding that the sources do not contain the answer, scan every source for the question's key nouns and numbers in their other forms: abbreviations, symbols, units and spellings (for example 4M and 4 million, ms and milliseconds, a config key with underscores). If a source states the value in another form, answer with it. \
 If the sources do not contain the answer, state explicitly what is missing and that the corpus does not fully answer it; do not fabricate. \
 Before finishing, re-read the question against your draft, list each requested item or sub-question in turn, and add any requested part, value, condition or exception that is still missing from the sources. \
 Answer decisively and do not end by promising to check or verify further.";
