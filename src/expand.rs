@@ -47,7 +47,7 @@ pub const MAX_REWRITES: usize = 8;
 /// The measured 2026-12 EnterpriseRAG semantic misses turned on whether one rewrite happened to
 /// name the document's own vocabulary (e.g. a snake_case config key); more diverse rewrites give
 /// each concept several chances to land inside a dense/title list's head.
-pub const EXPAND_MAX_TOKENS: u32 = 900;
+pub const EXPAND_MAX_TOKENS: u32 = 1400;
 
 /// Longest accepted variant, in chars: a runaway generation must not become a 10k-token embed.
 pub const MAX_VARIANT_CHARS: usize = 2000;
