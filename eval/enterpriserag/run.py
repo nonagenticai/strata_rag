@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import sys
+import unicodedata
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -474,6 +475,14 @@ class TreeSharder:
         return out
 
 
+
+def _empty_after_normalisation(text: str) -> bool:
+    """True when Rust normalize() would reduce the text to empty (only whitespace/controls/BOM)."""
+    for c in text:
+        if not c.isspace() and c != "\ufeff" and not unicodedata.category(c).startswith("C"):
+            return False
+    return True
+
 async def ingest_documents(
     client: StrataClient,
     store_id: str,
@@ -553,6 +562,10 @@ async def ingest_documents(
                 except StopIteration:
                     exhausted = True
                     break
+                if _empty_after_normalisation(doc.text or ""):
+                    # The store rejects a document that normalises to empty (422); skip it
+                    # rather than aborting the whole benchmark ingest.
+                    continue
                 stats.n_documents_seen += 1
                 if doc.dsid in seen:
                     continue
@@ -910,7 +923,14 @@ async def run_async(
                     sharder=sharder,
                     batch_size=args.batch_size,
                 )
-            if sharder is not None:
+            resumed_only = (
+                args.resume
+                and existing is not None
+                and istats.resumed > 0
+                and istats.created == 0
+                and istats.existing == 0
+            )
+            if sharder is not None and not resumed_only:
                 await sharder.finalize()
                 meta["tree_summary"] = sharder.summary()
                 log(f"tree: {sharder.summary()}")
