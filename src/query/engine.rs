@@ -1157,6 +1157,7 @@ impl Engine {
                     shortlist_docs: self.cfg.llm_rerank_shortlist_docs,
                     head_docs: self.cfg.llm_rerank_head_docs,
                     chars: self.cfg.llm_rerank_screen_chars,
+                    full_chars: self.cfg.llm_rerank_full_chars,
                 },
                 crate::search::DocRerankOpts {
                     enabled: self.cfg.doc_rerank,
