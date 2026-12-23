@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(m[0].role, "user");
         assert!(
             m[0].content
-                .contains("\"hyde_passages\": an array of four strings")
+                .contains("\"hyde_passages\": an array of two strings")
         );
         assert!(
             m[0].content
