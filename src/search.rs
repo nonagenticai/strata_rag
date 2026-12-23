@@ -105,7 +105,7 @@ const LLM_RERANK_SNIPPET_CHARS: usize = 520;
 /// collapsing whitespace and capping the title keeps the prompt bounded while retaining the head.
 const LLM_RERANK_TITLE_CHARS: usize = 140;
 /// Documents sent to the final ordering call (the union of batch picks is capped to this).
-const LLM_RERANK_FINAL_DOCS: usize = 30;
+const LLM_RERANK_FINAL_DOCS: usize = 80;
 /// Concurrent screening calls one search may have in flight. One: vLLM serves 3 concurrent 12k
 /// prompts in ~3.6 s total but 8 concurrent in ~9.1 s, so letting each of several concurrent
 /// queries fan out its 3 batches to 9-12 in-flight calls thrashed the GPU (90 s rerank stage);
@@ -203,6 +203,15 @@ pub struct ScreenOpts {
     /// `Decisions taken` sentence in the same chunk, and `qst_0033`'s answer sat in another chunk
     /// of the same document).
     pub full_chars: usize,
+    /// `STRATA_LLM_RERANK_LLM_SCREEN_DOCS` (default 0 = off): when above 0, the listwise LLM
+    /// selector screens the top `llm_docs` candidate documents ordered by best dense similarity
+    /// (in 400-document batches with the short excerpt, then a final pass over the picks with the
+    /// full excerpt) instead of relying on the cross-encoder screen. Measured on the 94 zero-recall
+    /// EnterpriseRAG-Bench rows: the cross-encoder screen on title + 240-char excerpt ranked the
+    /// gold document 214-1508th of ~1,600 candidates on five of six in-pool rows (it scored the
+    /// gold 0.03-0.10 against 0.8-0.98 for the top), while the LLM screening the same pool picked
+    /// the gold document on 4-5 of the 6 (including one the cross-encoder ranked 369th).
+    pub llm_docs: usize,
 }
 
 impl ScreenOpts {
@@ -213,7 +222,28 @@ impl ScreenOpts {
         head_docs: 0,
         chars: 0,
         full_chars: 0,
+        llm_docs: 0,
     };
+}
+
+/// Candidate documents ordered by their best dense similarity (highest first), capped at `limit`.
+/// This is the document order the LLM screen reads: the densest matches first, so a long pool is
+/// presented in the order most likely to contain the answering document.
+fn dense_ranked_docs(candidates: &[ScoredChunk], limit: usize) -> Vec<Uuid> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut best: HashMap<Uuid, f32> = HashMap::new();
+    for c in candidates {
+        let s = c.scores.dense.unwrap_or(f32::MIN);
+        let entry = best.entry(c.chunk.document_id).or_insert(f32::MIN);
+        if s > *entry {
+            *entry = s;
+        }
+    }
+    let mut docs: Vec<(Uuid, f32)> = best.into_iter().collect();
+    docs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    docs.into_iter().take(limit).map(|(id, _)| id).collect()
 }
 
 /// Document-level rerank refinement settings for one search.
@@ -862,7 +892,13 @@ pub async fn search_groups_ef_with_pool(
                 })
             });
         }
-        let doc_order = if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
+        let doc_order = if screen.llm_docs > 0 && !by_doc.is_empty() {
+            // LLM screen over the candidate pool: every candidate document (best dense
+            // similarity first) is handed to `llm_select_shortlist`, which screens it in
+            // 400-document batches with the short excerpt and then runs the final selection over
+            // the picks with the full excerpt.
+            dense_ranked_docs(&candidates, screen.llm_docs)
+        } else if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
             // Cross-encoder screen of the candidate documents (retrieval order), then the
             // shortlist is the union of the screen's top documents and the rank-major list head.
             let mut candidate_docs: Vec<Uuid> = Vec::new();
@@ -966,8 +1002,12 @@ pub async fn search_groups_ef_with_pool(
             };
             let best = chunks[0];
             let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
-            let mut screen_body =
-                evidence_snippet_terms(&best.chunk.text, &terms, LLM_RERANK_SCREEN_CHARS);
+            let screen_chars = if screen.chars == 0 {
+                LLM_RERANK_SCREEN_CHARS
+            } else {
+                screen.chars
+            };
+            let mut screen_body = evidence_snippet_terms(&best.chunk.text, &terms, screen_chars);
             let mut full_body = if screen.full_chars > 0 {
                 let flat = best
                     .chunk
@@ -979,12 +1019,17 @@ pub async fn search_groups_ef_with_pool(
             } else {
                 evidence_snippet_terms(&best.chunk.text, &terms, LLM_RERANK_SNIPPET_CHARS)
             };
-            if let Some(second) = chunks.get(1) {
+            // The LLM screen reads hundreds of documents per call: one excerpt per document
+            // keeps its prompt inside a sane token budget. The cross-encoder screen and the
+            // final LLM selection keep the second-chunk excerpt.
+            if screen.llm_docs == 0
+                && let Some(second) = chunks.get(1)
+            {
                 screen_body.push_str(" … ");
                 screen_body.push_str(&evidence_snippet_terms(
                     &second.chunk.text,
                     &terms,
-                    LLM_RERANK_SCREEN_CHARS / 2,
+                    screen_chars / 2,
                 ));
                 if screen.full_chars == 0 {
                     full_body.push_str(" … ");

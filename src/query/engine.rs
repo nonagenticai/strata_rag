@@ -741,7 +741,8 @@ impl Engine {
                     vecs.extend(more);
                 }
                 Some(ExpansionInfo {
-                    hyde_passage: Some(e.hyde_passage),
+                    hyde_passage: Some(e.hyde_passage.clone()),
+                    hyde_passages: e.hyde_passages(),
                     rewrites: e.rewrites,
                     fallback: None,
                     ms,
@@ -752,6 +753,7 @@ impl Engine {
                 tracing::warn!(error = %err, "query expansion failed; searching with the question alone");
                 Some(ExpansionInfo {
                     hyde_passage: None,
+                    hyde_passages: Vec::new(),
                     rewrites: Vec::new(),
                     fallback: Some(err.to_string()),
                     ms,
@@ -1160,6 +1162,11 @@ impl Engine {
                     head_docs: self.cfg.llm_rerank_head_docs,
                     chars: self.cfg.llm_rerank_screen_chars,
                     full_chars: self.cfg.llm_rerank_full_chars,
+                    llm_docs: if req.llm_rerank {
+                        self.cfg.llm_rerank_llm_screen_docs
+                    } else {
+                        0
+                    },
                 },
                 // The HyDE passage's terms anchor the evidence snippets alongside the question's
                 // terms (the answer sentence often uses the hypothetical answer's vocabulary).
