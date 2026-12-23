@@ -1547,6 +1547,7 @@ fn dense_head_docs(
 /// longest window whose characters fit `max_chars` and which contains the most distinct content
 /// words of `question`. With no question term in the text the first `max_chars` characters are
 /// returned. Used to build the LLM selector's document excerpts from long chunks.
+#[cfg(test)]
 fn evidence_snippet(text: &str, question: &str, max_chars: usize) -> String {
     evidence_snippet_terms(text, &question_terms(question), max_chars)
 }
