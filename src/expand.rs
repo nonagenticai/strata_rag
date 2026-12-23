@@ -53,7 +53,7 @@ pub const EXPAND_MAX_TOKENS: u32 = 1400;
 pub const MAX_VARIANT_CHARS: usize = 2000;
 
 const EXPAND_PROMPT: &str = "Given a user search query, output a JSON object with:
-  \"hyde_passages\": four DIFFERENT hypothetical document excerpts that would directly answer the query. Each must read like a passage from a company's internal corpus (a Slack thread, a meeting transcript, a Jira/Linear ticket, an email, a wiki page, or a PR description) and contain the likely exact names, numbers, dates, configuration keys and phrases the real document would use; vary the document type and angle across the four; each 60-120 words.
+  \"hyde_passages\": an array of four strings, each a DIFFERENT hypothetical document excerpt that would directly answer the query. Each excerpt must read like a passage from a company's internal corpus (a Slack thread, a meeting transcript, a Jira/Linear ticket, an email, a wiki page, or a PR description) and contain the likely exact names, numbers, dates, configuration keys and phrases the real document would use; vary the document type and angle across the four; each 60-120 words.
   \"rewrites\": eight diverse short keyword search queries (5-14 words each) that a document answering the query would contain. Cover different angles, one per rewrite:
     - the exact terms of the query restated with likely internal jargon, with acronyms abbreviated or spelled out;
     - likely configuration keys, feature-flag names, metric names or field names the document may define, written in the code style the query implies (e.g. retry_backoff_ms, stream_timeout, feature_flag);
@@ -135,20 +135,33 @@ pub fn parse(reply: &str) -> Result<Expansion> {
         #[serde(default)]
         hyde_passage: Option<String>,
         #[serde(default)]
-        hyde_passages: Vec<String>,
+        hyde_passages: Vec<serde_json::Value>,
         #[serde(default)]
         rewrites: Vec<String>,
     }
     let raw: Raw =
         serde_json::from_str(&reply[start..=end]).map_err(|e| bad(&format!("decode: {e}")))?;
     // Accept both shapes: `hyde_passages` (the current prompt, up to MAX_HYDE_PASSAGES) and the
-    // single `hyde_passage` string of an older/other provider.
-    let mut passages: Vec<String> = raw
-        .hyde_passages
-        .iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
+    // single `hyde_passage` string of an older/other provider. A passage entry may be a string or
+    // an object carrying the text (`{"doc_type": ..., "text": ...}` — the model sometimes
+    // structures it that way despite the prompt asking for strings).
+    let passage_text = |v: &serde_json::Value| -> Option<String> {
+        if let Some(s) = v.as_str() {
+            let s = s.trim();
+            return (!s.is_empty()).then(|| s.to_string());
+        }
+        let obj = v.as_object()?;
+        for key in ["text", "content", "passage", "excerpt"] {
+            if let Some(s) = obj.get(key).and_then(|x| x.as_str()) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        None
+    };
+    let mut passages: Vec<String> = raw.hyde_passages.iter().filter_map(&passage_text).collect();
     if let Some(one) = raw.hyde_passage.as_deref() {
         let one = one.trim().to_string();
         if !one.is_empty() && !passages.contains(&one) {
@@ -215,7 +228,10 @@ mod tests {
         let m = build_messages("who wrote Dune?");
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].role, "user");
-        assert!(m[0].content.contains("\"hyde_passages\": four DIFFERENT"));
+        assert!(
+            m[0].content
+                .contains("\"hyde_passages\": an array of four strings")
+        );
         assert!(
             m[0].content
                 .contains("eight diverse short keyword search queries")
@@ -231,6 +247,17 @@ mod tests {
         assert!(e.hyde_passages.is_empty());
         assert_eq!(e.rewrites, ["a", "b", "c"]);
         assert_eq!(e.variants(), ["Frank Herbert wrote Dune.", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn parse_accepts_object_shaped_hyde_passages() {
+        let e = parse(
+            r#"{"hyde_passages":[{"doc_type":"Slack thread","text":" first passage "},{"text":"second"},"third"],"rewrites":["r"]}"#,
+        )
+        .unwrap();
+        assert_eq!(e.hyde_passage, "first passage");
+        assert_eq!(e.hyde_passages, ["second", "third"]);
+        assert_eq!(e.variants(), ["first passage", "second", "third", "r"]);
     }
 
     #[test]
