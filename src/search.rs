@@ -318,6 +318,35 @@ fn dense_ranked_docs(candidates: &[ScoredChunk], limit: usize) -> Vec<Uuid> {
     docs.into_iter().take(limit).map(|(id, _)| id).collect()
 }
 
+/// The document order the LLM screen reads: the rank-major head of every retrieval list (up to
+/// `head_docs` documents), then the candidate documents by best dense similarity, deduplicated
+/// and capped at `limit`. The head keeps documents found only by the lexical / title /
+/// title-phrase / pair lists (no dense score, sorted last by similarity) inside the screened
+/// shortlist; the dense tail covers the rest of the candidate pool.
+fn llm_screen_doc_order(
+    candidates: &[ScoredChunk],
+    lists: &[Vec<Uuid>],
+    limit: usize,
+    head_docs: usize,
+) -> Vec<Uuid> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let head = rank_major_head_docs(candidates, lists, head_docs);
+    let dense = dense_ranked_docs(candidates, limit);
+    let mut order: Vec<Uuid> = Vec::with_capacity(limit.min(head.len() + dense.len()));
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for doc_id in head.into_iter().chain(dense) {
+        if order.len() >= limit {
+            break;
+        }
+        if seen.insert(doc_id) {
+            order.push(doc_id);
+        }
+    }
+    order
+}
+
 /// Document-level rerank refinement settings for one search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DocRerankOpts {
@@ -970,11 +999,21 @@ pub async fn search_groups_ef_with_pool(
             });
         }
         let doc_order = if screen.llm_docs > 0 && !by_doc.is_empty() {
-            // LLM screen over the candidate pool: every candidate document (best dense
-            // similarity first) is handed to `llm_select_shortlist`, which screens it in
-            // 400-document batches with the short excerpt and then runs the final selection over
-            // the picks with the full excerpt.
-            dense_ranked_docs(&candidates, screen.llm_docs)
+            // LLM screen over the candidate pool: the rank-major head of every retrieval list
+            // first, then the candidate documents by best dense similarity. Measured on the
+            // 2026-12-23 v6 full run: building the shortlist from the dense ranking alone
+            // dropped the v3 rank-major list head (documents found only by the lexical, title,
+            // title-phrase and pair lists have no dense score and sorted last, cut by the cap)
+            // and lost 34 rows v3 had answered (paired document recall 27 W / 34 L / 238 T on
+            // 299 common rows). `llm_select_shortlist` screens this list in batches and hands
+            // the picks to the final selection (or straight to the cross-encoder rerank with
+            // `llm_skip_final`).
+            llm_screen_doc_order(
+                &candidates,
+                &selector_lists,
+                screen.llm_docs,
+                screen.head_docs,
+            )
         } else if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
             // Cross-encoder screen of the candidate documents (retrieval order), then the
             // shortlist is the union of the screen's top documents and the rank-major list head.
@@ -3509,6 +3548,31 @@ mod llm_snippet_tests {
             screened_shortlist(&screened, &head, 2, 2, 3),
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(4)]
         );
+    }
+
+    #[test]
+    fn llm_screen_doc_order_puts_the_list_head_first_then_the_dense_tail() {
+        // Three documents: doc 3 has no dense score (found only by a lexical list) and sits in
+        // the rank-major head; doc 2 is the densest; doc 1 is dense but behind doc 2.
+        let candidates = vec![
+            selector_candidate(1, 10, Some(0.5), "a"),
+            selector_candidate(2, 20, Some(0.9), "b"),
+            selector_candidate(3, 30, None, "c"),
+        ];
+        let lists = vec![
+            vec![Uuid::from_u128(30), Uuid::from_u128(20)],
+            vec![Uuid::from_u128(10)],
+        ];
+        let order = llm_screen_doc_order(&candidates, &lists, 10, 1);
+        assert_eq!(
+            order,
+            vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)],
+            "the head (doc 3, no dense score) leads, then dense order (2, 1)"
+        );
+        // The limit caps the union and deduplicates the head against the dense list.
+        let capped = llm_screen_doc_order(&candidates, &lists, 2, 2);
+        assert_eq!(capped, vec![Uuid::from_u128(3), Uuid::from_u128(2)]);
+        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10).is_empty());
     }
 
     #[test]
