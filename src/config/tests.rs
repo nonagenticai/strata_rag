@@ -784,6 +784,52 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     let cfg = Config::from_map(&map(&[("STRATA_LLM_RERANK_FULL_CHARS", "1500")])).unwrap();
     assert_eq!(cfg.llm_rerank_full_chars, 1500);
     let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(
+        cfg.llm_rerank_batch_docs,
+        crate::search::LLM_RERANK_BATCH_DOCS
+    );
+    assert_eq!(
+        cfg.llm_rerank_screen_pick,
+        crate::search::LLM_RERANK_SCREEN_PICK
+    );
+    assert_eq!(
+        cfg.llm_rerank_final_docs,
+        crate::search::LLM_RERANK_FINAL_DOCS
+    );
+    assert_eq!(
+        cfg.llm_rerank_screen_max_tokens,
+        crate::search::LLM_RERANK_SCREEN_MAX_TOKENS
+    );
+    assert_eq!(
+        cfg.llm_rerank_max_tokens,
+        crate::search::LLM_RERANK_MAX_TOKENS
+    );
+    assert_eq!(
+        cfg.llm_rerank_title_chars,
+        crate::search::LLM_RERANK_TITLE_CHARS
+    );
+    assert!(!cfg.llm_rerank_final_inclusive);
+    assert!(!cfg.llm_rerank_skip_final);
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_LLM_RERANK_BATCH_DOCS", "200"),
+        ("STRATA_LLM_RERANK_SCREEN_PICK", "30"),
+        ("STRATA_LLM_RERANK_FINAL_DOCS", "200"),
+        ("STRATA_LLM_RERANK_SCREEN_MAX_TOKENS", "300"),
+        ("STRATA_LLM_RERANK_MAX_TOKENS", "400"),
+        ("STRATA_LLM_RERANK_TITLE_CHARS", "200"),
+        ("STRATA_LLM_RERANK_FINAL_INCLUSIVE", "true"),
+        ("STRATA_LLM_RERANK_SKIP_FINAL", "true"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.llm_rerank_batch_docs, 200);
+    assert_eq!(cfg.llm_rerank_screen_pick, 30);
+    assert_eq!(cfg.llm_rerank_final_docs, 200);
+    assert_eq!(cfg.llm_rerank_screen_max_tokens, 300);
+    assert_eq!(cfg.llm_rerank_max_tokens, 400);
+    assert_eq!(cfg.llm_rerank_title_chars, 200);
+    assert!(cfg.llm_rerank_final_inclusive);
+    assert!(cfg.llm_rerank_skip_final);
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.rerank_batch_concurrency, 8);
     let cfg = Config::from_map(&map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "2")])).unwrap();
     assert_eq!(cfg.rerank_batch_concurrency, 2);
@@ -795,6 +841,18 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "39")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "1001")]),
         map(&[("STRATA_LLM_RERANK_FULL_CHARS", "4001")]),
+        map(&[("STRATA_LLM_RERANK_BATCH_DOCS", "0")]),
+        map(&[("STRATA_LLM_RERANK_BATCH_DOCS", "2001")]),
+        map(&[("STRATA_LLM_RERANK_SCREEN_PICK", "0")]),
+        map(&[("STRATA_LLM_RERANK_SCREEN_PICK", "101")]),
+        map(&[("STRATA_LLM_RERANK_FINAL_DOCS", "0")]),
+        map(&[("STRATA_LLM_RERANK_FINAL_DOCS", "2001")]),
+        map(&[("STRATA_LLM_RERANK_SCREEN_MAX_TOKENS", "31")]),
+        map(&[("STRATA_LLM_RERANK_MAX_TOKENS", "2049")]),
+        map(&[("STRATA_LLM_RERANK_TITLE_CHARS", "19")]),
+        map(&[("STRATA_LLM_RERANK_TITLE_CHARS", "1001")]),
+        map(&[("STRATA_LLM_RERANK_FINAL_INCLUSIVE", "maybe")]),
+        map(&[("STRATA_LLM_RERANK_SKIP_FINAL", "maybe")]),
         map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "0")]),
         map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "65")]),
     ] {

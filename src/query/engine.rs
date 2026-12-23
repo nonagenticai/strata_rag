@@ -1167,6 +1167,14 @@ impl Engine {
                     } else {
                         0
                     },
+                    llm_batch_docs: self.cfg.llm_rerank_batch_docs,
+                    llm_screen_pick: self.cfg.llm_rerank_screen_pick,
+                    llm_final_docs: self.cfg.llm_rerank_final_docs,
+                    llm_screen_max_tokens: self.cfg.llm_rerank_screen_max_tokens,
+                    llm_max_tokens: self.cfg.llm_rerank_max_tokens,
+                    llm_title_chars: self.cfg.llm_rerank_title_chars,
+                    llm_final_inclusive: self.cfg.llm_rerank_final_inclusive,
+                    llm_skip_final: self.cfg.llm_rerank_skip_final,
                 },
                 // The HyDE passage's terms anchor the evidence snippets alongside the question's
                 // terms (the answer sentence often uses the hypothetical answer's vocabulary).
