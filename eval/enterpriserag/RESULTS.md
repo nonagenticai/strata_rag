@@ -1,3 +1,42 @@
+# EnterpriseRAG-Bench full corpus — 2026-12-23 v3 (image `sha-aaa6227`, official scorer, 497/500 scored)
+
+Merged main `aaa6227` (#164 selector shortlist by per-list rank + synthesis source-selection prompt rules, #165 selector shortlist 200 -> 400 documents with 200 rank-major head slots, 100+100 deep dense heads and HyDE dense-list weight 2.0, #166 shortfall backfill from the deep dense heads), image
+`ghcr.io/nonagenticai/strata-rag:sha-aaa6227` (`sha256:6035760e8e0eeb5dea8d1a98b38f7b58a58a39814ed400e9624fa25835c68cc2`). Bench stack namespace `strata-rag`: `pg-bench` (restored 511,794-doc / 1,772-leaf / 2,511,180-chunk store `01a2798c-d01b-7746-8162-472cf1628159`, tenant `00000000-0000-7000-8000-0000000000b1`, DB `ivfflat.probes=32`),
+`strata-bench` (this image; `STRATA_DOC_RERANK=true`, `STRATA_RERANK_CANDIDATES=4000`, `STRATA_CANDIDATE_POOL=4000`, `STRATA_REQUEST_TIMEOUT_MS=600000`, `STRATA_DB_STATEMENT_TIMEOUT_MS=180000`, `RUST_LOG=strata_rag=info,strata::selector=debug`), `ir-proxy`. No re-ingest: 511,957 checkpoint records resumed, 0 newly created, `created_leaves` 0 (leaf manifest built from the existing tree). Providers: embed `BAAI/bge-m3` and rerank `BAAI/bge-reranker-v2-m3` on the estate text-inference service `mlx-api-text.internal:9131` (same model identities as 2026-12-19; MLX on mini2 instead of the 2026-12-19 pgx vLLM instances, which were not running), chat `Qwen4-35B-A3B-FP8` `local-llm` (pgx vLLM :8001 via ir-proxy -> inference-router).
+
+Request config: 500 questions, `route_mode=flat`, `top_k=20`, `max_chunks_per_document=1`, `candidate_pool=1600`, `rerank_candidates=1600`, `strategy=single`, `max_tokens=2048`, `expand=true`, `llm_rerank=true`, `research=true`, `graph=true`, `answer_mode=synthesis`, `cited_docs_only=true`, document-context expansion on (cap 160,000 chars), concurrency 5. Judge: `local-llm` via `judge_shim.py` (127.0.0.1:18096) -> bench chat tunnel; official ERB scorer `--no-correction --skip-citation-stripping --parallelism 8`; self-graded.
+
+Run history: the full run started 2026-12-22 23:08:27 UTC and finished 2026-12-23 05:28:13 UTC in three passes (483 rows + 17 errors; resumed pass 500 rows + 6 errors; second resumed pass 500 rows + 3 errors). Errors were transient chat timeouts and rerank 503s from the MLX reranker under load. Three rows (`qst_0335`, `qst_0495`, `qst_0444`) kept failing with HTTP 502 `upstream_unavailable`: the listwise selector returned an empty selection and the pipeline fell back to cross-encoding the full 1600-candidate pool, which the MLX reranker answered with 503. They are skipped by the scorer: **497 of 500 rows scored**.
+
+| metric | prior full corpus `sha-8cd7c39` (2026-12-19) | this run `aaa6227` | delta |
+|---|---:|---:|---:|
+| average correctness | 77.00 % | **78.87 %** | +1.87 |
+| average completeness | 79.80 % | **81.27 %** | +1.47 |
+| combined (Overall Score) | 73.69 | **76.02** | **+2.33** |
+| average document recall | 75.64 % | **76.24 %** | +0.60 |
+| average invalid extra docs | 2.29 | **2.26** | −0.03 |
+
+- Paired per question vs `8cd7c39` (497 common rows): combined **65 W / 37 L / 395 T**; answer correct 30 W / 21 L / 446 T; document recall 34 W / 29 L / 434 T.
+- Zero-recall rows of 2026-12-19 (94): 19 now retrieve and cite the gold document (0 before), 26 are answered correctly (0 before), average combined **24.2** (5.6 before). Of the 14 rows whose gold document was retrieved but answered wrong in 2026-12-19, 8 are now correct.
+- **Leaderboard gap:** combined 76.02 remains far below the 92.64 end-to-end target and the 98.36 codos.ai leaderboard best. The 0.9 goal is **not met**. Retrieval recall remains the bottleneck: on the 94 zero-recall rows the original-question dense bi-encoder (IVFFlat probes=32, top 4000 chunks) places the gold document outside its top 4000 for 39 rows and between chunk rank 201 and 4000 for 35 more, and the selector's shortlist (400 documents drawn from up to 1600 candidate chunks) is where most remaining misses die. A single run of 94 zero-recall rows with the final code and config retrieved the gold document in top-20 for 24 of 75 non-error rows (v4 test; 32%), versus 14/93 (15%) for `sha-8cd7c39`.
+
+| question type | n | correct % | complete % | combined | recall % | extra docs |
+|---|---:|---:|---:|---:|---:|---:|
+| basic | 175 | 84.00 | 87.29 | 83.33 | 85.71 | 1.42 |
+| semantic | 125 | 59.20 | 62.86 | 55.31 | 53.60 | 3.43 |
+| intra_document_reasoning | 39 | 89.74 | 91.03 | 89.74 | 89.74 | 0.54 |
+| project_related | 40 | 82.50 | 79.98 | 70.99 | 76.74 | 5.17 |
+| constrained | 30 | 93.33 | 95.78 | 90.62 | 96.67 | 0.63 |
+| conflicting_info | 20 | 80.00 | 82.75 | 75.52 | 77.50 | 0.95 |
+| completeness | 19 | 73.68 | 68.80 | 63.89 | 55.85 | 5.79 |
+| miscellaneous | 20 | 90.00 | 95.00 | 90.00 | 95.00 | 0.25 |
+| high_level | 10 | 80.00 | 87.50 | 80.00 | n/a (no gold) | 0.00 |
+| info_not_found | 19 | 100.00 | 100.00 | 100.00 | n/a (no gold) | 0.00 |
+
+Raw text-free rows, meta, score and provenance: `results/2026-12-23-v3/full-500/`.
+
+---
+
 # EnterpriseRAG-Bench full corpus — 2026-12-19 v2 (image `sha-8cd7c39`, official scorer, 500/500)
 
 Merged main `8cd7c39` (#154 selector/ranking/cascade/profile fixes, #155 span full-form + reembed profile clear + selector 200, #156 synthesis superseded-value/self-check contract + synthetic span qualifier rule), image
