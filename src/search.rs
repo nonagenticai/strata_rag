@@ -532,6 +532,7 @@ pub async fn search_groups_ef(
         &[],
         false,
         ScreenOpts::OFF,
+        None,
         RERANK_BATCH_CONCURRENCY,
         DocRerankOpts::OFF,
         0.0,
