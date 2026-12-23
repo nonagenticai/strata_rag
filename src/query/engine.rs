@@ -1028,6 +1028,8 @@ impl Engine {
                 &[],
                 false,
                 crate::search::ScreenOpts::OFF,
+                None,
+                self.cfg.rerank_batch_concurrency,
                 crate::search::DocRerankOpts {
                     enabled: false,
                     docs: 0,
@@ -1159,6 +1161,10 @@ impl Engine {
                     chars: self.cfg.llm_rerank_screen_chars,
                     full_chars: self.cfg.llm_rerank_full_chars,
                 },
+                // The HyDE passage's terms anchor the evidence snippets alongside the question's
+                // terms (the answer sentence often uses the hypothetical answer's vocabulary).
+                expansion.as_ref().and_then(|e| e.hyde_passage.as_deref()),
+                self.cfg.rerank_batch_concurrency,
                 crate::search::DocRerankOpts {
                     enabled: self.cfg.doc_rerank,
                     docs: self.cfg.doc_rerank_docs,

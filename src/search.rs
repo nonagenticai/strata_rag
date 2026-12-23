@@ -532,6 +532,8 @@ pub async fn search_groups_ef(
         &[],
         false,
         ScreenOpts::OFF,
+        None,
+        RERANK_BATCH_CONCURRENCY,
         DocRerankOpts::OFF,
         0.0,
     )
@@ -561,6 +563,8 @@ pub async fn search_groups_ef_with_pool(
     lexical_queries: &[String],
     llm_rerank: bool,
     screen: ScreenOpts,
+    aux_text: Option<&str>,
+    rerank_concurrency: usize,
     doc_rerank: DocRerankOpts,
     min_rerank_score: f32,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
@@ -838,7 +842,10 @@ pub async fn search_groups_ef_with_pool(
         // the most distinct question terms in their text (ties by dense similarity), so the
         // selector reads the section that carries the question's vocabulary, not only the
         // dense-nearest section.
-        let terms = question_terms(q_text);
+        let mut terms = question_terms(q_text);
+        if let Some(aux) = aux_text {
+            terms.extend(question_terms(aux));
+        }
         let mut by_doc: HashMap<Uuid, Vec<&ScoredChunk>> = HashMap::new();
         for c in &candidates {
             by_doc.entry(c.chunk.document_id).or_default().push(c);
@@ -881,7 +888,7 @@ pub async fn search_groups_ef_with_pool(
                 };
                 let best = chunks[0];
                 let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
-                let body = evidence_snippet(&best.chunk.text, q_text, chars);
+                let body = evidence_snippet_terms(&best.chunk.text, &terms, chars);
                 passages.push(if title.is_empty() {
                     body
                 } else {
@@ -960,7 +967,7 @@ pub async fn search_groups_ef_with_pool(
             let best = chunks[0];
             let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
             let mut screen_body =
-                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
+                evidence_snippet_terms(&best.chunk.text, &terms, LLM_RERANK_SCREEN_CHARS);
             let mut full_body = if screen.full_chars > 0 {
                 let flat = best
                     .chunk
@@ -970,20 +977,20 @@ pub async fn search_groups_ef_with_pool(
                     .join(" ");
                 flat.chars().take(screen.full_chars).collect::<String>()
             } else {
-                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS)
+                evidence_snippet_terms(&best.chunk.text, &terms, LLM_RERANK_SNIPPET_CHARS)
             };
             if let Some(second) = chunks.get(1) {
                 screen_body.push_str(" … ");
-                screen_body.push_str(&evidence_snippet(
+                screen_body.push_str(&evidence_snippet_terms(
                     &second.chunk.text,
-                    q_text,
+                    &terms,
                     LLM_RERANK_SCREEN_CHARS / 2,
                 ));
                 if screen.full_chars == 0 {
                     full_body.push_str(" … ");
-                    full_body.push_str(&evidence_snippet(
+                    full_body.push_str(&evidence_snippet_terms(
                         &second.chunk.text,
-                        q_text,
+                        &terms,
                         LLM_RERANK_SNIPPET_CHARS / 2,
                     ));
                 }
@@ -1139,7 +1146,7 @@ pub async fn search_groups_ef_with_pool(
                 )
             })
             .collect();
-        match rerank_batched(inf, q_text, &passages).await {
+        match rerank_batched(inf, q_text, &passages, rerank_concurrency).await {
             Ok(scores) if scores.len() == flat.len() => {
                 for (k, &i) in flat.iter().enumerate() {
                     candidates[i].scores.rerank = Some(scores[k]);
@@ -1205,7 +1212,7 @@ pub async fn search_groups_ef_with_pool(
             .iter()
             .map(|c| rerank_passage(c.chunk.title.as_deref(), &c.chunk.text))
             .collect();
-        let scores = rerank_batched(inf, q_text, &passages).await?;
+        let scores = rerank_batched(inf, q_text, &passages, rerank_concurrency).await?;
         if scores.len() != n_rerank {
             return Err(StrataError::Model(format!(
                 "reranker returned {} scores for {} passages",
@@ -1250,6 +1257,7 @@ pub async fn search_groups_ef_with_pool(
                 prec,
                 doc_rerank,
                 &retrieval_doc_order,
+                rerank_concurrency,
             )
             .await;
         }
@@ -1282,6 +1290,7 @@ pub async fn search_groups_ef_with_pool(
                 prec,
                 doc_rerank,
                 &retrieval_doc_order,
+                rerank_concurrency,
             )
             .await;
         }
@@ -1538,12 +1547,20 @@ fn dense_head_docs(
 /// longest window whose characters fit `max_chars` and which contains the most distinct content
 /// words of `question`. With no question term in the text the first `max_chars` characters are
 /// returned. Used to build the LLM selector's document excerpts from long chunks.
+#[cfg(test)]
 fn evidence_snippet(text: &str, question: &str, max_chars: usize) -> String {
+    evidence_snippet_terms(text, &question_terms(question), max_chars)
+}
+
+/// [`evidence_snippet`] with the anchor terms given directly (the question's terms unioned with
+/// the HyDE passage's terms when expansion ran: measured on the 94 zero-recall ERB rows, the
+/// HyDE terms move the window onto the answering sentence for `qst_0054` and `qst_0033`, whose
+/// answer sits outside the question-terms window).
+fn evidence_snippet_terms(text: &str, terms: &HashSet<String>, max_chars: usize) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() || joined.chars().count() <= max_chars {
         return joined;
     }
-    let terms = question_terms(question);
     if terms.is_empty() {
         return joined.chars().take(max_chars).collect();
     }
@@ -1858,6 +1875,7 @@ async fn doc_rerank_refine(
     prec: Option<&Precedence>,
     opts: DocRerankOpts,
     retrieval_doc_order: &[Uuid],
+    rerank_concurrency: usize,
 ) -> Vec<ScoredChunk> {
     let mut best_by_doc: HashMap<Uuid, f32> = HashMap::new();
     for c in &candidates {
@@ -1919,7 +1937,7 @@ async fn doc_rerank_refine(
         .iter()
         .map(|c| rerank_passage(c.title.as_deref(), &c.text))
         .collect();
-    let scores = match rerank_batched(inf, q_text, &passages).await {
+    let scores = match rerank_batched(inf, q_text, &passages, rerank_concurrency).await {
         Ok(scores) if scores.len() == to_score.len() => scores,
         Ok(scores) => {
             tracing::warn!(
@@ -2640,12 +2658,13 @@ pub(crate) async fn rerank_batched(
     inf: &InferenceHandle,
     query: &str,
     passages: &[String],
+    concurrency: usize,
 ) -> Result<Vec<f32>> {
     if passages.len() <= RERANK_BATCH_SIZE {
         return inf.rerank(query.to_string(), passages.to_vec()).await;
     }
     let mut scores = Vec::with_capacity(passages.len());
-    let wave = RERANK_BATCH_SIZE * RERANK_BATCH_CONCURRENCY;
+    let wave = RERANK_BATCH_SIZE * concurrency.max(1);
     for group in passages.chunks(wave) {
         let parts = futures_util::future::try_join_all(
             group

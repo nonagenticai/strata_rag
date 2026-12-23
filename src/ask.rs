@@ -328,6 +328,7 @@ async fn rerank_merged(
     inf: &InferenceHandle,
     question: &str,
     results: Vec<QueryResult>,
+    concurrency: usize,
 ) -> Vec<QueryResult> {
     if results.len() < 2 || results.iter().any(|r| r.layer == Layer::Platform) || !inf.has_rerank()
     {
@@ -342,7 +343,7 @@ async fn rerank_merged(
             },
         )
         .collect();
-    match crate::search::rerank_batched(inf, question, &passages).await {
+    match crate::search::rerank_batched(inf, question, &passages, concurrency).await {
         Ok(scores) => apply_rerank_scores(results, &scores),
         Err(e) => {
             tracing::warn!(error = %e, "multi-hop merge rerank failed; keeping the merged order");
@@ -1264,7 +1265,13 @@ impl Engine {
                     // step-found evidence competes for the returned ranking; platform rows keep
                     // their precedence order.
                     if merged.len() != original_len {
-                        merged = rerank_merged(&prepared.inf, &prepared.question, merged).await;
+                        merged = rerank_merged(
+                            &prepared.inf,
+                            &prepared.question,
+                            merged,
+                            self.cfg.rerank_batch_concurrency,
+                        )
+                        .await;
                         merged = promote_step_scores(merged, &step_best);
                         if prepared.expand_documents {
                             match self.expand_document_evidence(tenant, merged.clone()).await {
