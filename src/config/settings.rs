@@ -209,6 +209,10 @@ pub struct Config {
     /// `STRATA_LLM_RERANK_SCREEN_CHARS` (default 240, 40..=1000): evidence excerpt length of one
     /// screening passage.
     pub llm_rerank_screen_chars: usize,
+    /// `STRATA_LLM_RERANK_FULL_CHARS` (default 0 = the 520-char evidence snippet): when above 0,
+    /// the LLM selector sees the representative chunk's whole text (whitespace-collapsed, capped
+    /// at this many chars) instead of the evidence snippet.
+    pub llm_rerank_full_chars: usize,
 }
 
 impl fmt::Debug for Config {
@@ -279,6 +283,7 @@ impl fmt::Debug for Config {
             .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
             .field("llm_rerank_head_docs", &self.llm_rerank_head_docs)
             .field("llm_rerank_screen_chars", &self.llm_rerank_screen_chars)
+            .field("llm_rerank_full_chars", &self.llm_rerank_full_chars)
             .finish()
     }
 }
@@ -440,6 +445,7 @@ impl Config {
                 "STRATA_LLM_RERANK_SCREEN_CHARS",
                 &crate::search::SCREEN_DEFAULT_CHARS.to_string(),
             )?,
+            llm_rerank_full_chars: parse(env, "STRATA_LLM_RERANK_FULL_CHARS", "0")?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -527,6 +533,13 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_LLM_RERANK_SCREEN_CHARS must be within [40, 1000], got {}",
                 self.llm_rerank_screen_chars
+            )));
+        }
+        if self.llm_rerank_full_chars > crate::search::SCREEN_MAX_FULL_CHARS {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_FULL_CHARS must be within [0, {}], got {}",
+                crate::search::SCREEN_MAX_FULL_CHARS,
+                self.llm_rerank_full_chars
             )));
         }
         if self.leaf_max_tokens < 1 {

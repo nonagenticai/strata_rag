@@ -176,6 +176,8 @@ pub const SCREEN_DEFAULT_SHORTLIST_DOCS: usize = 40;
 pub const SCREEN_DEFAULT_HEAD_DOCS: usize = 30;
 /// Default length of the evidence excerpt of one screening passage.
 pub const SCREEN_DEFAULT_CHARS: usize = 240;
+/// Ceiling on `ScreenOpts::full_chars` (one chunk's text; measured max chunk 1,878 chars).
+pub const SCREEN_MAX_FULL_CHARS: usize = 4000;
 /// Passages per rerank provider call for the screening pass. A local rerank service serialises
 /// concurrent calls (measured: ~31 docs/s for 60-token passages at one call in flight, ~11 docs/s
 /// at 4 and ~6 docs/s at 8), so the screen runs sequential batches of this size.
@@ -193,6 +195,14 @@ pub struct ScreenOpts {
     pub head_docs: usize,
     /// Evidence excerpt length of one screening passage (0 = [`LLM_RERANK_SCREEN_CHARS`]).
     pub chars: usize,
+    /// Longest representative-chunk text shown to the LLM selector in one document entry
+    /// (`STRATA_LLM_RERANK_FULL_CHARS`; 0 = the pre-existing 520-char evidence snippet). A positive
+    /// value shows the whole chunk (whitespace-collapsed, capped at this many chars) so the
+    /// selector reads the answering sentence even when it sits outside a question-term window
+    /// (measured on the 94 zero-recall rows: the 240-char evidence window of `qst_0054` missed the
+    /// `Decisions taken` sentence in the same chunk, and `qst_0033`'s answer sat in another chunk
+    /// of the same document).
+    pub full_chars: usize,
 }
 
 impl ScreenOpts {
@@ -202,6 +212,7 @@ impl ScreenOpts {
         shortlist_docs: 0,
         head_docs: 0,
         chars: 0,
+        full_chars: 0,
     };
 }
 
@@ -950,8 +961,17 @@ pub async fn search_groups_ef_with_pool(
             let title = selector_title(best.chunk.title.as_deref(), LLM_RERANK_TITLE_CHARS);
             let mut screen_body =
                 evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SCREEN_CHARS);
-            let mut full_body =
-                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS);
+            let mut full_body = if screen.full_chars > 0 {
+                let flat = best
+                    .chunk
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                flat.chars().take(screen.full_chars).collect::<String>()
+            } else {
+                evidence_snippet(&best.chunk.text, q_text, LLM_RERANK_SNIPPET_CHARS)
+            };
             if let Some(second) = chunks.get(1) {
                 screen_body.push_str(" … ");
                 screen_body.push_str(&evidence_snippet(
@@ -959,12 +979,14 @@ pub async fn search_groups_ef_with_pool(
                     q_text,
                     LLM_RERANK_SCREEN_CHARS / 2,
                 ));
-                full_body.push_str(" … ");
-                full_body.push_str(&evidence_snippet(
-                    &second.chunk.text,
-                    q_text,
-                    LLM_RERANK_SNIPPET_CHARS / 2,
-                ));
+                if screen.full_chars == 0 {
+                    full_body.push_str(" … ");
+                    full_body.push_str(&evidence_snippet(
+                        &second.chunk.text,
+                        q_text,
+                        LLM_RERANK_SNIPPET_CHARS / 2,
+                    ));
+                }
             }
             let with_title = |body: &str| {
                 if title.is_empty() {

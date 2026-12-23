@@ -780,6 +780,9 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_shortlist_docs, 40);
     assert_eq!(cfg.llm_rerank_head_docs, 30);
     assert_eq!(cfg.llm_rerank_screen_chars, 240);
+    assert_eq!(cfg.llm_rerank_full_chars, 0);
+    let cfg = Config::from_map(&map(&[("STRATA_LLM_RERANK_FULL_CHARS", "1500")])).unwrap();
+    assert_eq!(cfg.llm_rerank_full_chars, 1500);
     for bad in [
         map(&[("STRATA_LLM_RERANK_SCREEN_DOCS", "4001")]),
         map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "0")]),
@@ -787,6 +790,7 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         map(&[("STRATA_LLM_RERANK_HEAD_DOCS", "401")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "39")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "1001")]),
+        map(&[("STRATA_LLM_RERANK_FULL_CHARS", "4001")]),
     ] {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
     }
