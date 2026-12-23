@@ -783,6 +783,10 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_full_chars, 0);
     let cfg = Config::from_map(&map(&[("STRATA_LLM_RERANK_FULL_CHARS", "1500")])).unwrap();
     assert_eq!(cfg.llm_rerank_full_chars, 1500);
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.rerank_batch_concurrency, 8);
+    let cfg = Config::from_map(&map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "2")])).unwrap();
+    assert_eq!(cfg.rerank_batch_concurrency, 2);
     for bad in [
         map(&[("STRATA_LLM_RERANK_SCREEN_DOCS", "4001")]),
         map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "0")]),
@@ -791,6 +795,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "39")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "1001")]),
         map(&[("STRATA_LLM_RERANK_FULL_CHARS", "4001")]),
+        map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "0")]),
+        map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "65")]),
     ] {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
     }

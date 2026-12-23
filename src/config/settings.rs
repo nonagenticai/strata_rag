@@ -213,6 +213,12 @@ pub struct Config {
     /// the LLM selector sees the representative chunk's whole text (whitespace-collapsed, capped
     /// at this many chars) instead of the evidence snippet.
     pub llm_rerank_full_chars: usize,
+    /// `STRATA_RERANK_BATCH_CONCURRENCY` (default 8, 1..=64): concurrent rerank provider calls
+    /// one search may have in flight (each of at most `search::RERANK_BATCH_SIZE` passages). A
+    /// local rerank service serialises concurrent calls and answers 503 under heavy concurrency
+    /// (measured 2026-12-23 at concurrency 5 queries x 8 batches); a deployment on such a service
+    /// sets 1-2.
+    pub rerank_batch_concurrency: usize,
 }
 
 impl fmt::Debug for Config {
@@ -284,6 +290,7 @@ impl fmt::Debug for Config {
             .field("llm_rerank_head_docs", &self.llm_rerank_head_docs)
             .field("llm_rerank_screen_chars", &self.llm_rerank_screen_chars)
             .field("llm_rerank_full_chars", &self.llm_rerank_full_chars)
+            .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
 }
@@ -446,6 +453,7 @@ impl Config {
                 &crate::search::SCREEN_DEFAULT_CHARS.to_string(),
             )?,
             llm_rerank_full_chars: parse(env, "STRATA_LLM_RERANK_FULL_CHARS", "0")?,
+            rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -540,6 +548,12 @@ impl Config {
                 "STRATA_LLM_RERANK_FULL_CHARS must be within [0, {}], got {}",
                 crate::search::SCREEN_MAX_FULL_CHARS,
                 self.llm_rerank_full_chars
+            )));
+        }
+        if self.rerank_batch_concurrency == 0 || self.rerank_batch_concurrency > 64 {
+            return Err(config_err(format!(
+                "STRATA_RERANK_BATCH_CONCURRENCY must be within [1, 64], got {}",
+                self.rerank_batch_concurrency
             )));
         }
         if self.leaf_max_tokens < 1 {
