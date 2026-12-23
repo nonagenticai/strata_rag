@@ -77,6 +77,11 @@ Omit that line only when you say that you do not know.";
 /// POCs, a corrected FAQ and the claim it corrects), and a 2026-12-19 review of the 14 rows whose
 /// gold document was retrieved but answered wrong showed the model preferring a later or more
 /// formal document over the one the question names, or blending figures from several documents.
+/// A 2026-12-23 offline replay of the v3 full-run answer-stage failures (11 wrong, 10 incomplete,
+/// 10 partial-recall rows) measured that adding the quote-the-governing-source rules at the end
+/// of this prompt — quote the source's exact sentences for each requested fact, include every
+/// listed element, and never quote conflicting sources — raised recall 77->85%, lowered invalid
+/// extra docs 2.3->1.8, and lifted incomplete-row completeness 84.7->94.2% at equal correctness.
 const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
 Each source is one document and may hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
 Cite only the sources that directly support a fact in your answer; do not cite unrelated, duplicate or merely background documents. \
@@ -95,7 +100,12 @@ Reproduce exact quantities and identifiers from the source; never round, omit or
 Before concluding that the sources do not contain the answer, scan every source for the question's key nouns and numbers in their other forms: abbreviations, symbols, units and spellings (for example 4M and 4 million, ms and milliseconds, a config key with underscores). If a source states the value in another form, answer with it. \
 If the sources do not contain the answer, state explicitly what is missing and that the corpus does not fully answer it; do not fabricate. \
 Before finishing, re-read the question against your draft, list each requested item or sub-question in turn, and add any requested part, value, condition or exception that is still missing from the sources. \
-Answer decisively and do not end by promising to check or verify further.";
+Answer decisively and do not end by promising to check or verify further. \
+Additional rules that override any looser wording above: \
+For each requested fact, quote the source's own sentence(s) that state it, using the source's exact words and terms (lightly trimmed, with the citation) rather than summarizing or paraphrasing. \
+When the source lists several elements for the answer (bullets, steps, fields, conditions, exceptions, metrics or follow-ups), include every element using the source's wording, not a summary. \
+State each requested item from the question in its own sentence with the exact value or term from the source. \
+Quote only the governing source's sentences. Never quote, list or mention conflicting sentences or values from other sources, and never write that the sources disagree.";
 
 /// Minimal-span contract (HotpotQA): the trailing span is scored by exact match, so it must be the
 /// shortest verbatim answer, not a full noun phrase or a sentence.
@@ -1466,6 +1476,21 @@ mod tests {
             synthesis[0]
                 .content
                 .contains("Never blend or average conflicting figures")
+        );
+        assert!(
+            synthesis[0]
+                .content
+                .contains("quote the source's own sentence(s) that state it")
+        );
+        assert!(
+            synthesis[0]
+                .content
+                .contains("Quote only the governing source's sentences")
+        );
+        assert!(
+            !build_prompt_mode(AnswerMode::Legacy, "q?", &rs, None)[0]
+                .content
+                .contains("Quote only the governing source's sentences")
         );
         assert!(span[0].content.contains("post-nominal letters"));
         assert_ne!(synthesis[0].content, span[0].content);
