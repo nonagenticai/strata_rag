@@ -1027,6 +1027,7 @@ impl Engine {
                 precedence.as_ref(),
                 &[],
                 false,
+                crate::search::ScreenOpts::OFF,
                 crate::search::DocRerankOpts {
                     enabled: false,
                     docs: 0,
@@ -1144,6 +1145,19 @@ impl Engine {
                 precedence.as_ref(),
                 &lexical_queries,
                 req.llm_rerank,
+                // The cross-encoder screen of the candidate documents runs only for requests that
+                // asked for the listwise LLM selector (`llm_rerank`); `STRATA_LLM_RERANK_SCREEN_DOCS`
+                // 0 keeps the pre-existing retrieval-order shortlist.
+                crate::search::ScreenOpts {
+                    docs: if req.llm_rerank {
+                        self.cfg.llm_rerank_screen_docs
+                    } else {
+                        0
+                    },
+                    shortlist_docs: self.cfg.llm_rerank_shortlist_docs,
+                    head_docs: self.cfg.llm_rerank_head_docs,
+                    chars: self.cfg.llm_rerank_screen_chars,
+                },
                 crate::search::DocRerankOpts {
                     enabled: self.cfg.doc_rerank,
                     docs: self.cfg.doc_rerank_docs,
