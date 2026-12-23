@@ -1,8 +1,41 @@
 # EnterpriseRAG-Bench: from 76.02 to 0.90 with the same models
 
-Status: plan (2026-12-23). Lane: `lane/erb-funnel`. Scope: strata_rag retrieval + answer
-pipeline and the benchmark proof; no model replacement (BAAI/bge-m3, BAAI/bge-reranker-v2-m3,
-Qwen4-35B-A3B-FP8 stay as they are), no re-ingest of the 511,794-document store.
+Status: plan (2026-12-23). Lane: `lane/erb-funnel` (merged as #168, #169, #170). Scope:
+strata_rag retrieval + answer pipeline and the benchmark proof; no model replacement
+(BAAI/bge-m3, BAAI/bge-reranker-v2-m3, Qwen4-35B-A3B-FP8 stay as they are), no re-ingest of the
+511,794-document store.
+
+## 0. Implementation status (2026-12-23)
+
+Shipped on main and deployed to the bench stack (image `sha-44c63fa`):
+
+- **#168** cross-encoder screen of the candidate documents before the listwise LLM selector
+  (`STRATA_LLM_RERANK_SCREEN_DOCS`, `STRATA_LLM_RERANK_SHORTLIST_DOCS`,
+  `STRATA_LLM_RERANK_HEAD_DOCS`, `STRATA_LLM_RERANK_SCREEN_CHARS`): the screen ranks the
+  candidate documents on a short passage; the selector shortlist is the union of the screen's
+  top documents and the rank-major list head; an empty selector reply is retried once with a
+  stricter prompt and falls back to the screen order (no more cross-encoding of the whole
+  1,600-candidate pool); shortfall backfill comes from the screen ranking.
+- **#169** whole-chunk selector excerpts (`STRATA_LLM_RERANK_FULL_CHARS=1500`): the selector
+  reads the representative chunk's whole text instead of the 520-char question-term snippet.
+- **#170** `STRATA_RERANK_BATCH_CONCURRENCY` (bench sets 2; the local MLX reranker answered 503
+  under 5 queries × 8 in-flight batches) and evidence snippets anchored on the question's terms
+  unioned with the HyDE passage's terms.
+- Bench stack config: `ivfflat.probes=64` (was 32), chat temperature 0.0 (was 0.2), screen 700
+  documents, shortlist 100 + head 30, full-chunk excerpts 1500 chars, document refinement 20
+  docs × 5 chunks, `top_k=30`, concurrency 5.
+
+Pilot on the 94 zero-recall rows of the 2026-12-23 v3 run (91 scored with the official ERB
+scorer, same judge shim): combined **10.2 → 30.6** (+20.4; 25 W / 5 L / 61 T), correct answers
+13 → 30, rows with gold recalled 0 → 29, recall 0 → 30.77 %. The 3 remaining pilot errors are
+upstream 502/503 rows (`qst_0204`, `qst_0295`, `qst_0296`). Full 500-question run on the same
+image and configuration in progress; its record is in `eval/enterpriserag/RESULTS.md`.
+
+The pilot also measured the remaining ceiling: the screen's top-100 reaches the gold document
+for ~60 % of the in-pool rows, and the 1,600-chunk candidate pool holds gold for ~65 % of the
+94 rows (76 % with a 4,000-chunk pool). Reaching 0.90 needs both the candidate pool and the
+screen recall to rise substantially (see §7); the levers shipped here take the zero-recall
+bucket from ~10 to ~31 combined.
 
 ## 1. Where the score stands
 
