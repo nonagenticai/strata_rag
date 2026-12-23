@@ -104,7 +104,11 @@ const LLM_RERANK_SNIPPET_CHARS: usize = 520;
 /// had titles over 1,000 chars, ~1.5M chars in all), which made one screening prompt ~100k tokens;
 /// collapsing whitespace and capping the title keeps the prompt bounded while retaining the head.
 pub(crate) const LLM_RERANK_TITLE_CHARS: usize = 140;
-/// Documents sent to the final ordering call (the union of batch picks is capped to this).
+/// Documents sent to the final ordering call (the union of batch picks is capped to this). A
+/// 3,000-document shortlist screens in 8 batches of 400 x 20 = 160 picks; with 120 the picks
+/// of the last two batches (dense rank >= 2400) were truncated away before the final call
+/// (2 of the 23 in-pool zero-recall ERB rows of the bench log had their gold there), so a
+/// deployment screening 3,000 documents sets `STRATA_LLM_RERANK_FINAL_DOCS` >= 160.
 pub(crate) const LLM_RERANK_FINAL_DOCS: usize = 120;
 /// Concurrent screening calls one search may have in flight. One: vLLM serves 3 concurrent 12k
 /// prompts in ~3.6 s total but 8 concurrent in ~9.1 s, so letting each of several concurrent
@@ -121,12 +125,16 @@ pub(crate) const LLM_RERANK_SCREEN_MAX_TOKENS: u32 = 220;
 /// 9 in-pool rows; the batch prompt asks for up to 20 inclusive picks so the union reaching the
 /// final selection covers more of the gold documents.
 pub(crate) const LLM_RERANK_SCREEN_PICK: usize = 20;
-/// Screening batch prompt asking for up to `pick` inclusive picks. The pick count is formatted
-/// from `LLM_RERANK_SCREEN_PICK` (or `STRATA_LLM_RERANK_SCREEN_PICK`) so a raised pick cap is
-/// not undercut by a prompt that still says 20.
+/// Screening batch prompt asking for up to `pick` inclusive picks, most relevant first. The
+/// pick count is formatted from `LLM_RERANK_SCREEN_PICK` (or `STRATA_LLM_RERANK_SCREEN_PICK`)
+/// so a raised pick cap is not undercut by a prompt that still says 20. "most relevant first"
+/// makes the reply-order cap in `llm_select_documents` meaningful: without it the model
+/// returned its picks in ascending document-number order (measured 38-221 numbers for a
+/// 20-pick prompt on the in-pool ERB rows) and the cap kept the lowest numbers, not the best
+/// picks; with it the model returned exactly the requested count.
 fn llm_screen_prompt(pick: usize) -> String {
     format!(
-        "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to {pick} document numbers that could help answer the question — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); when unsure, include it; omit only clearly unrelated documents. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
+        "You screen candidate documents for a question. Each numbered document below shows its title and a short excerpt. List up to {pick} document numbers that could help answer the question, most relevant first — include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); when unsure, include it; omit only clearly unrelated documents. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
     )
 }
 fn llm_rerank_prompt(max_pick: usize) -> String {
@@ -136,9 +144,10 @@ fn llm_rerank_prompt(max_pick: usize) -> String {
 }
 /// Inclusive final-selection prompt (`STRATA_LLM_RERANK_FINAL_INCLUSIVE=true`): the screening
 /// batch wording ("include partial or related documents, when unsure include it") instead of
-/// the exclusive "omit unrelated documents" wording of [`llm_rerank_prompt`]. Measured on the
-/// 6 in-pool zero-recall ERB rows: the exclusive final prompt returned 30-56 numbers per call
-/// (ignoring the cap) and still omitted the gold document on 2 of 4 rows the screen had picked.
+/// the exclusive "omit unrelated documents" wording of [`llm_rerank_prompt`]. On the bench
+/// selector log the exclusive final call returned 1 document on 6 of 23 in-pool zero-recall
+/// rows and the cap-saturated 30 on 11 of them, so a gold document the screen had picked was
+/// still dropped; this wording is the cheaper alternative to `STRATA_LLM_RERANK_SKIP_FINAL`.
 fn llm_rerank_inclusive_prompt(max_pick: usize) -> String {
     format!(
         "You select and order the documents that could help answer a question. Given the question and candidate documents (title and excerpt), return the document numbers that could help answer it, most relevant first. Include a document if it answers the question fully or only partially, or gives a useful related fact (names, numbers, dates, configuration keys); when unsure, include it; omit only clearly unrelated documents; include at most {max_pick}. Reply with ONLY strict JSON: {{\"docs\":[numbers]}}."
@@ -262,7 +271,10 @@ pub struct ScreenOpts {
     /// hand the screening picks (capped by `llm_final_docs`) straight to the cross-encoder
     /// rerank, which then selects the top `top_k` documents by rerank score. Removes the final
     /// selector's pick loss and saves its prompt tokens at the cost of reranking the picks'
-    /// chunks.
+    /// chunks. Measured on the 6 in-pool zero-recall ERB rows: bge-reranker-v2-m3 over the
+    /// screening picks' chunks ranked the gold document 1-5 of 42-100 picked documents (top 30
+    /// on 5 of 5 rows the screen had picked), while the final LLM call cost 9-23k prompt tokens
+    /// per query and on the bench log picked 1 or the saturated 30 documents.
     pub llm_skip_final: bool,
 }
 
@@ -3332,6 +3344,7 @@ mod llm_snippet_tests {
     fn screen_and_inclusive_final_prompts_state_their_pick_cap() {
         let p = llm_screen_prompt(30);
         assert!(p.contains("List up to 30 document numbers"));
+        assert!(p.contains("most relevant first"));
         assert!(p.contains("when unsure, include it"));
         let p = llm_rerank_inclusive_prompt(30);
         assert!(p.contains("include at most 30"));
