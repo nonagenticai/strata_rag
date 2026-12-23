@@ -215,9 +215,34 @@ pub struct Config {
     pub llm_rerank_full_chars: usize,
     /// `STRATA_LLM_RERANK_LLM_SCREEN_DOCS` (default 0 = off): when above 0 and a request sets
     /// `llm_rerank`, the listwise LLM selector screens the top this-many candidate documents
-    /// (ordered by best dense similarity) in 400-document batches before the final selection,
-    /// instead of the cross-encoder screen (`crate::search::ScreenOpts::llm_docs`).
+    /// (ordered by best dense similarity) in batches before the final selection, instead of the
+    /// cross-encoder screen (`crate::search::ScreenOpts::llm_docs`).
     pub llm_rerank_llm_screen_docs: usize,
+    /// `STRATA_LLM_RERANK_BATCH_DOCS` (default 400, 1..=2000): documents per LLM screening batch.
+    pub llm_rerank_batch_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_PICK` (default 20, 1..=100): document numbers one screening
+    /// batch may return.
+    pub llm_rerank_screen_pick: usize,
+    /// `STRATA_LLM_RERANK_FINAL_DOCS` (default 120, 1..=2000): most screening picks handed to the
+    /// final ordering call. A 3,000-document shortlist screens into up to 160 picks (8 batches x
+    /// 20); a cap below that drops the last batches' picks before the final selection.
+    pub llm_rerank_final_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_MAX_TOKENS` (default 220, 32..=2048): output budget of one
+    /// screening batch reply.
+    pub llm_rerank_screen_max_tokens: u32,
+    /// `STRATA_LLM_RERANK_MAX_TOKENS` (default 200, 32..=2048): output budget of the final
+    /// ordering call's reply.
+    pub llm_rerank_max_tokens: u32,
+    /// `STRATA_LLM_RERANK_TITLE_CHARS` (default 140, 20..=1000): longest document title shown in
+    /// one selector excerpt.
+    pub llm_rerank_title_chars: usize,
+    /// `STRATA_LLM_RERANK_FINAL_INCLUSIVE` (default false): use the inclusive screening wording
+    /// (include partial/related documents, when unsure include it) for the final ordering call
+    /// instead of the exclusive wording (`crate::search::ScreenOpts::llm_final_inclusive`).
+    pub llm_rerank_final_inclusive: bool,
+    /// `STRATA_LLM_RERANK_SKIP_FINAL` (default false): skip the final LLM ordering call and
+    /// rerank the screening picks' chunks directly (`crate::search::ScreenOpts::llm_skip_final`).
+    pub llm_rerank_skip_final: bool,
     /// `STRATA_RERANK_BATCH_CONCURRENCY` (default 8, 1..=64): concurrent rerank provider calls
     /// one search may have in flight (each of at most `search::RERANK_BATCH_SIZE` passages). A
     /// local rerank service serialises concurrent calls and answers 503 under heavy concurrency
@@ -299,6 +324,20 @@ impl fmt::Debug for Config {
                 "llm_rerank_llm_screen_docs",
                 &self.llm_rerank_llm_screen_docs,
             )
+            .field("llm_rerank_batch_docs", &self.llm_rerank_batch_docs)
+            .field("llm_rerank_screen_pick", &self.llm_rerank_screen_pick)
+            .field("llm_rerank_final_docs", &self.llm_rerank_final_docs)
+            .field(
+                "llm_rerank_screen_max_tokens",
+                &self.llm_rerank_screen_max_tokens,
+            )
+            .field("llm_rerank_max_tokens", &self.llm_rerank_max_tokens)
+            .field("llm_rerank_title_chars", &self.llm_rerank_title_chars)
+            .field(
+                "llm_rerank_final_inclusive",
+                &self.llm_rerank_final_inclusive,
+            )
+            .field("llm_rerank_skip_final", &self.llm_rerank_skip_final)
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -463,6 +502,38 @@ impl Config {
             )?,
             llm_rerank_full_chars: parse(env, "STRATA_LLM_RERANK_FULL_CHARS", "0")?,
             llm_rerank_llm_screen_docs: parse(env, "STRATA_LLM_RERANK_LLM_SCREEN_DOCS", "0")?,
+            llm_rerank_batch_docs: parse(
+                env,
+                "STRATA_LLM_RERANK_BATCH_DOCS",
+                &crate::search::LLM_RERANK_BATCH_DOCS.to_string(),
+            )?,
+            llm_rerank_screen_pick: parse(
+                env,
+                "STRATA_LLM_RERANK_SCREEN_PICK",
+                &crate::search::LLM_RERANK_SCREEN_PICK.to_string(),
+            )?,
+            llm_rerank_final_docs: parse(
+                env,
+                "STRATA_LLM_RERANK_FINAL_DOCS",
+                &crate::search::LLM_RERANK_FINAL_DOCS.to_string(),
+            )?,
+            llm_rerank_screen_max_tokens: parse(
+                env,
+                "STRATA_LLM_RERANK_SCREEN_MAX_TOKENS",
+                &crate::search::LLM_RERANK_SCREEN_MAX_TOKENS.to_string(),
+            )?,
+            llm_rerank_max_tokens: parse(
+                env,
+                "STRATA_LLM_RERANK_MAX_TOKENS",
+                &crate::search::LLM_RERANK_MAX_TOKENS.to_string(),
+            )?,
+            llm_rerank_title_chars: parse(
+                env,
+                "STRATA_LLM_RERANK_TITLE_CHARS",
+                &crate::search::LLM_RERANK_TITLE_CHARS.to_string(),
+            )?,
+            llm_rerank_final_inclusive: parse(env, "STRATA_LLM_RERANK_FINAL_INCLUSIVE", "false")?,
+            llm_rerank_skip_final: parse(env, "STRATA_LLM_RERANK_SKIP_FINAL", "false")?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
         };
         cfg.validate()?;
@@ -565,6 +636,42 @@ impl Config {
                 "STRATA_LLM_RERANK_FULL_CHARS must be within [0, {}], got {}",
                 crate::search::SCREEN_MAX_FULL_CHARS,
                 self.llm_rerank_full_chars
+            )));
+        }
+        if self.llm_rerank_batch_docs == 0 || self.llm_rerank_batch_docs > 2000 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_BATCH_DOCS must be within [1, 2000], got {}",
+                self.llm_rerank_batch_docs
+            )));
+        }
+        if self.llm_rerank_screen_pick == 0 || self.llm_rerank_screen_pick > 100 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_PICK must be within [1, 100], got {}",
+                self.llm_rerank_screen_pick
+            )));
+        }
+        if self.llm_rerank_final_docs == 0 || self.llm_rerank_final_docs > 2000 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_FINAL_DOCS must be within [1, 2000], got {}",
+                self.llm_rerank_final_docs
+            )));
+        }
+        if !(32..=2048).contains(&self.llm_rerank_screen_max_tokens) {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_MAX_TOKENS must be within [32, 2048], got {}",
+                self.llm_rerank_screen_max_tokens
+            )));
+        }
+        if !(32..=2048).contains(&self.llm_rerank_max_tokens) {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_MAX_TOKENS must be within [32, 2048], got {}",
+                self.llm_rerank_max_tokens
+            )));
+        }
+        if !(20..=1000).contains(&self.llm_rerank_title_chars) {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_TITLE_CHARS must be within [20, 1000], got {}",
+                self.llm_rerank_title_chars
             )));
         }
         if self.rerank_batch_concurrency == 0 || self.rerank_batch_concurrency > 64 {
