@@ -150,9 +150,9 @@ Measured from this box against the estate services the bench stack uses:
 
 | service | measurement |
 |---|---|
-| bge-m3 embed (MLX, mini2) | 10 texts in 0.5 s |
-| bge-reranker-v2-m3 (MLX, mini2) | ~31 docs/s for 60-token passages (batch 100 = 3.3 s); ~0.09 s per 384-token chunk; **concurrency 4–8 is 2–5× slower than sequential** (service serialises) |
-| Qwen4-35B-A3B-FP8 (pgx vLLM via ir-proxy) | prefill ≈ 3,700 tok/s; decode ≈ 22–28 tok/s single stream, ≈ 37 tok/s total at concurrency 4; HTTP 503 at concurrency 8 |
+| bge-m3 embed (estate text-inference service, MLX) | 10 texts in 0.5 s |
+| bge-reranker-v2-m3 (estate text-inference service, MLX) | ~31 docs/s for 60-token passages (batch 100 = 3.3 s); ~0.09 s per 384-token chunk; **concurrency 4–8 is 2–5× slower than sequential** (service serialises) |
+| Qwen4-35B-A3B-FP8 (estate chat service, vLLM via the inference router) | prefill ≈ 3,700 tok/s; decode ≈ 22–28 tok/s single stream, ≈ 37 tok/s total at concurrency 4; HTTP 503 at concurrency 8 |
 | v3 run stages | search median 70.7 s, rerank 53.9 s (sum 7.9 h), generate 34.5 s (sum 5.4 h), embed 15.2 s; e2e median 190 s at concurrency 5; 6.2 h wall |
 
 Two consequences: (a) the LLM selector prompt should shrink from ~400 docs (~68 k tokens
@@ -229,7 +229,7 @@ does not grow.
 `providers.toml` `[default.chat]`: `temperature = 0.0` (removes sampling variance: the v2→v3
 19-row regression is consistent with temperature 0.2 sampling in the selector).
 
-`strata-bench` env: `STRATA_DOC_RERANK=true`, `STRATA_DOC_RERANK_DOCS=20`,
+bench API env: `STRATA_DOC_RERANK=true`, `STRATA_DOC_RERANK_DOCS=20`,
 `STRATA_DOC_RERANK_CHUNKS=5`, `STRATA_LLM_RERANK_SCREEN_DOCS=1000`,
 `STRATA_LLM_RERANK_SHORTLIST_DOCS=40`, `STRATA_RERANK_CANDIDATES=4000`,
 `STRATA_CANDIDATE_POOL=4000`, `STRATA_REQUEST_TIMEOUT_MS=600000`,
@@ -354,8 +354,8 @@ Sum ≈ 76.0 + 16.0 = 92.0; the 90 target tolerates a ~25 % shortfall on the fun
   saturates it for hours. Keep concurrency 5 and avoid concurrent rerank batches.
 - **ANN recall**: probes=64 is config-only and measurable; the HNSW halfvec index is the
   durable fix but is a separate change (build time, 6–7 GB disk, code cast change).
-- **Bench stack availability**: strato-server is offline during the cluster reboot; the
-  bench DB/API resume when it is back.
+- **Bench stack availability**: the bench DB/API live on the cluster control-plane host and
+  were offline during the cluster reboot; they resume when it is back.
 - **Commit gate**: `betterleaks` was upgraded to 2.0.3 on 2026-12-23 08:12 and the installed
   hooks expect the 1.x CLI/config (`betterleaks dir`, `rules.secretGroup`); every commit and
   push in this repo is blocked by the canary until the tool is pinned back to 1.10.1 or the
