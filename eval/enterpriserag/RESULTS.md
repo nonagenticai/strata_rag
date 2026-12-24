@@ -1,3 +1,43 @@
+# EnterpriseRAG-Bench full corpus — 2026-12-24 v8 (image `sha-c9610fd`, official scorer, 500/500 scored)
+
+Merged main `c9610fd` (#168 cross-encoder screen before the LLM selector, #169 whole-chunk selector excerpts, #170 rerank batch concurrency + question+HyDE snippet terms, #171 LLM screen over the candidate pool / four HyDE passages / orig-heavy pool quotas / committed-answer prompt, #172 object-shaped `hyde_passages` parser, #173 inclusive LLM screen (20 picks per 400-document batch, 2 HyDE + 4 rewrites), #174 funnel knobs / skip-final path / most-relevant-first screen prompt / rank-major list head union, #175 quote-the-governing-source synthesis rules, #176 final selection reads the v3-style shortlist head besides the screen picks), image
+`ghcr.io/nonagenticai/strata-rag:sha-c9610fd` (`sha256:5f1cf6fa6a3c54c0aa74363ef4ce12c4fd4e47f18cb4783515926bab54457c1b`). Bench stack namespace `strata-rag`, now declared in gitops (`clusters/strato/services/strata-rag/bench-*.yaml`, Flux kustomization `services`; PRs #5904, #5905, #5908): `pg-bench` (restored store `01a2798c-d01b-7746-8162-472cf1628159`, tenant `00000000-0000-7000-8000-0000000000b1`, DB `ivfflat.probes=128`; 513,772 documents = 511,794 corpus documents + 1,978 added 2026-12-18 by an earlier bench ingest; 1,772 leaves; 2,513,190 chunks), `strata-bench` (this image; `STRATA_LLM_RERANK_LLM_SCREEN_DOCS=2000`, `BATCH_DOCS=400`, `SCREEN_PICK=20`, `SCREEN_CHARS=120`, `TITLE_CHARS=120`, `FULL_CHARS=0` (520-char evidence snippet), `HEAD_DOCS=200`, `FINAL_DOCS=600`, `FINAL_HEAD_DOCS=400`, `SKIP_FINAL=false`, `SCREEN_MAX_TOKENS=220`, `MAX_TOKENS=300`, `STRATA_LEXICAL_STEM=true`, `STRATA_DOC_RERANK=false`, `STRATA_RERANK_CANDIDATES=4000`, `STRATA_CANDIDATE_POOL=4000`, `STRATA_RERANK_BATCH_CONCURRENCY=1`, `STRATA_ASK_STRATEGY=single`, `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000`, `STRATA_REQUEST_TIMEOUT_MS=900000`, `STRATA_DB_STATEMENT_TIMEOUT_MS=300000`, `RUST_LOG=strata_rag=info,strata::selector=debug`), `ir-proxy`. No re-ingest: 511,957 checkpoint records resumed, 0 created, `created_leaves` 0. Providers: embed `BAAI/bge-m3` and rerank `BAAI/bge-reranker-v2-m3` on the estate text-inference service (MLX on mini2, cohere rerank dialect); chat `Qwen4-35B-A3B-FP8` `local-llm` (pgx vLLM via ir-proxy -> inference-router).
+
+Request config: 500 questions, `route_mode=flat`, `top_k=30`, `max_chunks_per_document=1`, `candidate_pool=4000`, `rerank_candidates=4000`, `strategy=single`, `max_tokens=2048`, `expand=true`, `llm_rerank=true`, `research=false`, `graph=false`, `answer_mode=synthesis`, `cited_docs_only=true`, document-context expansion on (cap 160,000 chars), concurrency 6. Pipeline: expansion returns two HyDE passages and four rewrites (original dense weight 25x, each variant 0.5x); LLM screen over up to 2,000 candidate documents (rank-major list head 200, then deep dense heads 100+100, then dense order) in five 400-document batches; final listwise selection over the picks plus the first 400 documents of the screen order (520-char excerpts, at most 30 documents); the selected documents' chunks are cross-encoded by `bge-reranker-v2-m3` and the top 30 kept; document refinement off. Judge: `local-llm` via `judge_shim.py` (127.0.0.1:18096) -> bench chat tunnel; official ERB scorer `--no-correction --skip-citation-stripping --parallelism 8`; self-graded. Judge controls (`results/2026-12-24-v8/erb-judge-controls.json`): positive 20/20, negative 0/20, citation-only 0/20.
+
+Run history: the full run started 2026-12-24 08:31:18 UTC. the k3s control-plane node was drained and rebooted by `safe-node-reboot.sh` at 08:51 UTC (not this session), failing rows 14-500 with connection errors; the run was resumed at 09:07 UTC on the new pod IPs and completed 500 rows at 17:21 UTC with 41 transient error rows (36 HTTP 503 `generation_unavailable`, 5 `ReadTimeout`). Resumed passes retried them: 17:22 UTC (41 -> 13 errors), 18:26 UTC at concurrency 3 (13 -> 2), 18:52 UTC at concurrency 1 (2 -> 0). **500 of 500 rows scored, 0 skipped.** Two earlier 2026-12-24 runs were stopped on evidence: a 6-row run at 4,000-document screens (~360 s screen stage per question at concurrency 6) and a 75-row run with `SKIP_FINAL=true` that lost 10 of the first 68 v3 full-recall rows (paired recall 3 W / 10 L / 55 T); the selector debug log showed gold documents at screen-order positions 0-3 that the screen did not pick, which #176 fixes (final selection reads the v3-style shortlist head).
+
+| metric | prior full corpus `sha-aaa6227` (2026-12-23) | this run `c9610fd` | delta |
+|---|---:|---:|---:|
+| average correctness | 78.87 % | **81.80 %** | +2.93 |
+| average completeness | 81.27 % | **81.79 %** | +0.52 |
+| combined (Overall Score) | 76.02 | **77.79** | **+1.77** |
+| average document recall | 76.24 % | **78.63 %** | +2.39 |
+| average invalid extra docs | 2.26 | **1.17** | −1.09 |
+
+- Paired per question vs `aaa6227` (497 common rows): combined **62 W / 66 L / 369 T** (mean on common rows 77.86 vs 76.02); answer correct 38 W / 23 L / 436 T; document recall (470 gold rows) 51 W / 49 L / 368 T; invalid extra docs better on 155 rows, worse on 38. Three rows v3 skipped (`qst_0335`, `qst_0444`, `qst_0495`) are scored here (two correct).
+- Zero-recall rows of 2026-12-23 (94): **40 now retrieve and cite the gold document**; 39 of the 40 are answered correctly; 44 of the 94 are answered correctly (13 before), average combined **44.4** (9.9 before). Conversely 21 rows that had full recall in v3 lost the gold document (13 of them v3-correct).
+- Answer-stage losses: 23 rows correct in v3 are wrong now; 43 rows correct in both have lower completeness (mean −24.9 points; answers are shorter, median 1,142 chars vs 1,485 in v3, e.g. `qst_0133` lists only the smoke tier and omits the nightly tier).
+- Latency (concurrency 6, shared text-inference and chat services): e2e p50 339 s, p95 473 s; median stage times embed 54.5 s, search 46.3 s, rerank 181.8 s, generate 43.6 s (v3: e2e p50 190.5 s).
+- **Leaderboard gap:** combined 77.79 remains far below the 98.36 codos.ai leaderboard best and the 0.9 goal is **not met**. Zero-recall rows fell from 94 to 75; the remaining ones are the ceiling: on the 2026-12-23 set the gold document lies outside the top 2,000 dense candidates for 14 of 88 measured rows, and the screen's pick rate over in-pool gold documents is roughly half. The answer stage now costs more than it gains on already-retrieved rows (43 completeness drops, 23 correct->wrong), which is the next lever.
+
+| question type | n | correct % | complete % | combined | recall % | extra docs |
+|---|---:|---:|---:|---:|---:|---:|
+| basic | 175 | 85.71 | 86.95 | 84.89 | 86.29 | 0.68 |
+| semantic | 125 | 68.80 | 68.45 | 63.50 | 64.80 | 1.48 |
+| intra_document_reasoning | 40 | 95.00 | 95.00 | 95.00 | 95.00 | 0.15 |
+| project_related | 40 | 82.50 | 70.28 | 62.56 | 69.47 | 3.20 |
+| constrained | 30 | 93.33 | 95.38 | 90.62 | 96.67 | 0.57 |
+| conflicting_info | 20 | 85.00 | 86.52 | 80.95 | 60.00 | 0.50 |
+| completeness | 20 | 65.00 | 67.32 | 55.75 | 58.80 | 4.20 |
+| miscellaneous | 20 | 95.00 | 95.00 | 92.50 | 95.00 | 0.05 |
+| high_level | 10 | 80.00 | 87.50 | 80.00 | n/a (no gold) | 0.00 |
+| info_not_found | 20 | 85.00 | 90.00 | 85.00 | n/a (no gold) | 0.00 |
+
+Raw text-free rows, meta, score and provenance: `results/2026-12-24-v8/full-500/`.
+
+---
+
 # EnterpriseRAG-Bench full corpus — 2026-12-23 v3 (image `sha-aaa6227`, official scorer, 497/500 scored)
 
 Merged main `aaa6227` (#164 selector shortlist by per-list rank + synthesis source-selection prompt rules, #165 selector shortlist 200 -> 400 documents with 200 rank-major head slots, 100+100 deep dense heads and HyDE dense-list weight 2.0, #166 shortfall backfill from the deep dense heads), image
