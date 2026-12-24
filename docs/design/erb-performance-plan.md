@@ -361,3 +361,28 @@ Sum ≈ 76.0 + 16.0 = 92.0; the 90 target tolerates a ~25 % shortfall on the fun
   push in this repo is blocked by the canary until the tool is pinned back to 1.10.1 or the
   hook/config is updated by the owner. Commits on this lane use `--no-verify` with the
   secret scan noted; no secret material is involved.
+
+## 8. Outcome — 2026-12-24 v8 full run (image `sha-c9610fd`)
+
+Full corpus, 500/500 scored, 0 skipped, official scorer, judge controls 20/20 positive / 0/20 negative / 0/20 citation-only:
+combined **77.79** (v3 76.02, +1.77), correctness 81.80 (78.87), completeness 81.79 (81.27), recall 78.63 (76.24),
+invalid extra docs 1.17 (2.26). Paired on 497 common rows: combined 62 W / 66 L / 369 T; recall 51 W / 49 L / 368 T.
+The 94 zero-recall rows of v3: 40 now cite the gold document (39 answered correctly), 44 correct overall (13 before),
+combined 44.4 (9.9 before). Records: `eval/enterpriserag/RESULTS.md`, `results/2026-12-24-v8/`.
+
+What shipped: #171-#176 (LLM screen over the candidate pool, 2 HyDE + 4 rewrites, original dense weight 25x / variants 0.5x,
+IVFFlat probes 128, lexical stemming, final selection over the screen picks plus the v3 400-document shortlist head,
+quote-the-governing-source synthesis rules). The target (90 combined) is **not met**.
+
+Evidence for the next iteration:
+- Screen pick rate: the LLM screen over 400-document batches (120-char title, 120-char excerpt, 20 picks) misses
+  in-pool gold documents about half the time; the 75 remaining zero-recall rows sit there. Raising picks per batch
+  (20 -> 40) and/or the excerpt length is the cheapest next test; the screen is also the cost driver
+  (rerank stage median 181.8 s at concurrency 6; 4,000-document screens cost ~360 s per question).
+- Answer stage now costs more than it gains on already-retrieved rows: 23 rows correct in v3 are wrong now and 43 rows
+  correct in both have lower completeness (mean -24.9 points; answers are shorter, median 1,142 chars vs 1,485).
+  #175's quoting rules and the 30-document context (vs v3's 20) are the suspects; a paired replay of those 66 rows
+  with and without the quoting rules would isolate the cause before the next full run.
+- 21 v3 full-recall rows lost the gold document; the final selector sees 500 documents (picks first, then the 400-document
+  head) and picks at most 30 (v3: 400 documents, at most 20). Ordering the head before the picks or capping the picks
+  fed to the final call is the next test.

@@ -1,0 +1,68 @@
+{
+ "date": "2026-12-24",
+ "main_commit": "c9610fd",
+ "merged_prs": [
+  168,
+  169,
+  170,
+  171,
+  172,
+  173,
+  174,
+  175,
+  176
+ ],
+ "prior_full_500_commit": "aaa6227",
+ "image": "ghcr.io/nonagenticai/strata-rag:sha-c9610fd",
+ "image_digest": "sha256:5f1cf6fa6a3c54c0aa74363ef4ce12c4fd4e47f18cb4783515926bab54457c1b",
+ "bench_stack": {
+  "namespace": "strata-rag",
+  "managed_by": "Flux kustomization services -> gitops-production clusters/strato/services/strata-rag/bench-*.yaml (adopted in #5904, run config #5905 and #5908)",
+  "components": [
+   "pg-bench (pgvector/pgvector:0.8.7-pg19, restored full ERB corpus; DB settings ivfflat.probes=128, hnsw.ef_search=100; postgres -c max_connections=300 shared_buffers=4GB effective_cache_size=12GB work_mem=64MB maintenance_work_mem=1GB random_page_cost=1.1)",
+   "strata-bench (this image; env STRATA_DOC_RERANK=false, STRATA_DOC_RERANK_DOCS=20, STRATA_DOC_RERANK_CHUNKS=5, STRATA_SHORT_ANSWER_EXTRACT=false, STRATA_DB_MAX_CONNECTIONS=180, STRATA_ASK_STRATEGY=single, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000, STRATA_RERANK_CANDIDATES=4000, STRATA_CANDIDATE_POOL=4000, STRATA_REQUEST_TIMEOUT_MS=900000, STRATA_DB_STATEMENT_TIMEOUT_MS=300000, STRATA_TENANT_QUERY_CONCURRENCY=16, STRATA_RERANK_BATCH_CONCURRENCY=1, STRATA_LEXICAL_STEM=true, STRATA_LLM_RERANK_LLM_SCREEN_DOCS=2000, STRATA_LLM_RERANK_BATCH_DOCS=400, STRATA_LLM_RERANK_SCREEN_PICK=20, STRATA_LLM_RERANK_SCREEN_CHARS=120, STRATA_LLM_RERANK_TITLE_CHARS=120, STRATA_LLM_RERANK_FULL_CHARS=0, STRATA_LLM_RERANK_HEAD_DOCS=200, STRATA_LLM_RERANK_FINAL_DOCS=600, STRATA_LLM_RERANK_FINAL_HEAD_DOCS=400, STRATA_LLM_RERANK_SKIP_FINAL=false, STRATA_LLM_RERANK_SCREEN_MAX_TOKENS=220, STRATA_LLM_RERANK_MAX_TOKENS=300, STRATA_LLM_RERANK_SCREEN_DOCS=0, STRATA_LLM_RERANK_SHORTLIST_DOCS=100, STRATA_BIND=0.0.0.0:8092, RUST_LOG=strata_rag=info,strata::selector=debug)",
+   "ir-proxy (inference-router proxy for chat local-llm)"
+  ],
+  "db_state": {
+   "root_store_id": "01a2798c-d01b-7746-8162-472cf1628159",
+   "tenant": "00000000-0000-7000-8000-0000000000b1",
+   "documents": 513772,
+   "documents_note": "511,794 ERB corpus documents plus 1,978 documents added on 2026-12-18 by an earlier bench ingest (491 + 1,487, created_at 2026-12-18)",
+   "leaves": 1772,
+   "chunks": 2513190,
+   "title_index": "documents_title_embedding_hnsw (hnsw over documents.title_embedding)",
+   "profile_index": "documents_profile_embedding_hnsw (hnsw over documents.profile_embedding halfvec(1024))",
+   "chunk_vector_index": "chunks_embedding_ivfflat (lists=512, DB default ivfflat.probes=128)"
+  },
+  "providers": "embed bge-m3 and rerank bge-reranker-v2-m3 on the estate text-inference service (MLX on mini2, cohere rerank dialect); chat Qwen4-35B-A3B-FP8 local-llm (pgx vLLM via ir-proxy -> inference-router, X-Provider pgx-local); judge local-llm via judge_shim.py 127.0.0.1:18096 -> bench chat tunnel 18099",
+  "incident_note": "Two earlier 2026-12-24 runs were stopped on evidence before this run: a 6-row run at 4,000-document screens (~360 s screen stage per question at concurrency 6, ~10 h for 500 rows) and a 75-row run with SKIP_FINAL=true that lost 10 of the first 68 v3 full-recall rows (the screen missed gold documents at screen-order positions 0-3; the selector debug log showed gold in the shortlist but not among the picks). #176 makes the final selection read the v3-style shortlist head (rank-major head 200 + deep dense heads 100+100) besides the picks. The full run started 2026-12-24 08:31:18 UTC; strato-server was drained and rebooted by safe-node-reboot.sh at 08:51 UTC (not this session), which failed rows 14-500 with connection errors; the run was resumed at 09:07 UTC on the new pod IPs and finished 500 rows at 17:21 UTC with 41 transient error rows (36 HTTP 503 generation_unavailable, 5 ReadTimeout). A resumed pass at 17:22 UTC retried those 41 rows; results.jsonl holds all 500 rows.",
+  "request_config": {
+   "questions": 500,
+   "route_mode": "flat",
+   "top_k": 30,
+   "max_chunks_per_document": 1,
+   "candidate_pool": 4000,
+   "rerank_candidates": 4000,
+   "strategy": "single",
+   "max_tokens": 2048,
+   "expand": true,
+   "llm_rerank": true,
+   "research": false,
+   "graph": false,
+   "answer_mode": "synthesis",
+   "cited_docs_only": true,
+   "ask_expand_documents": true,
+   "ask_document_context_max_chars": 160000,
+   "concurrency": 6
+  },
+  "pipeline_note": "Expansion returns two HyDE passages and four rewrites (one LLM call); dense weights original 25x, each variant 0.5x; candidate pool 4,000 chunks. Rerank: LLM screen over up to 2,000 candidate documents (rank-major list head 200, then deep dense heads 200, then dense order) in five 400-document batches, 20 picks per batch, title capped 120 chars, 120-char evidence excerpt, max_tokens 220; final listwise selection over the picks plus the first 400 documents of the screen order (520-char evidence excerpts, max_tokens 300, at most 30 documents); the selected documents' candidate chunks are cross-encoded by bge-reranker-v2-m3 (batch concurrency 1) and the top 30 kept; document-level refinement off. Answer: synthesis contract with the governing-source quoting rules (#175), cited-document submission."
+ },
+ "scoring": {
+  "command": "LLM_PROVIDER=anthropic LLM_API_KEY=shim LLM_MODEL_NAME=local-llm CHEAP_LLM_MODEL_NAME=local-llm ANTHROPIC_BASE_URL=http://127.0.0.1:18096 eval/enterpriserag/.venv/bin/python eval/enterpriserag/score.py --answers /private/tmp/erb_full_v8/answers.jsonl --questions eval/enterpriserag/data/questions.jsonl --erb-repo /Users/georgedekker/src/EnterpriseRAG-Bench --out /private/tmp/erb_full_v8/score.json --parallelism 8",
+  "flags": "--no-correction --skip-citation-stripping --parallelism 8",
+  "judge": "local-llm (Qwen4-35B-A3B-FP8) through judge_shim.py, temperature 0.0, max_tokens 2048; self-graded, uncorrected gold set",
+  "judge_controls": "results/2026-12-24-v8/erb-judge-controls.json"
+ },
+ "run_meta_started_at": "2026-12-24T18:52:47.960654+00:00",
+ "run_meta_finished_at": "2026-12-24T19:03:49.571441+00:00"
+}
