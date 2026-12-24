@@ -14,6 +14,14 @@ repository is public.
 ERB's Anthropic client hardcodes ``max_tokens = 64000``; the shim clamps it to ``--max-tokens``
 (default 2048) because the served model rejects a request larger than its context.
 
+Billing attribution: the router records a cost event's `project_id` from `X-Project-Id`, and an
+upstream call without it bills to NULL_PROJECT_ID. Give the shim an explicit project id with
+``--project-id`` or ``ERB_JUDGE_PROJECT_ID`` (a canonical non-nil UUID); otherwise, when the
+upstream chat URL is the router's ``/api/chat/completions``, the shim asks the router's
+``GET /api/whoami`` for the licence's tenant and sends billing's tenant-level project id (the
+tenant uuid's 32 hex digits reversed). A whoami failure warns on stderr and the judge keeps
+working without the header; no project id is invented.
+
 Run the shim beside the scorer:
 
     cd eval/enterpriserag
@@ -55,10 +63,40 @@ DEFAULT_MAX_TOKENS = 2048
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_TIMEOUT_S = 180.0
 CHAT_PATH = "/v1/chat/completions"
+WHOAMI_PATH = "/api/whoami"
+PROJECT_HEADER = "X-Project-Id"
 
 
 class ShimConfigError(RuntimeError):
     """The shim cannot be configured (missing token, bad upstream URL)."""
+
+
+def tenant_level_project_id(tenant_id: str) -> str | None:
+    """Billing's tenant-level project id for a project-less caller (owner ruling 2026-10-07).
+
+    The tenant uuid's 32 hex digits reversed, re-formatted 8-4-4-4-12. An involution, and a
+    canonical non-nil uuid, or ``None`` when the input is not a usable tenant uuid. Fixed
+    vector: ``0195f48b-d000-7000-8000-000000000100`` ->
+    ``00100000-0000-0008-0007-000db84f5910``.
+    """
+    try:
+        tenant = uuid.UUID(tenant_id)
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if tenant.int == 0:
+        return None
+    return str(uuid.UUID(hex=tenant.hex[::-1]))
+
+
+def validate_project_id(value: str) -> str:
+    """Reject a malformed explicit project id at configuration time."""
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as exc:
+        raise ShimConfigError(f"project id {value!r} must be a canonical UUID") from exc
+    if parsed.int == 0:
+        raise ShimConfigError("project id must not be the nil UUID")
+    return value
 
 
 @dataclass(frozen=True)
@@ -70,18 +108,30 @@ class ShimConfig:
     temperature: float = DEFAULT_TEMPERATURE
     timeout_s: float = DEFAULT_TIMEOUT_S
     verbose: bool = False
+    project_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.upstream_url.strip():
             raise ShimConfigError(
                 "an upstream URL is required: pass --upstream-url or set ERB_JUDGE_UPSTREAM_URL"
             )
+        if self.project_id:
+            validate_project_id(self.project_id)
 
     def chat_url(self) -> str:
         base = self.upstream_url.rstrip("/")
         if base.endswith("/chat/completions"):
             return base
         return base + CHAT_PATH
+
+    def whoami_url(self) -> str | None:
+        """The router's ``/api/whoami`` URL when the upstream is the router chat route."""
+        parsed = urlparse(self.chat_url())
+        suffix = "/api/chat/completions"
+        path = parsed.path.rstrip("/")
+        if not path.endswith(suffix):
+            return None
+        return parsed._replace(path=path[: -len(suffix)] + WHOAMI_PATH).geturl()
 
 
 def parse_licences_file(path: Path, key: str) -> str:
@@ -263,6 +313,8 @@ class JudgeShim:
         self._http = http or httpx.Client(timeout=cfg.timeout_s)
         self._owns_http = http is None
         self._lock = threading.Lock()
+        self._attr_lock = threading.Lock()
+        self._attribution_headers: dict[str, str] | None = None
         self.requests = 0
         self.errors = 0
 
@@ -270,11 +322,50 @@ class JudgeShim:
         if self._owns_http:
             self._http.close()
 
+    def attribution_headers(self) -> dict[str, str]:
+        """The billing attribution headers for an upstream call, resolved once."""
+        with self._attr_lock:
+            if self._attribution_headers is not None:
+                return self._attribution_headers
+            headers: dict[str, str] = {}
+            if self.cfg.project_id:
+                headers[PROJECT_HEADER] = self.cfg.project_id
+            else:
+                url = self.cfg.whoami_url()
+                if url is not None and self.cfg.token:
+                    try:
+                        resp = self._http.get(
+                            url,
+                            headers={"Authorization": f"Bearer {self.cfg.token}"},
+                        )
+                        resp.raise_for_status()
+                        data = resp.json()
+                        if not isinstance(data, dict) or data.get("active") is not True:
+                            raise ValueError("whoami did not report an active licence")
+                        raw_tenant = data.get("tenant_id")
+                        project = (
+                            tenant_level_project_id(raw_tenant)
+                            if isinstance(raw_tenant, str)
+                            else None
+                        )
+                        if project is None:
+                            raise ValueError("whoami returned no usable tenant_id")
+                        headers[PROJECT_HEADER] = project
+                    except Exception as exc:  # attribution must not break the judge
+                        print(
+                            f"[judge_shim] {PROJECT_HEADER} not attached: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            self._attribution_headers = headers
+            return headers
+
     def call_upstream(self, chat_body: dict[str, Any]) -> dict[str, Any]:
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.cfg.token}",
         }
+        headers.update(self.attribution_headers())
         resp = self._http.post(self.cfg.chat_url(), json=chat_body, headers=headers)
         resp.raise_for_status()
         data = resp.json()
@@ -390,6 +481,7 @@ def _build_config(args: argparse.Namespace) -> ShimConfig:
         temperature=args.temperature,
         timeout_s=args.timeout_s,
         verbose=args.verbose,
+        project_id=args.project_id,
     )
 
 
@@ -411,6 +503,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     ap.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
+    ap.add_argument(
+        "--project-id",
+        default=os.environ.get("ERB_JUDGE_PROJECT_ID", "").strip(),
+        help=(
+            "billing project UUID to send as X-Project-Id (or set ERB_JUDGE_PROJECT_ID); when "
+            "unset, the router's /api/whoami derives the tenant-level project id from the token"
+        ),
+    )
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
     if not args.upstream_url:
@@ -419,6 +519,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--port must be 1..65535")
     if args.max_tokens < 1:
         ap.error("--max-tokens must be >= 1")
+    if args.project_id:
+        try:
+            validate_project_id(args.project_id)
+        except ShimConfigError as exc:
+            ap.error(f"--project-id: {exc}")
     return args
 
 

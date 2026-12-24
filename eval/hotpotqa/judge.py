@@ -99,6 +99,7 @@ import json
 import re
 import sys
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -106,6 +107,29 @@ import httpx
 from config import BenchConfig
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
+
+#: The billing project header inference-router reads into a cost event's ``project_id``.
+PROJECT_HEADER = "X-Project-Id"
+#: The router route that resolves the caller's licence token to its verified tenant.
+WHOAMI_PATH = "/api/whoami"
+
+
+def tenant_level_project_id(tenant_id: str) -> str | None:
+    """Billing's tenant-level project id for a project-less caller (owner ruling 2026-10-07).
+
+    The tenant uuid's 32 hex digits reversed, re-formatted 8-4-4-4-12. An involution, and a
+    canonical non-nil uuid, or ``None`` when the input is not a usable tenant uuid. Fixed
+    vector: ``0195f48b-d000-7000-8000-000000000100`` ->
+    ``00100000-0000-0008-0007-000db84f5910``.
+    """
+    try:
+        tenant = uuid.UUID(tenant_id)
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if tenant.int == 0:
+        return None
+    return str(uuid.UUID(hex=tenant.hex[::-1]))
+
 
 #: Recorded on :attr:`Judge.served_models` / :attr:`Judge.served_providers`
 #: when a 200 reply carries no usable ``served_model`` / ``served_provider``.
@@ -272,6 +296,12 @@ class Judge:
         # bounded by the one or two backends a run is actually routed to, so a
         # mid-run failover stays audible without becoming noise.
         self._mismatch_warned: set[tuple[str, str]] = set()
+        # Billing attribution: an explicit project id is already on the client's default headers;
+        # otherwise the first completion resolves the licence's tenant via the router's whoami
+        # route and attaches the tenant-level project id derived from it.
+        self.project_id: str | None = cfg.judge_project_id or None
+        self._project_checked = bool(cfg.judge_project_id)
+        self._project_lock = asyncio.Lock()
 
     @property
     def requested_model(self) -> str:
@@ -292,6 +322,8 @@ class Judge:
         }
         if cfg.judge_provider:
             headers["X-Provider"] = cfg.judge_provider
+        if cfg.judge_protocol == "router" and cfg.judge_project_id:
+            headers[PROJECT_HEADER] = cfg.judge_project_id
         return httpx.AsyncClient(
             base_url=base_url,
             headers=headers,
@@ -325,7 +357,43 @@ class Judge:
                 flush=True,
             )
 
+    async def _ensure_project_header(self) -> None:
+        """Attach ``X-Project-Id`` once per judge from the router's verified licence identity.
+
+        No project id is invented: the router's ``GET /api/whoami`` resolves the bearer to the
+        licence's tenant, and billing's tenant-level project id is that tenant uuid reversed.
+        A whoami failure warns once and leaves the call without the header — attribution is not
+        allowed to break the measuring instrument.
+        """
+        if self._project_checked:
+            return
+        async with self._project_lock:
+            if self._project_checked:
+                return
+            self._project_checked = True
+            try:
+                resp = await self._http.get(WHOAMI_PATH)
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict) or data.get("active") is not True:
+                    raise ValueError("whoami did not report an active licence")
+                raw_tenant = data.get("tenant_id")
+                project = (
+                    tenant_level_project_id(raw_tenant) if isinstance(raw_tenant, str) else None
+                )
+                if project is None:
+                    raise ValueError("whoami returned no usable tenant_id")
+                self._http.headers[PROJECT_HEADER] = project
+                self.project_id = project
+            except Exception as exc:  # attribution must not break grading
+                print(
+                    f"[judge-project] {PROJECT_HEADER} not attached: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
     async def complete(self, system: str, user: str, *, temperature: float = 0.0) -> str:
+        await self._ensure_project_header()
         body = {
             "model": self._cfg.judge_model,
             "messages": [

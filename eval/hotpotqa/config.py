@@ -21,11 +21,20 @@ see ``src/config.rs`` ``parse_env_file``), so ``~/.config/strata-rag/licenses.en
 to vLLM, see ``judge_vllm.py``). ``STRATA_BENCH_JUDGE_URL`` is required for ``router`` (the
 caller supplies the internal inference-router base; no default is checked in to this public
 repository) and defaults to the public vLLM edge for ``vllm``.
+
+Billing attribution: the router records a cost event's `project_id` from `X-Project-Id`, and a
+router judge call that omits it bills to NULL_PROJECT_ID. With no explicit
+``STRATA_BENCH_JUDGE_PROJECT_ID``, the router judge derives the tenant-level project id from the
+router's own ``GET /api/whoami`` answer for its licence (billing's owner ruling: the tenant uuid's
+32 hex digits reversed) and sends it on every completion. An explicit project id skips the whoami
+call; set it as a canonical non-nil UUID. The vLLM transport talks to vLLM directly, not the
+router, and sends no project header.
 """
 
 from __future__ import annotations
 
 import os
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -113,6 +122,17 @@ def _default_verify(url: str) -> bool:
     return not host.endswith(".internal")
 
 
+def _validate_project_id(value: str) -> str:
+    """Reject a malformed explicit project id at configuration time (never at request time)."""
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as exc:
+        raise ValueError("STRATA_BENCH_JUDGE_PROJECT_ID must be a canonical UUID") from exc
+    if parsed.int == 0:
+        raise ValueError("STRATA_BENCH_JUDGE_PROJECT_ID must not be the nil UUID")
+    return value
+
+
 def judge_protocol() -> str:
     proto = os.environ.get("STRATA_BENCH_JUDGE_PROTOCOL", "router").strip().lower() or "router"
     if proto not in JUDGE_PROTOCOLS:
@@ -158,11 +178,16 @@ class BenchConfig:
         default_factory=lambda: os.environ.get("STRATA_BENCH_JUDGE_TOKEN_KEY", DEFAULT_TOKEN_KEY)
     )
     token_path: Path | None = field(default_factory=token_file_path)
+    judge_project_id: str = field(
+        default_factory=lambda: os.environ.get("STRATA_BENCH_JUDGE_PROJECT_ID", "").strip()
+    )
     verify_tls: bool = True
 
     def __post_init__(self) -> None:
         if self.judge_protocol not in JUDGE_PROTOCOLS:
             raise ValueError(f"judge_protocol {self.judge_protocol!r} not in {JUDGE_PROTOCOLS}")
+        if self.judge_project_id:
+            _validate_project_id(self.judge_project_id)
         self.judge_base_url = (
             self.judge_base_url or _default_judge_url(self.judge_protocol)
         ).rstrip("/")
@@ -199,4 +224,5 @@ class BenchConfig:
             "verify_tls": self.verify_tls,
             "token_file": str(self.token_path) if self.token_path else None,
             "token_key": self.token_key,
+            "judge_project_id": self.judge_project_id or None,
         }
