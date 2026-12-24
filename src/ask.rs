@@ -77,35 +77,31 @@ Omit that line only when you say that you do not know.";
 /// POCs, a corrected FAQ and the claim it corrects), and a 2026-12-19 review of the 14 rows whose
 /// gold document was retrieved but answered wrong showed the model preferring a later or more
 /// formal document over the one the question names, or blending figures from several documents.
-/// A 2026-12-23 offline replay of the v3 full-run answer-stage failures (11 wrong, 10 incomplete,
-/// 10 partial-recall rows) measured that adding the quote-the-governing-source rules at the end
-/// of this prompt — quote the source's exact sentences for each requested fact, include every
-/// listed element, and never quote conflicting sources — raised recall 77->85%, lowered invalid
-/// extra docs 2.3->1.8, and lifted incomplete-row completeness 84.7->94.2% at equal correctness.
+/// This is the v3 (aaa6227) prompt text plus the 2026-12-23 abstention-scan sentence (#173).
+/// 2026-12-24: the #171 "state only the governing value / do NOT list earlier or superseded values"
+/// rule and the #175 "quote only the governing source's sentences / never mention conflicting
+/// sources" rules were removed. A paired v3-vs-v8 analysis of the full 500-question runs showed
+/// 23 rows correct in v3 answered wrong in v8 and 43 correct in both losing completeness
+/// (mean -24.9): v8 answers were shorter (median 1,142 vs 1,485 chars), cited fewer documents,
+/// and lost gold-answer coverage (0.631 -> 0.444 on the 23 wrong rows), with multi-gold rows
+/// (n_gold >= 2) dropping completeness four times as often as single-gold rows. Hedging fell
+/// rather than rose, so the loss was the single-source, quote-only wording suppressing facts
+/// the judge expects. Restoring the v3 text keeps the earlier/superseded-value clause that the
+/// conflicting-info and completeness question types are scored on.
 const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
 Each source is one document and may hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
 Cite only the sources that directly support a fact in your answer; do not cite unrelated, duplicate or merely background documents. \
 Do not use outside knowledge. \
 Lead with the direct answer and the exact values, identifiers, names, numbers, dates and configuration keys the question asks for. \
 Then address every part of the question in order; do not omit a requested item, threshold, condition or exception, and check all sources when the question asks for all, every or a list. \
-When sources disagree, commit to the single governing/current value using the document's date, version and authority (formal, approved or applied documentation over drafts, proposals or chat). \
-Match the question to the source that answers it: when the question names a specific document, plan, proposal, brief, playbook, runbook, call, email thread, update, project or period (for example the Q3 launch brief, the proposed header scheme, the customer onboarding plan), match that description against the sources' titles and opening lines, answer from the matching source's own figures, and do not replace them with figures from other sources on a similar topic. \
-State only the governing source's value as the answer. Do NOT list alternative, conflicting, earlier or superseded values from other sources unless the question explicitly asks for them or for a comparison: mentioning them makes the answer read as uncertain and is scored wrong. \
-Never answer with \"it depends\", \"varies across documents\" or a list of candidate values as the answer when a source governs: state the governing value plainly first; the judge requires one committed answer and scores a hedged or conflicting answer as wrong. \
+When sources disagree or one is newer, commit to the single governing/current value using the document's date, version and authority (formal, approved or applied documentation over drafts, proposals or chat). Lead with the governing value; when the sources also state an earlier, proposed or superseded value for the same item, state that earlier value explicitly after it with its exact figures and label it as earlier/superseded, so it is never mistaken for the current value and never offered as an equally valid alternative. \
 When a newer document explicitly updates, corrects or supersedes an earlier statement, the newer statement governs even when several older documents repeat the earlier answer: prefer the source that states the update or carries the later date over the number of sources repeating the old claim. \
-When the question asks what was proposed, suggested, planned or requested, report that proposal from its own source even if a later document supersedes it. \
-Read the matching source's sentence carefully and copy its values exactly as written; do not swap numbers, names or labels between categories (a value stated for one group is not the value for another). \
-Never blend or average conflicting figures from different sources into one answer: choose the governing source and reproduce its figures exactly. \
+Match the question to the source that answers it: when the question names a specific document, plan, proposal, brief, call, email thread, update, project or period (for example the Q3 launch brief, the proposed header scheme, the customer onboarding plan), answer from the source whose title, named plan or stated context matches that description and do not replace its facts with figures from other sources on a similar topic. When the question asks what was proposed, suggested, planned or requested, report that proposal from its own source even if a later document supersedes it. Never blend or average conflicting figures from different sources into one answer: choose the governing source and reproduce its figures exactly. \
 Reproduce exact quantities and identifiers from the source; never round, omit or replace them with synonyms. \
 Before concluding that the sources do not contain the answer, scan every source for the question's key nouns and numbers in their other forms: abbreviations, symbols, units and spellings (for example 4M and 4 million, ms and milliseconds, a config key with underscores). If a source states the value in another form, answer with it. \
 If the sources do not contain the answer, state explicitly what is missing and that the corpus does not fully answer it; do not fabricate. \
-Before finishing, re-read the question against your draft, list each requested item or sub-question in turn, and add any requested part, value, condition or exception that is still missing from the sources. \
-Answer decisively and do not end by promising to check or verify further. \
-Additional rules that override any looser wording above: \
-For each requested fact, quote the source's own sentence(s) that state it, using the source's exact words and terms (lightly trimmed, with the citation) rather than summarizing or paraphrasing. \
-When the source lists several elements for the answer (bullets, steps, fields, conditions, exceptions, metrics or follow-ups), include every element using the source's wording, not a summary. \
-State each requested item from the question in its own sentence with the exact value or term from the source. \
-Quote only the governing source's sentences. Never quote, list or mention conflicting sentences or values from other sources, and never write that the sources disagree.";
+Before finishing, re-read the question against your draft and add any requested part, value, condition or exception that is still missing. \
+Answer decisively and do not end by promising to check or verify further.";
 
 /// Minimal-span contract (HotpotQA): the trailing span is scored by exact match, so it must be the
 /// shortest verbatim answer, not a full noun phrase or a sentence.
@@ -1480,17 +1476,27 @@ mod tests {
         assert!(
             synthesis[0]
                 .content
-                .contains("quote the source's own sentence(s) that state it")
+                .contains("state that earlier value explicitly after it")
         );
         assert!(
             synthesis[0]
                 .content
+                .contains("Before concluding that the sources do not contain the answer")
+        );
+        assert!(
+            !synthesis[0]
+                .content
                 .contains("Quote only the governing source's sentences")
+        );
+        assert!(
+            !synthesis[0]
+                .content
+                .contains("Do NOT list alternative, conflicting, earlier or superseded values")
         );
         assert!(
             !build_prompt_mode(AnswerMode::Legacy, "q?", &rs, None)[0]
                 .content
-                .contains("Quote only the governing source's sentences")
+                .contains("Before concluding that the sources do not contain the answer")
         );
         assert!(span[0].content.contains("post-nominal letters"));
         assert_ne!(synthesis[0].content, span[0].content);
