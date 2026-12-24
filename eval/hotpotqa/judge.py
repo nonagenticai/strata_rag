@@ -370,7 +370,6 @@ class Judge:
         async with self._project_lock:
             if self._project_checked:
                 return
-            self._project_checked = True
             try:
                 resp = await self._http.get(WHOAMI_PATH)
                 resp.raise_for_status()
@@ -391,6 +390,8 @@ class Judge:
                     file=sys.stderr,
                     flush=True,
                 )
+            finally:
+                self._project_checked = True
 
     async def complete(self, system: str, user: str, *, temperature: float = 0.0) -> str:
         await self._ensure_project_header()
