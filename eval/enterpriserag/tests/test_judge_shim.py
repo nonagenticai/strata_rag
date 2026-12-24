@@ -40,17 +40,49 @@ def _cfg(**overrides: Any) -> ShimConfig:
 class _Upstream:
     """A tiny OpenAI /v1/chat/completions stand-in that records each request."""
 
-    def __init__(self, *, status: int = 200, content: str = "yes", fail: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        content: str = "yes",
+        fail: bool = False,
+        whoami_tenant: str | None = None,
+        whoami_status: int = 200,
+    ) -> None:
         self.requests: list[dict[str, Any]] = []
         self.headers_seen: list[dict[str, str]] = []
+        self.get_requests: list[str] = []
+        self.get_headers: list[dict[str, str]] = []
         self.status = status
         self.content = content
         self.fail = fail
+        self.whoami_tenant = whoami_tenant
+        self.whoami_status = whoami_status
         upstream = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 return
+
+            def do_GET(self) -> None:
+                upstream.get_requests.append(self.path)
+                upstream.get_headers.append(dict(self.headers))
+                if self.path != "/api/whoami" or upstream.whoami_tenant is None:
+                    body = b'{"error":"not found"}'
+                    code = 404
+                elif upstream.whoami_status != 200:
+                    body = b'{"error":"unavailable"}'
+                    code = upstream.whoami_status
+                else:
+                    body = json.dumps(
+                        {"active": True, "tenant_id": upstream.whoami_tenant}
+                    ).encode()
+                    code = 200
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -275,3 +307,108 @@ def test_upstream_url_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ERB_JUDGE_UPSTREAM_URL", "https://router.test/api/chat/completions")
     args = judge_shim.parse_args(["--port", "18096"])
     assert args.upstream_url == "https://router.test/api/chat/completions"
+
+
+TENANT = "0195f48b-d000-7000-8000-000000000100"
+TENANT_PROJECT = "00100000-0000-0008-0007-000db84f5910"
+
+
+def _chat(upstream: _Upstream, cfg: ShimConfig) -> tuple[int, dict[str, str]]:
+    server, shim, base = _shim(cfg)
+    try:
+        resp = httpx.post(
+            f"{base}/v1/messages",
+            json={"messages": [{"role": "user", "content": "grade"}], "max_tokens": 64},
+            timeout=5.0,
+        )
+        assert resp.status_code == 200, resp.text
+    finally:
+        server.shutdown()
+        server.server_close()
+        shim.close()
+    return len(upstream.requests), dict(upstream.headers_seen[-1])
+
+
+def test_router_upstream_derives_project_id_from_whoami() -> None:
+    upstream = _Upstream(content="verdict", whoami_tenant=TENANT)
+    try:
+        cfg = _cfg(upstream_url=f"{upstream.url}/api/chat/completions")
+        assert cfg.whoami_url() == f"{upstream.url}/api/whoami"
+        server, shim, base = _shim(cfg)
+        try:
+            for question in ("grade one", "grade two"):
+                resp = httpx.post(
+                    f"{base}/v1/messages",
+                    json={"messages": [{"role": "user", "content": question}]},
+                    timeout=5.0,
+                )
+                assert resp.status_code == 200, resp.text
+        finally:
+            server.shutdown()
+            server.server_close()
+            shim.close()
+        assert upstream.get_requests == ["/api/whoami"], "whoami is resolved once per shim"
+        assert upstream.get_headers[0]["Authorization"] == "Bearer test-token"
+        assert upstream.headers_seen[0]["X-Project-Id"] == TENANT_PROJECT
+        assert upstream.headers_seen[1]["X-Project-Id"] == TENANT_PROJECT
+    finally:
+        upstream.close()
+
+
+def test_explicit_project_id_is_sent_without_whoami() -> None:
+    upstream = _Upstream(content="verdict", whoami_tenant=TENANT)
+    try:
+        cfg = _cfg(
+            upstream_url=f"{upstream.url}/api/chat/completions",
+            project_id=TENANT_PROJECT,
+        )
+        _chat(upstream, cfg)
+        assert upstream.get_requests == [], "an explicit project id needs no whoami call"
+        assert upstream.headers_seen[0]["X-Project-Id"] == TENANT_PROJECT
+    finally:
+        upstream.close()
+
+
+def test_whoami_failure_leaves_the_judge_working_without_a_project() -> None:
+    upstream = _Upstream(content="verdict", whoami_tenant=TENANT, whoami_status=503)
+    try:
+        cfg = _cfg(upstream_url=f"{upstream.url}/api/chat/completions")
+        _chat(upstream, cfg)
+        assert upstream.get_requests == ["/api/whoami"]
+        assert "X-Project-Id" not in upstream.headers_seen[0]
+    finally:
+        upstream.close()
+
+
+def test_plain_openai_upstream_sends_no_project_header() -> None:
+    upstream = _Upstream(content="verdict")
+    try:
+        cfg = _cfg(upstream_url=upstream.url)
+        assert cfg.whoami_url() is None
+        _chat(upstream, cfg)
+        assert upstream.get_requests == []
+        assert "X-Project-Id" not in upstream.headers_seen[0]
+    finally:
+        upstream.close()
+
+
+def test_project_id_must_be_a_uuid() -> None:
+    with pytest.raises(ShimConfigError, match="UUID"):
+        _cfg(project_id="not-a-uuid")
+    with pytest.raises(ShimConfigError, match="nil"):
+        _cfg(project_id="00000000-0000-0000-0000-000000000000")
+
+
+def test_project_id_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ERB_JUDGE_UPSTREAM_URL", "https://router.test/api/chat/completions")
+    monkeypatch.setenv("ERB_JUDGE_PROJECT_ID", TENANT_PROJECT)
+    args = judge_shim.parse_args(["--port", "18096"])
+    assert args.project_id == TENANT_PROJECT
+    with pytest.raises(SystemExit):
+        judge_shim.parse_args(["--port", "18096", "--project-id", "nope"])
+
+
+def test_tenant_level_project_id_matches_the_billing_vector() -> None:
+    assert judge_shim.tenant_level_project_id(TENANT) == TENANT_PROJECT
+    assert judge_shim.tenant_level_project_id(TENANT_PROJECT) == TENANT
+    assert judge_shim.tenant_level_project_id("not-a-uuid") is None

@@ -54,6 +54,8 @@ uv sync
 export STRATA_BENCH_JUDGE_URL=https://<internal-router-host>
 export STRATA_BENCH_JUDGE_TOKEN_FILE=~/.config/strata-rag/licenses.env   # strata's format
 export STRATA_BENCH_JUDGE_TOKEN_KEY=VLLM_LICENSE_TOKEN                   # key inside the file
+# optional billing project override; unset = derived from the router's /api/whoami answer
+# export STRATA_BENCH_JUDGE_PROJECT_ID=<canonical-uuid>
 
 uv run python run.py --scope leaf --route-mode hybrid --out runs/leaf-hybrid
 uv run python run.py --scope tree --route-mode hybrid --out runs/tree-hybrid
@@ -115,6 +117,14 @@ licence token is for the `vllm` app only, so the router answers it with
 router's local provider forwards (`force_chat_template_kwargs`, reasoning off by default),
 with the same prompts, `max_tokens` 900 and `temperature` 0.0. The served model is recorded from
 the reply's `model` field.
+
+Billing attribution: on the router transport the judge sends `X-Project-Id` on every completion.
+When `STRATA_BENCH_JUDGE_PROJECT_ID` (a canonical UUID) is set it is used as-is; otherwise, on its
+first call the judge asks the router's `GET /api/whoami` for its licence's verified tenant and
+sends billing's tenant-level project id for that tenant (the tenant uuid's 32 hex digits
+reversed). If whoami fails it warns once on stderr and keeps grading without the header — a
+missing project id never costs a verdict. The `vllm` transport posts straight to vLLM and sends no
+project header.
 
 ```bash
 export STRATA_BENCH_JUDGE_PROTOCOL=vllm
