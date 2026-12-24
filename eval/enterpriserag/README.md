@@ -242,7 +242,11 @@ The shim clamps the Anthropic client's hardcoded `max_tokens = 64000` to `--max-
 `temperature 0.0` and `enable_thinking: false`, and reads the bearer licence token from a file
 (`--token-file`, `--token-key`), never argv. `--upstream-url` is required (or set
 `ERB_JUDGE_UPSTREAM_URL`); `--model` and `--timeout-s` are configurable (`--model` also reads
-`ERB_JUDGE_MODEL`).
+`ERB_JUDGE_MODEL`). The shim attributes its router calls for billing: when the upstream ends
+`/api/chat/completions` it asks the router's `GET /api/whoami` for the licence's tenant and sends
+`X-Project-Id` = that tenant uuid reversed (billing's tenant-level project id), once per shim;
+`--project-id` or `ERB_JUDGE_PROJECT_ID` (a canonical UUID) overrides it and skips whoami. A
+whoami failure warns on stderr and the judge still runs without the header.
 
 **Caveat.** The judge model is `local-llm` — the same model the system answers with under the
 estate config — so the resulting score is a self-graded, reproducible baseline, **not** a

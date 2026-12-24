@@ -276,6 +276,15 @@ pub struct ScreenOpts {
     /// on 5 of 5 rows the screen had picked), while the final LLM call cost 9-23k prompt tokens
     /// per query and on the bench log picked 1 or the saturated 30 documents.
     pub llm_skip_final: bool,
+    /// `STRATA_LLM_RERANK_FINAL_HEAD_DOCS` (default 0 = off): when above 0 and the final
+    /// ordering call runs, the final call also reads the first this-many documents of the
+    /// screen order (the rank-major list head followed by the deep heads of the original and
+    /// HyDE dense lists) in addition to the screening picks. Measured on the 2026-12-24 v7
+    /// run: with the picks alone the screen dropped gold documents that sat at position 0-3 of
+    /// the first screening batch (100-character excerpts), losing 10 of the first 68 v3
+    /// full-recall rows; the same documents' 520-character excerpts in the v3 400-document
+    /// shortlist were picked by the selector.
+    pub llm_final_head_docs: usize,
 }
 
 impl ScreenOpts {
@@ -295,6 +304,7 @@ impl ScreenOpts {
         llm_title_chars: 0,
         llm_final_inclusive: false,
         llm_skip_final: false,
+        llm_final_head_docs: 0,
     };
 }
 
@@ -319,24 +329,40 @@ fn dense_ranked_docs(candidates: &[ScoredChunk], limit: usize) -> Vec<Uuid> {
 }
 
 /// The document order the LLM screen reads: the rank-major head of every retrieval list (up to
-/// `head_docs` documents), then the candidate documents by best dense similarity, deduplicated
-/// and capped at `limit`. The head keeps documents found only by the lexical / title /
-/// title-phrase / pair lists (no dense score, sorted last by similarity) inside the screened
-/// shortlist; the dense tail covers the rest of the candidate pool.
+/// `head_docs` documents), then the deep heads of the original and HyDE dense lists (up to
+/// `dense_head_slots` documents per list), then the candidate documents by best dense
+/// similarity, deduplicated and capped at `limit`. The head keeps documents found only by the
+/// lexical / title / title-phrase / pair lists (no dense score, sorted last by similarity)
+/// inside the screened shortlist; the dense tail covers the rest of the candidate pool. With
+/// `head_docs = 200` and `dense_head_slots = 100` the first 400 documents are the v3 selector
+/// shortlist, which the final ordering call can also read (`llm_final_head_docs`).
 fn llm_screen_doc_order(
     candidates: &[ScoredChunk],
     lists: &[Vec<Uuid>],
     limit: usize,
     head_docs: usize,
+    dense_list_count: usize,
+    dense_head_slots: usize,
 ) -> Vec<Uuid> {
     if limit == 0 || candidates.is_empty() {
         return Vec::new();
     }
     let head = rank_major_head_docs(candidates, lists, head_docs);
+    let dense_heads = if dense_head_slots > 0 {
+        dense_head_docs(
+            candidates,
+            lists,
+            dense_list_count,
+            dense_head_slots,
+            &HashSet::new(),
+        )
+    } else {
+        Vec::new()
+    };
     let dense = dense_ranked_docs(candidates, limit);
     let mut order: Vec<Uuid> = Vec::with_capacity(limit.min(head.len() + dense.len()));
     let mut seen: HashSet<Uuid> = HashSet::new();
-    for doc_id in head.into_iter().chain(dense) {
+    for doc_id in head.into_iter().chain(dense_heads).chain(dense) {
         if order.len() >= limit {
             break;
         }
@@ -1013,6 +1039,8 @@ pub async fn search_groups_ef_with_pool(
                 &selector_lists,
                 screen.llm_docs,
                 screen.head_docs,
+                selector_dense_list_count,
+                LLM_RERANK_DENSE_HEAD_DOCS,
             )
         } else if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
             // Cross-encoder screen of the candidate documents (retrieval order), then the
@@ -1892,7 +1920,13 @@ async fn llm_select_shortlist(
     if picked.is_empty() {
         return Ok(Vec::new());
     }
-    let final_docs: Vec<(Uuid, String)> = final_selection_docs(docs, &picked, final_cap);
+    let head_slots = if screen.llm_skip_final {
+        0
+    } else {
+        screen.llm_final_head_docs
+    };
+    let final_docs: Vec<(Uuid, String)> =
+        final_selection_docs(docs, &picked, head_slots, final_cap);
     if screen.llm_skip_final {
         // No final ordering call: the screening picks are the chosen documents and the
         // cross-encoder rerank selects the top_k by score.
@@ -1909,6 +1943,7 @@ async fn llm_select_shortlist(
 fn final_selection_docs(
     docs: &[LlmCandidate],
     picked: &[Uuid],
+    head_slots: usize,
     final_cap: usize,
 ) -> Vec<(Uuid, String)> {
     let cap = if final_cap == 0 {
@@ -1916,15 +1951,27 @@ fn final_selection_docs(
     } else {
         final_cap
     };
-    picked
-        .iter()
-        .filter_map(|id| {
-            docs.iter()
-                .find(|d| d.doc_id == *id)
-                .map(|d| (*id, d.full.clone()))
-        })
-        .take(cap)
-        .collect()
+    let mut out: Vec<(Uuid, String)> = Vec::new();
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for id in picked {
+        if out.len() >= cap {
+            break;
+        }
+        if seen.insert(*id)
+            && let Some(d) = docs.iter().find(|d| d.doc_id == *id)
+        {
+            out.push((*id, d.full.clone()));
+        }
+    }
+    for d in docs.iter().take(head_slots) {
+        if out.len() >= cap {
+            break;
+        }
+        if seen.insert(d.doc_id) {
+            out.push((d.doc_id, d.full.clone()));
+        }
+    }
+    out
 }
 
 /// Parse the selector reply: the `{"docs":[numbers]}` object the prompt asks for, a bare JSON
@@ -3364,19 +3411,36 @@ mod llm_snippet_tests {
         let picked: Vec<Uuid> = docs.iter().map(|d| d.doc_id).collect();
         // A 3,000-document shortlist screens in 8 batches of 400 x 20 = 160 picks. The old 120
         // cap silently dropped the last two batches' picks before the final selection.
-        assert_eq!(final_selection_docs(&docs, &picked, 120).len(), 120);
-        let all = final_selection_docs(&docs, &picked, 200);
+        assert_eq!(final_selection_docs(&docs, &picked, 0, 120).len(), 120);
+        let all = final_selection_docs(&docs, &picked, 0, 200);
         assert_eq!(all.len(), 160);
         assert_eq!(all[159].0, picked[159]);
         assert_eq!(all[159].1, "f159");
         // 0 = no cap.
-        assert_eq!(final_selection_docs(&docs, &picked, 0).len(), 160);
+        assert_eq!(final_selection_docs(&docs, &picked, 0, 0).len(), 160);
         // Unknown ids are skipped; order is the screening order.
         let mut with_unknown = picked.clone();
         with_unknown.insert(0, Uuid::from_u128(999));
-        let out = final_selection_docs(&docs, &with_unknown, 200);
+        let out = final_selection_docs(&docs, &with_unknown, 0, 200);
         assert_eq!(out.len(), 160);
         assert_eq!(out[0].0, picked[0]);
+        // Head union: the picks lead, then the first `head_slots` documents of the screen
+        // order that were not picked, deduplicated and capped.
+        let one_pick = vec![docs[5].doc_id];
+        let union = final_selection_docs(&docs, &one_pick, 3, 200);
+        assert_eq!(
+            union.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![
+                docs[5].doc_id,
+                docs[0].doc_id,
+                docs[1].doc_id,
+                docs[2].doc_id
+            ]
+        );
+        assert_eq!(union[0].1, "f5");
+        let capped_union = final_selection_docs(&docs, &one_pick, 3, 2);
+        assert_eq!(capped_union.len(), 2);
+        assert_eq!(capped_union[1].0, docs[0].doc_id);
     }
 
     #[test]
@@ -3563,25 +3627,51 @@ mod llm_snippet_tests {
             vec![Uuid::from_u128(30), Uuid::from_u128(20)],
             vec![Uuid::from_u128(10)],
         ];
-        let order = llm_screen_doc_order(&candidates, &lists, 10, 1);
+        let order = llm_screen_doc_order(&candidates, &lists, 10, 1, 0, 0);
         assert_eq!(
             order,
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)],
             "the head (doc 3, no dense score) leads, then dense order (2, 1)"
         );
         // One head slot: doc 3, then the densest doc (2).
-        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1);
+        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1, 0, 0);
         assert_eq!(capped, vec![Uuid::from_u128(3), Uuid::from_u128(2)]);
         // Two head slots (rank 0 of list 0, rank 0 of list 1 = docs 3 and 1) fill the limit
         // before the dense tail; the head is deduplicated against the dense list.
-        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2);
+        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2, 0, 0);
         assert_eq!(head_two, vec![Uuid::from_u128(3), Uuid::from_u128(1)]);
-        let all = llm_screen_doc_order(&candidates, &lists, 10, 2);
+        let all = llm_screen_doc_order(&candidates, &lists, 10, 2, 0, 0);
         assert_eq!(
             all,
             vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
         );
-        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10).is_empty());
+        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10, 0, 0).is_empty());
+        // Deep dense-list heads follow the rank-major head and precede the dense tail: the
+        // dense list orders doc 3, doc 2, doc 1 while dense similarity orders doc 1, doc 2,
+        // doc 3; the dense head brings doc 2 ahead of the denser doc 1.
+        let dense_cands = vec![
+            selector_candidate(1, 10, Some(0.9), "a"),
+            selector_candidate(2, 20, Some(0.5), "b"),
+            selector_candidate(3, 30, None, "c"),
+        ];
+        let dense_lists = vec![
+            vec![
+                Uuid::from_u128(30),
+                Uuid::from_u128(20),
+                Uuid::from_u128(10),
+            ],
+            vec![Uuid::from_u128(10)],
+        ];
+        let without_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 0, 0);
+        assert_eq!(
+            without_head,
+            vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
+        );
+        let with_dense_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 1, 2);
+        assert_eq!(
+            with_dense_head,
+            vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)]
+        );
     }
 
     #[test]
