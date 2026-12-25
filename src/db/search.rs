@@ -567,6 +567,20 @@ pub async fn lexical_stem_search(
 
 /// Texts for the given chunk ids, in arbitrary order (callers re-order).
 /// Chunk ids of stores not `owners`' are skipped.
+/// Document ids of the given chunk ids, without their text. The min-rank candidate ordering uses
+/// it to group the retrieval lists' leading chunks by document before fetching any chunk text.
+pub async fn chunk_documents(pool: &sqlx::PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Uuid>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, document_id FROM chunks WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn fetch_chunks(
     pool: &sqlx::PgPool,
     owners: impl Into<Owners>,

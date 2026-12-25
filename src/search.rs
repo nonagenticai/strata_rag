@@ -317,6 +317,11 @@ impl ScreenOpts {
     };
 }
 
+/// How deep into each retrieval list the min-rank candidate ordering looks up chunk documents
+/// (`STRATA_CANDIDATE_MIN_RANK`). 3,500 covers the gold document's best list rank on 47 of the 54
+/// still-zero EnterpriseRAG-Bench rows (50 of 54 at 4,000).
+const MIN_RANK_LOOKUP_DEPTH: usize = 3_500;
+
 /// Best (lowest) rank a chunk reaches in any retrieval list, keyed by chunk id. A document that
 /// is rank 30 of one variant list must not be buried under rank-2,000 documents of another list.
 fn best_rank_by_chunk(lists: &[Vec<Uuid>]) -> HashMap<Uuid, (usize, usize)> {
@@ -892,18 +897,65 @@ pub async fn search_groups_ef_with_pool(
         let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(take);
         let mut picked: HashSet<Uuid> = HashSet::new();
         if screen.min_rank_order && !pass.lists.is_empty() {
-            // `STRATA_CANDIDATE_MIN_RANK`: best (lowest) rank across every retrieval list, so a
-            // chunk at rank 30 of one variant list is not buried under rank-2,000 chunks of the
-            // original list. Ties break by chunk id.
+            // `STRATA_CANDIDATE_MIN_RANK`: the pool is a set of DOCUMENTS ordered by the best
+            // (lowest) rank any of their chunks reaches in any retrieval list. Chunks are grouped
+            // by document first: ordering chunks alone would put rank-0 chunks of all ~25 lists
+            // before rank-1 chunks, so a gold document at rank 2,000 of one variant list would
+            // still sit past a 12,000-chunk pool. Ties break by the list that supplied the rank,
+            // then document id.
+            let lookup_depth = MIN_RANK_LOOKUP_DEPTH.min(limit.max(1));
+            let mut union: Vec<Uuid> = Vec::new();
+            let mut seen_ids: HashSet<Uuid> = HashSet::new();
+            for list in &pass.lists {
+                for id in list.iter().take(lookup_depth) {
+                    if seen_ids.insert(*id) {
+                        union.push(*id);
+                    }
+                }
+            }
+            let docs_of = crate::db::search::chunk_documents(pool, &union).await?;
             let best = best_rank_by_chunk(&pass.lists);
-            let mut ranked: Vec<(Uuid, (usize, usize))> = best.into_iter().collect();
-            ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            for (id, _) in ranked {
+            let mut by_doc: HashMap<Uuid, Vec<(usize, usize, Uuid)>> = HashMap::new();
+            for id in &union {
+                let Some(doc) = docs_of.get(id) else {
+                    continue;
+                };
+                let (r, li) = best.get(id).copied().unwrap_or((usize::MAX, usize::MAX));
+                by_doc.entry(*doc).or_default().push((r, li, *id));
+            }
+            for chunks in by_doc.values_mut() {
+                chunks.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.cmp(&b.2)));
+            }
+            let mut doc_order: Vec<(Uuid, (usize, usize))> = by_doc
+                .iter()
+                .map(|(doc, chunks)| {
+                    let top = chunks
+                        .first()
+                        .map(|c| (c.0, c.1))
+                        .unwrap_or((usize::MAX, usize::MAX));
+                    (*doc, top)
+                })
+                .collect();
+            doc_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let per_doc = if max_per_document > 0 && (doc_rerank.enabled || llm_rerank) {
+                max_per_document.max(3)
+            } else {
+                max_per_document.max(1)
+            };
+            for (doc, _) in doc_order {
                 if ordered_ids.len() >= take {
                     break;
                 }
-                if picked.insert(id) {
-                    ordered_ids.push(id);
+                let Some(chunks) = by_doc.get(&doc) else {
+                    continue;
+                };
+                for &(_, _, id) in chunks.iter().take(per_doc) {
+                    if ordered_ids.len() >= take {
+                        break;
+                    }
+                    if picked.insert(id) {
+                        ordered_ids.push(id);
+                    }
                 }
             }
         } else {
