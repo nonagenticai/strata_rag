@@ -762,12 +762,16 @@ pub async fn lexical_cascade_search(
     Ok(out)
 }
 
-/// Ceiling on distinct content lexemes one pair search expands: 10 lexemes form at most 45 AND
-/// pairs, each a selective, index-fast match.
-const LEXICAL_PAIR_MAX_LEXEMES: i64 = 12;
+/// Ceiling on distinct content lexemes one pair search expands: 16 lexemes form at most 120 AND
+/// pairs, each a selective, index-fast match. Measured on the 54 still-zero EnterpriseRAG-Bench
+/// rows: 16 content lexemes (length >= 3, non-numeric) with 500 matches per pair put the gold
+/// document in the pair list for 27 of 54 rows (15 within the top 500) against 16 of 54 for the
+/// previous 12-lexeme / 200-match list, whose length-ordered lexeme pick wasted slots on numeric
+/// tokens and very short words.
+const LEXICAL_PAIR_MAX_LEXEMES: i64 = 16;
 /// Chunks fetched per AND pair before union and OR rescoring. An unordered `LIMIT` lets the GIN
 /// bitmap scan stop after this many matches instead of ranking every match of a common pair.
-const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 200;
+const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 500;
 
 /// Large-corpus lexical search over all AND pairs of the query's content lexemes: every pair is
 /// matched (selective and index-fast), the union is rescored by the OR of all lexemes, and the
@@ -776,7 +780,7 @@ const LEXICAL_PAIR_PER_PAIR_LIMIT: i64 = 200;
 /// filter is set); the unfiltered path is the flat corpus search.
 const LEXICAL_PAIR_SQL: &str = "WITH lex AS ( \
     SELECT l FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS l \
-    WHERE to_tsvector('english', l) <> ''::tsvector \
+    WHERE to_tsvector('english', l) <> ''::tsvector AND length(l) >= 3 AND l !~ '^[0-9]+$' \
     GROUP BY l ORDER BY length(l) DESC, l LIMIT $4 \
 ), pairs AS ( \
     SELECT quote_literal(a.l) || ' & ' || quote_literal(b.l) AS tsq \
@@ -943,7 +947,7 @@ pub async fn title_dense_search_ef(
 /// the same (chunk, score) shape as `title_lexical_search`.
 const TITLE_PAIR_SQL: &str = "WITH lex AS ( \
     SELECT l FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS l \
-    WHERE to_tsvector('english', l) <> ''::tsvector \
+    WHERE to_tsvector('english', l) <> ''::tsvector AND length(l) >= 3 AND l !~ '^[0-9]+$' \
     GROUP BY l ORDER BY length(l) DESC, l LIMIT $4 \
 ), pairs AS ( \
     SELECT quote_literal(a.l) || ' & ' || quote_literal(b.l) AS tsq \

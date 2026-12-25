@@ -13,7 +13,7 @@ use crate::inference::InferenceHandle;
 /// runs with the question alone, as when the chat provider fails. Sized for the worst case of the
 /// slow local model: `EXPAND_MAX_TOKENS` (600) at about 7.5 tok/s is about 80 s, plus 2x headroom
 /// for an even slower model. Wait time is not a concern; cutting a generation short is.
-pub const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// RRF weight of the original query's dense list among the variants. KAG measured that at 1.0 the
 /// four generated variants hold 4 of 5 votes, so a drifted HyDE passage can outvote the user's
