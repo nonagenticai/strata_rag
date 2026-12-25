@@ -24,8 +24,12 @@ pub const MAX_QUERY_CHARS: usize = 240;
 /// Output budget: five short queries plus JSON punctuation.
 pub const RESEARCH_MAX_TOKENS: u32 = 260;
 
-/// Wall-clock bound on the call; past it the query runs without the research lists.
-pub const RESEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Wall-clock bound on the call; past it the query runs without the research lists. Sized for a
+/// shared chat provider that is busy with concurrent screening batches (the bench provider
+/// timeout is 300 s and a queued research call measured 100-200 s under six concurrent
+/// questions): 60 s silently dropped the research lists on the hard rows, which are the rows
+/// whose gold document only the research vocabulary reaches.
+pub const RESEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 const RESEARCH_PROMPT: &str = "You help search an internal engineering document corpus (channels, \
 pull requests, design notes, tickets). A first search used the caller's question. Here are \
