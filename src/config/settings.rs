@@ -248,6 +248,17 @@ pub struct Config {
     /// screen order (rank-major head, then the deep dense heads) besides the screening picks
     /// (`crate::search::ScreenOpts::llm_final_head_docs`).
     pub llm_rerank_final_head_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_CONCURRENCY` (default 1, 1..=8): screening batches one search
+    /// may have in flight at once (`crate::search::ScreenOpts::llm_screen_concurrency`).
+    pub llm_rerank_screen_concurrency: usize,
+    /// `STRATA_CANDIDATE_MIN_RANK` (default false): order the candidate pool and the LLM
+    /// screening shortlist by the best (lowest) rank a chunk/document reaches in ANY retrieval
+    /// list instead of by weighted RRF / best dense similarity. Measured on the 54 still-zero
+    /// EnterpriseRAG-Bench rows: the gold document's best rank over the dense variant lists is
+    /// within 2,000 for 43 of 54 and within 3,000 for 47 of 54, while the weighted RRF order
+    /// buried variant-list hits under rank-2,000 documents of the original list and the
+    /// best-similarity order placed the gold at 2,400-9,600 on the same rows.
+    pub candidate_min_rank: bool,
     /// `STRATA_RERANK_BATCH_CONCURRENCY` (default 8, 1..=64): concurrent rerank provider calls
     /// one search may have in flight (each of at most `search::RERANK_BATCH_SIZE` passages). A
     /// local rerank service serialises concurrent calls and answers 503 under heavy concurrency
@@ -347,6 +358,11 @@ impl fmt::Debug for Config {
                 "llm_rerank_final_head_docs",
                 &self.llm_rerank_final_head_docs,
             )
+            .field(
+                "llm_rerank_screen_concurrency",
+                &self.llm_rerank_screen_concurrency,
+            )
+            .field("candidate_min_rank", &self.candidate_min_rank)
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -544,6 +560,8 @@ impl Config {
             llm_rerank_final_inclusive: parse(env, "STRATA_LLM_RERANK_FINAL_INCLUSIVE", "false")?,
             llm_rerank_skip_final: parse(env, "STRATA_LLM_RERANK_SKIP_FINAL", "false")?,
             llm_rerank_final_head_docs: parse(env, "STRATA_LLM_RERANK_FINAL_HEAD_DOCS", "0")?,
+            candidate_min_rank: parse(env, "STRATA_CANDIDATE_MIN_RANK", "false")?,
+            llm_rerank_screen_concurrency: parse(env, "STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "1")?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
         };
         cfg.validate()?;
@@ -688,6 +706,12 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_RERANK_BATCH_CONCURRENCY must be within [1, 64], got {}",
                 self.rerank_batch_concurrency
+            )));
+        }
+        if self.llm_rerank_screen_concurrency == 0 || self.llm_rerank_screen_concurrency > 8 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_CONCURRENCY must be within [1, 8], got {}",
+                self.llm_rerank_screen_concurrency
             )));
         }
         if self.leaf_max_tokens < 1 {

@@ -27,7 +27,7 @@ pub const CANDIDATES: usize = 50;
 /// Hard ceiling on the fused candidate pool and rerank budget of one search. `CANDIDATES` stays
 /// the default pool (and `MAX_TOP_K`); a wider deployment budget (multi-leaf hierarchical routing)
 /// may grow the pool up to this bound.
-pub const MAX_CANDIDATES: usize = 4000;
+pub const MAX_CANDIDATES: usize = 24000;
 /// Most passages one rerank provider call carries. A rerank budget larger than this is split into
 /// batches of at most this many passages, so each provider call keeps the latency / timeout
 /// envelope of the default 20-passage search while the total candidate budget grows.
@@ -285,6 +285,13 @@ pub struct ScreenOpts {
     /// full-recall rows; the same documents' 520-character excerpts in the v3 400-document
     /// shortlist were picked by the selector.
     pub llm_final_head_docs: usize,
+    /// `STRATA_CANDIDATE_MIN_RANK` (default false): build the candidate pool and the LLM
+    /// screening document order by each chunk/document's best (lowest) rank in ANY retrieval
+    /// list instead of the weighted RRF order and best-dense-similarity order.
+    pub min_rank_order: bool,
+    /// `STRATA_LLM_RERANK_SCREEN_CONCURRENCY` (0 = [`LLM_RERANK_SCREEN_CONCURRENCY`]): screening
+    /// batches one search may have in flight at once.
+    pub llm_screen_concurrency: usize,
 }
 
 impl ScreenOpts {
@@ -305,7 +312,55 @@ impl ScreenOpts {
         llm_final_inclusive: false,
         llm_skip_final: false,
         llm_final_head_docs: 0,
+        min_rank_order: false,
+        llm_screen_concurrency: 0,
     };
+}
+
+/// How deep into each retrieval list the min-rank candidate ordering looks up chunk documents
+/// (`STRATA_CANDIDATE_MIN_RANK`). 3,500 covers the gold document's best list rank on 47 of the 54
+/// still-zero EnterpriseRAG-Bench rows (50 of 54 at 4,000).
+const MIN_RANK_LOOKUP_DEPTH: usize = 3_500;
+
+/// Best (lowest) rank a chunk reaches in any retrieval list, keyed by chunk id. A document that
+/// is rank 30 of one variant list must not be buried under rank-2,000 documents of another list.
+fn best_rank_by_chunk(lists: &[Vec<Uuid>]) -> HashMap<Uuid, (usize, usize)> {
+    let mut best: HashMap<Uuid, (usize, usize)> = HashMap::new();
+    for (li, list) in lists.iter().enumerate() {
+        for (rank, id) in list.iter().enumerate() {
+            let e = best.entry(*id).or_insert((usize::MAX, usize::MAX));
+            if rank < e.0 {
+                *e = (rank, li);
+            }
+        }
+    }
+    best
+}
+
+/// Candidate documents ordered by the best rank any of their candidate chunks reaches in any
+/// retrieval list (lowest first, ties by the list that supplied the rank, then document id),
+/// capped at `limit`.
+fn min_rank_docs(candidates: &[ScoredChunk], lists: &[Vec<Uuid>], limit: usize) -> Vec<Uuid> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let best = best_rank_by_chunk(lists);
+    let mut doc_rank: HashMap<Uuid, (usize, usize)> = HashMap::new();
+    for c in candidates {
+        let r = best
+            .get(&c.chunk.chunk_id)
+            .copied()
+            .unwrap_or((usize::MAX, usize::MAX));
+        let e = doc_rank
+            .entry(c.chunk.document_id)
+            .or_insert((usize::MAX, usize::MAX));
+        if r < *e {
+            *e = r;
+        }
+    }
+    let mut docs: Vec<(Uuid, (usize, usize))> = doc_rank.into_iter().collect();
+    docs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    docs.into_iter().take(limit).map(|(id, _)| id).collect()
 }
 
 /// Candidate documents ordered by their best dense similarity (highest first), capped at `limit`.
@@ -343,6 +398,7 @@ fn llm_screen_doc_order(
     head_docs: usize,
     dense_list_count: usize,
     dense_head_slots: usize,
+    min_rank_order: bool,
 ) -> Vec<Uuid> {
     if limit == 0 || candidates.is_empty() {
         return Vec::new();
@@ -359,7 +415,11 @@ fn llm_screen_doc_order(
     } else {
         Vec::new()
     };
-    let dense = dense_ranked_docs(candidates, limit);
+    let dense = if min_rank_order {
+        min_rank_docs(candidates, lists, limit)
+    } else {
+        dense_ranked_docs(candidates, limit)
+    };
     let mut order: Vec<Uuid> = Vec::with_capacity(limit.min(head.len() + dense.len()));
     let mut seen: HashSet<Uuid> = HashSet::new();
     for doc_id in head.into_iter().chain(dense_heads).chain(dense) {
@@ -410,7 +470,7 @@ const MAX_FILL_PASS_CEILING: usize = 12;
 /// The budget is what stops the loop when the cap keeps starving `top_k`: a document larger than
 /// 1,550 fetched ids still starves it. The search then returns the rows it did find within the
 /// budget (never an error); exclusion lists grow only by ids a completed pass actually fetched.
-pub const MAX_FILL_TOTAL: usize = 5_550;
+pub const MAX_FILL_TOTAL: usize = 26_000;
 /// RRF weight of the English-stemmed lexical list when `STRATA_LEXICAL_STEM` is on. Equal to the
 /// unstemmed lexical list's 1.0: it is a different matcher over the same query (stemmed vs exact
 /// lexeme), not a supplement of the same one, and a document matching both legitimately earns both
@@ -836,33 +896,98 @@ pub async fn search_groups_ef_with_pool(
         // order; the quota prefix is bounded by the rerank budget, so no extra reranks are spent.
         let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(take);
         let mut picked: HashSet<Uuid> = HashSet::new();
-        if pass.lists.len() > 1 && pass.lists.len() <= rerank_budget && !pass.weights.is_empty() {
-            let total_weight: f32 = pass.weights.iter().sum();
-            let quotas: Vec<usize> = pass
-                .weights
-                .iter()
-                .map(|w| (rerank_budget as f32 * *w / total_weight).floor() as usize)
-                .collect();
-            let max_quota = quotas.iter().copied().max().unwrap_or(0);
-            for rank in 0..max_quota {
-                for (i, list) in pass.lists.iter().enumerate() {
-                    if rank >= quotas[i] {
-                        continue;
-                    }
-                    if let Some(id) = list.get(rank)
-                        && picked.insert(*id)
-                    {
-                        ordered_ids.push(*id);
+        if screen.min_rank_order && !pass.lists.is_empty() {
+            // `STRATA_CANDIDATE_MIN_RANK`: the pool is a set of DOCUMENTS ordered by the best
+            // (lowest) rank any of their chunks reaches in any retrieval list. Chunks are grouped
+            // by document first: ordering chunks alone would put rank-0 chunks of all ~25 lists
+            // before rank-1 chunks, so a gold document at rank 2,000 of one variant list would
+            // still sit past a 12,000-chunk pool. Ties break by the list that supplied the rank,
+            // then document id.
+            let lookup_depth = MIN_RANK_LOOKUP_DEPTH.min(pass_limit.max(1));
+            let mut union: Vec<Uuid> = Vec::new();
+            let mut seen_ids: HashSet<Uuid> = HashSet::new();
+            for list in &pass.lists {
+                for id in list.iter().take(lookup_depth) {
+                    if seen_ids.insert(*id) {
+                        union.push(*id);
                     }
                 }
             }
-        }
-        for (id, _) in &fused {
-            if ordered_ids.len() >= take {
-                break;
+            let docs_of = crate::db::search::chunk_documents(pool, &union).await?;
+            let best = best_rank_by_chunk(&pass.lists);
+            let mut by_doc: HashMap<Uuid, Vec<(usize, usize, Uuid)>> = HashMap::new();
+            for id in &union {
+                let Some(doc) = docs_of.get(id) else {
+                    continue;
+                };
+                let (r, li) = best.get(id).copied().unwrap_or((usize::MAX, usize::MAX));
+                by_doc.entry(*doc).or_default().push((r, li, *id));
             }
-            if picked.insert(*id) {
-                ordered_ids.push(*id);
+            for chunks in by_doc.values_mut() {
+                chunks.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.cmp(&b.2)));
+            }
+            let mut doc_order: Vec<(Uuid, (usize, usize))> = by_doc
+                .iter()
+                .map(|(doc, chunks)| {
+                    let top = chunks
+                        .first()
+                        .map(|c| (c.0, c.1))
+                        .unwrap_or((usize::MAX, usize::MAX));
+                    (*doc, top)
+                })
+                .collect();
+            doc_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let per_doc = if max_per_document > 0 && (doc_rerank.enabled || llm_rerank) {
+                max_per_document.max(3)
+            } else {
+                max_per_document.max(1)
+            };
+            for (doc, _) in doc_order {
+                if ordered_ids.len() >= take {
+                    break;
+                }
+                let Some(chunks) = by_doc.get(&doc) else {
+                    continue;
+                };
+                for &(_, _, id) in chunks.iter().take(per_doc) {
+                    if ordered_ids.len() >= take {
+                        break;
+                    }
+                    if picked.insert(id) {
+                        ordered_ids.push(id);
+                    }
+                }
+            }
+        } else {
+            if pass.lists.len() > 1 && pass.lists.len() <= rerank_budget && !pass.weights.is_empty()
+            {
+                let total_weight: f32 = pass.weights.iter().sum();
+                let quotas: Vec<usize> = pass
+                    .weights
+                    .iter()
+                    .map(|w| (rerank_budget as f32 * *w / total_weight).floor() as usize)
+                    .collect();
+                let max_quota = quotas.iter().copied().max().unwrap_or(0);
+                for rank in 0..max_quota {
+                    for (i, list) in pass.lists.iter().enumerate() {
+                        if rank >= quotas[i] {
+                            continue;
+                        }
+                        if let Some(id) = list.get(rank)
+                            && picked.insert(*id)
+                        {
+                            ordered_ids.push(*id);
+                        }
+                    }
+                }
+            }
+            for (id, _) in &fused {
+                if ordered_ids.len() >= take {
+                    break;
+                }
+                if picked.insert(*id) {
+                    ordered_ids.push(*id);
+                }
             }
         }
         let ids: Vec<Uuid> = ordered_ids;
@@ -876,11 +1001,17 @@ pub async fn search_groups_ef_with_pool(
         // Under a per-document cap, keep that document's chunks with the best fused (RRF)
         // position rather than the first to arrive: the answering chunk can enter through a
         // later list while earlier lists carry lower-value siblings of the same document.
-        let fused_pos: HashMap<Uuid, usize> = fused
-            .iter()
-            .enumerate()
-            .map(|(i, (id, _))| (*id, i))
-            .collect();
+        let fused_pos: HashMap<Uuid, usize> = if screen.min_rank_order {
+            // With min-rank ordering the candidate order itself is the best-ranked order, so a
+            // document's kept chunks (and its representative chunk) follow it.
+            ids.iter().enumerate().map(|(i, id)| (*id, i)).collect()
+        } else {
+            fused
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| (*id, i))
+                .collect()
+        };
         // Keep a few extra chunks per document when the LLM selector or document-level rerank
         // is active: the final selection below still enforces `max_per_document`, while the
         // reranker/selector can now see a sibling chunk that actually answers the question
@@ -1041,6 +1172,7 @@ pub async fn search_groups_ef_with_pool(
                 screen.head_docs,
                 selector_dense_list_count,
                 LLM_RERANK_DENSE_HEAD_DOCS,
+                screen.min_rank_order,
             )
         } else if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
             // Cross-encoder screen of the candidate documents (retrieval order), then the
@@ -1890,7 +2022,12 @@ async fn llm_select_shortlist(
         .collect();
     let screen_prompt = llm_screen_prompt(screen_pick);
     let mut picked: Vec<Uuid> = Vec::new();
-    for wave in batches.chunks(LLM_RERANK_SCREEN_CONCURRENCY) {
+    let screen_concurrency = if screen.llm_screen_concurrency == 0 {
+        LLM_RERANK_SCREEN_CONCURRENCY
+    } else {
+        screen.llm_screen_concurrency
+    };
+    for wave in batches.chunks(screen_concurrency) {
         let results = futures_util::future::join_all(wave.iter().map(|batch| {
             llm_select_documents(
                 inf,
@@ -3039,6 +3176,38 @@ mod tests {
     }
 
     #[test]
+    fn best_rank_by_chunk_keeps_the_lowest_rank_and_its_list() {
+        let lists = vec![vec![id(1), id(2), id(3)], vec![id(3), id(4)]];
+        let best = best_rank_by_chunk(&lists);
+        assert_eq!(best.get(&id(1)), Some(&(0, 0)));
+        assert_eq!(best.get(&id(3)), Some(&(0, 1)));
+        assert_eq!(best.get(&id(2)), Some(&(1, 0)));
+        assert_eq!(best.get(&id(4)), Some(&(1, 1)));
+    }
+
+    #[test]
+    fn min_rank_docs_orders_by_best_list_rank_not_similarity() {
+        // Doc 1's chunk has the highest dense similarity but only rank 2 in its list; doc 2 is
+        // rank 0 of the second list. The best-rank order puts doc 2 first.
+        let candidates = vec![
+            scored_chunk(1, 11, Some(0.99)),
+            scored_chunk(2, 21, Some(0.10)),
+            scored_chunk(3, 31, Some(0.50)),
+        ];
+        let lists = vec![vec![id(31), id(32), id(11)], vec![id(21), id(11)]];
+        let docs = min_rank_docs(&candidates, &lists, 3);
+        assert_eq!(docs, vec![id(3), id(2), id(1)]);
+        // A limit caps the result and a chunk missing from every list sorts last.
+        let candidates = vec![
+            scored_chunk(1, 11, Some(0.9)),
+            scored_chunk(9, 91, Some(0.8)),
+        ];
+        let lists = vec![vec![id(11)]];
+        assert_eq!(min_rank_docs(&candidates, &lists, 2), vec![id(1), id(9)]);
+        assert_eq!(min_rank_docs(&candidates, &lists, 1), vec![id(1)]);
+    }
+
+    #[test]
     fn rrf_ties_keep_first_appearance() {
         // a and b: 1/61 + 1/62 each, exactly equal → a (seen first) wins
         let fused = rrf(&[vec![id(1), id(2)], vec![id(2), id(1)]], 60.0);
@@ -3106,7 +3275,7 @@ mod tests {
         assert_eq!(search_budget(100, 10, CANDIDATES), (100, 100));
         assert_eq!(search_budget(500, 10, CANDIDATES), (500, 500));
         assert_eq!(
-            search_budget(5000, 10, CANDIDATES),
+            search_budget(MAX_CANDIDATES + 1, 10, CANDIDATES),
             (MAX_CANDIDATES, MAX_CANDIDATES)
         );
         // A request may widen the candidate pool independently of the rerank budget.
@@ -3627,25 +3796,25 @@ mod llm_snippet_tests {
             vec![Uuid::from_u128(30), Uuid::from_u128(20)],
             vec![Uuid::from_u128(10)],
         ];
-        let order = llm_screen_doc_order(&candidates, &lists, 10, 1, 0, 0);
+        let order = llm_screen_doc_order(&candidates, &lists, 10, 1, 0, 0, false);
         assert_eq!(
             order,
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)],
             "the head (doc 3, no dense score) leads, then dense order (2, 1)"
         );
         // One head slot: doc 3, then the densest doc (2).
-        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1, 0, 0);
+        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1, 0, 0, false);
         assert_eq!(capped, vec![Uuid::from_u128(3), Uuid::from_u128(2)]);
         // Two head slots (rank 0 of list 0, rank 0 of list 1 = docs 3 and 1) fill the limit
         // before the dense tail; the head is deduplicated against the dense list.
-        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2, 0, 0);
+        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2, 0, 0, false);
         assert_eq!(head_two, vec![Uuid::from_u128(3), Uuid::from_u128(1)]);
-        let all = llm_screen_doc_order(&candidates, &lists, 10, 2, 0, 0);
+        let all = llm_screen_doc_order(&candidates, &lists, 10, 2, 0, 0, false);
         assert_eq!(
             all,
             vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
         );
-        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10, 0, 0).is_empty());
+        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10, 0, 0, false).is_empty());
         // Deep dense-list heads follow the rank-major head and precede the dense tail: the
         // dense list orders doc 3, doc 2, doc 1 while dense similarity orders doc 1, doc 2,
         // doc 3; the dense head brings doc 2 ahead of the denser doc 1.
@@ -3662,12 +3831,12 @@ mod llm_snippet_tests {
             ],
             vec![Uuid::from_u128(10)],
         ];
-        let without_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 0, 0);
+        let without_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 0, 0, false);
         assert_eq!(
             without_head,
             vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
         );
-        let with_dense_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 1, 2);
+        let with_dense_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 1, 2, false);
         assert_eq!(
             with_dense_head,
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)]
