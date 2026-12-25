@@ -194,7 +194,7 @@ async fn expansion_without_a_chat_provider_is_409_but_a_plain_query_works() {
 
 /// A slow chat provider (3 s, over its own 1 s client timeout) cannot hold the query: the call is
 /// cut at the client timeout and the query answers with the question alone. (`EXPAND_TIMEOUT` is
-/// 180 s, the outer bound, and is pinned by a unit test in `providers::registry`.)
+/// 240 s, the outer bound, and is pinned by a unit test in `providers::registry`.)
 #[tokio::test]
 async fn a_slow_chat_provider_degrades_expansion_within_the_bound() {
     let (engine, _db) = test_engine().await;

@@ -240,10 +240,11 @@ async fn the_diversity_cap_starves_top_k_for_a_document_larger_than_the_total_fi
     )
     .await
     .expect("a starved search returns what it found, not an error");
+    // With MAX_FILL_TOTAL raised above the ladder's 12-pass ceiling (12,750 rows), the fill-pass
+    // ceiling is what stops the ladder: 50 + 100 + 200 + 400 + 800 + 7 x 1,600 = 12,750 rows.
     assert_eq!(
-        timings.passes, 8,
-        "the total-row budget stops the ladder once the doubling windows sum to MAX_FILL_TOTAL \
-         ({MAX_FILL_TOTAL})"
+        timings.passes, 12,
+        "the fill-pass ceiling (12) stops the ladder below MAX_FILL_TOTAL ({MAX_FILL_TOTAL})"
     );
     assert_eq!(
         hits.len(),

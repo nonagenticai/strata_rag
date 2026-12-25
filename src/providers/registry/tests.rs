@@ -17,7 +17,7 @@ use super::*;
 #[test]
 fn slow_llm_budgets_nest_outer_over_inner() {
     const DEPLOYMENT_CHAT_TIMEOUT: Duration = Duration::from_secs(240);
-    assert_eq!(crate::expand::EXPAND_TIMEOUT, Duration::from_secs(180));
+    assert_eq!(crate::expand::EXPAND_TIMEOUT, Duration::from_secs(240));
     assert_eq!(crate::inference::CHAT_SLOT_WAIT, Duration::from_secs(300));
     assert_eq!(MAX_TENANT_CHAT_TIMEOUT_MS, 300_000);
     assert!(crate::inference::CHAT_SLOT_WAIT >= DEPLOYMENT_CHAT_TIMEOUT);

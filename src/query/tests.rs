@@ -88,8 +88,15 @@ fn multi_leaf_hierarchical_uses_the_wider_rerank_budget_only_when_routed() {
     assert_eq!(effective_rerank_candidates(20, 100, Some(40), true), 40);
     assert_eq!(effective_rerank_candidates(20, 100, Some(150), true), 100);
     // The hard search ceiling still applies to both paths.
-    assert_eq!(effective_rerank_candidates(5000, 100, None, false), 4000);
-    assert_eq!(effective_rerank_candidates(5000, 5000, None, true), 4000);
+    let over = crate::search::MAX_CANDIDATES + 1000;
+    assert_eq!(
+        effective_rerank_candidates(over, 100, None, false),
+        crate::search::MAX_CANDIDATES
+    );
+    assert_eq!(
+        effective_rerank_candidates(over, over, None, true),
+        crate::search::MAX_CANDIDATES
+    );
     assert_eq!(effective_rerank_candidates(500, 500, None, true), 500);
 }
 
