@@ -903,7 +903,7 @@ pub async fn search_groups_ef_with_pool(
             // before rank-1 chunks, so a gold document at rank 2,000 of one variant list would
             // still sit past a 12,000-chunk pool. Ties break by the list that supplied the rank,
             // then document id.
-            let lookup_depth = MIN_RANK_LOOKUP_DEPTH.min(limit.max(1));
+            let lookup_depth = MIN_RANK_LOOKUP_DEPTH.min(pass_limit.max(1));
             let mut union: Vec<Uuid> = Vec::new();
             let mut seen_ids: HashSet<Uuid> = HashSet::new();
             for list in &pass.lists {
