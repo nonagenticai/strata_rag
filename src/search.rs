@@ -3744,25 +3744,25 @@ mod llm_snippet_tests {
             vec![Uuid::from_u128(30), Uuid::from_u128(20)],
             vec![Uuid::from_u128(10)],
         ];
-        let order = llm_screen_doc_order(&candidates, &lists, 10, 1, 0, 0);
+        let order = llm_screen_doc_order(&candidates, &lists, 10, 1, 0, 0, false);
         assert_eq!(
             order,
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)],
             "the head (doc 3, no dense score) leads, then dense order (2, 1)"
         );
         // One head slot: doc 3, then the densest doc (2).
-        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1, 0, 0);
+        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1, 0, 0, false);
         assert_eq!(capped, vec![Uuid::from_u128(3), Uuid::from_u128(2)]);
         // Two head slots (rank 0 of list 0, rank 0 of list 1 = docs 3 and 1) fill the limit
         // before the dense tail; the head is deduplicated against the dense list.
-        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2, 0, 0);
+        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2, 0, 0, false);
         assert_eq!(head_two, vec![Uuid::from_u128(3), Uuid::from_u128(1)]);
-        let all = llm_screen_doc_order(&candidates, &lists, 10, 2, 0, 0);
+        let all = llm_screen_doc_order(&candidates, &lists, 10, 2, 0, 0, false);
         assert_eq!(
             all,
             vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
         );
-        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10, 0, 0).is_empty());
+        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10, 0, 0, false).is_empty());
         // Deep dense-list heads follow the rank-major head and precede the dense tail: the
         // dense list orders doc 3, doc 2, doc 1 while dense similarity orders doc 1, doc 2,
         // doc 3; the dense head brings doc 2 ahead of the denser doc 1.
@@ -3779,12 +3779,12 @@ mod llm_snippet_tests {
             ],
             vec![Uuid::from_u128(10)],
         ];
-        let without_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 0, 0);
+        let without_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 0, 0, false);
         assert_eq!(
             without_head,
             vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
         );
-        let with_dense_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 1, 2);
+        let with_dense_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 1, 2, false);
         assert_eq!(
             with_dense_head,
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)]
