@@ -256,8 +256,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(e.hyde_passage, "first passage");
-        assert_eq!(e.hyde_passages, ["second"]);
-        assert_eq!(e.variants(), ["first passage", "second", "r"]);
+        assert_eq!(e.hyde_passages, ["second", "third"]);
+        assert_eq!(e.variants(), ["first passage", "second", "third", "r"]);
     }
 
     #[test]
