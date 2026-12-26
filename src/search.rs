@@ -1399,10 +1399,7 @@ pub async fn search_groups_ef_with_pool(
                 Some(texts) if !texts.is_empty() => texts.join("\n"),
                 _ => best.chunk.text.clone(),
             };
-            let ce = rerank_passage(
-                (!title.is_empty()).then_some(title.as_str()),
-                &ce_text,
-            );
+            let ce = rerank_passage((!title.is_empty()).then_some(title.as_str()), &ce_text);
             docs.push(LlmCandidate {
                 doc_id: *doc_id,
                 screen: with_title(&screen_body),
