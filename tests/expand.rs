@@ -143,7 +143,7 @@ async fn expansion_searches_every_variant_and_reports_them() {
 
     let calls = seen.lock().unwrap();
     assert_eq!(calls.len(), 1, "one vLLM call per expanded query");
-    assert_eq!(calls[0]["max_tokens"], 2200);
+    assert_eq!(calls[0]["max_tokens"], 1400);
     let prompt = calls[0]["messages"][0]["content"].as_str().unwrap();
     assert!(
         prompt.ends_with(&format!("Query: {QUESTION}\n")),
