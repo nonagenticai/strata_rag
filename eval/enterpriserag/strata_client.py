@@ -23,7 +23,6 @@ Contract relied on (the same endpoints eval/hotpotqa uses):
 from __future__ import annotations
 
 import os
-
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
