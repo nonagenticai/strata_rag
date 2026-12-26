@@ -493,7 +493,30 @@ Request: `top_k=50`, `route_mode=flat`, `max_chunks_per_document=1`, `candidate_
 `rerank_candidates=12000`, `expand`, `llm_rerank`, `research`, `graph`, `strategy=single`,
 `answer_mode=synthesis`, `cited_docs_only=true`, `max_tokens=2048`.
 
+Offline proof on the 14-row replay sample (cross-encoder over the 840-document shortlist =
+screen order top 600 + original dense top 400, title 120 + full chunk text, the engine's own
+representative chunk):
+
+| row | v11 replay outcome | dense doc rank | gold CE rank in the v12 shortlist |
+|---|---|---:|---:|
+| qst_0031 | recovered | 9 | 0 of 835 |
+| qst_0049 | recovered | 13 | 18 of 840 |
+| qst_0074 | lost (final LLM, chosen=50) | 537 | 20 of 826 |
+| qst_0093 | lost (not in screen) | 316 | 5 of 836 |
+| qst_0121 | lost (final LLM, chosen=1) | 145 | 0 of 860 |
+| qst_0136 | lost (final LLM, chosen=34) | 204 | 6 of 819 |
+| qst_0043 | lost (not in screen) | 1516 | not in shortlist |
+| qst_0138 | lost (final LLM, chosen=1) | 1195 | not in shortlist |
+
+4 of the 7 replay losses move into the cross-encoder top 50 (ranks 0-20); 11 of 14 replay rows
+would carry the gold document (79% vs 50% with the v11 funnel). The two rows still outside are
+dense document rank 1195 and 1516.
+
 Expected: the 7/14 replay-recovered zero-recall rows stay recovered under load (the CE ranking is
 deterministic) and 4 of the 7 replay losses are covered by the wider shortlist → zero-recall rows
 from 54 toward ~20-25 (+4 to +6 points); answer-stage commitment and labels +1 to +2; multi-gold
 recall +0.5 to +1. Target 90 remains the goal; the full 500-question run measures it.
+
+Config note: `STRATA_LLM_RERANK_FINAL_DOCS=1000` (cap: 240 picks + 600 head = 840 documents),
+`STRATA_LLM_RERANK_FINAL_HEAD_DOCS=600`, `STRATA_LLM_RERANK_ORIG_DENSE_DOCS=400`,
+`STRATA_LLM_RERANK_FINAL_CE=true`.
