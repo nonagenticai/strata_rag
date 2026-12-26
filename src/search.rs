@@ -292,6 +292,23 @@ pub struct ScreenOpts {
     /// `STRATA_LLM_RERANK_SCREEN_CONCURRENCY` (0 = [`LLM_RERANK_SCREEN_CONCURRENCY`]): screening
     /// batches one search may have in flight at once.
     pub llm_screen_concurrency: usize,
+    /// `STRATA_LLM_RERANK_FINAL_CE` (default false): rank the final shortlist (the screening
+    /// picks plus the screen-order head, `final_selection_docs`) with the cross-encoder on each
+    /// document's representative chunk (title + full chunk text) and keep the top `top_k`
+    /// documents, instead of a final LLM ordering call. Measured on the EnterpriseRAG-Bench v11
+    /// zero-recall replays: the final LLM call dropped a gold document the screen order carried
+    /// at position 141 (it returned the saturated 50 picks), while the cross-encoder ranked the
+    /// same document first of 300; a shortlist document the LLM final call skipped is recovered
+    /// by the cross-encoder ranking, and the call is deterministic.
+    pub llm_final_ce: bool,
+    /// `STRATA_LLM_RERANK_ORIG_DENSE_DOCS` (default 0 = off): when above 0, the screen order
+    /// takes this many documents from the head of the original-question dense list (by list
+    /// rank) right after the rank-major head, ahead of the variant dense heads. Measured on the
+    /// 54 v11 zero-recall EnterpriseRAG-Bench rows: the gold document is within the original
+    /// dense list's top 400 documents for 17 rows, top 800 for 23 and top 1,600 for 32; the
+    /// min-rank order buries those deep dense ranks behind thousands of variant-list hits
+    /// (one gold document at dense rank 316 sat past position 3000).
+    pub llm_orig_dense_docs: usize,
 }
 
 impl ScreenOpts {
@@ -314,6 +331,8 @@ impl ScreenOpts {
         llm_final_head_docs: 0,
         min_rank_order: false,
         llm_screen_concurrency: 0,
+        llm_final_ce: false,
+        llm_orig_dense_docs: 0,
     };
 }
 
@@ -399,16 +418,19 @@ fn llm_screen_doc_order(
     dense_list_count: usize,
     dense_head_slots: usize,
     min_rank_order: bool,
+    orig_dense_docs: usize,
 ) -> Vec<Uuid> {
     if limit == 0 || candidates.is_empty() {
         return Vec::new();
     }
     let head = rank_major_head_docs(candidates, lists, head_docs);
-    let dense_heads = if dense_head_slots > 0 {
-        dense_head_docs(
+    let orig_slots = dense_head_slots.max(orig_dense_docs);
+    let dense_heads = if orig_slots > 0 || dense_head_slots > 0 {
+        dense_head_docs_split(
             candidates,
             lists,
             dense_list_count,
+            orig_slots,
             dense_head_slots,
             &HashSet::new(),
         )
@@ -1173,6 +1195,7 @@ pub async fn search_groups_ef_with_pool(
                 selector_dense_list_count,
                 LLM_RERANK_DENSE_HEAD_DOCS,
                 screen.min_rank_order,
+                screen.llm_orig_dense_docs,
             )
         } else if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
             // Cross-encoder screen of the candidate documents (retrieval order), then the
@@ -1323,10 +1346,20 @@ pub async fn search_groups_ef_with_pool(
                     format!("{title}\n{body}")
                 }
             };
+            // The cross-encoder passage of the document's representative chunk: its title (when
+            // it has one) and the whole chunk text, the same format the chunk rerank uses. A
+            // truncated excerpt hides the answering sentence from a cross-encoder (measured on
+            // the 94 zero-recall ERB rows: a 240-char excerpt ranked the gold document
+            // 214-1508th of ~1,600 candidates, while the full chunk ranked it first).
+            let ce = rerank_passage(
+                (!title.is_empty()).then_some(title.as_str()),
+                &best.chunk.text,
+            );
             docs.push(LlmCandidate {
                 doc_id: *doc_id,
                 screen: with_title(&screen_body),
                 full: with_title(&full_body),
+                ce,
             });
         }
         docs
@@ -1348,8 +1381,16 @@ pub async fn search_groups_ef_with_pool(
         } else {
             llm_rerank_prompt(max_pick)
         };
-        let mut selection =
-            llm_select_shortlist(inf, q_text, &llm_shortlist, top_k, &final_prompt, screen).await;
+        let mut selection = llm_select_shortlist(
+            inf,
+            q_text,
+            &llm_shortlist,
+            top_k,
+            &final_prompt,
+            screen,
+            rerank_concurrency,
+        )
+        .await;
         if matches!(&selection, Ok(selected) if selected.is_empty()) {
             // One retry with a stricter prompt: the model sometimes answers an empty list for a
             // shortlist of on-topic documents. Past it, the cross-encoder screen order is used.
@@ -1360,6 +1401,7 @@ pub async fn search_groups_ef_with_pool(
                 top_k,
                 &llm_rerank_strict_prompt(max_pick),
                 screen,
+                rerank_concurrency,
             )
             .await;
         }
@@ -1665,6 +1707,9 @@ struct LlmCandidate {
     doc_id: Uuid,
     screen: String,
     full: String,
+    /// Cross-encoder passage of the document's representative chunk (title + full chunk text),
+    /// used by the cross-encoder final selection (`STRATA_LLM_RERANK_FINAL_CE`).
+    ce: String,
 }
 
 /// True for question words that must not anchor an evidence window (the phrase stopword list).
@@ -1850,14 +1895,40 @@ fn dense_head_docs(
     per_list: usize,
     exclude: &HashSet<Uuid>,
 ) -> Vec<Uuid> {
+    dense_head_docs_split(
+        candidates,
+        lists,
+        dense_list_count,
+        per_list,
+        per_list,
+        exclude,
+    )
+}
+
+/// [`dense_head_docs`] with independent depths for the original-question list (`orig_slots`) and
+/// the first variant list (`variant_slots`): `STRATA_LLM_RERANK_ORIG_DENSE_DOCS` widens only the
+/// original list's head, because its deep ranks are the strongest single signal (the gold
+/// document is within its top 400 documents for 17 of the 54 v11 zero-recall rows).
+fn dense_head_docs_split(
+    candidates: &[ScoredChunk],
+    lists: &[Vec<Uuid>],
+    dense_list_count: usize,
+    orig_slots: usize,
+    variant_slots: usize,
+    exclude: &HashSet<Uuid>,
+) -> Vec<Uuid> {
     let doc_of: HashMap<Uuid, Uuid> = candidates
         .iter()
         .map(|c| (c.chunk.chunk_id, c.chunk.document_id))
         .collect();
     let mut seen: HashSet<Uuid> = exclude.clone();
     let mut out: Vec<Uuid> = Vec::new();
-    for list in lists.iter().take(dense_list_count.min(2)) {
-        let target = out.len().saturating_add(per_list);
+    for (i, list) in lists.iter().take(dense_list_count.min(2)).enumerate() {
+        let slots = if i == 0 { orig_slots } else { variant_slots };
+        if slots == 0 {
+            continue;
+        }
+        let target = out.len().saturating_add(slots);
         for chunk in list {
             if let Some(doc) = doc_of.get(chunk)
                 && seen.insert(*doc)
@@ -1975,9 +2046,51 @@ fn evidence_snippet_terms(text: &str, terms: &HashSet<String>, max_chars: usize)
     out
 }
 
+/// Cross-encoder ranking of a document shortlist (`STRATA_LLM_RERANK_FINAL_CE`): score each
+/// document's representative chunk passage (`LlmCandidate::ce`: title + full chunk text) against
+/// the question with the rerank provider and return the `max_pick` best document ids, best first.
+/// A mismatched score count is an error (the caller falls back to the LLM ordering call).
+async fn ce_rank_docs(
+    inf: &InferenceHandle,
+    question: &str,
+    docs: &[LlmCandidate],
+    ids: &[Uuid],
+    max_pick: usize,
+    rerank_concurrency: usize,
+) -> Result<Vec<Uuid>> {
+    let mut kept: Vec<Uuid> = Vec::with_capacity(ids.len());
+    let mut passages: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(d) = docs.iter().find(|d| d.doc_id == *id) {
+            kept.push(*id);
+            passages.push(d.ce.clone());
+        }
+    }
+    if passages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scores = rerank_batched(inf, question, &passages, rerank_concurrency).await?;
+    if scores.len() != passages.len() {
+        return Err(StrataError::Model(format!(
+            "cross-encoder final selection returned {} scores for {} passages",
+            scores.len(),
+            passages.len()
+        )));
+    }
+    let mut ranked: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(ranked
+        .into_iter()
+        .take(max_pick.max(1))
+        .map(|(i, _)| kept[i])
+        .collect())
+}
+
 /// Select and order documents with the chat model. Short lists get one ordering call; a longer
 /// shortlist is first screened in batches (each asks for up to `screen_pick` inclusive picks),
-/// then the union of the picks is ordered by a final call over the longer excerpts.
+/// then the union of the picks is ordered by a final call over the longer excerpts. With
+/// `screen.llm_final_ce` the final ordering is a cross-encoder ranking of the same shortlist
+/// (`ce_rank_docs`) instead of the LLM call; a failed cross-encoder call falls back to the LLM.
 async fn llm_select_shortlist(
     inf: &InferenceHandle,
     question: &str,
@@ -1985,6 +2098,7 @@ async fn llm_select_shortlist(
     top_k: usize,
     prompt: &str,
     screen: ScreenOpts,
+    rerank_concurrency: usize,
 ) -> Result<Vec<Uuid>> {
     let max_pick = top_k.max(1);
     let batch_docs = if screen.llm_batch_docs == 0 {
@@ -2013,6 +2127,16 @@ async fn llm_select_shortlist(
         screen.llm_final_docs
     };
     if docs.len() <= batch_docs {
+        if screen.llm_final_ce {
+            let ids: Vec<Uuid> = docs.iter().map(|d| d.doc_id).collect();
+            match ce_rank_docs(inf, question, docs, &ids, max_pick, rerank_concurrency).await {
+                Ok(ranked) => return Ok(ranked),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "cross-encoder final selection failed; using the LLM ordering call"
+                ),
+            }
+        }
         let pairs: Vec<(Uuid, String)> = docs.iter().map(|d| (d.doc_id, d.full.clone())).collect();
         return llm_select_documents(inf, question, &pairs, prompt, max_tokens, max_pick).await;
     }
@@ -2068,6 +2192,16 @@ async fn llm_select_shortlist(
         // No final ordering call: the screening picks are the chosen documents and the
         // cross-encoder rerank selects the top_k by score.
         return Ok(final_docs.into_iter().map(|(id, _)| id).collect());
+    }
+    if screen.llm_final_ce {
+        let ids: Vec<Uuid> = final_docs.iter().map(|(id, _)| *id).collect();
+        match ce_rank_docs(inf, question, docs, &ids, max_pick, rerank_concurrency).await {
+            Ok(ranked) => return Ok(ranked),
+            Err(err) => tracing::warn!(
+                error = %err,
+                "cross-encoder final selection failed; using the LLM final ordering call"
+            ),
+        }
     }
     llm_select_documents(inf, question, &final_docs, prompt, max_tokens, max_pick).await
 }
@@ -3563,6 +3697,7 @@ mod llm_snippet_tests {
             doc_id: Uuid::nil(),
             screen: "t".repeat(10),
             full: "t".repeat(20),
+            ce: "t".repeat(20),
         };
         assert!(c.screen.chars().count() <= LLM_RERANK_SCREEN_CHARS);
         assert!(c.full.chars().count() <= LLM_RERANK_SNIPPET_CHARS);
@@ -3575,6 +3710,7 @@ mod llm_snippet_tests {
                 doc_id: Uuid::from_u128(i + 1),
                 screen: format!("s{i}"),
                 full: format!("f{i}"),
+                ce: format!("c{i}"),
             })
             .collect();
         let picked: Vec<Uuid> = docs.iter().map(|d| d.doc_id).collect();
@@ -3796,25 +3932,25 @@ mod llm_snippet_tests {
             vec![Uuid::from_u128(30), Uuid::from_u128(20)],
             vec![Uuid::from_u128(10)],
         ];
-        let order = llm_screen_doc_order(&candidates, &lists, 10, 1, 0, 0, false);
+        let order = llm_screen_doc_order(&candidates, &lists, 10, 1, 0, 0, false, 0);
         assert_eq!(
             order,
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)],
             "the head (doc 3, no dense score) leads, then dense order (2, 1)"
         );
         // One head slot: doc 3, then the densest doc (2).
-        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1, 0, 0, false);
+        let capped = llm_screen_doc_order(&candidates, &lists, 2, 1, 0, 0, false, 0);
         assert_eq!(capped, vec![Uuid::from_u128(3), Uuid::from_u128(2)]);
         // Two head slots (rank 0 of list 0, rank 0 of list 1 = docs 3 and 1) fill the limit
         // before the dense tail; the head is deduplicated against the dense list.
-        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2, 0, 0, false);
+        let head_two = llm_screen_doc_order(&candidates, &lists, 2, 2, 0, 0, false, 0);
         assert_eq!(head_two, vec![Uuid::from_u128(3), Uuid::from_u128(1)]);
-        let all = llm_screen_doc_order(&candidates, &lists, 10, 2, 0, 0, false);
+        let all = llm_screen_doc_order(&candidates, &lists, 10, 2, 0, 0, false, 0);
         assert_eq!(
             all,
             vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
         );
-        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10, 0, 0, false).is_empty());
+        assert!(llm_screen_doc_order(&candidates, &lists, 0, 10, 0, 0, false, 0).is_empty());
         // Deep dense-list heads follow the rank-major head and precede the dense tail: the
         // dense list orders doc 3, doc 2, doc 1 while dense similarity orders doc 1, doc 2,
         // doc 3; the dense head brings doc 2 ahead of the denser doc 1.
@@ -3831,15 +3967,53 @@ mod llm_snippet_tests {
             ],
             vec![Uuid::from_u128(10)],
         ];
-        let without_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 0, 0, false);
+        let without_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 0, 0, false, 0);
         assert_eq!(
             without_head,
             vec![Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)]
         );
-        let with_dense_head = llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 1, 2, false);
+        let with_dense_head =
+            llm_screen_doc_order(&dense_cands, &dense_lists, 10, 1, 1, 2, false, 0);
         assert_eq!(
             with_dense_head,
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)]
+        );
+    }
+
+    #[test]
+    fn llm_screen_doc_order_widens_only_the_original_dense_head() {
+        // Original dense list: docs 3, 2, 1; variant list: docs 1, 4.
+        let cands = vec![
+            selector_candidate(1, 10, Some(0.9), "a"),
+            selector_candidate(2, 20, Some(0.5), "b"),
+            selector_candidate(3, 30, Some(0.4), "c"),
+            selector_candidate(4, 40, Some(0.3), "d"),
+        ];
+        let lists = vec![
+            vec![
+                Uuid::from_u128(30),
+                Uuid::from_u128(20),
+                Uuid::from_u128(10),
+            ],
+            vec![Uuid::from_u128(10), Uuid::from_u128(40)],
+        ];
+        // One slot per list: the original head (doc 3) then the variant head (doc 1).
+        let narrow = llm_screen_doc_order(&cands, &lists, 10, 0, 2, 1, false, 0);
+        assert_eq!(
+            narrow[..2].to_vec(),
+            vec![Uuid::from_u128(3), Uuid::from_u128(1)]
+        );
+        // orig_dense_docs = 3: the original list contributes its first three documents
+        // (3, 2, 1) before the variant list's head; the variant list still takes one slot.
+        let wide = llm_screen_doc_order(&cands, &lists, 10, 0, 2, 1, false, 3);
+        assert_eq!(
+            wide[..3].to_vec(),
+            vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)]
+        );
+        assert_eq!(
+            wide[3],
+            Uuid::from_u128(4),
+            "variant head follows the original head"
         );
     }
 

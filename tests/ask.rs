@@ -235,14 +235,14 @@ async fn ask_generates_from_numbered_sources_and_maps_citations() {
     let user = body["messages"][1]["content"].as_str().unwrap();
     assert!(
         user.contains(&format!(
-            "[1] (library / physics)\n{}",
+            "[1] (library / physics · src)\n{}",
             resp.results[0].text
         )),
         "{user}"
     );
     assert!(
         user.contains(&format!(
-            "[2] (library / physics)\n{}",
+            "[2] (library / physics · src)\n{}",
             resp.results[1].text
         )),
         "{user}"
@@ -916,14 +916,15 @@ async fn ask_scaffold_plans_then_answers() {
         calls[0].1
     );
     let plan_user = calls[0].1["messages"][1]["content"].as_str().unwrap();
-    assert!(plan_user.starts_with("Sources:\n\n[1] (library / physics)"));
+    assert!(plan_user.starts_with("Sources:\n\n[1] (library / physics · src)"));
     assert!(
         plan_user.ends_with("Question: quantum photons"),
         "{plan_user}"
     );
     let block = plan_user.split("Question: ").next().unwrap();
     assert!(
-        block.contains("[1] (library / physics)") && block.contains("[2] (library / physics)"),
+        block.contains("[1] (library / physics · src)")
+            && block.contains("[2] (library / physics · src)"),
         "{block}"
     );
     let answer_system = calls[1].1["messages"][0]["content"].as_str().unwrap();

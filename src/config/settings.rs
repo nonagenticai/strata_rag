@@ -259,6 +259,15 @@ pub struct Config {
     /// buried variant-list hits under rank-2,000 documents of the original list and the
     /// best-similarity order placed the gold at 2,400-9,600 on the same rows.
     pub candidate_min_rank: bool,
+    /// `STRATA_LLM_RERANK_FINAL_CE` (default false): rank the final shortlist (screening picks
+    /// plus the screen-order head) with the cross-encoder on each document's representative
+    /// chunk instead of the final LLM ordering call
+    /// (`crate::search::ScreenOpts::llm_final_ce`).
+    pub llm_rerank_final_ce: bool,
+    /// `STRATA_LLM_RERANK_ORIG_DENSE_DOCS` (default 0 = off): how many documents from the head
+    /// of the original-question dense list the screen order carries right after the rank-major
+    /// head (`crate::search::ScreenOpts::llm_orig_dense_docs`).
+    pub llm_rerank_orig_dense_docs: usize,
     /// `STRATA_RERANK_BATCH_CONCURRENCY` (default 8, 1..=64): concurrent rerank provider calls
     /// one search may have in flight (each of at most `search::RERANK_BATCH_SIZE` passages). A
     /// local rerank service serialises concurrent calls and answers 503 under heavy concurrency
@@ -562,6 +571,8 @@ impl Config {
             llm_rerank_final_head_docs: parse(env, "STRATA_LLM_RERANK_FINAL_HEAD_DOCS", "0")?,
             candidate_min_rank: parse(env, "STRATA_CANDIDATE_MIN_RANK", "false")?,
             llm_rerank_screen_concurrency: parse(env, "STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "1")?,
+            llm_rerank_final_ce: parse(env, "STRATA_LLM_RERANK_FINAL_CE", "false")?,
+            llm_rerank_orig_dense_docs: parse(env, "STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "0")?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
         };
         cfg.validate()?;
@@ -706,6 +717,13 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_RERANK_BATCH_CONCURRENCY must be within [1, 64], got {}",
                 self.rerank_batch_concurrency
+            )));
+        }
+        if self.llm_rerank_orig_dense_docs > crate::search::SCREEN_MAX_DOCS {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_ORIG_DENSE_DOCS must be within [0, {}], got {}",
+                crate::search::SCREEN_MAX_DOCS,
+                self.llm_rerank_orig_dense_docs
             )));
         }
         if self.llm_rerank_screen_concurrency == 0 || self.llm_rerank_screen_concurrency > 8 {
