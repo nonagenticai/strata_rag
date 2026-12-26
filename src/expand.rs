@@ -39,22 +39,22 @@ pub const VARIANT_QUERY_WEIGHT: f32 = 0.5;
 /// zero-recall rows: four extra hypothetical document excerpts per question moved the exact dense
 /// rank of the gold document to the top-100 for 45 of the 94 (40 with one passage), top-800 for
 /// 71 (67), top-1,600 for 78 (73) and top-2,400 for 85 (81).
-pub const MAX_HYDE_PASSAGES: usize = 4;
+pub const MAX_HYDE_PASSAGES: usize = 2;
 
-pub const MAX_REWRITES: usize = 8;
+pub const MAX_REWRITES: usize = 4;
 
 /// HyDE paragraph + 8 short rewrites, as JSON; generous so the object is never cut mid-string.
 /// The measured 2026-12 EnterpriseRAG semantic misses turned on whether one rewrite happened to
 /// name the document's own vocabulary (e.g. a snake_case config key); more diverse rewrites give
 /// each concept several chances to land inside a dense/title list's head.
-pub const EXPAND_MAX_TOKENS: u32 = 2200;
+pub const EXPAND_MAX_TOKENS: u32 = 1400;
 
 /// Longest accepted variant, in chars: a runaway generation must not become a 10k-token embed.
 pub const MAX_VARIANT_CHARS: usize = 2000;
 
 const EXPAND_PROMPT: &str = "Given a user search query, output a JSON object with:
-  \"hyde_passages\": an array of four strings, each a DIFFERENT hypothetical document excerpt that would directly answer the query. Each excerpt must read like a passage from a company's internal corpus (a Slack thread, a meeting transcript, a Jira/Linear ticket, an email, a wiki page, or a PR description) and contain the likely exact names, numbers, dates, configuration keys and phrases the real document would use; vary the document type and angle across the four; each 60-120 words.
-  \"rewrites\": eight diverse short keyword search queries (5-14 words each) that a document answering the query would contain. Cover different angles, one per rewrite:
+  \"hyde_passages\": an array of two strings, each a DIFFERENT hypothetical document excerpt that would directly answer the query. Each excerpt must read like a passage from a company's internal corpus (a Slack thread, a meeting transcript, a Jira/Linear ticket, an email, a wiki page, or a PR description) and contain the likely exact names, numbers, dates, configuration keys and phrases the real document would use; vary the document type and angle across the two; each 60-120 words.
+  \"rewrites\": four diverse short keyword search queries (5-14 words each) that a document answering the query would contain. Cover different angles, one per rewrite:
     - the exact terms of the query restated with likely internal jargon, with acronyms abbreviated or spelled out;
     - likely configuration keys, feature-flag names, metric names or field names the document may define, written in the code style the query implies (e.g. retry_backoff_ms, stream_timeout, feature_flag);
     - a plausible document title as a GitHub pull request, Jira ticket, incident report or design document would be titled;
@@ -230,11 +230,11 @@ mod tests {
         assert_eq!(m[0].role, "user");
         assert!(
             m[0].content
-                .contains("\"hyde_passages\": an array of four strings")
+                .contains("\"hyde_passages\": an array of two strings")
         );
         assert!(
             m[0].content
-                .contains("eight diverse short keyword search queries")
+                .contains("four diverse short keyword search queries")
         );
         assert!(m[0].content.ends_with("Query: who wrote Dune?\n"));
     }
@@ -256,8 +256,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(e.hyde_passage, "first passage");
-        assert_eq!(e.hyde_passages, ["second", "third"]);
-        assert_eq!(e.variants(), ["first passage", "second", "third", "r"]);
+        assert_eq!(e.hyde_passages, ["second"]);
+        assert_eq!(e.variants(), ["first passage", "second", "r"]);
     }
 
     #[test]
@@ -274,7 +274,7 @@ mod tests {
             r#"{"hyde_passage":"p","rewrites":["", " a ","b","  ","c","d","e","f","g","h","i","j"]}"#,
         )
         .unwrap();
-        assert_eq!(e.rewrites, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+        assert_eq!(e.rewrites, ["a", "b", "c", "d"]);
         let none = parse(r#"{"hyde_passage":"p"}"#).unwrap();
         assert!(none.rewrites.is_empty());
     }
