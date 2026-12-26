@@ -410,6 +410,7 @@ fn dense_ranked_docs(candidates: &[ScoredChunk], limit: usize) -> Vec<Uuid> {
 /// inside the screened shortlist; the dense tail covers the rest of the candidate pool. With
 /// `head_docs = 200` and `dense_head_slots = 100` the first 400 documents are the v3 selector
 /// shortlist, which the final ordering call can also read (`llm_final_head_docs`).
+#[allow(clippy::too_many_arguments)]
 fn llm_screen_doc_order(
     candidates: &[ScoredChunk],
     lists: &[Vec<Uuid>],
