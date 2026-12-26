@@ -623,6 +623,41 @@ pub async fn fetch_document_chunks(
     Ok(rows)
 }
 
+/// The `per_doc` chunks of each document most similar (cosine) to `qvec`, in similarity order:
+/// `(document_id, text)` rows ordered by document then rank. Used to build a shortlisted
+/// document's cross-encoder passage from the chunks nearest the question rather than from the
+/// chunk with the most question terms: measured on the 2026-12-26 v12 zero-recall replays, the
+/// answering chunk was often NOT the term-overlap chunk (`qst_0091`: answering chunk 3rd by
+/// overlap, 1st by dense similarity, CE 0.97 vs 0.59; `qst_0110`: best CE chunk 9th of 12 by
+/// overlap, 2nd by similarity; the top-2 chunks together scored 0.87-0.99 against 0.44 for the
+/// overlap chunk). Owner-scoped like the searches.
+pub async fn fetch_document_chunks_by_similarity(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    document_ids: &[Uuid],
+    qvec: &[f32],
+    per_doc: usize,
+) -> Result<Vec<(Uuid, String)>> {
+    if document_ids.is_empty() || per_doc == 0 || qvec.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT document_id, text FROM ( \
+             SELECT c.document_id, c.text, \
+                    row_number() OVER (PARTITION BY c.document_id ORDER BY c.embedding <=> $1, c.ord, c.id) AS rn \
+             FROM chunks c JOIN stores s ON s.id = c.store_id \
+             WHERE c.document_id = ANY($2) AND s.tenant = ANY($3) \
+         ) t WHERE rn <= $4 ORDER BY document_id, rn",
+    )
+    .bind(Vector::from(qvec.to_vec()))
+    .bind(document_ids)
+    .bind(owners.into().ids())
+    .bind(per_doc as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 /// AND-of-terms stemmed lexical search; the large-corpus variant of [`lexical_stem_search`].
 pub async fn lexical_stem_all_search(
     pool: &sqlx::PgPool,
