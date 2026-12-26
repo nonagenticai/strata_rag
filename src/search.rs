@@ -188,13 +188,14 @@ pub const DOC_RERANK_MAX_DOCS: usize = 200;
 /// unbounded rerank of its whole text.
 pub const DOC_RERANK_MAX_CHUNKS: usize = 64;
 
-/// Chunks of a shortlisted document that make up its cross-encoder passage
-/// (`STRATA_LLM_RERANK_FINAL_CE`): the chunk nearest the original question vector. One: the
-/// v13 pilot with two chunks halved the cross-encoder throughput for one recovered row
-/// (`qst_0091`, whose nearest chunk alone scores 0.97 against 0.59 for its term-overlap chunk)
-/// and `qst_0110` stayed unchosen even at 0.87, so the second chunk doubled the full-run
-/// cross-encoder time for no measured recall.
-const LLM_RERANK_CE_CHUNKS: usize = 1;
+/// Extra chunks of a shortlisted document that join its cross-encoder passage
+/// (`STRATA_LLM_RERANK_FINAL_CE`) beyond the representative chunk (the candidate chunk with the
+/// most question terms): the chunks nearest the original question vector. Zero = the
+/// representative chunk alone. Measured on the 2026-12-26 full-run pilot: the dense-nearest chunk
+/// alone lost `qst_0008` (overlap chunk CE 0.97, dense chunk 0.32) and gained `qst_0091`
+/// (dense 0.97, overlap 0.59); the v13 two-chunk pilot doubled the cross-encoder time per
+/// shortlisted document, so the default stays with the representative chunk.
+const LLM_RERANK_CE_CHUNKS: usize = 0;
 
 /// Cross-encoder screening of the candidate documents before the listwise LLM selector
 /// (`STRATA_LLM_RERANK_SCREEN_DOCS`, default 0 = off, the pre-existing retrieval-order shortlist).
@@ -1310,7 +1311,9 @@ pub async fn search_groups_ef_with_pool(
         // CE 0.97 vs 0.59; `qst_0110`: best CE chunk 9th of 12 by overlap, 2nd by similarity;
         // the top-2 chunks together scored 0.87-0.99 against 0.44 for the overlap chunk). Only
         // the cross-encoder final selection reads these passages (`llm_final_ce`).
-        let ce_chunks: HashMap<Uuid, Vec<String>> = if screen.llm_final_ce {
+        let ce_chunks: HashMap<Uuid, Vec<String>> = if screen.llm_final_ce
+            && LLM_RERANK_CE_CHUNKS > 0
+        {
             let qvec = groups.iter().find_map(|g| g.q_vecs.first());
             match qvec {
                 Some(v) => match crate::db::search::fetch_document_chunks_by_similarity(
