@@ -22,6 +22,8 @@ Contract relied on (the same endpoints eval/hotpotqa uses):
 
 from __future__ import annotations
 
+import os
+
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -61,10 +63,12 @@ class StrataClient:
         self,
         base_url: str,
         *,
-        timeout_s: float = 900.0,
+        timeout_s: float | None = None,
         token: str | None = None,
         tenant: str | None = None,
     ) -> None:
+        if timeout_s is None:
+            timeout_s = float(os.environ.get("STRATA_CLIENT_TIMEOUT_S", "900"))
         self.base_url = base_url.rstrip("/")
         self._http = httpx.AsyncClient(
             base_url=self.base_url, timeout=timeout_s, headers=_auth_headers(token, tenant)

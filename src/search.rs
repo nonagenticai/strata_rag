@@ -188,6 +188,13 @@ pub const DOC_RERANK_MAX_DOCS: usize = 200;
 /// unbounded rerank of its whole text.
 pub const DOC_RERANK_MAX_CHUNKS: usize = 64;
 
+/// Chunks of a shortlisted document that make up its cross-encoder passage
+/// (`STRATA_LLM_RERANK_FINAL_CE`): the chunks nearest the original question vector. Two covers
+/// the answering sentence when the document is longer than one chunk without doubling the
+/// screening cost (measured on the v12 zero-recall replays: the top-2 chunks scored 0.87-0.99
+/// against 0.44-0.59 for the single term-overlap chunk).
+const LLM_RERANK_CE_CHUNKS: usize = 2;
+
 /// Cross-encoder screening of the candidate documents before the listwise LLM selector
 /// (`STRATA_LLM_RERANK_SCREEN_DOCS`, default 0 = off, the pre-existing retrieval-order shortlist).
 /// Measured on the 94 zero-recall EnterpriseRAG-Bench rows: the candidate pool (1,600 chunks,
@@ -1295,6 +1302,42 @@ pub async fn search_groups_ef_with_pool(
             )
         };
         shortlist_doc_order = doc_order.clone();
+        // Cross-encoder passages for the shortlist come from the chunks nearest the ORIGINAL
+        // question vector, not from the chunk carrying the most question terms: measured on the
+        // 2026-12-26 v12 zero-recall replays the answering chunk was often a different chunk of
+        // the document (`qst_0091`: answering chunk 3rd by term overlap, 1st by dense similarity,
+        // CE 0.97 vs 0.59; `qst_0110`: best CE chunk 9th of 12 by overlap, 2nd by similarity;
+        // the top-2 chunks together scored 0.87-0.99 against 0.44 for the overlap chunk). Only
+        // the cross-encoder final selection reads these passages (`llm_final_ce`).
+        let ce_chunks: HashMap<Uuid, Vec<String>> = if screen.llm_final_ce {
+            let qvec = groups.iter().find_map(|g| g.q_vecs.first());
+            match qvec {
+                Some(v) => match crate::db::search::fetch_document_chunks_by_similarity(
+                    pool,
+                    owners,
+                    &doc_order,
+                    v,
+                    LLM_RERANK_CE_CHUNKS,
+                )
+                .await
+                {
+                    Ok(rows) => {
+                        let mut m: HashMap<Uuid, Vec<String>> = HashMap::new();
+                        for (doc_id, text) in rows {
+                            m.entry(doc_id).or_default().push(text);
+                        }
+                        m
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "ce chunk fetch failed; using the representative chunk");
+                        HashMap::new()
+                    }
+                },
+                None => HashMap::new(),
+            }
+        } else {
+            HashMap::new()
+        };
         let mut docs = Vec::with_capacity(doc_order.len());
         for doc_id in &doc_order {
             let Some(chunks) = by_doc.get(doc_id) else {
@@ -1352,9 +1395,13 @@ pub async fn search_groups_ef_with_pool(
             // truncated excerpt hides the answering sentence from a cross-encoder (measured on
             // the 94 zero-recall ERB rows: a 240-char excerpt ranked the gold document
             // 214-1508th of ~1,600 candidates, while the full chunk ranked it first).
+            let ce_text = match ce_chunks.get(doc_id) {
+                Some(texts) if !texts.is_empty() => texts.join("\n"),
+                _ => best.chunk.text.clone(),
+            };
             let ce = rerank_passage(
                 (!title.is_empty()).then_some(title.as_str()),
-                &best.chunk.text,
+                &ce_text,
             );
             docs.push(LlmCandidate {
                 doc_id: *doc_id,
