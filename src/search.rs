@@ -189,11 +189,12 @@ pub const DOC_RERANK_MAX_DOCS: usize = 200;
 pub const DOC_RERANK_MAX_CHUNKS: usize = 64;
 
 /// Chunks of a shortlisted document that make up its cross-encoder passage
-/// (`STRATA_LLM_RERANK_FINAL_CE`): the chunks nearest the original question vector. Two covers
-/// the answering sentence when the document is longer than one chunk without doubling the
-/// screening cost (measured on the v12 zero-recall replays: the top-2 chunks scored 0.87-0.99
-/// against 0.44-0.59 for the single term-overlap chunk).
-const LLM_RERANK_CE_CHUNKS: usize = 2;
+/// (`STRATA_LLM_RERANK_FINAL_CE`): the chunk nearest the original question vector. One: the
+/// v13 pilot with two chunks halved the cross-encoder throughput for one recovered row
+/// (`qst_0091`, whose nearest chunk alone scores 0.97 against 0.59 for its term-overlap chunk)
+/// and `qst_0110` stayed unchosen even at 0.87, so the second chunk doubled the full-run
+/// cross-encoder time for no measured recall.
+const LLM_RERANK_CE_CHUNKS: usize = 1;
 
 /// Cross-encoder screening of the candidate documents before the listwise LLM selector
 /// (`STRATA_LLM_RERANK_SCREEN_DOCS`, default 0 = off, the pre-existing retrieval-order shortlist).
@@ -1578,6 +1579,11 @@ pub async fn search_groups_ef_with_pool(
         }
         // Order the selected documents by their best cross-encoder score; the selector's order
         // breaks ties. Without rerank scores the selector order is kept (dense order breaks ties).
+        // With the cross-encoder final selection (`llm_final_ce`) the selector order IS a
+        // cross-encoder ranking of the documents' two nearest chunks, which sees the answering
+        // chunk the single candidate chunk can miss: measured on qst_0091 (v13 pilot), the CE
+        // ranked the gold document first of the 540-document shortlist and the candidate-chunk
+        // rerank then demoted it to rank 12 of the 50 returned documents. Keep the CE order.
         let mut doc_best: Vec<(Uuid, f32, f32)> = chosen_docs
             .iter()
             .filter_map(|idxs| {
@@ -1593,7 +1599,9 @@ pub async fn search_groups_ef_with_pool(
                 Some((doc_id, best_rerank, best_dense))
             })
             .collect();
-        doc_best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+        if !screen.llm_final_ce {
+            doc_best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+        }
         let mut ordered: Vec<ScoredChunk> = Vec::with_capacity(doc_best.len());
         for (doc_id, _, _) in doc_best {
             if let Some(idxs) = chosen_docs.iter().find(|idxs| {
