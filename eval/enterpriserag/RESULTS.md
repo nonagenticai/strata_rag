@@ -1,3 +1,41 @@
+# EnterpriseRAG-Bench full corpus — 2026-12-26 v11 (image `sha-b052315`, official scorer, 500/500 scored)
+
+Merged main `b052315` (#181 min-rank candidate order / deeper pool ceiling / screen concurrency / synthesis completeness, qualifier, abstention and no-narration rules; #182 research and expand timeouts 240 s for a busy chat provider / pair-AND lexical list with 16 content lexemes and 500 matches per pair), image `ghcr.io/nonagenticai/strata-rag:sha-b052315` (`sha256:922bab907e57a58abee172376a23228d31c35e7e5c852a10bdb75756ab1ebd72`). Bench stack namespace `strata-rag` (gitops PRs #5927, #5928, #5930, #5934; then #5936 converted the bench providers and ir-proxy ConfigMaps to content-hashed generators and rolled the pods): `pg-bench` (store `01a2798c-d01b-7746-8162-472cf1628159`, tenant `00000000-0000-7000-8000-0000000000b1`, `ivfflat.probes=64` for this run; 513,772 documents, 1,772 leaves, 2,513,190 chunks), `strata-bench` (`STRATA_CANDIDATE_MIN_RANK=true`, `STRATA_CANDIDATE_POOL=12000`, `STRATA_RERANK_CANDIDATES=12000`, `STRATA_LLM_RERANK_LLM_SCREEN_DOCS=3000`, `BATCH_DOCS=500`, `SCREEN_PICK=40`, `SCREEN_CHARS=160`, `TITLE_CHARS=120`, `SCREEN_CONCURRENCY=3`, `SCREEN_MAX_TOKENS=300`, `FINAL_DOCS=400`, `FINAL_HEAD_DOCS=200`, `FINAL_INCLUSIVE=true`, `SKIP_FINAL=false`, `MAX_TOKENS=300`, `HEAD_DOCS=200`, `STRATA_LEXICAL_STEM=true`, `STRATA_DOC_RERANK=false`, `STRATA_ASK_STRATEGY=single`, `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000`, `STRATA_REQUEST_TIMEOUT_MS=900000`, `STRATA_DB_STATEMENT_TIMEOUT_MS=300000`, `STRATA_RERANK_BATCH_CONCURRENCY=1`; chat provider timeout 300000), `ir-proxy`. No re-ingest: 511,957 checkpoint records resumed, 0 created, `created_leaves` 0. Providers: embed `BAAI/bge-m3` and rerank `BAAI/bge-reranker-v2-m3` on the estate text-inference service (MLX on mini2); chat `Qwen4-35B-A3B-FP8` `local-llm` (pgx vLLM via ir-proxy -> inference-router).
+
+Request config: 500 questions, `route_mode=flat`, `top_k=50`, `max_chunks_per_document=1`, `candidate_pool=12000`, `rerank_candidates=12000`, `strategy=single`, `max_tokens=2048`, `expand=true`, `llm_rerank=true`, `research=true`, `graph=true`, `answer_mode=synthesis`, `cited_docs_only=true`, document-context expansion on (cap 160,000 chars), concurrency 6. Pipeline: expansion returns two HyDE passages and four rewrites plus up to five research queries; the candidate pool (12,000 chunks) is ordered by each document's best rank in any retrieval list (`STRATA_CANDIDATE_MIN_RANK`; chunks grouped by document, lookup depth 3,500 per list); the LLM screen reads up to 3,000 documents in six 500-document batches with 40 picks per batch (160-char excerpts, three batches in flight); the final listwise selection reads the picks plus the first 200 documents of the screen order (520-char excerpts, inclusive wording, at most 50 documents); the selected documents' chunks are cross-encoded by `bge-reranker-v2-m3` and the top 50 kept. Judge: `local-llm` via `judge_shim.py` (127.0.0.1:18096) -> bench chat tunnel; official ERB scorer `--no-correction --skip-citation-stripping --parallelism 8`; self-graded. **500 of 500 rows scored, 0 skipped.**
+
+Run history: the first pass reached 223/500 rows; a concurrent gitops commit (#5936) rolled the bench pods at ~20:18 UTC and broke the SSH tunnel, failing the remaining 277 rows with `ReadError` in seconds. The tunnel was repointed to the new pod IPs and the run resumed (`--resume` retries error rows); 498 rows completed by 03:03 UTC and the two transient 503 rows (`qst_0253`, `qst_0444`) were retried at concurrency 2, finishing 500/500 with 0 errors.
+
+| metric | prior full corpus `sha-c9610fd` (2026-12-24 v8) | this run `b052315` (v11) | delta |
+|---|---:|---:|---:|
+| average correctness | 81.80 % | **83.80 %** | +2.00 |
+| average completeness | 81.79 % | **85.34 %** | +3.55 |
+| combined (Overall Score) | 77.79 | **80.31** | **+2.52** |
+| average document recall | 78.63 % | **84.58 %** | +5.95 |
+| average invalid extra docs | 1.17 | **2.90** | +1.73 |
+
+- Paired per question vs v8 (500 common rows): combined **71 W / 57 L / 372 T** (mean 80.31 vs 77.79); answer correct 419 vs 409; document recall better on 70 rows, worse on 27.
+- The 75 zero-recall rows of v8: **39 now retrieve the gold document** (38 full, 1 partial); 32 of the 75 are answered correctly (8 in v8); average combined **40.3** (8.2 in v8); average document recall 51.3 % (0 %). Conversely 23 rows that had full recall in v8 lost the gold document.
+- Latency (concurrency 6, shared text-inference and chat services): e2e median 491.7 s; median stage times embed 55.3 s, search 86.0 s, rerank 277.2 s, generate 53.6 s.
+- **Leaderboard gap:** combined 80.31 is still far below the 98.36 codos.ai leaderboard best; the 0.90 goal is **not met**. Retrieval recall rose from 78.63 % to 84.58 % and the answer stage improved completeness (81.79 % -> 85.34 %), but 36 of the 75 v8 zero-recall rows still retrieve nothing (their gold document is outside the 3,000-document screen, or was dropped by the final selector), and 23 v8-full-recall rows lost the gold document (final-selector and screen-boundary losses).
+
+| question type | n | correct % | complete % | combined | recall % | extra docs |
+|---|---:|---:|---:|---:|---:|---:|
+| basic | 175 | 89.14 | 91.48 | 87.93 | 92.00 | 2.33 |
+| semantic | 125 | 69.60 | 72.73 | 65.84 | 71.20 | 3.92 |
+| intra_document_reasoning | 40 | 92.50 | 95.00 | 92.50 | 95.00 | 0.45 |
+| project_related | 40 | 85.00 | 77.08 | 69.91 | 74.45 | 6.08 |
+| constrained | 30 | 90.00 | 95.56 | 88.30 | 96.67 | 0.60 |
+| conflicting_info | 20 | 90.00 | 91.90 | 85.23 | 90.00 | 0.90 |
+| completeness | 20 | 70.00 | 69.12 | 58.20 | 63.66 | 8.35 |
+| miscellaneous | 20 | 95.00 | 91.25 | 91.25 | 100.00 | 0.20 |
+| high_level | 10 | 80.00 | 87.50 | 80.00 | n/a (no gold) | 0.00 |
+| info_not_found | 20 | 95.00 | 95.00 | 95.00 | n/a (no gold) | 0.00 |
+
+Raw text-free rows, meta, score and provenance: `results/2026-12-26-v11/full-500/`.
+
+---
+
 # EnterpriseRAG-Bench full corpus — 2026-12-24 v8 (image `sha-c9610fd`, official scorer, 500/500 scored)
 
 Merged main `c9610fd` (#168 cross-encoder screen before the LLM selector, #169 whole-chunk selector excerpts, #170 rerank batch concurrency + question+HyDE snippet terms, #171 LLM screen over the candidate pool / four HyDE passages / orig-heavy pool quotas / committed-answer prompt, #172 object-shaped `hyde_passages` parser, #173 inclusive LLM screen (20 picks per 400-document batch, 2 HyDE + 4 rewrites), #174 funnel knobs / skip-final path / most-relevant-first screen prompt / rank-major list head union, #175 quote-the-governing-source synthesis rules, #176 final selection reads the v3-style shortlist head besides the screen picks), image

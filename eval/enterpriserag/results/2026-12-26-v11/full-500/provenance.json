@@ -1,0 +1,48 @@
+{
+ "date": "2026-12-26",
+ "main_commit": "b052315",
+ "merged_prs": [
+  181,
+  182
+ ],
+ "prior_full_500_commit": "c9610fd",
+ "image": "ghcr.io/nonagenticai/strata-rag:sha-b052315",
+ "image_digest": "sha256:922bab907e57a58abee172376a23228d31c35e7e5c852a10bdb75756ab1ebd72",
+ "bench_stack": {
+  "namespace": "strata-rag",
+  "components": [
+   "pg-bench (pgvector/pgvector:0.8.7-pg19, restored ERB corpus; DB setting ivfflat.probes=64 for this run, was 128)",
+   "strata-bench (image sha-b052315; STRATA_CANDIDATE_MIN_RANK=true, STRATA_CANDIDATE_POOL=12000, STRATA_RERANK_CANDIDATES=12000, STRATA_LLM_RERANK_LLM_SCREEN_DOCS=3000, STRATA_LLM_RERANK_BATCH_DOCS=500, STRATA_LLM_RERANK_SCREEN_PICK=40, STRATA_LLM_RERANK_SCREEN_CHARS=160, STRATA_LLM_RERANK_TITLE_CHARS=120, STRATA_LLM_RERANK_SCREEN_CONCURRENCY=3, STRATA_LLM_RERANK_SCREEN_MAX_TOKENS=300, STRATA_LLM_RERANK_FINAL_DOCS=400, STRATA_LLM_RERANK_FINAL_HEAD_DOCS=200, STRATA_LLM_RERANK_FINAL_INCLUSIVE=true, STRATA_LLM_RERANK_SKIP_FINAL=false, STRATA_LLM_RERANK_MAX_TOKENS=300, STRATA_LLM_RERANK_HEAD_DOCS=200, STRATA_LEXICAL_STEM=true, STRATA_DOC_RERANK=false, STRATA_ASK_STRATEGY=single, STRATA_ASK_EXPAND_DOCUMENTS=true, STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000, STRATA_REQUEST_TIMEOUT_MS=900000, STRATA_DB_STATEMENT_TIMEOUT_MS=300000, STRATA_TENANT_QUERY_CONCURRENCY=16, STRATA_RERANK_BATCH_CONCURRENCY=1; chat provider timeout 300000)",
+   "ir-proxy (inference-router proxy for chat local-llm)"
+  ],
+  "providers": "embed bge-m3 and rerank bge-reranker-v2-m3 on the estate text-inference service (MLX on mini2, cohere rerank dialect); chat Qwen4-35B-A3B-FP8 local-llm (pgx vLLM via ir-proxy -> inference-router, X-Provider pgx-local); judge local-llm via judge_shim.py 127.0.0.1:18096 -> bench chat tunnel 18099",
+  "db_state": {
+   "root_store_id": "01a2798c-d01b-7746-8162-472cf1628159",
+   "tenant": "00000000-0000-7000-8000-0000000000b1",
+   "documents": 513772,
+   "leaves": 1772,
+   "chunks": 2513190,
+   "chunk_vector_index": "chunks_embedding_ivfflat (lists=512, DB default ivfflat.probes=64)"
+  },
+  "request_config": {
+   "questions": 500,
+   "route_mode": "flat",
+   "top_k": 50,
+   "max_chunks_per_document": 1,
+   "candidate_pool": 12000,
+   "rerank_candidates": 12000,
+   "expand": true,
+   "llm_rerank": true,
+   "research": true,
+   "graph": true,
+   "strategy": "single",
+   "max_tokens": 2048,
+   "answer_mode": "synthesis",
+   "cited_docs_only": true,
+   "concurrency": 6
+  },
+  "incident_note": "The first pass reached 223/500 rows; a concurrent gitops commit (#5936, content-hashed ConfigMaps) rolled the bench pods at ~20:18 UTC and broke the SSH tunnel, failing the remaining 277 rows with ReadError in seconds. The tunnel was repointed to the new pod IPs and the run resumed (--resume retries error rows); 498 rows completed by 03:03 UTC and the 2 transient 503 rows (qst_0253, qst_0444) were retried at concurrency 2, finishing 500/500 with 0 errors."
+ },
+ "what_changed": "strata_rag #181 (min-rank candidate order: the candidate pool and the LLM screening shortlist are ordered by each document's best rank in any retrieval list, chunks grouped by document, lookup depth 3500; MAX_CANDIDATES 4000->24000, MAX_FILL_TOTAL 5550->26000; STRATA_LLM_RERANK_SCREEN_CONCURRENCY; synthesis prompt completeness/qualifier/abstention/no-narration rules) and #182 (RESEARCH_TIMEOUT 60s->240s, EXPAND_TIMEOUT 180s->240s; pair-AND lexical list: 16 content lexemes, 500 matches per pair).",
+ "scoring": "official ERB scorer --no-correction --skip-citation-stripping --parallelism 8; judge local-llm via judge_shim.py (127.0.0.1:18096); self-graded"
+}
