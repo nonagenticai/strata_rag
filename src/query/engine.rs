@@ -1178,6 +1178,8 @@ impl Engine {
                     llm_final_head_docs: self.cfg.llm_rerank_final_head_docs,
                     min_rank_order: self.cfg.candidate_min_rank,
                     llm_screen_concurrency: self.cfg.llm_rerank_screen_concurrency,
+                    llm_final_ce: self.cfg.llm_rerank_final_ce,
+                    llm_orig_dense_docs: self.cfg.llm_rerank_orig_dense_docs,
                 },
                 // The HyDE passage's terms anchor the evidence snippets alongside the question's
                 // terms (the answer sentence often uses the hypothetical answer's vocabulary).

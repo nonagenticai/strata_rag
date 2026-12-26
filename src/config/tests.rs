@@ -813,6 +813,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_final_head_docs, 0);
     assert!(!cfg.candidate_min_rank);
     assert_eq!(cfg.llm_rerank_screen_concurrency, 1);
+    assert!(!cfg.llm_rerank_final_ce);
+    assert_eq!(cfg.llm_rerank_orig_dense_docs, 0);
     let cfg = Config::from_map(&map(&[
         ("STRATA_LLM_RERANK_BATCH_DOCS", "200"),
         ("STRATA_LLM_RERANK_SCREEN_PICK", "30"),
@@ -825,6 +827,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         ("STRATA_LLM_RERANK_FINAL_HEAD_DOCS", "400"),
         ("STRATA_CANDIDATE_MIN_RANK", "true"),
         ("STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "3"),
+        ("STRATA_LLM_RERANK_FINAL_CE", "true"),
+        ("STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "400"),
     ]))
     .unwrap();
     assert_eq!(cfg.llm_rerank_batch_docs, 200);
@@ -838,12 +842,15 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_final_head_docs, 400);
     assert!(cfg.candidate_min_rank);
     assert_eq!(cfg.llm_rerank_screen_concurrency, 3);
+    assert!(cfg.llm_rerank_final_ce);
+    assert_eq!(cfg.llm_rerank_orig_dense_docs, 400);
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.rerank_batch_concurrency, 8);
     let cfg = Config::from_map(&map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "2")])).unwrap();
     assert_eq!(cfg.rerank_batch_concurrency, 2);
     for bad in [
         map(&[("STRATA_LLM_RERANK_SCREEN_DOCS", "4001")]),
+        map(&[("STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "4001")]),
         map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "0")]),
         map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "401")]),
         map(&[("STRATA_LLM_RERANK_HEAD_DOCS", "401")]),

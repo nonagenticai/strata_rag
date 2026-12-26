@@ -386,3 +386,137 @@ Evidence for the next iteration:
 - 21 v3 full-recall rows lost the gold document; the final selector sees 500 documents (picks first, then the 400-document
   head) and picks at most 30 (v3: 400 documents, at most 20). Ordering the head before the picks or capping the picks
   fed to the final call is the next test.
+
+## 9. v11 outcome and why the score is still 80.31
+
+Full corpus 2026-12-26 (image `sha-b052315`, 500/500 scored, official scorer): combined **80.31**
+(correctness 83.80, completeness 85.34, recall 84.58, extras 2.90). Records:
+`eval/enterpriserag/results/2026-12-26-v11/`. Loss against 100 = **19.69 points** (1 point = 5
+questions at combined 100):
+
+| bucket | rows | loss (pts) |
+|---|---:|---:|
+| zero-recall, wrong | 50 | 10.00 |
+| full recall, wrong | 16 | 3.20 |
+| partial recall, wrong | 12 | 2.40 |
+| correct but incomplete | 71 | 3.20 |
+| no-gold rows, wrong | 3 | 0.60 |
+| zero-recall, correct | 4 | 0.29 |
+
+### 9.1 The zero-recall bucket is a funnel loss, not a retrieval ceiling
+
+The 54 zero-recall rows (semantic 36, basic 14, intra_document_reasoning 2, completeness 2; 52
+single-gold; slack 10, google_drive 8, hubspot 8, gmail 7, confluence 6, github 6, fireflies 5,
+jira 2, linear 2) were replayed retrieval-only against the same stack and config (quiet, concurrency
+2), 14 rows:
+
+- **7 of 14 recover the gold document in the top 50** (rank 0, 0, 1, 1, 2, 13, 17); the v11 answers
+  on these rows abstained ("the available documents do not contain...") or listed other documents.
+  The funnel is stochastic under the concurrency-6 run: the same code finds the document when the
+  chat service is quiet.
+- **7 of 14 stay lost**, and the selector log shows where:
+  - **4 are in the 3000-document screen but not chosen by the final LLM selection**: gold at screen
+    position 141 (chosen=50, saturated), 756 (chosen=34), 946 (chosen=1), 1997 (chosen=1, backfill
+    from the dense heads never reached it). The final LLM call is the last decision on the result
+    set and it drops documents the shortlist carries.
+  - **3 are not in the 3000-document screen order at all**: their best min-rank position is past
+    3000 although their original-question dense document rank is 316, 1516 and 5441. The min-rank
+    order (best rank in ANY of ~25 lists) buries a document at original-dense rank 316 behind
+    thousands of variant-list hits.
+- Cross-encoder rank of the gold document over the v12 shortlist (840 documents = screen order top
+  600 + original dense top 400): qst_0049 **18 of 840** (the v11 final LLM call dropped it), qst_0031
+  **0 of 300** on an earlier run. The cross-encoder ranks on title + full chunk text; a 240-char
+  excerpt is what made the v5-era cross-encoder screen fail.
+- Exact dense ranks of the 54 zero-recall gold chunks (original question vector, 2.5M chunks):
+  chunk ≤100: 8, ≤400: 16, ≤1600: 30, ≤4000: 40, ≤12000: 48; document level ≤100: 8, ≤400: 17,
+  ≤800: 23, ≤1600: 32, ≤4000: 40, ≤12000: 48.
+- IVFFlat probes=64 returns the gold document in the top-12000 for 45/54 rows (probes=128: 47/54):
+  ANN recall is a minor loss (3-5 rows), not the cause.
+- 26 rows that were correct in v3 are wrong in v11 (17 of them zero-recall): the v11 funnel lost
+  rows the simpler v3 shortlist (200 rank-major head + 100 original-dense + 100 HyDE-dense) kept.
+
+### 9.2 The answer stage hedges across near-duplicate sources
+
+- **16 full-recall wrong rows** all cite the gold document and then list several conflicting
+  candidates ("the question does not name a specific engagement..."), or lead with another
+  near-duplicate's value (qst_0087: 5 seconds from source [1] while the gold source [3] says 5
+  minutes). The judge requires the gold's specific value as the answer.
+- **71 correct-incomplete rows** (3.20 pts; project_related 28, semantic 14, completeness 9, basic
+  7, conflicting_info 5, constrained 6, miscellaneous 2; 45 have full recall) mostly answer from
+  other near-duplicate documents and miss the gold document's facts (qst_0047 omits "can reduce
+  position bias"; qst_0051 lists other docs' telemetry field names instead of the gold thread's
+  `route_decision`, `estimated_token_cost`, ...).
+- The source label shown to the answer model carries the store path and title but not the document
+  source type (`slack`, `gmail`, `linear`, ...): the questions often name the kind of document
+  ("the email thread", "the security team").
+
+### 9.3 Multi-gold rows
+
+44 rows have partial recall (93 gold documents missing in total; 32 correct but incomplete, 12
+wrong). `project_related` 25, `completeness` 13, `conflicting_info` 4, `constrained` 2. The
+multi-gold rows score combined 71.5 (93 rows).
+
+## 10. v12 design (same models: bge-m3, bge-reranker-v2-m3, Qwen4-35B-A3B-FP8)
+
+1. **Cross-encoder final selection (`STRATA_LLM_RERANK_FINAL_CE=true`).** The LLM screen over the
+   3000-document screen order stays (it is the only cheap route to documents past the head). Its
+   picks (≤240) plus the screen-order head are ranked by `bge-reranker-v2-m3` on each document's
+   representative chunk (title + full chunk text, the passage the chunk rerank already uses) and the
+   top `top_k` documents go on. No final LLM ordering call: it is the lossy, non-deterministic step
+   (saturated at 50 picks, no backfill) and costs 9-23k prompt tokens per question. A cross-encoder
+   failure falls back to the LLM call.
+2. **Wider original-dense head (`STRATA_LLM_RERANK_ORIG_DENSE_DOCS=400`).** The screen order takes
+   the original-question dense list's top 400 documents right after the rank-major head (before the
+   variant dense heads), and `STRATA_LLM_RERANK_FINAL_HEAD_DOCS=600` passes head 200 + dense 400 to
+   the cross-encoder (`STRATA_LLM_RERANK_FINAL_DOCS=800` cap). This covers the rows whose gold sits
+   at dense document rank 145-400 (3 of the 4 in-screen misses) and the 4 lost rows whose dense
+   rank is 145, 204, 316, 537.
+3. **Answer stage.** The source label gains the document source type (`… · slack · eng-security`);
+   the synthesis prompt gains a source-commitment rule (the question was written from one source:
+   match it by description, team/channel, title and wording and answer from it alone; do not list
+   other near-duplicate sources' figures; combine sources only when the question asks for all or a
+   list).
+4. **Cost.** Cross-encoder over ~840 documents ≈ 110 s of rerank-service time per question at
+   ~2.9k tok/s (measured); the screen (chat service) and the cross-encoder (text-inference
+   service) are different services. Expected full-run wall time ~14-16 h at concurrency 6.
+
+Configuration (bench stack): `STRATA_LLM_RERANK_FINAL_CE=true`,
+`STRATA_LLM_RERANK_ORIG_DENSE_DOCS=400`, `STRATA_LLM_RERANK_FINAL_HEAD_DOCS=600`,
+`STRATA_LLM_RERANK_FINAL_DOCS=800`, unchanged: `STRATA_CANDIDATE_MIN_RANK=true`,
+`STRATA_LLM_RERANK_LLM_SCREEN_DOCS=3000`, `STRATA_LLM_RERANK_BATCH_DOCS=500`,
+`STRATA_LLM_RERANK_SCREEN_PICK=40`, `STRATA_LLM_RERANK_SCREEN_CHARS=160`,
+`STRATA_LLM_RERANK_TITLE_CHARS=120`, `STRATA_LLM_RERANK_SCREEN_CONCURRENCY=3`,
+`STRATA_LLM_RERANK_SCREEN_MAX_TOKENS=300`, `STRATA_RERANK_BATCH_CONCURRENCY=1`,
+`STRATA_LLM_RERANK_FINAL_INCLUSIVE=true`, `STRATA_DOC_RERANK=false`, `STRATA_ASK_STRATEGY=single`,
+`STRATA_LEXICAL_STEM=true`, `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS=160000`.
+Request: `top_k=50`, `route_mode=flat`, `max_chunks_per_document=1`, `candidate_pool=12000`,
+`rerank_candidates=12000`, `expand`, `llm_rerank`, `research`, `graph`, `strategy=single`,
+`answer_mode=synthesis`, `cited_docs_only=true`, `max_tokens=2048`.
+
+Offline proof on the 14-row replay sample (cross-encoder over the 840-document shortlist =
+screen order top 600 + original dense top 400, title 120 + full chunk text, the engine's own
+representative chunk):
+
+| row | v11 replay outcome | dense doc rank | gold CE rank in the v12 shortlist |
+|---|---|---:|---:|
+| qst_0031 | recovered | 9 | 0 of 835 |
+| qst_0049 | recovered | 13 | 18 of 840 |
+| qst_0074 | lost (final LLM, chosen=50) | 537 | 20 of 826 |
+| qst_0093 | lost (not in screen) | 316 | 5 of 836 |
+| qst_0121 | lost (final LLM, chosen=1) | 145 | 0 of 860 |
+| qst_0136 | lost (final LLM, chosen=34) | 204 | 6 of 819 |
+| qst_0043 | lost (not in screen) | 1516 | not in shortlist |
+| qst_0138 | lost (final LLM, chosen=1) | 1195 | not in shortlist |
+
+4 of the 7 replay losses move into the cross-encoder top 50 (ranks 0-20); 11 of 14 replay rows
+would carry the gold document (79% vs 50% with the v11 funnel). The two rows still outside are
+dense document rank 1195 and 1516.
+
+Expected: the 7/14 replay-recovered zero-recall rows stay recovered under load (the CE ranking is
+deterministic) and 4 of the 7 replay losses are covered by the wider shortlist → zero-recall rows
+from 54 toward ~20-25 (+4 to +6 points); answer-stage commitment and labels +1 to +2; multi-gold
+recall +0.5 to +1. Target 90 remains the goal; the full 500-question run measures it.
+
+Config note: `STRATA_LLM_RERANK_FINAL_DOCS=1000` (cap: 240 picks + 600 head = 840 documents),
+`STRATA_LLM_RERANK_FINAL_HEAD_DOCS=600`, `STRATA_LLM_RERANK_ORIG_DENSE_DOCS=400`,
+`STRATA_LLM_RERANK_FINAL_CE=true`.
