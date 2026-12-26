@@ -189,11 +189,12 @@ pub const DOC_RERANK_MAX_DOCS: usize = 200;
 pub const DOC_RERANK_MAX_CHUNKS: usize = 64;
 
 /// Chunks of a shortlisted document that make up its cross-encoder passage
-/// (`STRATA_LLM_RERANK_FINAL_CE`): the chunks nearest the original question vector. Two covers
-/// the answering sentence when the document is longer than one chunk without doubling the
-/// screening cost (measured on the v12 zero-recall replays: the top-2 chunks scored 0.87-0.99
-/// against 0.44-0.59 for the single term-overlap chunk).
-const LLM_RERANK_CE_CHUNKS: usize = 2;
+/// (`STRATA_LLM_RERANK_FINAL_CE`): the chunk nearest the original question vector. One: the
+/// v13 pilot with two chunks halved the cross-encoder throughput for one recovered row
+/// (`qst_0091`, whose nearest chunk alone scores 0.97 against 0.59 for its term-overlap chunk)
+/// and `qst_0110` stayed unchosen even at 0.87, so the second chunk doubled the full-run
+/// cross-encoder time for no measured recall.
+const LLM_RERANK_CE_CHUNKS: usize = 1;
 
 /// Cross-encoder screening of the candidate documents before the listwise LLM selector
 /// (`STRATA_LLM_RERANK_SCREEN_DOCS`, default 0 = off, the pre-existing retrieval-order shortlist).
