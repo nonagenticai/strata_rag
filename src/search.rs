@@ -1578,6 +1578,11 @@ pub async fn search_groups_ef_with_pool(
         }
         // Order the selected documents by their best cross-encoder score; the selector's order
         // breaks ties. Without rerank scores the selector order is kept (dense order breaks ties).
+        // With the cross-encoder final selection (`llm_final_ce`) the selector order IS a
+        // cross-encoder ranking of the documents' two nearest chunks, which sees the answering
+        // chunk the single candidate chunk can miss: measured on qst_0091 (v13 pilot), the CE
+        // ranked the gold document first of the 540-document shortlist and the candidate-chunk
+        // rerank then demoted it to rank 12 of the 50 returned documents. Keep the CE order.
         let mut doc_best: Vec<(Uuid, f32, f32)> = chosen_docs
             .iter()
             .filter_map(|idxs| {
@@ -1593,7 +1598,9 @@ pub async fn search_groups_ef_with_pool(
                 Some((doc_id, best_rerank, best_dense))
             })
             .collect();
-        doc_best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+        if !screen.llm_final_ce {
+            doc_best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+        }
         let mut ordered: Vec<ScoredChunk> = Vec::with_capacity(doc_best.len());
         for (doc_id, _, _) in doc_best {
             if let Some(idxs) = chosen_docs.iter().find(|idxs| {
