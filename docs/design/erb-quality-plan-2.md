@@ -87,7 +87,7 @@ the shortlist on 20 rows, in the final 50 on 15.
 ### 2.5 The harness cannot tell "not retrieved" from "retrieved but not cited"
 
 `run.py` writes `n_gold_retrieved` after `cited_docs_only` has filtered `results` to the chunks
-the answer cited (`eval/enterpriserag/run.py:739-757`). A row whose gold document was in the
+the answer cited (`eval/enterpriserag/run.py:739-754`). A row whose gold document was in the
 top-50 but not cited is recorded as zero-recall. Every zero-recall number in this campaign —
 and in #189 — mixes the two. Record the pre-filter recall beside the cited recall.
 
