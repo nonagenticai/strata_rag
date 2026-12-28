@@ -1,0 +1,72 @@
+{
+ "date": "2026-12-28",
+ "purpose": "Answer-stage measurement on real prompts: the documents the v11 full run cited for each dev120 question (avg 6.9 docs, 160k-char context cap), rendered as the server synthesis prompt, v11 prompt with STRATA_ASK_VERIFY off / additive / supplement.",
+ "rows": "data/dev120.jsonl (120 questions; the frozen stratified dev set of data/dev120.manifest.json)",
+ "method": "replay_answer.py --snapshot /private/tmp/ans_dev120_snapshot.jsonl --prompt v11 --verify <off|additive|supplement>, chat Qwen4-35B-A3B-FP8 local-llm via ir-proxy -> inference-router (temperature 0.0, max_tokens 2048, thinking off), official ERB scorer (--no-correction --skip-citation-stripping, judge local-llm via judge_shim.py). Snapshot built from the v11 run's cited documents (results/2026-12-26-v11/full-500).",
+ "result": {
+  "v11_off": {
+   "combined": 58.15,
+   "correctness_pct": 63.33,
+   "completeness_pct": 69.49
+  },
+  "additive": {
+   "combined": 57.83,
+   "correctness_pct": 63.33,
+   "completeness_pct": 68.19,
+   "paired_vs_v11": "22 W / 15 L / 83 T"
+  },
+  "supplement": {
+   "combined": 61.74,
+   "correctness_pct": 67.5,
+   "completeness_pct": 70.81,
+   "paired_vs_v11": "19 W / 10 L / 91 T",
+   "paired_vs_additive": "18 W / 16 L / 86 T"
+  }
+ },
+ "per_bucket_combined": {
+  "zero_recall_wrong": {
+   "n": 30,
+   "v11": 0.0,
+   "additive": 1.33,
+   "supplement": 4.44
+  },
+  "full_recall_wrong": {
+   "n": 16,
+   "v11": 55.88,
+   "additive": 52.6,
+   "supplement": 52.08
+  },
+  "full_incomplete": {
+   "n": 20,
+   "v11": 94.98,
+   "additive": 86.59,
+   "supplement": 89.05
+  },
+  "partial_recall": {
+   "n": 20,
+   "v11": 58.84,
+   "additive": 65.49,
+   "supplement": 74.03
+  },
+  "control": {
+   "n": 20,
+   "v11": 92.92,
+   "additive": 95.0,
+   "supplement": 99.58
+  },
+  "no_gold": {
+   "n": 10,
+   "v11": 100.0,
+   "additive": 90.0,
+   "supplement": 100.0
+  },
+  "zero_recall_correct": {
+   "n": 4,
+   "v11": 37.18,
+   "additive": 54.17,
+   "supplement": 47.12
+  }
+ },
+ "recommendation": "STRATA_ASK_VERIFY=supplement for the full benchmark run: best on real prompts (+3.59 vs v11) and lifts the weak buckets (partial_recall +15.2, control +6.7); additive is the best gold-only oracle number (97.37 vs 97.14, within judge noise) but is -0.32 on real prompts.",
+ "note": "Low absolute numbers because the snapshot holds only the documents the v11 run cited, not the full 50-document prompt; gold is missing on many dev rows. The gold-only oracle ceiling is in results/2026-12-28-oracle470."
+}
