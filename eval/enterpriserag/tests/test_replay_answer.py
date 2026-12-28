@@ -68,6 +68,28 @@ def test_prompt_variants_match_the_server_source() -> None:
     assert literal in prompts.PROMPTS.values()
 
 
+def _extract_ask_rs_const(name: str) -> str | None:
+    if not ASK_RS.is_file():
+        return None
+    src = ASK_RS.read_text(encoding="utf-8")
+    m = re.search(rf'const {name}: &str = "(.*?)";\n', src, re.S)
+    if not m:
+        return None
+    return re.sub(r"\\\n\s*", "", m.group(1))
+
+
+def test_verify_prompts_match_the_server_source() -> None:
+    """The server's additive and supplement verify prompts equal the replay variants."""
+    additive = _extract_ask_rs_const("VERIFY_ADDITIVE_PROMPT")
+    supplement = _extract_ask_rs_const("VERIFY_SUPPLEMENT_PROMPT")
+    if additive is None or supplement is None:
+        pytest.skip("src/ask.rs not available in this checkout")
+    assert additive == prompts.VERIFY_ADDITIVE_PROMPT
+    assert supplement == prompts.VERIFY_SUPPLEMENT_PROMPT
+    assert additive == prompts.VERIFY_PROMPTS["additive"]
+    assert supplement == prompts.VERIFY_PROMPTS["supplement"]
+
+
 def test_v11_prompt_lacks_the_v13_clauses_and_v16_has_them() -> None:
     assert "the sources are numbered in relevance order" not in prompts.SYNTHESIS_V11
     assert "answer from that source alone" not in prompts.SYNTHESIS_V11
