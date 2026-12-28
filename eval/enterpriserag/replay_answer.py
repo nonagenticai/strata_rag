@@ -434,15 +434,25 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
 
         tasks = [asyncio.create_task(one(q)) for q in remaining]
         n_done = len(done)
-        for fut in asyncio.as_completed(tasks):
-            out = await fut
-            qid = out["answer"]["question_id"]
-            results[qid] = out
-            n_done += 1
-            log(
-                f"{n_done}/{len(questions)} {qid} "
-                f"chars={out['replay'].get('answer_chars')} err={'error' in out['replay']}"
-            )
+        # Rows are appended as they complete: an interrupted run keeps every finished question
+        # and --resume picks up from there. The final pass rewrites both files in question order.
+        with (
+            answers_path.open("a", encoding="utf-8") as af,
+            replay_path.open("a", encoding="utf-8") as rf,
+        ):
+            for fut in asyncio.as_completed(tasks):
+                out = await fut
+                qid = out["answer"]["question_id"]
+                results[qid] = out
+                af.write(json.dumps(out["answer"], ensure_ascii=False) + "\n")
+                rf.write(json.dumps(out["replay"], ensure_ascii=False) + "\n")
+                af.flush()
+                rf.flush()
+                n_done += 1
+                log(
+                    f"{n_done}/{len(questions)} {qid} "
+                    f"chars={out['replay'].get('answer_chars')} err={'error' in out['replay']}"
+                )
 
     ordered = [results[q.question_id] for q in questions if q.question_id in results]
     with (

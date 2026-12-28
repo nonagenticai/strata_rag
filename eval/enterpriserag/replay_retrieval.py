@@ -268,14 +268,22 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         traces = parse_selector_log(args.server_log)
         log(f"selector log: {len(traces)} question(s) traced")
 
-    # Previous rows for --resume.
+    # Previous rows for --resume: the last row per question (a retried error row wins over the
+    # error). Rows are appended as they complete, so an interrupted run loses nothing.
     done: dict[str, dict[str, Any]] = {}
+    extra_rows: list[dict[str, Any]] = []
+    selected_ids = {q.question_id for q in questions}
     if args.resume and results_path.is_file():
         for line in results_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                row = json.loads(line)
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            qid = row.get("question_id")
+            if qid in selected_ids:
                 if "error" not in row:
-                    done[row["question_id"]] = row
+                    done[qid] = row
+            else:
+                extra_rows.append(row)
     remaining = [q for q in questions if q.question_id not in done]
 
     corpus: PgCorpus | None = None
@@ -396,18 +404,25 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
 
         tasks = [asyncio.create_task(one(q)) for q in remaining]
         n_done = len(done)
-        for fut in asyncio.as_completed(tasks):
-            row = await fut
-            rows[row["question_id"]] = row
-            n_done += 1
-            log(
-                f"{n_done}/{len(questions)} {row['question_id']} "
-                f"recall={row.get('doc_recall')} err={'error' in row}"
-            )
+        # Rows are appended as they complete: an interrupted run keeps every finished question
+        # and --resume picks up from there. The final pass rewrites the file in question order.
+        with results_path.open("a", encoding="utf-8") as append_fh:
+            for fut in asyncio.as_completed(tasks):
+                row = await fut
+                rows[row["question_id"]] = row
+                append_fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                append_fh.flush()
+                n_done += 1
+                log(
+                    f"{n_done}/{len(questions)} {row['question_id']} "
+                    f"recall={row.get('doc_recall')} err={'error' in row}"
+                )
 
     ordered = [rows[q.question_id] for q in questions if q.question_id in rows]
     with results_path.open("w", encoding="utf-8") as fh:
         for row in ordered:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        for row in extra_rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     # Funnel: gold position at each logged stage (shortlist / chosen / screen top) when the log
