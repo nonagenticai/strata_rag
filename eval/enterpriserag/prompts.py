@@ -260,6 +260,21 @@ VERIFY_SUPPLEMENT_PROMPT = (
     "If the draft already states every relevant fact, reply with exactly: NONE"
 )
 
+# v20 — v11 plus the source-commitment rule WITHOUT the v13 clauses' false ordering claim: when
+# several near-duplicate sources disagree, answer from the single source whose specifics match
+# the question and do not hedge; combine sources only for all/every/list questions. Targets the
+# v11 full-recall-wrong rows on real prompts (hedging across near-duplicates).
+COMMITMENT_ADDITION = (
+    " When several sources describe the same thing with different figures, the question was "
+    "written from one of them: identify the single source whose named entity, date, numbers and "
+    "wording match the question's description in all its specifics and answer with that "
+    "source's values; do not list the other sources' values as alternatives or hedge between "
+    "them. Only when the question asks for all, every or a list across sources do you combine "
+    "items from several sources."
+)
+
+SYNTHESIS_V20 = SYNTHESIS_V11 + COMMITMENT_ADDITION
+
 VERIFY_PROMPTS: dict[str, str] = {
     "strict": VERIFY_SYSTEM_PROMPT,
     "additive": VERIFY_ADDITIVE_PROMPT,
@@ -272,6 +287,7 @@ PROMPTS: dict[str, str] = {
     "v17": SYNTHESIS_V17,
     "v18": SYNTHESIS_V18,
     "v19": SYNTHESIS_V19,
+    "v20": SYNTHESIS_V20,
 }
 
 
