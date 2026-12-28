@@ -616,13 +616,28 @@ const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
 const SHORT_ANSWER_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `STRATA_ASK_VERIFY` (default false): after a synthesis answer is generated, one bounded chat
+/// `STRATA_ASK_VERIFY=additive`: after a synthesis answer is generated, one bounded chat call
+/// rewrites the draft with the facts from the numbered sources that answer part of the question
+/// and are missing from it (`refine_additive_answer`). The reply replaces the draft. This is the
+/// pass measured on the 2026-12-28 oracle470 (eval `replay_answer.py --verify additive`,
+/// combined 96.6 -> 97.37): it finds more missing facts than the supplement pass but rewrites
+/// the draft (24 already-complete rows regressed). The text mirrors `VERIFY_ADDITIVE_PROMPT` in
+/// `eval/enterpriserag/prompts.py`.
+const VERIFY_ADDITIVE_PROMPT: &str = "You are given numbered sources, a question and a draft answer. Your job is only to make the draft answer \
+complete: find every specific fact in the sources that answers any part of the question and is missing from \
+the draft — exact values, units, names, identifiers, dates, thresholds, conditions, exceptions, earlier or \
+superseded values, setup and context details, and next steps or support instructions — and add it to the \
+answer in a clear sentence with its [n] citation. Keep the draft answer and its commitments unchanged; do \
+not remove facts, do not contradict the draft, do not refuse and do not hedge. Output only the final \
+complete answer, leading with the direct answer.";
+
+/// `STRATA_ASK_VERIFY=supplement`: after a synthesis answer is generated, one bounded chat
 /// call lists the facts from the numbered sources that answer part of the question and are
 /// missing from the draft (`refine_supplement_answer`); only those lines are appended to the
 /// draft, so the draft's own commitments, counts and wording are never rewritten. The additive
-/// rewrite pass measured on the 2026-12-28 oracle470 (`replay_answer.py --verify additive`)
-/// lifted combined 96.6 -> 97.37 but broke 24 already-complete rows (a correct count changed, a
-/// policy conclusion flipped, the pass narrated its check); this pass can only add. The text
+/// rewrite pass (above) lifted oracle470 combined 96.6 -> 97.37 but broke 24 already-complete
+/// rows (a correct count changed, a policy conclusion flipped, the pass narrated its check);
+/// this pass can only add (oracle470 97.14, real-prompt dev120 +4.05 combined). The text
 /// mirrors `VERIFY_SUPPLEMENT_PROMPT` in `eval/enterpriserag/prompts.py`.
 const VERIFY_SUPPLEMENT_PROMPT: &str = "You are given numbered sources, a question and a draft answer. Your job is only to make the draft answer \
 complete: find every specific fact in the sources that answers any part of the question and is missing from \
@@ -643,6 +658,40 @@ exactly: NONE";
 
 /// Wall-clock bound on the supplement verification call; a timeout keeps the draft answer.
 const SUPPLEMENT_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// `STRATA_ASK_VERIFY` (default `off`): the answer-stage verification pass run after a synthesis
+/// answer is generated. `off` keeps the single-pass answer; `supplement` appends only the missing
+/// facts the verify call lists (`refine_supplement_answer`); `additive` replaces the draft with
+/// the rewritten answer the verify call returns (`refine_additive_answer`). `true` is accepted as
+/// `supplement` for the boolean flag it replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskVerify {
+    #[default]
+    Off,
+    Additive,
+    Supplement,
+}
+
+impl AskVerify {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") | Some("false") => Ok(Self::Off),
+            Some("additive") => Ok(Self::Additive),
+            Some("supplement") | Some("true") => Ok(Self::Supplement),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "STRATA_ASK_VERIFY must be off, additive or supplement; got {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Additive => "additive",
+            Self::Supplement => "supplement",
+        }
+    }
+}
 
 /// Strip bracketed citation markers such as `[1]`, `[2, 5]` and `[G1]` from a span.
 fn strip_citation_markers_for_span(text: &str) -> String {
@@ -1015,6 +1064,54 @@ pub async fn refine_supplement_answer(
     match span {
         Some(span) => format!("{merged}\nShort answer: {span}"),
         None => merged,
+    }
+}
+
+/// Additive verification (`STRATA_ASK_VERIFY=additive`): one bounded chat call over the same
+/// numbered `sources` and the draft answer returns the complete answer with the missing facts
+/// added; the reply replaces the draft. Fail-soft: a failed, timed-out or blank reply keeps
+/// `raw_answer` unchanged.
+pub async fn refine_additive_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &str,
+    max_tokens: u32,
+) -> String {
+    let (body, span) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return raw_answer.to_string();
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: VERIFY_ADDITIVE_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("{sources}Question: {question}\n\nDraft answer:\n{body}\n"),
+        },
+    ];
+    let reply =
+        tokio::time::timeout(SUPPLEMENT_VERIFY_TIMEOUT, inf.chat(&messages, max_tokens)).await;
+    let reply = match reply {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "additive verification failed; keeping the draft answer");
+            return raw_answer.to_string();
+        }
+        Err(_) => {
+            tracing::warn!("additive verification timed out; keeping the draft answer");
+            return raw_answer.to_string();
+        }
+    };
+    let text = reply.trim();
+    if text.is_empty() {
+        return raw_answer.to_string();
+    }
+    match span {
+        Some(span) => format!("{text}\nShort answer: {span}"),
+        None => text.to_string(),
     }
 }
 
@@ -1507,7 +1604,18 @@ impl Engine {
                 let sources = source_block(&prepared.resp.results);
                 refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await
             }
-            AnswerMode::Synthesis if self.cfg.ask_verify => {
+            AnswerMode::Synthesis if self.cfg.ask_verify == AskVerify::Additive => {
+                let sources = source_block(&prepared.resp.results);
+                refine_additive_answer(
+                    &prepared.inf,
+                    &prepared.question,
+                    &answer,
+                    &sources,
+                    prepared.max_tokens,
+                )
+                .await
+            }
+            AnswerMode::Synthesis if self.cfg.ask_verify == AskVerify::Supplement => {
                 let sources = source_block(&prepared.resp.results);
                 refine_supplement_answer(
                     &prepared.inf,
@@ -2280,6 +2388,41 @@ mod tests {
             "an ampersand stays an ampersand",
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}");
+        }
+    }
+
+    #[test]
+    fn ask_verify_parses_the_three_modes() {
+        assert_eq!(AskVerify::parse(None).unwrap(), AskVerify::Off);
+        assert_eq!(AskVerify::parse(Some("off")).unwrap(), AskVerify::Off);
+        assert_eq!(AskVerify::parse(Some("false")).unwrap(), AskVerify::Off);
+        assert_eq!(
+            AskVerify::parse(Some("additive")).unwrap(),
+            AskVerify::Additive
+        );
+        assert_eq!(
+            AskVerify::parse(Some("supplement")).unwrap(),
+            AskVerify::Supplement
+        );
+        assert_eq!(
+            AskVerify::parse(Some("true")).unwrap(),
+            AskVerify::Supplement
+        );
+        assert!(AskVerify::parse(Some("maybe")).is_err());
+        assert_eq!(AskVerify::Additive.as_str(), "additive");
+    }
+
+    #[test]
+    fn additive_prompt_states_the_rewrite_contract() {
+        for needle in [
+            "find every specific fact in the sources",
+            "Keep the draft answer and its commitments unchanged",
+            "Output only the final complete answer",
+        ] {
+            assert!(
+                VERIFY_ADDITIVE_PROMPT.contains(needle),
+                "missing {needle:?}"
+            );
         }
     }
 

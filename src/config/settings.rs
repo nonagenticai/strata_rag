@@ -193,11 +193,11 @@ pub struct Config {
     /// extracts the minimal short-answer span from the prose answer
     /// (`crate::ask::refine_short_answer`); the prose body is always kept.
     pub short_answer_extract: bool,
-    /// `STRATA_ASK_VERIFY` (default false): after a synthesis answer is generated, one bounded
-    /// chat call lists the facts from the numbered sources that answer part of the question and
-    /// are missing from the draft; only those lines are appended to the draft
-    /// (`crate::ask::refine_supplement_answer`), so the draft's own commitments are kept.
-    pub ask_verify: bool,
+    /// `STRATA_ASK_VERIFY` (default off): the answer-stage verification pass after a synthesis
+    /// answer is generated — `supplement` appends only the facts the draft is missing
+    /// (`crate::ask::refine_supplement_answer`), `additive` replaces the draft with the rewritten
+    /// complete answer (`crate::ask::refine_additive_answer`).
+    pub ask_verify: crate::ask::AskVerify,
     /// `STRATA_LLM_RERANK_SCREEN_DOCS` (default 0 = off): when above 0 and a request sets
     /// `llm_rerank`, the first this-many candidate documents (retrieval order) are scored by the
     /// rerank provider on a short passage (title + evidence excerpt) before the listwise LLM
@@ -524,7 +524,8 @@ impl Config {
                 &crate::search::DOC_RERANK_DEFAULT_CHUNKS.to_string(),
             )?,
             short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
-            ask_verify: parse(env, "STRATA_ASK_VERIFY", "false")?,
+            ask_verify: crate::ask::AskVerify::parse(get(env, "STRATA_ASK_VERIFY"))
+                .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
             llm_rerank_screen_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DOCS", "0")?,
             llm_rerank_shortlist_docs: parse(
                 env,
