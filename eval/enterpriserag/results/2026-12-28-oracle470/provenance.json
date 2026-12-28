@@ -34,6 +34,25 @@
     "miscellaneous": 97.5
    },
    "on_the_50_zero_recall_rows": 98.0
+  },
+  "v11_prompt_plus_supplement_verify": {
+   "combined": 97.14,
+   "correctness_pct": 99.15,
+   "completeness_pct": 97.66,
+   "wrong_rows": 4,
+   "incomplete_rows": 46,
+   "per_type": {
+    "basic": 98.63,
+    "semantic": 97.79,
+    "intra_document_reasoning": 100.0,
+    "project_related": 90.48,
+    "constrained": 98.06,
+    "conflicting_info": 93.54,
+    "completeness": 89.49,
+    "miscellaneous": 97.5
+   },
+   "paired_vs_additive": "23 W / 24 L / 423 T",
+   "mechanism": "server-side STRATA_ASK_VERIFY=supplement pass (replay_answer.py --verify supplement): a second chat pass appends only missing facts as bullets; the draft is never rewritten"
   }
  },
  "per_type_v11": {
@@ -64,5 +83,6 @@
   "v19": 95.75,
   "v17_plus_verify_pass": 94.83
  },
- "note": "document_ids in the oracle answers are the cited gold dsids (fallback: all gold dsids); recall is not the measurement here."
+ "note": "document_ids in the oracle answers are the cited gold dsids (fallback: all gold dsids); recall is not the measurement here.",
+ "judge_noise_note": "Re-running the same prompt flips about 3.6% of rows (6 of 195 verify-NONE rows moved >20 points in a re-run); single-run oracle470 differences of +-0.3-0.5 are within noise. The additive (97.37) vs supplement (97.14) gap is within noise; the real-prompt dev120 comparison (results/2026-12-28-dev120-answer) favours supplement (+3.59 vs v11; additive -0.32)."
 }

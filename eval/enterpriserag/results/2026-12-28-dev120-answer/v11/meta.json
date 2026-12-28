@@ -1,0 +1,24 @@
+{
+  "started_at": "2026-12-28T13:33:56.467655+00:00",
+  "finished_at": "2026-12-28T13:45:30.729892+00:00",
+  "questions": "/Users/georgedekker/Movies/nonagenticai/strata_rag/.worktrees/answer-ceiling/eval/enterpriserag/data/questions.jsonl",
+  "n_questions": 120,
+  "n_errors": 0,
+  "prompt": "v11",
+  "prompt_sha256": "5e91e0db7c4f4e336e78738c391b9793df6114b13345ddbe1f289b7e5bcda5a1",
+  "prompt_chars": 3813,
+  "snapshot": {
+    "mode": "snapshot",
+    "snapshot": "/private/tmp/ans_dev120_snapshot.jsonl"
+  },
+  "chat_url": "http://127.0.0.1:18099/v1",
+  "model": "local-llm",
+  "max_tokens": 2048,
+  "temperature": 0.0,
+  "enable_reasoning": false,
+  "verify": false,
+  "context_max_chars": 160000,
+  "concurrency": 6,
+  "retries": 3,
+  "tenant": null
+}
