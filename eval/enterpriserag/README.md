@@ -22,9 +22,15 @@ reimplemented here.
 | `fetch_questions.py` | deterministic download from the pinned commit, sha256-verified; `--extra` also fetches `extra_questions.jsonl` |
 | `corpus.py` | streaming corpus loaders (parquet, ERB zip, ERB clone JSON layout) + gold-doc filtering |
 | `strata_client.py` | httpx client, ingest with `source_id = dsid`, `results[].source_id` → dsid mapping |
-| `run.py` | ingest + ask/query runner; writes `answers.jsonl`, `results.jsonl`, `meta.json`, checkpoint |
+| `run.py` | ingest + ask/query runner; writes `answers.jsonl`, `results.jsonl`, `meta.json`, checkpoint; retries transient ask failures and records pre-filter recall |
 | `score.py` | invokes ERB's `metrics_based_eval` subprocess and summarises `score.json` |
 | `judge_shim.py` | local Anthropic-Messages bridge so ERB's judge runs on the estate's inference-router OpenAI-compatible endpoint with no external key |
+| `devset.py` | freezes the fixed stratified dev set (`data/dev120.jsonl` + `data/dev120.manifest.json`) from the v11 scored run |
+| `paired.py` | paired per-question W/L/T + mean delta of two `score.json` runs, overall and per dev-set bucket |
+| `prompts.py` | the server's synthesis system prompt as fixed variants (`v11`, `v16`) for answer-only replays |
+| `snapshot.py` | retrieval snapshot format, the server's prompt rendering (`Sources:` block, labels, context budget), answer post-processing, bench-Postgres gold lookup |
+| `replay_answer.py` | answer-only replay: snapshot (or gold documents) → prompt variant → chat → ERB answers; `--gold-only` measures the answer-stage ceiling |
+| `replay_retrieval.py` | retrieval-only replay (`POST /api/query`) + the selector funnel (shortlist/chosen positions) parsed from the server's `strata::selector` debug log |
 | `tests/` | offline pytest suite (respx + tmp_path; no network, no real ERB checkout) |
 
 ## Question categories
@@ -194,8 +200,14 @@ refuses to start if the store already exists unless `--reuse-store`.
   timings (`latency_ms_e2e`, `latency_ms_query`, `latency_ms_generate`, `timings_ms`),
   `n_results`, `n_documents_retrieved`, `n_gold`, `n_gold_retrieved`, `doc_recall` (null when no
   gold docs), `invalid_extra_docs` (null when no gold docs), `answer_chars`, `n_citations`,
-  routing counts. Failed questions are preserved as rows with `error`; never dropped. After
-  scoring, each row also carries ERB's per-question numeric scores (`erb_answer_correct`,
+  routing counts, `attempts` (ask/query attempts made; retries of transient 502/503/504 and
+  transport errors, `--retries 3` with `--retry-backoff 5,20,60`), `stage_errors` (retried
+  attempts and server-reported degradations such as `expansion_fallback: …`), and — beside the
+  cited recall — the pre-citation-filter recall (`doc_recall_retrieved`,
+  `n_gold_retrieved_prefilter`, `invalid_extra_docs_prefilter`,
+  `n_documents_retrieved_prefilter`), so "not retrieved" and "retrieved but not cited" are never
+  conflated. Failed questions are preserved as rows with `error` and `error_kind`; never dropped.
+  After scoring, each row also carries ERB's per-question numeric scores (`erb_answer_correct`,
   `erb_completeness_pct`, `erb_combined` = completeness if correct else 0, plus recall/extra
   when present) — no judge text.
 - `meta.json` — config, store id/name, ingest stats (created/existing/resumed/collisions/seconds),
@@ -214,6 +226,38 @@ uv run python judge_controls.py --erb-repo ~/src/EnterpriseRAG-Bench --out runs/
 
 Bounds: positive ≥ n−2 correct, negative ≤ 2, citation-only 0; `--repeat` rescores the positive
 arm and reports per-question agreement (judge drift). Exit 3 if positive or negative fails.
+
+## Measurement loop: dev set, replays, paired comparison
+
+A full 500-question run takes 13–20 h, so quality experiments are judged on a fixed 120-question
+dev set with cheap replays first; a full run is the final proof only
+(`docs/design/erb-quality-plan-2.md` §3).
+
+- **Dev set** — `data/dev120.jsonl` (with `data/dev120.manifest.json`) is a deterministic
+  stratified sample of the v11 scored rows: 30 zero-recall wrong, 16 full-recall wrong, 20
+  full-recall incomplete, 20 partial recall, 20 controls, 10 no-gold, 4 zero-recall correct.
+  Regenerate with `uv run python devset.py` (fixed seed; the other 380 rows are the holdout).
+  `run.py --data data/dev120.jsonl` asks exactly those questions.
+- **Paired comparison** — `paired.py` compares two `score.json` files per question (W/L/T and
+  mean delta of combined/correct/completeness/recall), overall and per dev-set bucket:
+  `uv run python paired.py --candidate runs/pilot/score.json --manifest data/dev120.manifest.json`.
+- **Answer-only replay** — `replay_answer.py` renders the server's exact synthesis prompt
+  (`prompts.py` + `snapshot.py`) from a recorded snapshot and calls the chat model directly, so
+  prompt/source-selection variants are measured in minutes without rebuilding the server:
+  `uv run python replay_answer.py --snapshot runs/retrieval/snapshot.jsonl --prompt v11 --out runs/answer_pilot`.
+  `--gold-only` is the oracle: the gold document(s) as the only source, fetched from the bench
+  corpus Postgres (`psql`; `PGPASSWORD` from the environment) — it measures the answer-stage
+  ceiling of a bucket. `--prompt` picks a variant from `prompts.py` (`v11`, `v16`) or
+  `--system-prompt-file FILE`. The chat call goes to `--chat-url` (default
+  `http://127.0.0.1:18099/v1`, the bench stack's ir-proxy tunnel) with the bearer token from
+  `--token-file`/`--token-key` (default `~/.config/strata-rag/licenses.env`, `VLLM_LICENSE_TOKEN`).
+  Score the output with `score.py` + `judge_shim.py` as for a full run.
+- **Retrieval-only replay** — `replay_retrieval.py` runs `POST /api/query` with the benchmark's
+  request knobs and records the gold document's position in the returned top-k
+  (`gold_positions`). With `--server-log FILE` (the bench server's stdout captured while the
+  replay ran, `RUST_LOG=strata::selector=debug`) it parses the selector debug lines and records
+  the gold position in the LLM selector's `shortlist` and `chosen` lists (`funnel.jsonl`), and
+  `--snapshot-out FILE` writes the answer-prompt snapshot for `replay_answer.py`.
 
 ## Scoring without an external provider key
 

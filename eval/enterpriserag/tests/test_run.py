@@ -281,17 +281,21 @@ def test_error_rows_are_preserved_in_both_outputs(tmp_path: Path) -> None:
         _ingest_recorder(mock)
         ask_handler, _ = _ask_responder(rows, fail_on_call=2)
         mock.post("/api/ask").mock(side_effect=ask_handler)
-        assert run.main(_args(data, corpus, out, "--ingest", "gold")) == 0
+        # --retries 0: a single 502 is the error row here (the retry contract is tested below).
+        assert run.main(_args(data, corpus, out, "--ingest", "gold", "--retries", "0")) == 0
         assert delete.call_count == 1
     results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
     assert len(results) == 2
     errs = [r for r in results if "error" in r]
     assert len(errs) == 1 and "HTTP 502" in errs[0]["error"]
+    assert errs[0]["error_kind"] == "http_502_upstream_unavailable"
+    assert errs[0]["attempts"] == 1
     answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
     assert len(answers) == 2
     assert {a["question_id"] for a in answers} == {r["question_id"] for r in rows}
     meta = json.loads((out / "meta.json").read_text())
     assert meta["n_errors"] == 1 and meta["n_rows"] == 2
+    assert meta["retries"] == 0
 
 
 def test_corpus_ingest_sends_every_document(tmp_path: Path) -> None:
@@ -1196,3 +1200,231 @@ def test_leaf_manifest_assigns_documents_and_validates_rows(tmp_path: Path) -> N
     bad.write_text('{"dsid":"x"}\n')
     with pytest.raises(RuntimeError, match="needs dsid, router, leaf"):
         _asyncio.run(run.TreeSharder.build(FakeClient(), "root-id", 10, bad))
+
+
+def _retry_ask_handler(
+    rows: list[dict[str, Any]],
+    fail: dict[str, int | str],
+) -> tuple[Any, dict[str, int]]:
+    """Ask responder whose first ``fail[question]`` attempts fail (HTTP status or "timeout")."""
+    by_question = {r["question"]: r for r in rows}
+    calls: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        q = by_question[body["query"]]
+        n = calls.get(q["question_id"], 0) + 1
+        calls[q["question_id"]] = n
+        mode = fail.get(q["question_id"], 0)
+        failures = int(mode) if mode != "timeout" else 1
+        if n <= failures:
+            if mode == "timeout":
+                raise httpx.ReadTimeout("read timed out", request=request)
+            status = 503 if n == 1 else 502
+            return httpx.Response(status, json={"error": {"code": "generation_unavailable"}})
+        return httpx.Response(
+            200,
+            json={
+                "answer": f"Answer for {q['question_id']} [1].",
+                "citations": ["c1"],
+                "results": [
+                    {
+                        "chunk_id": "c1",
+                        "document_id": "doc-1",
+                        "source_id": q["expected_doc_ids"][0],
+                        "text": "text",
+                    }
+                ],
+                "routing": {"leaves": [STORE], "laya_consulted": False},
+                "strategy": "single",
+                "timings_ms": {"total": 7, "generate": 40},
+            },
+        )
+
+    return handler, calls
+
+
+def test_transient_503_is_retried_and_recorded_on_the_row(tmp_path: Path) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, [d for r in rows for d in r["expected_doc_ids"]])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        handler, calls = _retry_ask_handler(rows, {rows[0]["question_id"]: 1})
+        mock.post("/api/ask").mock(side_effect=handler)
+        rc = run.main(_args(data, corpus, out, "--ingest", "gold", "--retry-backoff", "0,0,0"))
+    assert rc == 0
+    results = {
+        r["question_id"]: r
+        for r in (json.loads(x) for x in (out / "results.jsonl").read_text().splitlines())
+    }
+    first = results[rows[0]["question_id"]]
+    assert first["attempts"] == 2
+    assert first["stage_errors"] == ["attempt 1: http_503_generation_unavailable"]
+    assert "error" not in first
+    assert results[rows[1]["question_id"]]["attempts"] == 1
+    assert results[rows[1]["question_id"]]["stage_errors"] == []
+    assert calls[rows[0]["question_id"]] == 2
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["n_errors"] == 0 and meta["retry_backoff"] == "0,0,0"
+
+
+def test_read_timeout_is_retried(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        handler, calls = _retry_ask_handler(rows, {rows[0]["question_id"]: "timeout"})
+        mock.post("/api/ask").mock(side_effect=handler)
+        assert (
+            run.main(_args(data, corpus, out, "--ingest", "gold", "--retry-backoff", "0,0,0")) == 0
+        )
+    row = json.loads((out / "results.jsonl").read_text())
+    assert row["attempts"] == 2
+    assert row["stage_errors"] == ["attempt 1: timeout"]
+    assert calls[rows[0]["question_id"]] == 2
+
+
+def test_retries_exhausted_records_error_kind_and_attempts(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        handler, calls = _retry_ask_handler(rows, {rows[0]["question_id"]: 5})
+        mock.post("/api/ask").mock(side_effect=handler)
+        assert (
+            run.main(
+                _args(
+                    data,
+                    corpus,
+                    out,
+                    "--ingest",
+                    "gold",
+                    "--retries",
+                    "1",
+                    "--retry-backoff",
+                    "0,0",
+                )
+            )
+            == 0
+        )
+    row = json.loads((out / "results.jsonl").read_text())
+    assert "error" in row and "HTTP 502" in row["error"]
+    assert row["attempts"] == 2
+    assert row["error_kind"] == "http_502_generation_unavailable"
+    assert row["stage_errors"] == ["attempt 1: http_503_generation_unavailable"]
+    assert calls[rows[0]["question_id"]] == 2
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["n_errors"] == 1
+
+
+def test_non_transient_http_error_is_not_retried(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        mock.post("/api/ask").respond(422, json={"error": {"code": "invalid_input"}})
+        assert (
+            run.main(_args(data, corpus, out, "--ingest", "gold", "--retry-backoff", "0,0,0")) == 0
+        )
+    row = json.loads((out / "results.jsonl").read_text())
+    assert row["attempts"] == 1
+    assert row["error_kind"] == "http_422_invalid_input"
+    assert row["stage_errors"] == []
+
+
+def test_response_expansion_fallback_is_recorded_in_stage_errors(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        handler, _ = _retry_ask_handler(rows, {})
+        base = handler
+
+        def with_fallback(request: httpx.Request) -> httpx.Response:
+            resp = base(request)
+            payload = json.loads(resp.content)
+            payload["expansion"] = {"fallback": "expansion: no JSON object in reply"}
+            return httpx.Response(200, json=payload)
+
+        mock.post("/api/ask").mock(side_effect=with_fallback)
+        assert run.main(_args(data, corpus, out, "--ingest", "gold")) == 0
+    row = json.loads((out / "results.jsonl").read_text())
+    assert row["stage_errors"] == ["expansion_fallback: expansion: no JSON object in reply"]
+    assert row["attempts"] == 1
+
+
+def test_prefilter_recall_is_recorded_beside_cited_recall(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    gold = rows[0]["expected_doc_ids"][0]
+    corpus = _make_corpus(tmp_path, [gold])
+    out = tmp_path / "out"
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "answer": "Answered from the other document [2].",
+                    "citations": ["c2"],
+                    "results": [
+                        {
+                            "chunk_id": "c1",
+                            "document_id": "doc-gold",
+                            "source_id": gold,
+                            "text": "gold text",
+                        },
+                        {
+                            "chunk_id": "c2",
+                            "document_id": "doc-other",
+                            "source_id": "dsid_other",
+                            "text": "other text",
+                        },
+                    ],
+                    "routing": {"leaves": [STORE], "laya_consulted": False},
+                    "strategy": "single",
+                    "timings_ms": {"total": 7, "generate": 40},
+                },
+            )
+
+        mock.post("/api/ask").mock(side_effect=handler)
+        assert run.main(_args(data, corpus, out, "--ingest", "gold", "--cited-docs-only")) == 0
+    row = json.loads((out / "results.jsonl").read_text())
+    # cited recall: only the cited document counts
+    assert row["doc_recall"] == 0.0
+    assert row["n_gold_retrieved"] == 0
+    assert row["n_documents_retrieved"] == 1
+    # pre-filter recall: the gold document was retrieved before the citation filter
+    assert row["doc_recall_retrieved"] == 1.0
+    assert row["n_gold_retrieved_prefilter"] == 1
+    assert row["n_documents_retrieved_prefilter"] == 2
+    assert row["invalid_extra_docs_prefilter"] == 1
+
+
+def test_retry_arguments_are_validated() -> None:
+    with pytest.raises(SystemExit):
+        run.parse_args(["--corpus", "x.zip", "--no-score", "--out", "o", "--retries", "-1"])
+    with pytest.raises(SystemExit):
+        run.parse_args(["--corpus", "x.zip", "--no-score", "--out", "o", "--retry-backoff", "x"])
+    with pytest.raises(SystemExit):
+        run.parse_args(["--corpus", "x.zip", "--no-score", "--out", "o", "--retry-backoff", "-1"])
+    args = run.parse_args(["--corpus", "x.zip", "--no-score", "--out", "o"])
+    assert args.retries == 3
+    assert args.retry_backoff_s == (5.0, 20.0, 60.0)

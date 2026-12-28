@@ -1,0 +1,28 @@
+{
+ "date": "2026-12-28",
+ "purpose": "S0 oracle: answer-stage ceiling on the v11 zero-recall-wrong bucket (50 rows) with the gold document(s) forced as the only prompt source.",
+ "source_run": "eval/enterpriserag/results/2026-12-26-v11/full-500/ (v11, image sha-b052315, combined 80.31)",
+ "rows": "the 50 rows with n_gold>0, doc_recall==0 and answer_correct==false in the v11 results.jsonl",
+ "method": "replay_answer.py --gold-only: the gold document(s) from the bench corpus Postgres (pg-bench) rendered as the server's synthesis prompt (src/ask.rs source_block/assemble_user), sent to the bench chat model (Qwen4-35B-A3B-FP8 local-llm via ir-proxy -> inference-router, temperature 0.0, max_tokens 2048, thinking off), post-processed like /api/ask (Short answer line split off, [n] citations parsed). Scored by the official ERB scorer (--no-correction --skip-citation-stripping, judge local-llm via judge_shim.py).",
+ "prompt_variants": {
+  "v11": "the v11 (sha-b052315) SYNTHESIS_SYSTEM_PROMPT (prompts.SYNTHESIS_V11)",
+  "v16": "the v16 (main 4bbab78) SYNTHESIS_SYSTEM_PROMPT: v11 plus the v13 source-commitment clauses (prompts.SYNTHESIS_V16)"
+ },
+ "result": {
+  "v11_prompt": {
+   "combined": 95.5,
+   "correctness_pct": 98.0,
+   "completeness_pct": 95.5,
+   "correct_rows": 49,
+   "rows": 50
+  },
+  "v16_prompt": {
+   "combined": 91.0,
+   "correctness_pct": 96.0,
+   "completeness_pct": 93.0,
+   "correct_rows": 48,
+   "rows": 50
+  }
+ },
+ "note": "document_ids in the oracle answers are the cited gold dsids (fallback: all gold dsids); recall is not the measurement here."
+}

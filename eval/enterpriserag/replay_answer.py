@@ -1,0 +1,492 @@
+"""Answer-only replay: recorded sources -> the server's synthesis prompt -> chat -> ERB answers.
+
+The answer stage is replayed without retrieval: each question's prompt is rendered from a
+*snapshot* (``snapshot.py``: the documents that would be in the answer prompt, with their chunks)
+using the exact prompt format the strata server builds (``src/ask.rs``), sent to the same chat
+model, and post-processed the same way the server does (the trailing ``Short answer:`` line is
+split off; citations are read from the ``[n]`` markers). The output is an ERB ``answers.jsonl``
+that ``score.py`` scores with the official scorer.
+
+Two snapshot sources:
+
+* ``--snapshot FILE`` — a recorded snapshot JSONL (from ``replay_retrieval.py --snapshot-out`` or
+  built by hand): the documents a run's retrieval put in the answer prompt.
+* ``--gold-only`` — the oracle: each question's gold document(s) (``expected_doc_ids``), fetched
+  from the bench corpus Postgres, as the only prompt source. It measures the answer-stage ceiling
+  of a bucket with perfect retrieval: how much of the loss retrieval can never fix.
+
+    uv run python replay_answer.py --gold-only --ids zero50.json \\
+        --prompt v11 --out runs/oracle_v11
+
+    uv run python replay_answer.py --snapshot runs/pilot/snapshot.jsonl \\
+        --prompt v11 --out runs/answer_pilot
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import sys
+import time
+import uuid
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from constants import QUESTIONS_FILE
+from prompts import PROMPTS, resolve_prompt
+from questions import Question, load_questions
+from snapshot import (
+    DEFAULT_CONTEXT_MAX_CHARS,
+    Doc,
+    PgCorpus,
+    PgCorpusError,
+    SnapshotRow,
+    extract_citations,
+    gold_snapshot_rows,
+    load_snapshot,
+    render_messages,
+    split_short_answer,
+)
+
+DEFAULT_CHAT_URL = "http://127.0.0.1:18099/v1"
+DEFAULT_TOKEN_FILE = Path("~/.config/strata-rag/licenses.env")
+DEFAULT_TOKEN_KEY = "VLLM_LICENSE_TOKEN"
+DEFAULT_MODEL = "local-llm"
+DEFAULT_RETRY_BACKOFF = (5.0, 20.0, 60.0)
+TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def log(msg: str) -> None:
+    print(f"[replay_answer {datetime.now(UTC):%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
+
+
+class ReplayError(RuntimeError):
+    """The replay cannot run (missing token, unusable snapshot, bad arguments)."""
+
+
+def load_token(token_file: Path, key: str) -> str:
+    """Read ``KEY=value`` from the licences env file (never from argv, never printed)."""
+    path = token_file.expanduser()
+    if not path.is_file():
+        raise ReplayError(f"token file {path} does not exist")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line.startswith(f"{key}="):
+            value = line.split("=", 1)[1].strip().strip('"').strip("'")
+            if value:
+                return value
+    raise ReplayError(f"{path} has no non-empty {key}= line")
+
+
+def tenant_level_project_id(tenant_id: str) -> str | None:
+    """Billing's tenant-level project id: the tenant uuid's 32 hex digits reversed.
+
+    The same rule as ``judge_shim.tenant_level_project_id`` and the server's routed-call
+    identity (``crate::metering::tenant_level_project_id``).
+    """
+    try:
+        tenant = uuid.UUID(tenant_id)
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if tenant.int == 0:
+        return None
+    return str(uuid.UUID(hex=tenant.hex[::-1]))
+
+
+def _chat_headers(token: str, tenant: str | None) -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+    if tenant:
+        headers["X-Effective-Tenant-Id"] = tenant
+        project = tenant_level_project_id(tenant)
+        if project:
+            headers["X-Project-Id"] = project
+    return headers
+
+
+def _message_text(content: Any) -> str:
+    """The completion's content: a string or an array of ``{type: "text", text}`` parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("text")
+        )
+    return ""
+
+
+def _response_text(data: Any) -> tuple[str, str | None]:
+    """(trimmed content, finish_reason) from an OpenAI-dialect chat completion."""
+    if not isinstance(data, dict):
+        raise ReplayError("chat response is not a JSON object")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ReplayError("chat response has no choices")
+    raw_first = choices[0]
+    first: dict[str, Any] = raw_first if isinstance(raw_first, dict) else {}
+    raw_message = first.get("message")
+    message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
+    text = _message_text(message.get("content")).strip()
+    finish = first.get("finish_reason")
+    return text, (str(finish) if finish is not None else None)
+
+
+@dataclass
+class ChatResult:
+    text: str
+    finish_reason: str | None
+    attempts: int
+    latency_ms: float
+
+
+async def chat_complete(
+    http: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    *,
+    model: str,
+    messages: list[dict[str, str]],
+    max_tokens: int,
+    temperature: float,
+    enable_reasoning: bool,
+    retries: int,
+    backoff: Sequence[float],
+) -> ChatResult:
+    """One chat completion with the same request body the server's routed chat lane sends."""
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "enable_reasoning": enable_reasoning,
+    }
+    attempts = 0
+    t0 = time.perf_counter()
+    while True:
+        attempts += 1
+        try:
+            resp = await http.post(url, json=body, headers=headers)
+            if resp.status_code >= 400:
+                transient = resp.status_code in TRANSIENT_STATUSES
+                err = ReplayError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                if transient and attempts <= retries:
+                    raise _Transient(err)
+                raise err
+            text, finish = _response_text(resp.json())
+            return ChatResult(
+                text=text,
+                finish_reason=finish,
+                attempts=attempts,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except _Transient as e:
+            log(f"transient {e}: retrying ({attempts}/{retries})")
+            delay = backoff[min(attempts - 1, len(backoff) - 1)] if backoff else 0.0
+            await asyncio.sleep(delay)
+        except httpx.TransportError as e:
+            if attempts > retries:
+                raise ReplayError(f"{type(e).__name__}: {e}") from e
+            log(f"transient {type(e).__name__}: retrying ({attempts}/{retries})")
+            delay = backoff[min(attempts - 1, len(backoff) - 1)] if backoff else 0.0
+            await asyncio.sleep(delay)
+
+
+class _Transient(Exception):
+    def __init__(self, inner: Exception) -> None:
+        super().__init__(str(inner))
+        self.inner = inner
+
+
+def postprocess_answer(
+    raw_reply: str, documents: Sequence[Doc]
+) -> tuple[str, str | None, list[str]]:
+    """(answer body, short answer, document_ids) exactly as the server's /api/ask returns them.
+
+    ``document_ids`` are the cited documents' dsids in first-mention order; when the answer cites
+    nothing, every snapshot document is recorded (the server's ``cited_docs_only`` fallback).
+    """
+    body, span = split_short_answer(raw_reply)
+    numbers = extract_citations(body, len(documents))
+    cited: list[str] = []
+    for n in numbers:
+        dsid = documents[n - 1].dsid
+        if dsid not in cited:
+            cited.append(dsid)
+    if not cited:
+        cited = list(dict.fromkeys(d.dsid for d in documents))
+    return body, span, cited
+
+
+def parse_backoff(raw: str) -> tuple[float, ...]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    try:
+        values = tuple(float(p) for p in parts)
+    except ValueError as e:
+        raise ReplayError(f"--retry-backoff must be comma-separated seconds, got {raw!r}") from e
+    if any(v < 0 for v in values):
+        raise ReplayError("--retry-backoff values must be >= 0")
+    return values
+
+
+def select_questions(
+    questions: list[Question], ids_path: Path | None, limit: int
+) -> list[Question]:
+    if ids_path is not None:
+        text = ids_path.read_text(encoding="utf-8").strip()
+        if text.startswith("["):
+            wanted = set(json.loads(text))
+        else:
+            wanted = set()
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                qid = row.get("question_id") if isinstance(row, dict) else row
+                if isinstance(qid, str):
+                    wanted.add(qid)
+        questions = [q for q in questions if q.question_id in wanted]
+    if limit > 0:
+        questions = questions[:limit]
+    return questions
+
+
+def build_snapshot(
+    args: argparse.Namespace, questions: list[Question]
+) -> tuple[dict[str, SnapshotRow], dict[str, Any]]:
+    """The per-question prompt documents: a snapshot file, or the gold documents (oracle)."""
+    if args.gold_only and args.snapshot is not None:
+        raise ReplayError("--gold-only and --snapshot are mutually exclusive")
+    if args.gold_only:
+        corpus = PgCorpus(
+            host=args.pg_host,
+            port=args.pg_port,
+            user=args.pg_user,
+            database=args.pg_db,
+            psql=args.psql,
+        )
+        rows, missing = gold_snapshot_rows(questions, corpus)
+        if missing:
+            log(f"WARNING: {len(missing)} gold dsid(s) not found in the bench corpus")
+        info = {"mode": "gold-only", "gold_dsids_missing": missing}
+        return {r.question_id: r for r in rows}, info
+    if args.snapshot is None:
+        raise ReplayError("pass --snapshot FILE or --gold-only")
+    snap = load_snapshot(args.snapshot)
+    missing_q = [q.question_id for q in questions if q.question_id not in snap]
+    if missing_q:
+        raise ReplayError(
+            f"{len(missing_q)} question(s) missing from the snapshot: {', '.join(missing_q[:5])}"
+        )
+    info = {"mode": "snapshot", "snapshot": str(args.snapshot)}
+    return snap, info
+
+
+def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Answer-only replay from a recorded snapshot")
+    ap.add_argument("--questions", type=Path, default=QUESTIONS_FILE)
+    ap.add_argument("--ids", type=Path, default=None, help="restrict to these question ids")
+    ap.add_argument("--snapshot", type=Path, default=None, help="snapshot JSONL")
+    ap.add_argument(
+        "--gold-only",
+        action="store_true",
+        help="oracle: the gold document(s) as the only prompt source (needs the bench Postgres)",
+    )
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--prompt", choices=sorted(PROMPTS), default="v11")
+    ap.add_argument("--system-prompt-file", type=Path, default=None)
+    ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument(
+        "--enable-reasoning",
+        action="store_true",
+        help="send enable_reasoning=true (default false, the bench server's thinking=false)",
+    )
+    ap.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_FILE)
+    ap.add_argument("--token-key", default=DEFAULT_TOKEN_KEY)
+    ap.add_argument("--token", default=os.environ.get("REPLAY_CHAT_TOKEN") or None)
+    ap.add_argument("--tenant", default=os.environ.get("STRATA_TENANT_ID") or None)
+    ap.add_argument("--concurrency", type=int, default=2)
+    ap.add_argument("--retries", type=int, default=3)
+    ap.add_argument("--retry-backoff", default=",".join(str(int(s)) for s in DEFAULT_RETRY_BACKOFF))
+    ap.add_argument("--context-max-chars", type=int, default=DEFAULT_CONTEXT_MAX_CHARS)
+    ap.add_argument("--timeout-s", type=float, default=600.0)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--resume", action="store_true")
+    # Bench corpus Postgres (only for --gold-only), read through psql.
+    ap.add_argument("--pg-host", default=os.environ.get("PGHOST", "127.0.0.1"))
+    ap.add_argument("--pg-port", type=int, default=int(os.environ.get("PGPORT", "15432")))
+    ap.add_argument("--pg-user", default=os.environ.get("PGUSER", "postgres"))
+    ap.add_argument("--pg-db", default=os.environ.get("PGDATABASE", "postgres"))
+    ap.add_argument("--psql", default="psql")
+    args = ap.parse_args(list(argv) if argv is not None else None)
+    if args.concurrency < 1:
+        ap.error("--concurrency must be >= 1")
+    if args.retries < 0:
+        ap.error("--retries must be >= 0")
+    if args.max_tokens < 1:
+        ap.error("--max-tokens must be >= 1")
+    return args
+
+
+async def run_async(args: argparse.Namespace) -> dict[str, Any]:
+    started_at = datetime.now(UTC).isoformat()
+    questions = select_questions(load_questions(args.questions), args.ids, args.limit)
+    if not questions:
+        raise ReplayError("no questions selected")
+    system_prompt = resolve_prompt(args.prompt, args.system_prompt_file)
+    backoff = parse_backoff(args.retry_backoff)
+    snap, snap_info = build_snapshot(args, questions)
+
+    token = args.token or load_token(args.token_file, args.token_key)
+    headers = _chat_headers(token, args.tenant)
+    url = args.chat_url.rstrip("/") + "/chat/completions"
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    answers_path = args.out / "answers.jsonl"
+    replay_path = args.out / "replay.jsonl"
+
+    done: dict[str, dict[str, Any]] = {}
+    if args.resume and answers_path.is_file() and replay_path.is_file():
+        prev_ans = {}
+        for line in answers_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                prev_ans[row["question_id"]] = row
+        for line in replay_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                qid = row.get("question_id")
+                if qid in prev_ans and "error" not in row:
+                    done[qid] = {"answer": prev_ans[qid], "replay": row}
+
+    remaining = [q for q in questions if q.question_id not in done]
+    log(f"{len(questions)} questions, {len(done)} resumed, {len(remaining)} to replay")
+
+    sem = asyncio.Semaphore(args.concurrency)
+    limits = httpx.Limits(max_connections=args.concurrency * 2, max_keepalive_connections=8)
+    timeout = httpx.Timeout(args.timeout_s)
+    results: dict[str, dict[str, Any]] = dict(done)
+    errors = 0
+
+    async with httpx.AsyncClient(timeout=timeout, limits=limits) as http:
+
+        async def one(q: Question) -> dict[str, Any]:
+            nonlocal errors
+            async with sem:
+                row = snap.get(q.question_id)
+                documents = list(row.documents) if row else []
+                messages = render_messages(
+                    system_prompt,
+                    q.question,
+                    documents,
+                    context_max_chars=args.context_max_chars,
+                )
+                meta: dict[str, Any] = {
+                    "question_id": q.question_id,
+                    "question_type": q.question_type,
+                    "prompt": args.prompt,
+                    "n_documents": len(documents),
+                    "prompt_chars": sum(len(m["content"]) for m in messages),
+                }
+                answer_row = {"question_id": q.question_id, "answer": "", "document_ids": []}
+                try:
+                    res = await chat_complete(
+                        http,
+                        url,
+                        headers,
+                        model=args.model,
+                        messages=messages,
+                        max_tokens=args.max_tokens,
+                        temperature=args.temperature,
+                        enable_reasoning=args.enable_reasoning,
+                        retries=args.retries,
+                        backoff=backoff,
+                    )
+                except Exception as e:
+                    errors += 1
+                    meta["error"] = f"{type(e).__name__}: {e}"[:500]
+                    return {"answer": answer_row, "replay": meta}
+                body, span, doc_ids = postprocess_answer(res.text, documents)
+                answer_row["answer"] = body
+                answer_row["document_ids"] = doc_ids
+                meta.update(
+                    {
+                        "answer_chars": len(body),
+                        "short_answer": span,
+                        "n_citations": len(extract_citations(body, len(documents))),
+                        "document_ids": doc_ids,
+                        "raw_chars": len(res.text),
+                        "finish_reason": res.finish_reason,
+                        "latency_ms": round(res.latency_ms, 1),
+                        "attempts": res.attempts,
+                    }
+                )
+                return {"answer": answer_row, "replay": meta}
+
+        tasks = [asyncio.create_task(one(q)) for q in remaining]
+        n_done = len(done)
+        for fut in asyncio.as_completed(tasks):
+            out = await fut
+            qid = out["answer"]["question_id"]
+            results[qid] = out
+            n_done += 1
+            log(
+                f"{n_done}/{len(questions)} {qid} "
+                f"chars={out['replay'].get('answer_chars')} err={'error' in out['replay']}"
+            )
+
+    ordered = [results[q.question_id] for q in questions if q.question_id in results]
+    with (
+        answers_path.open("w", encoding="utf-8") as af,
+        replay_path.open("w", encoding="utf-8") as rf,
+    ):
+        for out in ordered:
+            af.write(json.dumps(out["answer"], ensure_ascii=False) + "\n")
+            rf.write(json.dumps(out["replay"], ensure_ascii=False) + "\n")
+
+    meta = {
+        "started_at": started_at,
+        "finished_at": datetime.now(UTC).isoformat(),
+        "questions": str(args.questions),
+        "n_questions": len(questions),
+        "n_errors": errors,
+        "prompt": args.prompt,
+        "prompt_sha256": hashlib.sha256(system_prompt.encode()).hexdigest(),
+        "prompt_chars": len(system_prompt),
+        "snapshot": snap_info,
+        "chat_url": args.chat_url,
+        "model": args.model,
+        "max_tokens": args.max_tokens,
+        "temperature": args.temperature,
+        "enable_reasoning": args.enable_reasoning,
+        "context_max_chars": args.context_max_chars,
+        "concurrency": args.concurrency,
+        "retries": args.retries,
+        "tenant": args.tenant,
+    }
+    (args.out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        meta = asyncio.run(run_async(args))
+    except (ReplayError, PgCorpusError) as e:
+        print(f"replay_answer: {e}", file=sys.stderr)
+        return 1
+    log(f"done: {meta['n_questions']} questions, {meta['n_errors']} errors -> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

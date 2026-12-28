@@ -1,0 +1,1026 @@
+{
+  "version": 1,
+  "source_run": "results/2026-12-26-v11/full-500",
+  "seed": 20261227,
+  "size": 120,
+  "buckets": {
+    "zero_recall_wrong": {
+      "requested": 30,
+      "selected": 30,
+      "question_ids": [
+        "qst_0283",
+        "qst_0173",
+        "qst_0231",
+        "qst_0093",
+        "qst_0214",
+        "qst_0312",
+        "qst_0186",
+        "qst_0116",
+        "qst_0287",
+        "qst_0234",
+        "qst_0281",
+        "qst_0193",
+        "qst_0254",
+        "qst_0306",
+        "qst_0261",
+        "qst_0049",
+        "qst_0242",
+        "qst_0110",
+        "qst_0184",
+        "qst_0298",
+        "qst_0251",
+        "qst_0121",
+        "qst_0178",
+        "qst_0031",
+        "qst_0213",
+        "qst_0196",
+        "qst_0074",
+        "qst_0204",
+        "qst_0243",
+        "qst_0220"
+      ],
+      "mean_combined": 0.0,
+      "mean_doc_recall": 0.0
+    },
+    "full_recall_wrong": {
+      "requested": 16,
+      "selected": 16,
+      "question_ids": [
+        "qst_0087",
+        "qst_0417",
+        "qst_0149",
+        "qst_0222",
+        "qst_0128",
+        "qst_0268",
+        "qst_0168",
+        "qst_0458",
+        "qst_0248",
+        "qst_0325",
+        "qst_0250",
+        "qst_0232",
+        "qst_0293",
+        "qst_0413",
+        "qst_0064",
+        "qst_0384"
+      ],
+      "mean_combined": 0.0,
+      "mean_doc_recall": 1.0
+    },
+    "full_incomplete": {
+      "requested": 20,
+      "selected": 20,
+      "question_ids": [
+        "qst_0348",
+        "qst_0341",
+        "qst_0368",
+        "qst_0050",
+        "qst_0191",
+        "qst_0440",
+        "qst_0051",
+        "qst_0420",
+        "qst_0373",
+        "qst_0371",
+        "qst_0359",
+        "qst_0412",
+        "qst_0230",
+        "qst_0047",
+        "qst_0349",
+        "qst_0442",
+        "qst_0397",
+        "qst_0238",
+        "qst_0203",
+        "qst_0399"
+      ],
+      "mean_combined": 76.02,
+      "mean_doc_recall": 1.0
+    },
+    "partial_recall": {
+      "requested": 20,
+      "selected": 20,
+      "question_ids": [
+        "qst_0432",
+        "qst_0435",
+        "qst_0351",
+        "qst_0346",
+        "qst_0433",
+        "qst_0419",
+        "qst_0369",
+        "qst_0404",
+        "qst_0445",
+        "qst_0370",
+        "qst_0377",
+        "qst_0438",
+        "qst_0448",
+        "qst_0436",
+        "qst_0375",
+        "qst_0362",
+        "qst_0353",
+        "qst_0441",
+        "qst_0363",
+        "qst_0428"
+      ],
+      "mean_combined": 57.023,
+      "mean_doc_recall": 0.5715
+    },
+    "control": {
+      "requested": 20,
+      "selected": 20,
+      "question_ids": [
+        "qst_0456",
+        "qst_0454",
+        "qst_0141",
+        "qst_0318",
+        "qst_0218",
+        "qst_0424",
+        "qst_0048",
+        "qst_0172",
+        "qst_0007",
+        "qst_0111",
+        "qst_0166",
+        "qst_0205",
+        "qst_0431",
+        "qst_0182",
+        "qst_0405",
+        "qst_0257",
+        "qst_0006",
+        "qst_0304",
+        "qst_0227",
+        "qst_0071"
+      ],
+      "mean_combined": 100.0,
+      "mean_doc_recall": 1.0
+    },
+    "no_gold": {
+      "requested": 10,
+      "selected": 10,
+      "question_ids": [
+        "qst_0498",
+        "qst_0482",
+        "qst_0479",
+        "qst_0481",
+        "qst_0488",
+        "qst_0476",
+        "qst_0483",
+        "qst_0500",
+        "qst_0480",
+        "qst_0491"
+      ],
+      "mean_combined": 90.0,
+      "mean_doc_recall": 0.0
+    },
+    "zero_recall_correct": {
+      "requested": 4,
+      "selected": 4,
+      "question_ids": [
+        "qst_0256",
+        "qst_0249",
+        "qst_0212",
+        "qst_0199"
+      ],
+      "mean_combined": 63.6225,
+      "mean_doc_recall": 0.0
+    }
+  },
+  "questions": {
+    "qst_0283": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0173": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0231": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0093": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0214": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0312": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "intra_document_reasoning",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0186": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0116": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0287": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 33.33,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0234": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 33.33,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0281": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0193": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0254": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 16.67,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0306": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "intra_document_reasoning",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0261": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 20.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0049": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0242": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0110": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0184": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0298": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0251": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0121": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0178": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0031": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 25.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0213": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0196": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 25.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0074": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0204": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 33.33,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0243": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 33.33,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0220": {
+      "bucket": "zero_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 25.0,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0087": {
+      "bucket": "full_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0417": {
+      "bucket": "full_recall_wrong",
+      "question_type": "conflicting_info",
+      "v11_correct": false,
+      "v11_completeness_pct": 83.33,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0149": {
+      "bucket": "full_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0222": {
+      "bucket": "full_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0128": {
+      "bucket": "full_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0268": {
+      "bucket": "full_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 75.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0168": {
+      "bucket": "full_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0458": {
+      "bucket": "full_recall_wrong",
+      "question_type": "miscellaneous",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0248": {
+      "bucket": "full_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0325": {
+      "bucket": "full_recall_wrong",
+      "question_type": "intra_document_reasoning",
+      "v11_correct": false,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0250": {
+      "bucket": "full_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0232": {
+      "bucket": "full_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 66.67,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0293": {
+      "bucket": "full_recall_wrong",
+      "question_type": "semantic",
+      "v11_correct": false,
+      "v11_completeness_pct": 75.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0413": {
+      "bucket": "full_recall_wrong",
+      "question_type": "conflicting_info",
+      "v11_correct": false,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0064": {
+      "bucket": "full_recall_wrong",
+      "question_type": "basic",
+      "v11_correct": false,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0384": {
+      "bucket": "full_recall_wrong",
+      "question_type": "constrained",
+      "v11_correct": false,
+      "v11_completeness_pct": 75.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0348": {
+      "bucket": "full_incomplete",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 81.82,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0341": {
+      "bucket": "full_incomplete",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 90.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0368": {
+      "bucket": "full_incomplete",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 90.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0050": {
+      "bucket": "full_incomplete",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 66.67,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0191": {
+      "bucket": "full_incomplete",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 66.67,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0440": {
+      "bucket": "full_incomplete",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 89.29,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0051": {
+      "bucket": "full_incomplete",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0420": {
+      "bucket": "full_incomplete",
+      "question_type": "conflicting_info",
+      "v11_correct": true,
+      "v11_completeness_pct": 71.43,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0373": {
+      "bucket": "full_incomplete",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 81.82,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0371": {
+      "bucket": "full_incomplete",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 70.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0359": {
+      "bucket": "full_incomplete",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 75.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0412": {
+      "bucket": "full_incomplete",
+      "question_type": "conflicting_info",
+      "v11_correct": true,
+      "v11_completeness_pct": 80.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0230": {
+      "bucket": "full_incomplete",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 57.14,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0047": {
+      "bucket": "full_incomplete",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0349": {
+      "bucket": "full_incomplete",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 88.89,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0442": {
+      "bucket": "full_incomplete",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 97.83,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0397": {
+      "bucket": "full_incomplete",
+      "question_type": "constrained",
+      "v11_correct": true,
+      "v11_completeness_pct": 93.75,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0238": {
+      "bucket": "full_incomplete",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 50.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0203": {
+      "bucket": "full_incomplete",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 77.78,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0399": {
+      "bucket": "full_incomplete",
+      "question_type": "constrained",
+      "v11_correct": true,
+      "v11_completeness_pct": 92.31,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0432": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": 0.5
+    },
+    "qst_0435": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 0.8333333333333334
+    },
+    "qst_0351": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 90.91,
+      "v11_doc_recall": 0.75
+    },
+    "qst_0346": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": false,
+      "v11_completeness_pct": 57.14,
+      "v11_doc_recall": 0.6666666666666666
+    },
+    "qst_0433": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": false,
+      "v11_completeness_pct": 58.33,
+      "v11_doc_recall": 0.6666666666666666
+    },
+    "qst_0419": {
+      "bucket": "partial_recall",
+      "question_type": "conflicting_info",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 0.5
+    },
+    "qst_0369": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 77.78,
+      "v11_doc_recall": 0.6666666666666666
+    },
+    "qst_0404": {
+      "bucket": "partial_recall",
+      "question_type": "constrained",
+      "v11_correct": false,
+      "v11_completeness_pct": 71.43,
+      "v11_doc_recall": 0.5
+    },
+    "qst_0445": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 92.5,
+      "v11_doc_recall": 0.75
+    },
+    "qst_0370": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 58.33,
+      "v11_doc_recall": 0.6
+    },
+    "qst_0377": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 66.67,
+      "v11_doc_recall": 0.6666666666666666
+    },
+    "qst_0438": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 0.6666666666666666
+    },
+    "qst_0448": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": false,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 0.7142857142857143
+    },
+    "qst_0436": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 66.67,
+      "v11_doc_recall": 0.2
+    },
+    "qst_0375": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 0.75
+    },
+    "qst_0362": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 61.54,
+      "v11_doc_recall": 0.3333333333333333
+    },
+    "qst_0353": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": false,
+      "v11_completeness_pct": 42.86,
+      "v11_doc_recall": 0.5
+    },
+    "qst_0441": {
+      "bucket": "partial_recall",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 73.33,
+      "v11_doc_recall": 0.16666666666666666
+    },
+    "qst_0363": {
+      "bucket": "partial_recall",
+      "question_type": "project_related",
+      "v11_correct": true,
+      "v11_completeness_pct": 72.73,
+      "v11_doc_recall": 0.5
+    },
+    "qst_0428": {
+      "bucket": "partial_recall",
+      "question_type": "conflicting_info",
+      "v11_correct": true,
+      "v11_completeness_pct": 80.0,
+      "v11_doc_recall": 0.5
+    },
+    "qst_0456": {
+      "bucket": "control",
+      "question_type": "miscellaneous",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0454": {
+      "bucket": "control",
+      "question_type": "miscellaneous",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0141": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0318": {
+      "bucket": "control",
+      "question_type": "intra_document_reasoning",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0218": {
+      "bucket": "control",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0424": {
+      "bucket": "control",
+      "question_type": "conflicting_info",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0048": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0172": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0007": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0111": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0166": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0205": {
+      "bucket": "control",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0431": {
+      "bucket": "control",
+      "question_type": "completeness",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0182": {
+      "bucket": "control",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0405": {
+      "bucket": "control",
+      "question_type": "constrained",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0257": {
+      "bucket": "control",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0006": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0304": {
+      "bucket": "control",
+      "question_type": "intra_document_reasoning",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0227": {
+      "bucket": "control",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0071": {
+      "bucket": "control",
+      "question_type": "basic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 1.0
+    },
+    "qst_0498": {
+      "bucket": "no_gold",
+      "question_type": "info_not_found",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0482": {
+      "bucket": "no_gold",
+      "question_type": "info_not_found",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0479": {
+      "bucket": "no_gold",
+      "question_type": "high_level",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0481": {
+      "bucket": "no_gold",
+      "question_type": "info_not_found",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0488": {
+      "bucket": "no_gold",
+      "question_type": "info_not_found",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0476": {
+      "bucket": "no_gold",
+      "question_type": "high_level",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0483": {
+      "bucket": "no_gold",
+      "question_type": "info_not_found",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0500": {
+      "bucket": "no_gold",
+      "question_type": "info_not_found",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0480": {
+      "bucket": "no_gold",
+      "question_type": "high_level",
+      "v11_correct": false,
+      "v11_completeness_pct": 0.0,
+      "v11_doc_recall": null
+    },
+    "qst_0491": {
+      "bucket": "no_gold",
+      "question_type": "info_not_found",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": null
+    },
+    "qst_0256": {
+      "bucket": "zero_recall_correct",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 66.67,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0249": {
+      "bucket": "zero_recall_correct",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 41.67,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0212": {
+      "bucket": "zero_recall_correct",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 46.15,
+      "v11_doc_recall": 0.0
+    },
+    "qst_0199": {
+      "bucket": "zero_recall_correct",
+      "question_type": "semantic",
+      "v11_correct": true,
+      "v11_completeness_pct": 100.0,
+      "v11_doc_recall": 0.0
+    }
+  }
+}
