@@ -230,9 +230,40 @@ VERIFY_ADDITIVE_PROMPT = (
     "the final complete answer, leading with the direct answer."
 )
 
+# Supplement verification pass: returns ONLY the missing facts (a bullet list) and the caller
+# appends them to the draft, so the draft's own commitments, counts and wording are never
+# rewritten. The 2026-12-28 additive replay showed the rewrite-style verify pass fixing 32 rows
+# but breaking 24 that were already complete (it changed a correct count, flipped a policy
+# conclusion, and narrated its check) — this pass cannot drop or change draft content.
+VERIFY_SUPPLEMENT_PROMPT = (
+    "You are given numbered sources, a question and a draft answer. Your job is only to make "
+    "the draft answer complete: find every specific fact in the sources that answers any part "
+    "of the question and is missing from the draft — exact values, units, names, identifiers, "
+    "dates, thresholds, conditions, exceptions, earlier or superseded values, setup and "
+    "context details, and next steps or support instructions — and list each one. "
+    "Rules: "
+    "- Read every source in full and check it against every part of the question. A fact is "
+    "missing when the draft does not state it explicitly, even if the draft quotes the same "
+    "passage or discusses the same topic. "
+    "- List only facts the draft does not already state; never repeat or paraphrase the draft. "
+    "- Never contradict, correct, replace or question anything the draft states: if a source "
+    "gives a different figure for an item the draft already answers, leave that figure out. "
+    "- Each fact is one short sentence with its exact value, name, identifier, number, date, "
+    "threshold, condition, exception, enum value, field name, metric or step, and its [n] "
+    "citation. "
+    "- Include secondary figures the draft omits (for example p95 or p50 alongside p99, ranges "
+    "and parenthetical values), every item of a list the draft covers only partly, and any "
+    "step, next action or support instruction the draft leaves out. "
+    "- Output only the missing facts, one per line, each starting with '- ' and ending with its "
+    "[n] citation. No preamble, no heading, no checklist of covered items, no check marks, no "
+    "commentary, no reasoning. "
+    "If the draft already states every relevant fact, reply with exactly: NONE"
+)
+
 VERIFY_PROMPTS: dict[str, str] = {
     "strict": VERIFY_SYSTEM_PROMPT,
     "additive": VERIFY_ADDITIVE_PROMPT,
+    "supplement": VERIFY_SUPPLEMENT_PROMPT,
 }
 
 PROMPTS: dict[str, str] = {

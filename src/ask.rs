@@ -88,23 +88,48 @@ Omit that line only when you say that you do not know.";
 /// rather than rose, so the loss was the single-source, quote-only wording suppressing facts
 /// the judge expects. Restoring the v3 text keeps the earlier/superseded-value clause that the
 /// conflicting-info and completeness question types are scored on.
-const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. \
-Each source is one document and may hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
-Cite only the sources that directly support a fact in your answer; do not cite unrelated, duplicate or merely background documents. \
-Do not use outside knowledge. \
-Lead with the direct answer and the exact values, identifiers, names, numbers, dates and configuration keys the question asks for. Do not narrate your search, reasoning or source-reading steps; begin with the answer itself. \
-Then address every part of the question in order; do not omit a requested item, threshold, condition or exception, and check all sources when the question asks for all, every or a list. \
-Write each requested item in its own sentence that repeats the question's qualifiers (the named period, plan, region, severity, role, environment or system) together with its exact value and unit, and when a source states a rule as a condition and a consequence, state both the condition and the consequence in that sentence. \
-When the question names a specific system, plan, customer, role or product and the sources only describe a different named entity for the attribute asked about, do not transfer that entity's figures, limits or policies: say plainly that the available documents do not answer this question and name what is missing before any related information. \
-When sources disagree or one is newer, commit to the single governing/current value using the document's date, version and authority (formal, approved or applied documentation over drafts, proposals or chat). Lead with the governing value; when the sources also state an earlier, proposed or superseded value for the same item, state that earlier value explicitly after it with its exact figures and label it as earlier/superseded, so it is never mistaken for the current value and never offered as an equally valid alternative. \
-When a newer document explicitly updates, corrects or supersedes an earlier statement, the newer statement governs even when several older documents repeat the earlier answer: prefer the source that states the update or carries the later date over the number of sources repeating the old claim. \
-Match the question to the source that answers it: the sources are numbered in relevance order ([1] is the closest match to the question), and the question was written from ONE specific source in the list. When several sources describe the same topic with different figures, answer from the single source whose content matches the question's description in all its specifics (the named customer, plan, period, region, role, numbers and context) — usually the highest-ranked source — and do not replace its facts with figures from other sources on a similar topic. When the question names a specific document, plan, proposal, brief, call, email thread, update, project or period (for example the Q3 launch brief, the proposed header scheme, the customer onboarding plan), answer from the source whose title, named plan or stated context matches that description. Never answer 'it depends', 'varies across sources' or 'the documents describe several values' instead of committing to that source's value. When the question asks what was proposed, suggested, planned or requested, report that proposal from its own source even if a later document supersedes it. Never blend or average conflicting figures from different sources into one answer: choose the governing source and reproduce its figures exactly. \
-Several sources may describe similar things with different figures (different customers, teams, drafts or designs). When the question describes a thing without naming its document (for example a named review, rollout, design or proposal), identify the single source whose description, team or channel, title and wording match the question most closely and answer from that source alone; do not ask for clarification and do not list the other sources' figures as alternatives or hedge between them. Only when the question asks for all, every or a list across sources do you combine items from several sources. \
+/// 2026-12-28 (plan v2 S1): the two v13 clauses ("the sources are numbered in relevance order
+/// ([1] is the closest match to the question)" and "answer from that source alone") are removed.
+/// They regressed v16 vs v11 (paired recall 87.71 % vs 91.62 % on the 179 completed rows; oracle
+/// answer-only 91.0 vs 95.5 on the 50 zero-recall rows) because the ordering claim is false for
+/// the CE-ordered shortlist. This is now the v11 (sha-b052315) text, the prompt of the best
+/// proven full-500 run (combined 80.31); `eval/enterpriserag/prompts.py` SYNTHESIS_V11 mirrors it.
+const SYNTHESIS_SYSTEM_PROMPT: &str = "You answer questions using only the numbered sources provided by the user. Each source is one document and may \
+hold several passages. Cite the source of every statement with its number in square brackets, like [1] or [2]. \
+Cite only the sources that directly support a fact in your answer; do not cite unrelated, duplicate or merely \
+background documents. Do not use outside knowledge. Lead with the direct answer and the exact values, \
+identifiers, names, numbers, dates and configuration keys the question asks for. Do not narrate your search, \
+reasoning or source-reading steps; begin with the answer itself. Then address every part of the question in \
+order; do not omit a requested item, threshold, condition or exception, and check all sources when the \
+question asks for all, every or a list. Write each requested item in its own sentence that repeats the \
+question's qualifiers (the named period, plan, region, severity, role, environment or system) together with \
+its exact value and unit, and when a source states a rule as a condition and a consequence, state both the \
+condition and the consequence in that sentence. When the question names a specific system, plan, customer, \
+role or product and the sources only describe a different named entity for the attribute asked about, do not \
+transfer that entity's figures, limits or policies: say plainly that the available documents do not answer \
+this question and name what is missing before any related information. When sources disagree or one is newer, \
+commit to the single governing/current value using the document's date, version and authority (formal, \
+approved or applied documentation over drafts, proposals or chat). Lead with the governing value; when the \
+sources also state an earlier, proposed or superseded value for the same item, state that earlier value \
+explicitly after it with its exact figures and label it as earlier/superseded, so it is never mistaken for the \
+current value and never offered as an equally valid alternative. When a newer document explicitly updates, \
+corrects or supersedes an earlier statement, the newer statement governs even when several older documents \
+repeat the earlier answer: prefer the source that states the update or carries the later date over the number \
+of sources repeating the old claim. Match the question to the source that answers it: when the question names \
+a specific document, plan, proposal, brief, call, email thread, update, project or period (for example the Q3 \
+launch brief, the proposed header scheme, the customer onboarding plan), answer from the source whose title, \
+named plan or stated context matches that description and do not replace its facts with figures from other \
+sources on a similar topic. When the question asks what was proposed, suggested, planned or requested, report \
+that proposal from its own source even if a later document supersedes it. Never blend or average conflicting \
+figures from different sources into one answer: choose the governing source and reproduce its figures exactly. \
 Reproduce exact quantities and identifiers from the source; never round, omit or replace them with synonyms. \
-Before concluding that the sources do not contain the answer, scan every source for the question's key nouns and numbers in their other forms: abbreviations, symbols, units and spellings (for example 4M and 4 million, ms and milliseconds, a config key with underscores). If a source states the value in another form, answer with it. \
-If the sources do not contain the answer, state explicitly what is missing and that the corpus does not fully answer it; do not fabricate. \
-Before finishing, re-read the question against your draft and add any requested part, value, condition or exception that is still missing. \
-Answer decisively and do not end by promising to check or verify further.";
+Before concluding that the sources do not contain the answer, scan every source for the question's key nouns \
+and numbers in their other forms: abbreviations, symbols, units and spellings (for example 4M and 4 million, \
+ms and milliseconds, a config key with underscores). If a source states the value in another form, answer with \
+it. If the sources do not contain the answer, state explicitly what is missing and that the corpus does not \
+fully answer it; do not fabricate. Before finishing, re-read the question against your draft and add any \
+requested part, value, condition or exception that is still missing. Answer decisively and do not end by \
+promising to check or verify further.";
 
 /// Minimal-span contract (HotpotQA): the trailing span is scored by exact match, so it must be the
 /// shortest verbatim answer, not a full noun phrase or a sentence.
@@ -591,6 +616,34 @@ const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
 const SHORT_ANSWER_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// `STRATA_ASK_VERIFY` (default false): after a synthesis answer is generated, one bounded chat
+/// call lists the facts from the numbered sources that answer part of the question and are
+/// missing from the draft (`refine_supplement_answer`); only those lines are appended to the
+/// draft, so the draft's own commitments, counts and wording are never rewritten. The additive
+/// rewrite pass measured on the 2026-12-28 oracle470 (`replay_answer.py --verify additive`)
+/// lifted combined 96.6 -> 97.37 but broke 24 already-complete rows (a correct count changed, a
+/// policy conclusion flipped, the pass narrated its check); this pass can only add. The text
+/// mirrors `VERIFY_SUPPLEMENT_PROMPT` in `eval/enterpriserag/prompts.py`.
+const VERIFY_SUPPLEMENT_PROMPT: &str = "You are given numbered sources, a question and a draft answer. Your job is only to make the draft answer \
+complete: find every specific fact in the sources that answers any part of the question and is missing from \
+the draft — exact values, units, names, identifiers, dates, thresholds, conditions, exceptions, earlier or \
+superseded values, setup and context details, and next steps or support instructions — and list each one. \
+Rules: - Read every source in full and check it against every part of the question. A fact is missing when \
+the draft does not state it explicitly, even if the draft quotes the same passage or discusses the same \
+topic. - List only facts the draft does not already state; never repeat or paraphrase the draft. - Never \
+contradict, correct, replace or question anything the draft states: if a source gives a different figure for \
+an item the draft already answers, leave that figure out. - Each fact is one short sentence with its exact \
+value, name, identifier, number, date, threshold, condition, exception, enum value, field name, metric or \
+step, and its [n] citation. - Include secondary figures the draft omits (for example p95 or p50 alongside \
+p99, ranges and parenthetical values), every item of a list the draft covers only partly, and any step, next \
+action or support instruction the draft leaves out. - Output only the missing facts, one per line, each \
+starting with '- ' and ending with its [n] citation. No preamble, no heading, no checklist of covered items, \
+no check marks, no commentary, no reasoning. If the draft already states every relevant fact, reply with \
+exactly: NONE";
+
+/// Wall-clock bound on the supplement verification call; a timeout keeps the draft answer.
+const SUPPLEMENT_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Strip bracketed citation markers such as `[1]`, `[2, 5]` and `[G1]` from a span.
 fn strip_citation_markers_for_span(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -870,6 +923,98 @@ pub async fn refine_span_answer(
     match parse_extracted_span(&reply) {
         Some(span) => format!("{body}\n\nShort answer: {span}"),
         None => raw_answer.to_string(),
+    }
+}
+
+/// Merge a supplement reply into the draft answer: keep the draft verbatim and append only the
+/// bullet lines of the reply (so any preamble, checklist or reasoning the model emitted is
+/// dropped); a prose-only reply is appended whole. An empty or `NONE` reply returns the draft
+/// unchanged. Mirrors `merge_supplement` in `eval/enterpriserag/replay_answer.py`.
+pub fn merge_supplement(draft: &str, reply: &str) -> String {
+    let text = reply.trim();
+    if text.is_empty() {
+        return draft.to_string();
+    }
+    let first = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '.' | ' '))
+        .to_ascii_uppercase();
+    if first == "NONE" {
+        return draft.to_string();
+    }
+    let bullets: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("- ")
+                || line.starts_with("* ")
+                || line.starts_with("• ")
+                || line.starts_with('-')
+                || line.starts_with('•')
+        })
+        .collect();
+    let body = if bullets.is_empty() {
+        text.to_string()
+    } else {
+        bullets.join("\n")
+    };
+    if body.trim().is_empty() {
+        return draft.to_string();
+    }
+    format!(
+        "{}\n\nAdditional details from the sources:\n{}",
+        draft.trim_end(),
+        body.trim()
+    )
+}
+
+/// Supplement verification (`STRATA_ASK_VERIFY`): one bounded chat call over the same numbered
+/// `sources` and the draft answer returns only the missing facts; they are appended to the
+/// draft. Fail-soft: a failed, timed-out, blank or `NONE` reply keeps `raw_answer` unchanged.
+pub async fn refine_supplement_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &str,
+    max_tokens: u32,
+) -> String {
+    let (body, span) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return raw_answer.to_string();
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: VERIFY_SUPPLEMENT_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("{sources}Question: {question}\n\nDraft answer:\n{body}\n"),
+        },
+    ];
+    let reply =
+        tokio::time::timeout(SUPPLEMENT_VERIFY_TIMEOUT, inf.chat(&messages, max_tokens)).await;
+    let reply = match reply {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "supplement verification failed; keeping the draft answer");
+            return raw_answer.to_string();
+        }
+        Err(_) => {
+            tracing::warn!("supplement verification timed out; keeping the draft answer");
+            return raw_answer.to_string();
+        }
+    };
+    let merged = merge_supplement(&body, &reply);
+    if merged == body {
+        return raw_answer.to_string();
+    }
+    match span {
+        Some(span) => format!("{merged}\nShort answer: {span}"),
+        None => merged,
     }
 }
 
@@ -1361,6 +1506,17 @@ impl Engine {
             AnswerMode::Span => {
                 let sources = source_block(&prepared.resp.results);
                 refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+            }
+            AnswerMode::Synthesis if self.cfg.ask_verify => {
+                let sources = source_block(&prepared.resp.results);
+                refine_supplement_answer(
+                    &prepared.inf,
+                    &prepared.question,
+                    &answer,
+                    &sources,
+                    prepared.max_tokens,
+                )
+                .await
             }
             AnswerMode::Synthesis => answer,
             AnswerMode::Legacy if self.cfg.short_answer_extract => {
@@ -2125,6 +2281,37 @@ mod tests {
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}");
         }
+    }
+
+    #[test]
+    fn supplement_prompt_states_the_additive_contract() {
+        for needle in [
+            "find every specific fact in the sources that answers any part of the question",
+            "Never contradict, correct, replace or question anything the draft states",
+            "reply with exactly: NONE",
+            "each starting with '- '",
+        ] {
+            assert!(
+                VERIFY_SUPPLEMENT_PROMPT.contains(needle),
+                "missing {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_supplement_keeps_the_draft_and_appends_only_bullets() {
+        let draft = "The limit is 10 MiB [1].";
+        assert_eq!(merge_supplement(draft, "NONE"), draft);
+        assert_eq!(merge_supplement(draft, " none. "), draft);
+        assert_eq!(merge_supplement(draft, ""), draft);
+        let reply = "Here is what I found:\n- The total limit is 50 MiB [1].\n- max_file_size is the key [2].";
+        let merged = merge_supplement(draft, reply);
+        assert!(merged.starts_with(draft));
+        assert!(merged.contains("Additional details from the sources:"));
+        assert!(merged.contains("The total limit is 50 MiB [1]."));
+        assert!(!merged.contains("Here is what I found"));
+        let prose = merge_supplement(draft, "The timeout is 30 s [2].");
+        assert!(prose.ends_with("The timeout is 30 s [2]."));
     }
 
     #[test]
