@@ -273,6 +273,12 @@ pub struct Config {
     /// of the original-question dense list the screen order carries right after the rank-major
     /// head (`crate::search::ScreenOpts::llm_orig_dense_docs`).
     pub llm_rerank_orig_dense_docs: usize,
+    /// `STRATA_LLM_RERANK_CE_NEAREST_CHUNKS` (default 0 = off): when above 0 and the final
+    /// selection is the cross-encoder (`STRATA_LLM_RERANK_FINAL_CE`), each shortlisted
+    /// document's cross-encoder passage carries its representative chunk plus up to this many
+    /// chunks nearest the original question vector
+    /// (`crate::search::ScreenOpts::ce_nearest_chunks`).
+    pub llm_rerank_ce_nearest_chunks: usize,
     /// `STRATA_RERANK_BATCH_CONCURRENCY` (default 8, 1..=64): concurrent rerank provider calls
     /// one search may have in flight (each of at most `search::RERANK_BATCH_SIZE` passages). A
     /// local rerank service serialises concurrent calls and answers 503 under heavy concurrency
@@ -580,6 +586,7 @@ impl Config {
             llm_rerank_screen_concurrency: parse(env, "STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "1")?,
             llm_rerank_final_ce: parse(env, "STRATA_LLM_RERANK_FINAL_CE", "false")?,
             llm_rerank_orig_dense_docs: parse(env, "STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "0")?,
+            llm_rerank_ce_nearest_chunks: parse(env, "STRATA_LLM_RERANK_CE_NEAREST_CHUNKS", "0")?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
         };
         cfg.validate()?;
@@ -731,6 +738,12 @@ impl Config {
                 "STRATA_LLM_RERANK_ORIG_DENSE_DOCS must be within [0, {}], got {}",
                 crate::search::SCREEN_MAX_DOCS,
                 self.llm_rerank_orig_dense_docs
+            )));
+        }
+        if self.llm_rerank_ce_nearest_chunks > 8 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_CE_NEAREST_CHUNKS must be within [0, 8], got {}",
+                self.llm_rerank_ce_nearest_chunks
             )));
         }
         if self.llm_rerank_screen_concurrency == 0 || self.llm_rerank_screen_concurrency > 8 {
