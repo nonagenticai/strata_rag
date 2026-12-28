@@ -224,6 +224,31 @@ def postprocess_answer(
     return body, span, cited
 
 
+def merge_supplement(draft: str, reply: str) -> str:
+    """Append a supplement-pass reply (only missing facts) to the draft answer.
+
+    The draft is kept verbatim: the supplement can only add lines. A reply of ``NONE`` (or one
+    with no bullet lines and no text) leaves the draft unchanged. When the reply carries bullet
+    lines (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble
+    or reasoning the model emitted is dropped; a prose-only reply is appended whole.
+    """
+    text = reply.strip()
+    if not text:
+        return draft
+    first = text.splitlines()[0].strip().strip("*_`. ").upper()
+    if first == "NONE":
+        return draft
+    bullets = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()[:2] in ("- ", "* ", "• ") or line.strip()[:1] in ("-", "•")
+    ]
+    body = "\n".join(bullets) if bullets else text
+    if not body.strip():
+        return draft
+    return draft.rstrip() + "\n\nAdditional details from the sources:\n" + body.strip()
+
+
 def parse_backoff(raw: str) -> tuple[float, ...]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     try:
@@ -306,7 +331,9 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         choices=sorted(VERIFY_PROMPTS),
         default=None,
         help="second chat pass over the draft with the same sources: 'strict' reviews and "
-        "corrects the answer, 'additive' only adds facts the draft omits (prompts.VERIFY_PROMPTS)",
+        "corrects the answer, 'additive' rewrites the answer adding facts the draft omits, "
+        "'supplement' returns only the missing facts and the caller appends them to the draft "
+        "(prompts.VERIFY_PROMPTS)",
     )
     ap.add_argument("--verify-prompt-file", type=Path, default=None)
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
@@ -454,7 +481,10 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             retries=args.retries,
                             backoff=backoff,
                         )
-                        raw_final = vres.text
+                        if args.verify == "supplement":
+                            raw_final = merge_supplement(draft_body, vres.text)
+                        else:
+                            raw_final = vres.text
                         latency_ms += vres.latency_ms
                         attempts += vres.attempts
                         finish = vres.finish_reason

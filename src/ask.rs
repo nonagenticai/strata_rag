@@ -616,6 +616,29 @@ const SHORT_ANSWER_EXTRACT_MAX_TOKENS: u32 = 80;
 /// Wall-clock bound on the span-extraction call; a timeout keeps the original answer.
 const SHORT_ANSWER_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// `STRATA_ASK_VERIFY` (default false): after a synthesis answer is generated, one bounded chat
+/// call lists the facts from the numbered sources that answer part of the question and are
+/// missing from the draft (`refine_supplement_answer`); only those lines are appended to the
+/// draft, so the draft's own commitments, counts and wording are never rewritten. The additive
+/// rewrite pass measured on the 2026-12-28 oracle470 (`replay_answer.py --verify additive`)
+/// lifted combined 96.6 -> 97.37 but broke 24 already-complete rows (a correct count changed, a
+/// policy conclusion flipped, the pass narrated its check); this pass can only add. The text
+/// mirrors `VERIFY_SUPPLEMENT_PROMPT` in `eval/enterpriserag/prompts.py`.
+const VERIFY_SUPPLEMENT_PROMPT: &str = "You are given numbered sources, a question and a draft answer. List only the facts from the sources that \
+answer any part of the question and are MISSING from the draft answer. Rules: - List only facts the draft \
+does not already state. Never repeat, restate or paraphrase anything the draft says. - Never contradict, \
+correct, replace or question anything the draft states: if a source gives a different figure for an item the \
+draft already answers, leave that figure out. - Each fact is one short sentence with its exact value, name, \
+identifier, number, date, threshold, condition, exception, enum value, field name, metric or step, and its \
+[n] citation. - Include secondary figures the draft omits (for example p95 or p50 alongside p99, ranges and \
+parenthetical values), every item of a list the draft covers only partly, and any step, next action or \
+support instruction the draft leaves out. - Output only the missing facts, one per line, each starting with \
+'- ' and ending with its [n] citation. No preamble, no heading, no commentary, no reasoning. If the draft \
+already states every relevant fact, reply with exactly: NONE";
+
+/// Wall-clock bound on the supplement verification call; a timeout keeps the draft answer.
+const SUPPLEMENT_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Strip bracketed citation markers such as `[1]`, `[2, 5]` and `[G1]` from a span.
 fn strip_citation_markers_for_span(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -895,6 +918,98 @@ pub async fn refine_span_answer(
     match parse_extracted_span(&reply) {
         Some(span) => format!("{body}\n\nShort answer: {span}"),
         None => raw_answer.to_string(),
+    }
+}
+
+/// Merge a supplement reply into the draft answer: keep the draft verbatim and append only the
+/// bullet lines of the reply (so any preamble, checklist or reasoning the model emitted is
+/// dropped); a prose-only reply is appended whole. An empty or `NONE` reply returns the draft
+/// unchanged. Mirrors `merge_supplement` in `eval/enterpriserag/replay_answer.py`.
+pub fn merge_supplement(draft: &str, reply: &str) -> String {
+    let text = reply.trim();
+    if text.is_empty() {
+        return draft.to_string();
+    }
+    let first = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '.' | ' '))
+        .to_ascii_uppercase();
+    if first == "NONE" {
+        return draft.to_string();
+    }
+    let bullets: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("- ")
+                || line.starts_with("* ")
+                || line.starts_with("• ")
+                || line.starts_with('-')
+                || line.starts_with('•')
+        })
+        .collect();
+    let body = if bullets.is_empty() {
+        text.to_string()
+    } else {
+        bullets.join("\n")
+    };
+    if body.trim().is_empty() {
+        return draft.to_string();
+    }
+    format!(
+        "{}\n\nAdditional details from the sources:\n{}",
+        draft.trim_end(),
+        body.trim()
+    )
+}
+
+/// Supplement verification (`STRATA_ASK_VERIFY`): one bounded chat call over the same numbered
+/// `sources` and the draft answer returns only the missing facts; they are appended to the
+/// draft. Fail-soft: a failed, timed-out, blank or `NONE` reply keeps `raw_answer` unchanged.
+pub async fn refine_supplement_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &str,
+    max_tokens: u32,
+) -> String {
+    let (body, span) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return raw_answer.to_string();
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: VERIFY_SUPPLEMENT_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("{sources}Question: {question}\n\nDraft answer:\n{body}\n"),
+        },
+    ];
+    let reply =
+        tokio::time::timeout(SUPPLEMENT_VERIFY_TIMEOUT, inf.chat(&messages, max_tokens)).await;
+    let reply = match reply {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "supplement verification failed; keeping the draft answer");
+            return raw_answer.to_string();
+        }
+        Err(_) => {
+            tracing::warn!("supplement verification timed out; keeping the draft answer");
+            return raw_answer.to_string();
+        }
+    };
+    let merged = merge_supplement(&body, &reply);
+    if merged == body {
+        return raw_answer.to_string();
+    }
+    match span {
+        Some(span) => format!("{merged}\nShort answer: {span}"),
+        None => merged,
     }
 }
 
@@ -1386,6 +1501,17 @@ impl Engine {
             AnswerMode::Span => {
                 let sources = source_block(&prepared.resp.results);
                 refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+            }
+            AnswerMode::Synthesis if self.cfg.ask_verify => {
+                let sources = source_block(&prepared.resp.results);
+                refine_supplement_answer(
+                    &prepared.inf,
+                    &prepared.question,
+                    &answer,
+                    &sources,
+                    prepared.max_tokens,
+                )
+                .await
             }
             AnswerMode::Synthesis => answer,
             AnswerMode::Legacy if self.cfg.short_answer_extract => {
@@ -2150,6 +2276,37 @@ mod tests {
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}");
         }
+    }
+
+    #[test]
+    fn supplement_prompt_states_the_additive_contract() {
+        for needle in [
+            "List only the facts from the sources",
+            "Never contradict, correct, replace or question anything the draft states",
+            "reply with exactly: NONE",
+            "each starting with '- '",
+        ] {
+            assert!(
+                VERIFY_SUPPLEMENT_PROMPT.contains(needle),
+                "missing {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_supplement_keeps_the_draft_and_appends_only_bullets() {
+        let draft = "The limit is 10 MiB [1].";
+        assert_eq!(merge_supplement(draft, "NONE"), draft);
+        assert_eq!(merge_supplement(draft, " none. "), draft);
+        assert_eq!(merge_supplement(draft, ""), draft);
+        let reply = "Here is what I found:\n- The total limit is 50 MiB [1].\n- max_file_size is the key [2].";
+        let merged = merge_supplement(draft, reply);
+        assert!(merged.starts_with(draft));
+        assert!(merged.contains("Additional details from the sources:"));
+        assert!(merged.contains("The total limit is 50 MiB [1]."));
+        assert!(!merged.contains("Here is what I found"));
+        let prose = merge_supplement(draft, "The timeout is 30 s [2].");
+        assert!(prose.ends_with("The timeout is 30 s [2]."));
     }
 
     #[test]

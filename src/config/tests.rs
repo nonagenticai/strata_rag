@@ -745,6 +745,15 @@ fn doc_rerank_settings_default_off_and_validate_bounds() {
 }
 
 #[test]
+fn ask_verify_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.ask_verify);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_VERIFY", "true")])).unwrap();
+    assert!(cfg.ask_verify);
+    assert!(Config::from_map(&map(&[("STRATA_ASK_VERIFY", "maybe")])).is_err());
+}
+
+#[test]
 fn short_answer_extract_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert!(!cfg.short_answer_extract);

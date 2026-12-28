@@ -193,6 +193,11 @@ pub struct Config {
     /// extracts the minimal short-answer span from the prose answer
     /// (`crate::ask::refine_short_answer`); the prose body is always kept.
     pub short_answer_extract: bool,
+    /// `STRATA_ASK_VERIFY` (default false): after a synthesis answer is generated, one bounded
+    /// chat call lists the facts from the numbered sources that answer part of the question and
+    /// are missing from the draft; only those lines are appended to the draft
+    /// (`crate::ask::refine_supplement_answer`), so the draft's own commitments are kept.
+    pub ask_verify: bool,
     /// `STRATA_LLM_RERANK_SCREEN_DOCS` (default 0 = off): when above 0 and a request sets
     /// `llm_rerank`, the first this-many candidate documents (retrieval order) are scored by the
     /// rerank provider on a short passage (title + evidence excerpt) before the listwise LLM
@@ -340,6 +345,7 @@ impl fmt::Debug for Config {
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
             .field("short_answer_extract", &self.short_answer_extract)
+            .field("ask_verify", &self.ask_verify)
             .field("llm_rerank_screen_docs", &self.llm_rerank_screen_docs)
             .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
             .field("llm_rerank_head_docs", &self.llm_rerank_head_docs)
@@ -518,6 +524,7 @@ impl Config {
                 &crate::search::DOC_RERANK_DEFAULT_CHUNKS.to_string(),
             )?,
             short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
+            ask_verify: parse(env, "STRATA_ASK_VERIFY", "false")?,
             llm_rerank_screen_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DOCS", "0")?,
             llm_rerank_shortlist_docs: parse(
                 env,

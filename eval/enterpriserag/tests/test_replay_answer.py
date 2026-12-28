@@ -290,6 +290,75 @@ def _questions(tmp_path: Path, ids: list[str]) -> Path:
     return path
 
 
+def test_merge_supplement_keeps_the_draft_and_appends_only_bullets() -> None:
+    draft = "The limit is 10 MiB [1]."
+    assert replay_answer.merge_supplement(draft, "NONE") == draft
+    assert replay_answer.merge_supplement(draft, " none. ") == draft
+    assert replay_answer.merge_supplement(draft, "") == draft
+    reply = (
+        "Here is what I found:\n"
+        "- The total request limit is 50 MiB [1].\n"
+        "- max_file_size is the key [2]."
+    )
+    merged = replay_answer.merge_supplement(draft, reply)
+    assert merged.startswith(draft)
+    assert "Additional details from the sources:" in merged
+    assert "The total request limit is 50 MiB [1]." in merged
+    assert "Here is what I found" not in merged
+    prose = replay_answer.merge_supplement(draft, "The timeout is 30 s [2].")
+    assert prose.endswith("The timeout is 30 s [2].")
+
+
+def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body["messages"][0]["content"])
+        if len(calls) == 1:
+            return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
+        return httpx.Response(
+            200, json=_chat_response("Thinking...\n- The total limit is 50 MiB [2].")
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "supplement",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[1] == prompts.VERIFY_SUPPLEMENT_PROMPT
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"].startswith("The limit is 10 MiB [1].")
+    assert "The total limit is 50 MiB [2]." in answer["answer"]
+    assert "Thinking..." not in answer["answer"]
+    assert answer["document_ids"] == ["dsid_a", "dsid_b"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify"] is True
+
+
 def test_replay_from_snapshot_writes_erb_answers_and_meta(tmp_path: Path) -> None:
     questions = _questions(tmp_path, ["qst_0001", "qst_0002"])
     snap_path = tmp_path / "snapshot.jsonl"
