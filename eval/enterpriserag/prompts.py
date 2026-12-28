@@ -218,6 +218,23 @@ V19_ADDITIONS = (
 
 SYNTHESIS_V19 = SYNTHESIS_V11 + V19_ADDITIONS
 
+# Additive verification pass: only adds facts the draft omits, never challenges or refuses.
+VERIFY_ADDITIVE_PROMPT = (
+    "You are given numbered sources, a question and a draft answer. Your job is only to make "
+    "the draft answer complete: find every specific fact in the sources that answers any part "
+    "of the question and is missing from the draft — exact values, units, names, identifiers, "
+    "dates, thresholds, conditions, exceptions, earlier or superseded values, setup and context "
+    "details, and next steps or support instructions — and add it to the answer in a clear "
+    "sentence with its [n] citation. Keep the draft answer and its commitments unchanged; do "
+    "not remove facts, do not contradict the draft, do not refuse and do not hedge. Output only "
+    "the final complete answer, leading with the direct answer."
+)
+
+VERIFY_PROMPTS: dict[str, str] = {
+    "strict": VERIFY_SYSTEM_PROMPT,
+    "additive": VERIFY_ADDITIVE_PROMPT,
+}
+
 PROMPTS: dict[str, str] = {
     "v11": SYNTHESIS_V11,
     "v16": SYNTHESIS_V16,

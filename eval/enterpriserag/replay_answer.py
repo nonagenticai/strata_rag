@@ -41,7 +41,7 @@ from typing import Any
 import httpx
 
 from constants import QUESTIONS_FILE
-from prompts import PROMPTS, VERIFY_SYSTEM_PROMPT, resolve_prompt
+from prompts import PROMPTS, VERIFY_PROMPTS, resolve_prompt
 from questions import Question, load_questions
 from snapshot import (
     DEFAULT_CONTEXT_MAX_CHARS,
@@ -303,9 +303,10 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--system-prompt-file", type=Path, default=None)
     ap.add_argument(
         "--verify",
-        action="store_true",
-        help="second chat pass: review the draft against the same sources and return the "
-        "corrected final answer (prompts.VERIFY_SYSTEM_PROMPT)",
+        choices=sorted(VERIFY_PROMPTS),
+        default=None,
+        help="second chat pass over the draft with the same sources: 'strict' reviews and "
+        "corrects the answer, 'additive' only adds facts the draft omits (prompts.VERIFY_PROMPTS)",
     )
     ap.add_argument("--verify-prompt-file", type=Path, default=None)
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
@@ -352,7 +353,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     system_prompt = resolve_prompt(args.prompt, args.system_prompt_file)
     verify_prompt = (
         resolve_prompt("v11", args.verify_prompt_file) if args.verify_prompt_file else None
-    ) or (VERIFY_SYSTEM_PROMPT if args.verify else None)
+    ) or (VERIFY_PROMPTS[args.verify] if args.verify else None)
     backoff = parse_backoff(args.retry_backoff)
     snap, snap_info = build_snapshot(args, questions)
 
