@@ -337,6 +337,13 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         "(prompts.VERIFY_PROMPTS)",
     )
     ap.add_argument("--verify-prompt-file", type=Path, default=None)
+    ap.add_argument(
+        "--verify-rounds",
+        type=int,
+        default=1,
+        help="supplement verify: repeat the pass on the merged answer up to N times "
+        "(stops early when a pass adds nothing); default 1",
+    )
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--max-tokens", type=int, default=2048)
@@ -461,38 +468,54 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 finish = res.finish_reason
                 if verify_prompt is not None:
                     # The review pass reads the same numbered sources and the draft, and returns
-                    # the corrected final answer. A failed review keeps the draft.
-                    verify_messages = [
-                        {"role": "system", "content": verify_prompt},
-                        {
-                            "role": "user",
-                            "content": messages[1]["content"] + "\n\nDraft answer:\n" + draft_body,
-                        },
-                    ]
-                    try:
-                        vres = await chat_complete(
-                            http,
-                            url,
-                            headers,
-                            model=args.model,
-                            messages=verify_messages,
-                            max_tokens=args.max_tokens,
-                            temperature=args.temperature,
-                            enable_reasoning=args.enable_reasoning,
-                            retries=args.retries,
-                            backoff=backoff,
-                        )
-                        if args.verify == "supplement":
-                            raw_final = merge_supplement(draft_body, vres.text)
-                        else:
-                            raw_final = vres.text
+                    # the corrected final answer. A failed review keeps the draft. A supplement
+                    # pass is repeated up to --verify-rounds times while it keeps adding facts.
+                    rounds = args.verify_rounds if args.verify == "supplement" else 1
+                    current_body = draft_body
+                    verify_chars = 0
+                    verify_ms = 0.0
+                    for _round in range(rounds):
+                        verify_messages = [
+                            {"role": "system", "content": verify_prompt},
+                            {
+                                "role": "user",
+                                "content": messages[1]["content"]
+                                + "\n\nDraft answer:\n"
+                                + current_body,
+                            },
+                        ]
+                        try:
+                            vres = await chat_complete(
+                                http,
+                                url,
+                                headers,
+                                model=args.model,
+                                messages=verify_messages,
+                                max_tokens=args.max_tokens,
+                                temperature=args.temperature,
+                                enable_reasoning=args.enable_reasoning,
+                                retries=args.retries,
+                                backoff=backoff,
+                            )
+                        except Exception as e:
+                            meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
+                            break
                         latency_ms += vres.latency_ms
                         attempts += vres.attempts
                         finish = vres.finish_reason
-                        meta["verify_latency_ms"] = round(vres.latency_ms, 1)
-                        meta["verify_chars"] = len(vres.text)
-                    except Exception as e:
-                        meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
+                        verify_chars += len(vres.text)
+                        verify_ms += vres.latency_ms
+                        if args.verify == "supplement":
+                            merged = merge_supplement(current_body, vres.text)
+                        else:
+                            merged = vres.text
+                        if merged == current_body:
+                            break
+                        current_body = merged
+                    raw_final = current_body
+                    if verify_chars:
+                        meta["verify_latency_ms"] = round(verify_ms, 1)
+                        meta["verify_chars"] = verify_chars
                 body, span, doc_ids = postprocess_answer(raw_final, documents)
                 answer_row["answer"] = body
                 answer_row["document_ids"] = doc_ids

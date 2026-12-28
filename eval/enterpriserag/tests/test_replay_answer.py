@@ -359,6 +359,56 @@ def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -
     assert replay["verify"] is True
 
 
+def test_replay_with_supplement_rounds_stops_when_a_pass_adds_nothing(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    replies = iter(
+        [
+            "The limit is 10 MiB [1].",
+            "- The total limit is 50 MiB [2].",
+            "NONE",
+            "never reached",
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_response(next(replies)))
+
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "supplement",
+                "--verify-rounds",
+                "3",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert route.call_count == 3  # draft + one supplement + one NONE that stops the loop
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"].count("Additional details from the sources:") == 1
+    assert "The total limit is 50 MiB [2]." in answer["answer"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify_chars"] == len("- The total limit is 50 MiB [2].") + 4
+
+
 def test_replay_from_snapshot_writes_erb_answers_and_meta(tmp_path: Path) -> None:
     questions = _questions(tmp_path, ["qst_0001", "qst_0002"])
     snap_path = tmp_path / "snapshot.jsonl"
