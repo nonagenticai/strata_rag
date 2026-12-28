@@ -41,7 +41,7 @@ from typing import Any
 import httpx
 
 from constants import QUESTIONS_FILE
-from prompts import PROMPTS, resolve_prompt
+from prompts import PROMPTS, VERIFY_SYSTEM_PROMPT, resolve_prompt
 from questions import Question, load_questions
 from snapshot import (
     DEFAULT_CONTEXT_MAX_CHARS,
@@ -301,6 +301,13 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--prompt", choices=sorted(PROMPTS), default="v11")
     ap.add_argument("--system-prompt-file", type=Path, default=None)
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        help="second chat pass: review the draft against the same sources and return the "
+        "corrected final answer (prompts.VERIFY_SYSTEM_PROMPT)",
+    )
+    ap.add_argument("--verify-prompt-file", type=Path, default=None)
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--max-tokens", type=int, default=2048)
@@ -343,6 +350,9 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     if not questions:
         raise ReplayError("no questions selected")
     system_prompt = resolve_prompt(args.prompt, args.system_prompt_file)
+    verify_prompt = (
+        resolve_prompt("v11", args.verify_prompt_file) if args.verify_prompt_file else None
+    ) or (VERIFY_SYSTEM_PROMPT if args.verify else None)
     backoff = parse_backoff(args.retry_backoff)
     snap, snap_info = build_snapshot(args, questions)
 
@@ -415,7 +425,43 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                     errors += 1
                     meta["error"] = f"{type(e).__name__}: {e}"[:500]
                     return {"answer": answer_row, "replay": meta}
-                body, span, doc_ids = postprocess_answer(res.text, documents)
+                draft_body, _draft_span, _draft_docs = postprocess_answer(res.text, documents)
+                raw_final = res.text
+                latency_ms = res.latency_ms
+                attempts = res.attempts
+                finish = res.finish_reason
+                if verify_prompt is not None:
+                    # The review pass reads the same numbered sources and the draft, and returns
+                    # the corrected final answer. A failed review keeps the draft.
+                    verify_messages = [
+                        {"role": "system", "content": verify_prompt},
+                        {
+                            "role": "user",
+                            "content": messages[1]["content"] + "\n\nDraft answer:\n" + draft_body,
+                        },
+                    ]
+                    try:
+                        vres = await chat_complete(
+                            http,
+                            url,
+                            headers,
+                            model=args.model,
+                            messages=verify_messages,
+                            max_tokens=args.max_tokens,
+                            temperature=args.temperature,
+                            enable_reasoning=args.enable_reasoning,
+                            retries=args.retries,
+                            backoff=backoff,
+                        )
+                        raw_final = vres.text
+                        latency_ms += vres.latency_ms
+                        attempts += vres.attempts
+                        finish = vres.finish_reason
+                        meta["verify_latency_ms"] = round(vres.latency_ms, 1)
+                        meta["verify_chars"] = len(vres.text)
+                    except Exception as e:
+                        meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
+                body, span, doc_ids = postprocess_answer(raw_final, documents)
                 answer_row["answer"] = body
                 answer_row["document_ids"] = doc_ids
                 meta.update(
@@ -424,10 +470,11 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         "short_answer": span,
                         "n_citations": len(extract_citations(body, len(documents))),
                         "document_ids": doc_ids,
-                        "raw_chars": len(res.text),
-                        "finish_reason": res.finish_reason,
-                        "latency_ms": round(res.latency_ms, 1),
-                        "attempts": res.attempts,
+                        "raw_chars": len(raw_final),
+                        "finish_reason": finish,
+                        "latency_ms": round(latency_ms, 1),
+                        "attempts": attempts,
+                        "verify": verify_prompt is not None,
                     }
                 )
                 return {"answer": answer_row, "replay": meta}
@@ -478,6 +525,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "max_tokens": args.max_tokens,
         "temperature": args.temperature,
         "enable_reasoning": args.enable_reasoning,
+        "verify": verify_prompt is not None,
         "context_max_chars": args.context_max_chars,
         "concurrency": args.concurrency,
         "retries": args.retries,
