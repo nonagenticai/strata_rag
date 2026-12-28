@@ -16,6 +16,24 @@
    "correctness_pct": 98.72,
    "completeness_pct": 97.09,
    "paired_vs_v11": "26 W / 29 L / 415 T"
+  },
+  "v11_prompt_plus_additive_verify": {
+   "combined": 97.37,
+   "correctness_pct": 98.94,
+   "completeness_pct": 98.1,
+   "wrong_rows": 5,
+   "incomplete_rows": 41,
+   "per_type": {
+    "basic": 99.74,
+    "semantic": 98.55,
+    "intra_document_reasoning": 100.0,
+    "project_related": 86.7,
+    "constrained": 98.11,
+    "conflicting_info": 93.66,
+    "completeness": 87.7,
+    "miscellaneous": 97.5
+   },
+   "on_the_50_zero_recall_rows": 98.0
   }
  },
  "per_type_v11": {
