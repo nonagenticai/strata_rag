@@ -1,0 +1,50 @@
+{
+ "date": "2026-12-28",
+ "purpose": "Answer-stage ceiling on all 470 gold-document rows: the gold document(s) forced as the only prompt source (the oracle), v11 vs v17 synthesis prompt.",
+ "rows": "every question with expected_doc_ids non-empty (470 of 500)",
+ "method": "replay_answer.py --gold-only (the gold documents from the bench corpus Postgres, rendered as the server's synthesis prompt), chat Qwen4-35B-A3B-FP8 local-llm via ir-proxy -> inference-router (temperature 0.0, max_tokens 2048, thinking off), official ERB scorer (--no-correction --skip-citation-stripping, judge local-llm via judge_shim.py).",
+ "result": {
+  "v11_prompt": {
+   "combined": 96.6,
+   "correctness_pct": 98.72,
+   "completeness_pct": 97.38,
+   "wrong_rows": 6,
+   "incomplete_rows": 48
+  },
+  "v17_prompt": {
+   "combined": 96.28,
+   "correctness_pct": 98.72,
+   "completeness_pct": 97.09,
+   "paired_vs_v11": "26 W / 29 L / 415 T"
+  }
+ },
+ "per_type_v11": {
+  "basic": 98.39,
+  "semantic": 97.67,
+  "intra_document_reasoning": 97.5,
+  "project_related": 87.41,
+  "constrained": 99.41,
+  "conflicting_info": 92.95,
+  "completeness": 87.75,
+  "miscellaneous": 99.17
+ },
+ "per_type_v17": {
+  "basic": 98.89,
+  "semantic": 97.93,
+  "intra_document_reasoning": 99.17,
+  "project_related": 85.38,
+  "constrained": 98.32,
+  "conflicting_info": 92.54,
+  "completeness": 83.62,
+  "miscellaneous": 92.5
+ },
+ "other_variants_on_the_50_zero_recall_rows": {
+  "v11": 95.5,
+  "v16": 91.0,
+  "v17": 96.83,
+  "v18": 96.33,
+  "v19": 95.75,
+  "v17_plus_verify_pass": 94.83
+ },
+ "note": "document_ids in the oracle answers are the cited gold dsids (fallback: all gold dsids); recall is not the measurement here."
+}

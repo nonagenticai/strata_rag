@@ -146,9 +146,84 @@ SYNTHESIS_V16 = (
     "Answer decisively and do not end by promising to check or verify further."
 )
 
+# v17 — v11 plus the completeness and source-commitment rules the 2026-12-28 oracle failures
+# showed missing (eval/enterpriserag/results/2026-12-28-s0-oracle: answers right in substance but
+# missing context facts, earlier values or the explicit meaning of a quotation, and hedging across
+# near-duplicate sources). The source-commitment sentence asserts no false ordering (unlike the
+# v13 clause it replaces in spirit).
+V17_ADDITIONS = (
+    " State every fact the answer depends on explicitly, not only the final value: include the "
+    "setup and context the sources give (the named system, model, hardware, batch size, "
+    "version, date, team, channel or plan), the exact value with its unit, the condition, "
+    "threshold or exception it applies to, and any earlier, proposed, alternative or superseded "
+    "value the sources mention for the same item, labelled as earlier or superseded. A reader "
+    "must be able to verify every fact from your answer alone, so do not answer with a bare "
+    "quotation: state in your own words what the quotation says, including every fact and "
+    "qualifier it carries. When the question asks which item, person or team had the most, "
+    "least, highest or most frequent X, list every candidate the sources give with its count or "
+    "value, then state the winner and its exact count. When several sources describe the same "
+    "thing with different figures, the question was written from one of them: identify the "
+    "single source whose named entity, date, numbers and wording match the question's "
+    "description in all its specifics and answer with that source's values; do not list the "
+    "other sources' values as alternatives or hedge between them — only when the question asks "
+    "for all, every or a list across sources do you combine items from several sources."
+)
+
+SYNTHESIS_V17 = SYNTHESIS_V11 + V17_ADDITIONS
+
+# v18 — v17 plus the detail-preservation rule: the oracle470 v11 failures show answers that are
+# right in substance but omit one specific detail the facts check expects (a PR name, an SLO
+# number, a support instruction, a hard-revoke option).
+V18_ADDITIONS = (
+    " Include every specific detail the sources give that answers any part of the question: "
+    "exact names, identifiers, error strings, configuration keys, numbers, units, dates, "
+    "thresholds, conditions, exceptions, next steps and support instructions the source states "
+    "for the item — do not summarize them away, and state the full form the source uses (for "
+    "example the full PR name or document title)."
+)
+
+SYNTHESIS_V18 = SYNTHESIS_V17 + V18_ADDITIONS
+
+# Verification pass: a second chat call that reviews a draft answer against the same numbered
+# sources and returns the corrected final answer (replay_answer.py --verify).
+VERIFY_SYSTEM_PROMPT = (
+    "You review a draft answer against numbered sources and return a corrected final answer. "
+    "Check the draft against the sources: (1) every part of the question is answered; (2) every "
+    "number, name, date, unit, key and qualifier matches the source text exactly; (3) every fact "
+    "the sources give about the requested item is stated — including the setup and context (the "
+    "named system, model, hardware, batch size, version, date, team, channel or plan), the "
+    "condition, threshold or exception, and any earlier, proposed or superseded value; (4) the "
+    "draft commits to the single source whose named entity, date, numbers and wording match the "
+    "question's specifics instead of hedging between near-duplicate sources, except when the "
+    "question asks for all, every or a list across sources; (5) no statement contradicts the "
+    "sources. Add every missing fact from the sources, fix anything wrong, keep the [n] citation "
+    "markers, and lead with the direct answer. Output only the final answer text, with no "
+    "commentary about your review."
+)
+
+# v19 — v11 plus a concise, fact-dense answer contract: no headings/tables/background, every
+# sentence carries a requested fact; and every fact the sources give (setup, conditions,
+# earlier values, quotation meaning) is stated.
+V19_ADDITIONS = (
+    " Write the answer concisely: no headings, no tables and no background prose — every "
+    "sentence must state a requested fact with its exact value, unit and qualifier; when the "
+    "question asks for several items, use one short line per item. State every fact the sources "
+    "give for the requested item: the setup and context (the named system, model, hardware, "
+    "batch size, version, date, team, channel or plan), the condition, threshold or exception "
+    "it applies to, and any earlier, proposed, alternative or superseded value the sources "
+    "mention for the same item, labelled as earlier or superseded. Do not answer with a bare "
+    "quotation: state in your own words what the quotation says, including every fact and "
+    "qualifier it carries."
+)
+
+SYNTHESIS_V19 = SYNTHESIS_V11 + V19_ADDITIONS
+
 PROMPTS: dict[str, str] = {
     "v11": SYNTHESIS_V11,
     "v16": SYNTHESIS_V16,
+    "v17": SYNTHESIS_V17,
+    "v18": SYNTHESIS_V18,
+    "v19": SYNTHESIS_V19,
 }
 
 

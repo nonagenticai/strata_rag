@@ -177,6 +177,42 @@ exact dense ranks for all 50 (`<=400`: 16, `<=1,600`: 28, `<=3,000`: 34, `<=12,0
 `>12,000`: 6) and the v12 retrieval traces (gold in the 3,000-document shortlist on 20/28 rows,
 in the final 50 on 15/28).
 
+#### Oracle470 and prompt variants (2026-12-28, later the same day)
+
+The 50-row oracle was extended to every gold-document row (470 of 500; `results/2026-12-28-oracle470/`):
+the gold document(s) forced as the only prompt source, official scorer.
+
+| prompt | combined | correctness | completeness |
+|---|---:|---:|---:|
+| v11 (`sha-b052315`) | **96.6** | 98.72 | 97.38 |
+| v17 (v11 + completeness/detail/source-commitment rules) | 96.28 | 98.72 | 97.09 |
+
+The answer-stage ceiling with perfect retrieval is **96.6**, not ~99: 6 wrong rows and 48
+incomplete rows remain even with only the gold documents in the prompt. By type (v11): basic
+98.39, semantic 97.67, intra_document_reasoning 97.5, project_related 87.41, constrained 99.41,
+conflicting_info 92.95, completeness 87.75, miscellaneous 99.17. The losses are specific-detail
+omissions (a PR name, an SLO number, a support instruction), multi-document aggregation
+(project_related/completeness) and the 6 wrong rows (counting across 9 postmortems, one value
+swap). v17 is a wash on the 470 (26 W / 29 L / 415 T) though it gains on the 50-row subset
+(95.5 -> 96.83); v18 (detail rule) 96.33, v19 (concise contract) 95.75, and a second verify
+pass 94.83 (it made the model refuse one correct answer) on the same 50 rows.
+
+So 98.9 needs both halves: retrieval must put the gold documents in the prompt for essentially
+every row (v11: 372/470 full recall, 44 partial, 54 zero), and the answer stage must climb from
+96.6 toward 99 with a mechanism stronger than prompt wording.
+
+#### Retrieval: cross-encoder screen over the min-rank document order (2026-12-28)
+
+The CE screen branch scored the fused order with a 240-char excerpt. Measured on the
+zero-recall rows (ce_lab, `s0_ce600`): title + 240-char excerpt ranks the gold document
+214-1508th of ~1,600, while the full representative chunk ranks it 0-19th of 600; CE over the
+dense top-600 with full chunks puts the gold document in the top 50 for 20 of 29 measured rows.
+`strata_rag` #192 (merged, image `sha-4c29b67`): the CE screen now reads `llm_screen_doc_order`
+(rank-major head, dense heads, min-rank tail) and scores `rerank_passage(title, whole chunk)`.
+Bench stack (gitops #5969): `STRATA_LLM_RERANK_SCREEN_DOCS=1500`, `SHORTLIST_DOCS=50`,
+`LLM_SCREEN_DOCS=0` (the CE screen replaces the LLM screen), `FINAL_CE=true`. Retrieval replay on
+the 50 zero-recall rows running.
+
 ### S1 — restore v11 (½ day; #189 WP1)
 
 Revert the two v13 prompt clauses (`src/ask.rs:101-102`: "sources are numbered in relevance
