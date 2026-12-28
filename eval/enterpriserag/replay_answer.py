@@ -241,7 +241,8 @@ def merge_supplement(draft: str, reply: str) -> str:
     bullets = [
         line.strip()
         for line in text.splitlines()
-        if line.strip()[:2] in ("- ", "* ", "• ") or line.strip()[:1] in ("-", "•")
+        if (line.strip()[:2] in ("- ", "* ", "• ") or line.strip()[:1] in ("-", "•"))
+        and not line.strip().endswith(("✓", "✔"))
     ]
     body = "\n".join(bullets) if bullets else text
     if not body.strip():

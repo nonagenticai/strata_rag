@@ -624,17 +624,22 @@ const SHORT_ANSWER_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// lifted combined 96.6 -> 97.37 but broke 24 already-complete rows (a correct count changed, a
 /// policy conclusion flipped, the pass narrated its check); this pass can only add. The text
 /// mirrors `VERIFY_SUPPLEMENT_PROMPT` in `eval/enterpriserag/prompts.py`.
-const VERIFY_SUPPLEMENT_PROMPT: &str = "You are given numbered sources, a question and a draft answer. List only the facts from the sources that \
-answer any part of the question and are MISSING from the draft answer. Rules: - List only facts the draft \
-does not already state. Never repeat, restate or paraphrase anything the draft says. - Never contradict, \
-correct, replace or question anything the draft states: if a source gives a different figure for an item the \
-draft already answers, leave that figure out. - Each fact is one short sentence with its exact value, name, \
-identifier, number, date, threshold, condition, exception, enum value, field name, metric or step, and its \
-[n] citation. - Include secondary figures the draft omits (for example p95 or p50 alongside p99, ranges and \
-parenthetical values), every item of a list the draft covers only partly, and any step, next action or \
-support instruction the draft leaves out. - Output only the missing facts, one per line, each starting with \
-'- ' and ending with its [n] citation. No preamble, no heading, no commentary, no reasoning. If the draft \
-already states every relevant fact, reply with exactly: NONE";
+const VERIFY_SUPPLEMENT_PROMPT: &str = "You are given numbered sources, a question and a draft answer. Your job is only to make the draft answer \
+complete: find every specific fact in the sources that answers any part of the question and is missing from \
+the draft — exact values, units, names, identifiers, dates, thresholds, conditions, exceptions, earlier or \
+superseded values, setup and context details, and next steps or support instructions — and list each one. \
+Rules: - Read every source in full and check it against every part of the question. A fact is missing when \
+the draft does not state it explicitly, even if the draft quotes the same passage or discusses the same \
+topic. - List only facts the draft does not already state; never repeat or paraphrase the draft. - Never \
+contradict, correct, replace or question anything the draft states: if a source gives a different figure for \
+an item the draft already answers, leave that figure out. - Each fact is one short sentence with its exact \
+value, name, identifier, number, date, threshold, condition, exception, enum value, field name, metric or \
+step, and its [n] citation. - Include secondary figures the draft omits (for example p95 or p50 alongside \
+p99, ranges and parenthetical values), every item of a list the draft covers only partly, and any step, next \
+action or support instruction the draft leaves out. - Output only the missing facts, one per line, each \
+starting with '- ' and ending with its [n] citation. No preamble, no heading, no checklist of covered items, \
+no check marks, no commentary, no reasoning. If the draft already states every relevant fact, reply with \
+exactly: NONE";
 
 /// Wall-clock bound on the supplement verification call; a timeout keeps the draft answer.
 const SUPPLEMENT_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
@@ -2281,7 +2286,7 @@ mod tests {
     #[test]
     fn supplement_prompt_states_the_additive_contract() {
         for needle in [
-            "List only the facts from the sources",
+            "find every specific fact in the sources that answers any part of the question",
             "Never contradict, correct, replace or question anything the draft states",
             "reply with exactly: NONE",
             "each starting with '- '",
