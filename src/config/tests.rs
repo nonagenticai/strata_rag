@@ -747,9 +747,13 @@ fn doc_rerank_settings_default_off_and_validate_bounds() {
 #[test]
 fn ask_verify_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
-    assert!(!cfg.ask_verify);
+    assert_eq!(cfg.ask_verify, crate::ask::AskVerify::Off);
     let cfg = Config::from_map(&map(&[("STRATA_ASK_VERIFY", "true")])).unwrap();
-    assert!(cfg.ask_verify);
+    assert_eq!(cfg.ask_verify, crate::ask::AskVerify::Supplement);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_VERIFY", "supplement")])).unwrap();
+    assert_eq!(cfg.ask_verify, crate::ask::AskVerify::Supplement);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_VERIFY", "additive")])).unwrap();
+    assert_eq!(cfg.ask_verify, crate::ask::AskVerify::Additive);
     assert!(Config::from_map(&map(&[("STRATA_ASK_VERIFY", "maybe")])).is_err());
 }
 
