@@ -1207,37 +1207,37 @@ pub async fn search_groups_ef_with_pool(
                 screen.llm_orig_dense_docs,
             )
         } else if screen.docs > 0 && screen.shortlist_docs > 0 && !by_doc.is_empty() {
-            // Cross-encoder screen of the candidate documents (retrieval order), then the
-            // shortlist is the union of the screen's top documents and the rank-major list head.
-            let mut candidate_docs: Vec<Uuid> = Vec::new();
-            {
-                let mut seen_docs: HashSet<Uuid> = HashSet::new();
-                for c in &candidates {
-                    if seen_docs.insert(c.chunk.document_id) {
-                        candidate_docs.push(c.chunk.document_id);
-                    }
-                }
-            }
-            let n = screen.docs.min(candidate_docs.len());
-            let chars = if screen.chars == 0 {
-                LLM_RERANK_SCREEN_CHARS
-            } else {
-                screen.chars
-            };
-            let mut ids: Vec<Uuid> = Vec::with_capacity(n);
-            let mut passages: Vec<String> = Vec::with_capacity(n);
-            for doc_id in &candidate_docs[..n] {
+            // Cross-encoder screen of the candidate documents in the same document order the LLM
+            // screen reads (`llm_screen_doc_order`: the rank-major list head, then the dense
+            // heads, then the min-rank or dense tail — so lexical-only and title-only documents
+            // sit at the head instead of sorting last by dense similarity), scored with the full
+            // representative chunk (`rerank_passage`: title + whole chunk text). The passage
+            // length matters for a cross-encoder: measured on the EnterpriseRAG-Bench zero-recall
+            // rows, title + a 240-char excerpt ranked the gold document 214-1508th of ~1,600
+            // candidates, while the full chunk ranked it 0-19th of 600. The shortlist is the
+            // union of the screen's top documents and the rank-major list head.
+            let candidate_docs = llm_screen_doc_order(
+                &candidates,
+                &selector_lists,
+                screen.docs,
+                screen.head_docs,
+                selector_dense_list_count,
+                LLM_RERANK_DENSE_HEAD_DOCS,
+                screen.min_rank_order,
+                screen.llm_orig_dense_docs,
+            );
+            let mut ids: Vec<Uuid> = Vec::with_capacity(candidate_docs.len());
+            let mut passages: Vec<String> = Vec::with_capacity(candidate_docs.len());
+            for doc_id in &candidate_docs {
                 let Some(chunks) = by_doc.get(doc_id) else {
                     continue;
                 };
                 let best = chunks[0];
                 let title = selector_title(best.chunk.title.as_deref(), title_chars);
-                let body = evidence_snippet_terms(&best.chunk.text, &terms, chars);
-                passages.push(if title.is_empty() {
-                    body
-                } else {
-                    format!("{title}\n{body}")
-                });
+                passages.push(rerank_passage(
+                    (!title.is_empty()).then_some(title.as_str()),
+                    &best.chunk.text,
+                ));
                 ids.push(*doc_id);
             }
             let screened: Vec<Uuid> = match rerank_screen(inf, q_text, &passages).await {
