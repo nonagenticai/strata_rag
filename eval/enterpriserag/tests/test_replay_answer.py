@@ -1,0 +1,437 @@
+"""replay_answer.py + snapshot.py + prompts.py: prompt rendering, post-processing, replay loop."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+
+import prompts
+import replay_answer
+import snapshot
+from snapshot import Chunk, Doc, SnapshotRow, render_messages
+
+HERE = Path(__file__).resolve().parents[1]
+ASK_RS = HERE.parents[1] / "src" / "ask.rs"
+CHAT_URL = "http://chat.test/v1"
+ASK_URL = f"{CHAT_URL}/chat/completions"
+
+
+def _doc(
+    dsid: str = "dsid_aaa",
+    *,
+    source: str = "slack",
+    title: str | None = "Thread title",
+    path: tuple[str, ...] = ("root", "group-slack", "leaf-1"),
+    chunks: tuple[Chunk, ...] = (Chunk(0, "first chunk"), Chunk(1, "second chunk")),
+    ranked_ords: tuple[int, ...] = (0,),
+) -> Doc:
+    return Doc(
+        dsid=dsid,
+        source=source,
+        title=title,
+        store_path=path,
+        chunks=chunks,
+        ranked_ords=ranked_ords,
+    )
+
+
+def _chat_response(content: str, finish: str = "stop") -> dict[str, object]:
+    return {
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish}]
+    }
+
+
+# --- prompts ---------------------------------------------------------------------------------
+
+
+def _extract_ask_rs_prompt() -> str | None:
+    if not ASK_RS.is_file():
+        return None
+    src = ASK_RS.read_text(encoding="utf-8")
+    m = re.search(r'const SYNTHESIS_SYSTEM_PROMPT: &str = "(.*?)";\n', src, re.S)
+    if not m:
+        return None
+    return re.sub(r"\\\n\s*", "", m.group(1))
+
+
+def test_prompt_variants_match_the_server_source() -> None:
+    """The server's synthesis prompt is one of the named variants (no silent drift)."""
+    literal = _extract_ask_rs_prompt()
+    if literal is None:
+        pytest.skip("src/ask.rs not available in this checkout")
+    assert literal in prompts.PROMPTS.values()
+
+
+def test_v11_prompt_lacks_the_v13_clauses_and_v16_has_them() -> None:
+    assert "the sources are numbered in relevance order" not in prompts.SYNTHESIS_V11
+    assert "answer from that source alone" not in prompts.SYNTHESIS_V11
+    assert "the sources are numbered in relevance order" in prompts.SYNTHESIS_V16
+    assert "answer from that source alone" in prompts.SYNTHESIS_V16
+    assert len(prompts.SYNTHESIS_V11) < len(prompts.SYNTHESIS_V16)
+
+
+def test_resolve_prompt_variants_and_file(tmp_path: Path) -> None:
+    assert prompts.resolve_prompt("v11") == prompts.SYNTHESIS_V11
+    assert prompts.resolve_prompt("v16") == prompts.SYNTHESIS_V16
+    with pytest.raises(ValueError, match="unknown prompt variant"):
+        prompts.resolve_prompt("nope")
+    custom = tmp_path / "sys.txt"
+    custom.write_text("You answer from the sources.")
+    assert prompts.resolve_prompt("v11", custom) == "You answer from the sources."
+    custom.write_text("   ")
+    with pytest.raises(ValueError, match="empty"):
+        prompts.resolve_prompt("v11", custom)
+
+
+# --- prompt rendering ------------------------------------------------------------------------
+
+
+def test_source_label_matches_server_format() -> None:
+    doc = _doc()
+    assert (
+        snapshot.source_label(doc, None, None)
+        == "root / group-slack / leaf-1 · slack · Thread title"
+    )
+    assert (
+        snapshot.source_label(doc, 2, 2)
+        == "root / group-slack / leaf-1 · slack · Thread title · p. 2"
+    )
+    assert (
+        snapshot.source_label(doc, 2, 5)
+        == "root / group-slack / leaf-1 · slack · Thread title · p. 2–5"
+    )
+    no_title = Doc(dsid="d", source="gmail", title=None, store_path=("r",), chunks=())
+    assert snapshot.source_label(no_title, None, None) == "r · gmail"
+
+
+def test_source_block_lists_each_document_once_with_chunks_in_ord_order() -> None:
+    docs = [
+        _doc(chunks=(Chunk(1, "second"), Chunk(0, "first")), ranked_ords=(1,)),
+        _doc("dsid_bbb", source="github", title="Issue", chunks=(Chunk(0, "issue body"),)),
+    ]
+    block = snapshot.source_block(docs, context_max_chars=10_000)
+    assert block == (
+        "Sources:\n\n"
+        "[1] (root / group-slack / leaf-1 · slack · Thread title)\n"
+        "first\n\nsecond\n\n"
+        "[2] (root / group-slack / leaf-1 · github · Issue)\n"
+        "issue body\n\n"
+    )
+
+
+def test_source_block_empty_says_no_sources() -> None:
+    assert snapshot.source_block([], context_max_chars=100) == "Sources:\n\n(no sources found)\n\n"
+
+
+def test_included_chunks_keeps_ranked_then_fills_in_ord_order() -> None:
+    chunks = tuple(Chunk(i, "x" * 10) for i in range(4))
+    doc = _doc(chunks=chunks, ranked_ords=(2,))
+    # Budget fits the ranked chunk (10) plus 2 more (30 total) but not all 4 (40).
+    kept = snapshot.included_chunks(doc, 30)
+    assert [c.ord for c in kept] == [0, 1, 2]
+    # The ranked chunk always survives, even when it is last.
+    kept = snapshot.included_chunks(doc, 10)
+    assert [c.ord for c in kept] == [2]
+
+
+def test_render_messages_is_the_server_prompt_shape() -> None:
+    msgs = render_messages("SYS", "What is X?", [_doc()])
+    assert msgs[0] == {"role": "system", "content": "SYS"}
+    assert msgs[1]["content"] == (
+        "Sources:\n\n[1] (root / group-slack / leaf-1 · slack · Thread title)\n"
+        "first chunk\n\nsecond chunk\n\nQuestion: What is X?"
+    )
+
+
+# --- post-processing -------------------------------------------------------------------------
+
+
+def test_split_short_answer_strips_trailing_line_and_keeps_last() -> None:
+    body, span = replay_answer.split_short_answer(
+        "The answer is 42 [1].\nShort answer: forty-two\n"
+    )
+    assert body == "The answer is 42 [1]."
+    assert span == "forty-two"
+
+    body, span = replay_answer.split_short_answer(
+        "A [1].\nShort answer: first\nmore prose\nShort answer: **second** [2]\n"
+    )
+    # Only the last matching line is removed (the earlier one stays in the body, as in the server).
+    assert body == "A [1].\nShort answer: first\nmore prose"
+    assert span == "second"
+
+
+def test_split_short_answer_leaves_text_without_a_line_or_with_an_overlong_span() -> None:
+    text = "Plain answer with no trailing line [1]."
+    assert replay_answer.split_short_answer(text) == (text, None)
+    long_span = "Short answer: " + "word " * 100
+    text = f"Body.\n{long_span}"
+    body, span = replay_answer.split_short_answer(text)
+    assert span is None and body == text
+
+
+def test_extract_citations_matches_the_server_parser() -> None:
+    assert replay_answer.extract_citations("a [1] b [2, 3] c [1]", 5) == [1, 2, 3]
+    assert replay_answer.extract_citations("[[2]] cites", 5) == [2]
+    assert replay_answer.extract_citations("[0] [9] out of range", 5) == []
+    assert replay_answer.extract_citations("[abc] and [2026]", 5) == []
+    assert replay_answer.extract_citations("no markers", 5) == []
+    assert replay_answer.extract_citations("[1, x] broken", 5) == []
+
+
+def test_postprocess_answer_maps_citations_to_dsids_with_fallback() -> None:
+    docs = [_doc("dsid_a"), _doc("dsid_b")]
+    body, span, doc_ids = replay_answer.postprocess_answer("Answer [2] then [1].", docs)
+    assert body == "Answer [2] then [1]." and span is None
+    assert doc_ids == ["dsid_b", "dsid_a"]
+    _body, _span, doc_ids = replay_answer.postprocess_answer("No citation here.", docs)
+    assert doc_ids == ["dsid_a", "dsid_b"]
+
+
+def test_tenant_level_project_id_is_the_reversed_uuid() -> None:
+    import judge_shim
+
+    tenant = "0195f48b-d000-7000-8000-000000000100"
+    assert replay_answer.tenant_level_project_id(tenant) == (
+        judge_shim.tenant_level_project_id(tenant)
+    )
+    assert replay_answer.tenant_level_project_id("not-a-uuid") is None
+    assert replay_answer.tenant_level_project_id("00000000-0000-0000-0000-000000000000") is None
+
+
+# --- chat call -------------------------------------------------------------------------------
+
+
+def test_chat_complete_sends_the_server_body_and_retries_transient() -> None:
+    import asyncio
+
+    calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": {"code": "generation_unavailable"}})
+        return httpx.Response(200, json=_chat_response("  OK  "))
+
+    async def scenario() -> replay_answer.ChatResult:
+        async with httpx.AsyncClient() as http:
+            return await replay_answer.chat_complete(
+                http,
+                ASK_URL,
+                {"Authorization": "Bearer t"},
+                model="local-llm",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=2048,
+                temperature=0.0,
+                enable_reasoning=False,
+                retries=2,
+                backoff=(0.0,),
+            )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        res = asyncio.run(scenario())
+    assert res.text == "OK" and res.attempts == 2
+    body = calls[0]
+    assert body["model"] == "local-llm" and body["max_tokens"] == 2048
+    assert body["temperature"] == 0.0 and body["enable_reasoning"] is False
+    assert body["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_chat_complete_does_not_retry_a_400() -> None:
+    import asyncio
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient() as http:
+            await replay_answer.chat_complete(
+                http,
+                ASK_URL,
+                {},
+                model="m",
+                messages=[],
+                max_tokens=10,
+                temperature=0.0,
+                enable_reasoning=False,
+                retries=3,
+                backoff=(0.0,),
+            )
+
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(ASK_URL).respond(400, json={"error": {"code": "bad"}})
+        with pytest.raises(replay_answer.ReplayError, match="HTTP 400"):
+            asyncio.run(scenario())
+    assert route.call_count == 1
+
+
+# --- replay loop -----------------------------------------------------------------------------
+
+
+def _questions(tmp_path: Path, ids: list[str]) -> Path:
+    path = tmp_path / "questions.jsonl"
+    rows = [
+        {
+            "question_id": qid,
+            "question_type": "basic",
+            "source_types": ["slack"],
+            "question": f"Question {qid}?",
+            "expected_doc_ids": ["dsid_" + hashlib.sha256(qid.encode()).hexdigest()[:16]],
+            "gold_answer": "gold",
+            "answer_facts": ["fact"],
+        }
+        for qid in ids
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return path
+
+
+def test_replay_from_snapshot_writes_erb_answers_and_meta(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001", "qst_0002"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(
+        snap_path,
+        [
+            SnapshotRow("qst_0001", (_doc("dsid_a"),)),
+            SnapshotRow("qst_0002", (_doc("dsid_b"), _doc("dsid_c"))),
+        ],
+    )
+    out = tmp_path / "out"
+    seen_questions: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        user = body["messages"][1]["content"]
+        seen_questions.append(user.split("Question: ", 1)[1])
+        if "qst_0001" in user:
+            return httpx.Response(200, json=_chat_response("First answer [1].\nShort answer: one"))
+        return httpx.Response(200, json=_chat_response("Second answer [2]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    assert [a["question_id"] for a in answers] == ["qst_0001", "qst_0002"]
+    assert answers[0]["answer"] == "First answer [1]."
+    assert answers[0]["document_ids"] == ["dsid_a"]
+    assert answers[1]["answer"] == "Second answer [2]."
+    assert answers[1]["document_ids"] == ["dsid_c"]
+    replay = [json.loads(x) for x in (out / "replay.jsonl").read_text().splitlines()]
+    assert replay[0]["prompt"] == "v11"
+    assert replay[0]["short_answer"] == "one"
+    assert replay[0]["n_documents"] == 1 and replay[1]["n_documents"] == 2
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["n_questions"] == 2 and meta["n_errors"] == 0
+    assert meta["prompt"] == "v11" and meta["prompt_chars"] == len(prompts.SYNTHESIS_V11)
+    assert meta["snapshot"]["mode"] == "snapshot"
+    assert set(seen_questions) == {"Question qst_0001?", "Question qst_0002?"}
+
+
+def test_replay_records_an_error_row_and_resume_skips_completed(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001", "qst_0002"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(
+        snap_path,
+        [
+            SnapshotRow("qst_0001", (_doc("dsid_a"),)),
+            SnapshotRow("qst_0002", (_doc("dsid_b"),)),
+        ],
+    )
+    out = tmp_path / "out"
+    base = [
+        "--questions",
+        str(questions),
+        "--snapshot",
+        str(snap_path),
+        "--chat-url",
+        CHAT_URL,
+        "--token",
+        "t",
+        "--out",
+        str(out),
+        "--concurrency",
+        "1",
+    ]
+
+    def failing(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "qst_0002" in body["messages"][1]["content"]:
+            return httpx.Response(422, json={"error": {"code": "invalid"}})
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=failing)
+        assert replay_answer.main(base) == 0
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["n_errors"] == 1
+    replay = {
+        r["question_id"]: r
+        for r in (json.loads(x) for x in (out / "replay.jsonl").read_text().splitlines())
+    }
+    assert "error" in replay["qst_0002"]
+    assert replay["qst_0001"]["answer_chars"] > 0
+
+    resumed: list[str] = []
+
+    def ok(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        resumed.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Second answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=ok)
+        assert replay_answer.main([*base, "--resume"]) == 0
+    assert len(resumed) == 1 and "Question qst_0002?" in resumed[0]
+    answers = {
+        a["question_id"]: a
+        for a in (json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines())
+    }
+    assert answers["qst_0002"]["answer"] == "Second answer [1]."
+    assert answers["qst_0001"]["answer"] == "Answer [1]."
+
+
+def test_replay_rejects_missing_snapshot_row_and_bad_arguments(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snap_path.write_text("")
+    rc = replay_answer.main(
+        [
+            "--questions",
+            str(questions),
+            "--snapshot",
+            str(snap_path),
+            "--chat-url",
+            CHAT_URL,
+            "--token",
+            "t",
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 1
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--concurrency", "0"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--retries", "-1"])

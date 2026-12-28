@@ -34,6 +34,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 import score
 from constants import QUESTIONS_FILE
 from corpus import (
@@ -46,6 +48,7 @@ from strata_client import (
     ASK_STRATEGIES,
     ROUTE_MODES,
     DocIndex,
+    StrataApiError,
     StrataClient,
     delete_store_sync,
     map_results_to_dsids,
@@ -194,6 +197,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="documents per POST /documents/batch request (1 = the single-document endpoint)",
     )
     ap.add_argument("--concurrency", type=int, default=1)
+    ap.add_argument(
+        "--retries",
+        type=int,
+        default=3,
+        help="retries of a transient ask/query failure (HTTP 502/503/504, timeout, transport "
+        "error); default 3, so up to 4 attempts per question",
+    )
+    ap.add_argument(
+        "--retry-backoff",
+        default=",".join(str(int(s)) for s in DEFAULT_RETRY_BACKOFF),
+        help="seconds to wait before each retry (comma-separated; default 5,20,60)",
+    )
     ap.add_argument("--limit", type=int, default=0, help="ask only the first N questions")
     ap.add_argument(
         "--ingest",
@@ -259,6 +274,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--max-tokens must be >= 1")
     if args.concurrency < 1:
         ap.error("--concurrency must be >= 1")
+    if args.retries < 0:
+        ap.error("--retries must be >= 0")
+    try:
+        args.retry_backoff_s = _parse_backoff(args.retry_backoff)
+    except ValueError as e:
+        ap.error(str(e))
     if not 1 <= args.batch_size <= 128:
         ap.error("--batch-size must be 1..128")
     if args.limit < 0:
@@ -313,6 +334,61 @@ class IngestStats:
 
 def _f(x: Any) -> float | None:
     return float(x) if isinstance(x, int | float) else None
+
+
+# Transient failures the ask/query call retries (quality plan §3.3): upstream 5xx shed and
+# transport timeouts. A retry turns a service hiccup into a slower row instead of a lost row;
+# every retried attempt is recorded on the row so a degraded run stays visible.
+TRANSIENT_STATUSES = frozenset({502, 503, 504})
+DEFAULT_RETRY_BACKOFF = (5.0, 20.0, 60.0)
+
+
+def _error_kind(e: BaseException) -> str:
+    """A short, stable kind for an ask/query exception (recorded on the row)."""
+    if isinstance(e, StrataApiError):
+        return f"http_{e.status}" + (f"_{e.code}" if e.code else "")
+    if isinstance(e, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(e, httpx.RemoteProtocolError):
+        return "remote_protocol"
+    if isinstance(e, httpx.ConnectError):
+        return "connect"
+    return type(e).__name__
+
+
+def _is_transient(e: BaseException) -> bool:
+    """Whether a failed ask/query call is worth retrying (plan §3.3: 502/503/ReadTimeout)."""
+    if isinstance(e, StrataApiError):
+        return e.status in TRANSIENT_STATUSES
+    return isinstance(e, httpx.TransportError)
+
+
+def _parse_backoff(raw: str) -> tuple[float, ...]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    try:
+        values = tuple(float(p) for p in parts)
+    except ValueError as e:
+        raise ValueError(f"--retry-backoff must be comma-separated seconds, got {raw!r}") from e
+    if any(v < 0 for v in values):
+        raise ValueError("--retry-backoff values must be >= 0")
+    return values
+
+
+def _response_stage_errors(resp: dict[str, Any]) -> list[str]:
+    """Server-reported degradations in an otherwise successful response.
+
+    A failed expansion (`expansion.fallback`) or scaffold plan (`scaffold.fallback`) is returned
+    inside a 200 response: the row is kept, but flagged here so a degraded row is never averaged
+    in as a clean result (quality plan §2 principle 3).
+    """
+    out: list[str] = []
+    expansion = resp.get("expansion")
+    if isinstance(expansion, dict) and expansion.get("fallback"):
+        out.append(f"expansion_fallback: {str(expansion['fallback'])[:200]}")
+    scaffold = resp.get("scaffold")
+    if isinstance(scaffold, dict) and scaffold.get("fallback"):
+        out.append(f"scaffold_fallback: {str(scaffold['fallback'])[:200]}")
+    return out
 
 
 def _load_checkpoint(path: Path) -> list[dict[str, str]]:
@@ -676,51 +752,88 @@ async def answer_one(
         "document_ids": [],
     }
     t0 = time.perf_counter()
-    try:
-        knobs = {
-            "beam": args.beam,
-            "min_score": args.min_score,
-            "min_rerank_score": args.min_rerank_score,
-            "max_chunks_per_document": args.max_chunks_per_document,
-            "rerank_candidates": args.rerank_candidates,
-            "candidate_pool": args.candidate_pool,
-            "expand": args.expand,
-            "llm_rerank": args.llm_rerank,
-            "research": args.research,
-            "graph": args.graph,
-            "max_leaves": args.max_leaves,
-        }
-        if args.retrieval_only:
-            resp = await client.query(
-                question.question,
-                top_k=args.top_k,
-                route_mode=args.route_mode,
-                root_id=store_id,
-                **knobs,
-            )
-        else:
-            resp = await client.ask(
-                question.question,
-                top_k=args.top_k,
-                route_mode=args.route_mode,
-                root_id=store_id,
-                max_tokens=args.max_tokens,
-                instructions=args.instructions,
-                strategy=args.strategy,
-                answer_mode=getattr(args, "answer_mode", None),
-                **knobs,
-            )
-    except Exception as e:  # one failed question is a counted error row, never dropped
-        row["error"] = f"{type(e).__name__}: {e}"[:500]
-        row["latency_ms_e2e"] = (time.perf_counter() - t0) * 1000.0
-        return row, answer_row
+    retries = max(0, int(getattr(args, "retries", 0)))
+    backoff = getattr(args, "retry_backoff_s", None) or DEFAULT_RETRY_BACKOFF
+    attempts = 0
+    stage_errors: list[str] = []
+    resp: dict[str, Any] = {}
+    while True:
+        attempts += 1
+        try:
+            knobs = {
+                "beam": args.beam,
+                "min_score": args.min_score,
+                "min_rerank_score": args.min_rerank_score,
+                "max_chunks_per_document": args.max_chunks_per_document,
+                "rerank_candidates": args.rerank_candidates,
+                "candidate_pool": args.candidate_pool,
+                "expand": args.expand,
+                "llm_rerank": args.llm_rerank,
+                "research": args.research,
+                "graph": args.graph,
+                "max_leaves": args.max_leaves,
+            }
+            if args.retrieval_only:
+                resp = await client.query(
+                    question.question,
+                    top_k=args.top_k,
+                    route_mode=args.route_mode,
+                    root_id=store_id,
+                    **knobs,
+                )
+            else:
+                resp = await client.ask(
+                    question.question,
+                    top_k=args.top_k,
+                    route_mode=args.route_mode,
+                    root_id=store_id,
+                    max_tokens=args.max_tokens,
+                    instructions=args.instructions,
+                    strategy=args.strategy,
+                    answer_mode=getattr(args, "answer_mode", None),
+                    **knobs,
+                )
+            break
+        except Exception as e:
+            kind = _error_kind(e)
+            if attempts <= retries and _is_transient(e):
+                stage_errors.append(f"attempt {attempts}: {kind}")
+                delay = backoff[min(attempts - 1, len(backoff) - 1)] if backoff else 0.0
+                log(
+                    f"{question.question_id}: transient {kind} on attempt {attempts}; "
+                    f"retrying in {delay:g}s"
+                )
+                await asyncio.sleep(delay)
+                continue
+            # one failed question is a counted error row, never dropped
+            row["error"] = f"{type(e).__name__}: {e}"[:500]
+            row["error_kind"] = kind
+            row["attempts"] = attempts
+            row["stage_errors"] = stage_errors
+            row["latency_ms_e2e"] = (time.perf_counter() - t0) * 1000.0
+            return row, answer_row
     row["latency_ms_e2e"] = (time.perf_counter() - t0) * 1000.0
+    row["attempts"] = attempts
+    stage_errors.extend(_response_stage_errors(resp))
 
     results = list(resp.get("results") or [])
     gold = list(question.expected_doc_ids)
     doc_ids = map_results_to_dsids(results, index, gold)
     gold_set = set(gold)
     retrieved_set = set(doc_ids)
+    # Pre-citation-filter recall: whether the gold document was in the retrieved results at all,
+    # before `cited_docs_only` narrows to the documents the answer cited. Recorded beside the
+    # cited recall so "not retrieved" and "retrieved but not cited" are never conflated
+    # (quality plan v2 §2.5).
+    if gold_set:
+        matched_prefilter = len(gold_set & retrieved_set)
+        recall_prefilter: float | None = matched_prefilter / len(gold_set)
+        extra_prefilter: int | None = len(retrieved_set - gold_set)
+    else:
+        matched_prefilter = 0
+        recall_prefilter = None
+        extra_prefilter = None
+    n_docs_prefilter = len(doc_ids)
     if gold_set:
         matched = len(gold_set & retrieved_set)
         recall: float | None = matched / len(gold_set)
@@ -770,6 +883,14 @@ async def answer_one(
             "n_gold_retrieved": matched,
             "doc_recall": recall,
             "invalid_extra_docs": invalid_extra,
+            # Before `cited_docs_only` narrows results to the cited documents (same as the cited
+            # fields when no filter ran or nothing was cited).
+            "n_gold_retrieved_prefilter": matched_prefilter,
+            "doc_recall_retrieved": recall_prefilter,
+            "invalid_extra_docs_prefilter": extra_prefilter,
+            "n_documents_retrieved_prefilter": n_docs_prefilter,
+            "attempts": attempts,
+            "stage_errors": stage_errors,
             "leaves_used": len(routing.get("leaves") or []) if routing else None,
             "laya_consulted": routing.get("laya_consulted") if routing else None,
             "latency_ms_query": _f(timings.get("total")),
@@ -897,6 +1018,8 @@ async def run_async(
         "instructions": args.instructions,
         "retrieval_only": args.retrieval_only,
         "concurrency": args.concurrency,
+        "retries": args.retries,
+        "retry_backoff": args.retry_backoff,
         "batch_size": args.batch_size,
         "limit": args.limit,
         "n_questions_total": len(questions),

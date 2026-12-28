@@ -123,6 +123,60 @@ tuning.
 Stop rule: if the oracle gets fewer than half of the 50 right with the gold document in the
 prompt, retrieval work cannot reach 90 and the answer stage becomes the whole programme.
 
+#### S0 results (2026-12-28)
+
+Built and tested in `eval/enterpriserag/`:
+
+- `devset.py` froze `data/dev120.jsonl` + `data/dev120.manifest.json` from the v11 scored rows
+  (30 zero-recall wrong, 16 full-recall wrong, 20 full-incomplete, 20 partial recall, 20
+  controls, 10 no-gold, 4 zero-recall correct; sha256-ordered, seed 20261227).
+- `paired.py`: paired W/L/T + mean delta of two `score.json` runs, overall and per bucket.
+- `run.py`: retries of transient ask/query failures (HTTP 502/503/504, transport errors;
+  `--retries 3`, backoff 5/20/60 s), `attempts`, `error_kind`, `stage_errors` (retried attempts
+  and server-reported `expansion_fallback`/`scaffold_fallback`), and the pre-citation-filter
+  recall (`doc_recall_retrieved`, `n_gold_retrieved_prefilter`,
+  `invalid_extra_docs_prefilter`, `n_documents_retrieved_prefilter`) beside the cited recall.
+- `replay_answer.py` + `snapshot.py` + `prompts.py`: answer-only replay from a recorded
+  snapshot or the gold documents (`--gold-only`), rendering the server's exact synthesis prompt
+  (`src/ask.rs`) with named prompt variants (`v11`, `v16`) and post-processing the reply like
+  `/api/ask`. `tests/test_replay_answer.py` checks the `src/ask.rs` prompt literal is one of the
+  variants, so a server prompt edit cannot drift from the replay silently.
+- `replay_retrieval.py`: `POST /api/query` replay with gold positions, the selector funnel from
+  the `RUST_LOG=strata::selector=debug` log (`shortlist` / `chosen` positions, mapped to dsids
+  through the bench Postgres), and `--snapshot-out` for `replay_answer.py`. Rows are appended as
+  they complete, so a stopped replay resumes where it stopped.
+
+**Oracle (answer-only, the gold document(s) forced as the only prompt source), the 50 v11
+zero-recall-wrong rows** — `results/2026-12-28-s0-oracle/`:
+
+| prompt | correct | completeness | combined |
+|---|---:|---:|---:|
+| v11 (`sha-b052315`) | 49/50 (98.0 %) | 95.5 | **95.5** |
+| v16 (`main 4bbab78`, v13 clauses) | 48/50 (96.0 %) | 93.0 | 91.0 |
+
+The stop rule passes: with the gold document in the prompt the answer stage answers 49 of 50
+correctly (combined 95.5 vs the v11 full-recall bucket's 94.8), so the 10.00-point zero-recall
+bucket is a retrieval/selection loss, not an answer-stage ceiling. The one v11-prompt failure is
+`qst_0437` — a multi-document counting question (9 postmortems, "which Redwood team was assigned
+the most follow-up action items"): the model counted from the gold documents and still named the
+wrong team (SRE, 10) instead of Platform (16), an aggregation failure rather than a missing fact.
+The v16 prompt scores 4.5 combined points lower on the identical sources (5 rows worse, 1
+better): the v13 clauses cost quality even with perfect retrieval, confirming S1.
+
+**Retrieval replay (the same 50, the current bench stack: v16 image, `STRATA_LLM_RERANK_FINAL_CE=true`,
+screen 3,500 docs, head 600 / final 840, orig-dense 400, expand + research + graph on, concurrency 1)**
+
+The replay started (concurrency 1, `replay_retrieval.py --ids <the 50> --out /private/tmp/s0_retrieval50`),
+completed 1 of 50 rows (`qst_0031`: gold in the final top-50, recall 1.0), and was stopped:
+the shared MLX rerank host is serving live production traffic (two tenants, several
+`/api/query` requests per second on `strata-rag`), and the bench query's 840-document
+cross-encoder plus chunk rerank pushed production `rerank_ms` from ~0.8-1.5 s to 10-16 s while
+it ran. The replay resumes from `/private/tmp/s0_retrieval50/results.jsonl` (`--resume`) in a
+quiet window; until then the funnel evidence stays what §2.4/§2.7 already measured: the offline
+exact dense ranks for all 50 (`<=400`: 16, `<=1,600`: 28, `<=3,000`: 34, `<=12,000`: 44,
+`>12,000`: 6) and the v12 retrieval traces (gold in the 3,000-document shortlist on 20/28 rows,
+in the final 50 on 15/28).
+
 ### S1 — restore v11 (½ day; #189 WP1)
 
 Revert the two v13 prompt clauses (`src/ask.rs:101-102`: "sources are numbered in relevance
