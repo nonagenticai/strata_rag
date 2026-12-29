@@ -99,16 +99,38 @@ def test_merge_aggregate_matches_the_server_contract() -> None:
     draft = "The Platform team has 15 items [1]."
     assert merge_aggregate(draft, "NONE") == draft
     assert merge_aggregate(draft, "") == draft
+    # An Aggregate: correction replaces the draft (the old figure is not kept beside it).
     merged = merge_aggregate(
         draft, "- One more item [4].\nAggregate: 16 items for Platform [1][4]."
     )
-    assert merged.startswith(draft)
-    assert "Additional items from the sources:\n- One more item [4]." in merged
-    assert merged.endswith("Aggregate: 16 items for Platform [1][4].")
-    only = merge_aggregate(draft, "Aggregate: 16 items [1].")
-    assert only == draft + "\n\nAggregate: 16 items [1]."
+    assert merged == "Aggregate: 16 items for Platform [1][4].\n\n- One more item [4]."
+    assert "15 items" not in merged
+    assert merge_aggregate(draft, "Aggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    # An Unavailable: note is prepended; the draft follows.
+    unavail = merge_aggregate(draft, "Unavailable: the sources do not state the rate.")
+    assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
+    # Bullets only: appended to the draft.
+    bullets = merge_aggregate(draft, "- One more item [4].")
+    assert bullets == draft + "\n\nAdditional items from the sources:\n- One more item [4]."
     prose = merge_aggregate(draft, "The sources also state the 50 MiB cap [2].")
     assert prose == draft + "\n\nThe sources also state the 50 MiB cap [2]."
+
+
+def test_merge_aggregate_parses_markdown_and_none_followed_by_special_lines() -> None:
+    merge_aggregate = replay_answer.merge_aggregate
+    draft = "The Platform team has 15 items [1]."
+    for reply in (
+        "**Aggregate:** 16 items for Platform [1][4].",
+        "### Aggregate: 16 items for Platform [1][4].",
+        "- **Aggregate:** 16 items for Platform [1][4].",
+    ):
+        merged = merge_aggregate(draft, reply)
+        assert merged == "Aggregate: 16 items for Platform [1][4].", reply
+    unavail = merge_aggregate(draft, "**Unavailable:** the sources do not state the rate.")
+    assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
+    assert merge_aggregate(draft, "NONE\nAggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    assert replay_answer.reply_has_aggregate_correction("NONE\n**Aggregate:** 16 items [1].")
+    assert not replay_answer.reply_has_aggregate_correction("NONE\n- an item [1].")
 
 
 def test_is_aggregation_question_matches_the_server_cues() -> None:
@@ -127,6 +149,17 @@ def test_is_aggregation_question_matches_the_server_cues() -> None:
     )
     assert not is_aggregation_question("What is the default stream_idle_timeout_ms?")
     assert not is_aggregation_question("Which region hosts the billing ledger?")
+    # An interrogative word inside a subordinate clause is not a second question clause.
+    assert not is_aggregation_question(
+        "What is the name of the new metric added so SRE can track when server-side "
+        "streaming sessions get finalized due to hitting the time limit?"
+    )
+    # Bare process / sop / steps words are not aggregation cues.
+    assert not is_aggregation_question(
+        "What is the expected turnaround time for security to approve access to a high risk "
+        "internal tool role in Redwood's tool access governance process?"
+    )
+    assert replay_answer.question_clause_count("What is the capital of France?") == 1
 
 
 def test_v11_prompt_lacks_the_v13_clauses_and_v16_has_them() -> None:
@@ -388,10 +421,11 @@ def test_merge_aggregate_drops_ticked_bullets() -> None:
     mixed = replay_answer.merge_aggregate(
         draft, "- covered item ✓\n- One more item [4].\nAggregate: 16 items [1][4]."
     )
-    assert "- One more item [4]." in mixed
+    assert mixed == "Aggregate: 16 items [1][4].\n\n- One more item [4]."
     assert "✓" not in mixed
-    assert mixed.endswith("Aggregate: 16 items [1][4].")
     assert replay_answer.merge_aggregate(draft, "- covered item ✓\n- another ✔") == draft
+    kept = replay_answer.merge_aggregate(draft, "- covered item ✓\n- Real item [4].")
+    assert kept == draft + "\n\nAdditional items from the sources:\n- Real item [4]."
 
 
 def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -> None:

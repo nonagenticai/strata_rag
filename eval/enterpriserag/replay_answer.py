@@ -263,39 +263,119 @@ def merge_supplement(draft: str, reply: str) -> str:
     return draft.rstrip() + "\n\nAdditional details from the sources:\n" + body.strip()
 
 
+def _classify_aggregate_line(line: str) -> tuple[str, str]:
+    """Classify one aggregation-checklist reply line: (kind, text).
+
+    ``kind`` is ``aggregate`` (a corrected count or winner), ``unavailable`` (the exact asked
+    value is not in the sources), ``bullet`` (a missing item) or ``other``. Markdown around the
+    label is accepted (``**Aggregate:** 16 items``, ``### Aggregate: 16``, ``- **Aggregate:**``,
+    ``**Unavailable:** ...``): heading marks, a bullet marker and ``*`` / backtick emphasis are
+    stripped from a special line's text (``_`` is kept: identifiers such as
+    ``overall_timeout_ms``).
+    """
+    trimmed = line.strip()
+    if not trimmed:
+        return ("other", "")
+    s = trimmed.lstrip("#").lstrip()
+    for marker in ("- ", "* ", "• ", "-", "•"):
+        if s.startswith(marker):
+            s = s[len(marker) :].lstrip()
+            break
+    cleaned = "".join(c for c in s if c not in "*`").strip()
+    lower = cleaned.lower()
+    if lower.startswith("aggregate:"):
+        return ("aggregate", cleaned)
+    if lower.startswith("unavailable:"):
+        return ("unavailable", cleaned)
+    if _is_bullet_line(trimmed):
+        return ("bullet", trimmed)
+    return ("other", trimmed)
+
+
+def _is_none_line(line: str) -> bool:
+    s = "".join(c for c in line.strip() if c not in "*_`#").strip().rstrip(".")
+    return s.upper() == "NONE"
+
+
+def reply_has_aggregate_correction(reply: str) -> bool:
+    """True when an aggregation reply carries an ``Aggregate:`` correction (any markdown form)."""
+    return any(kind == "aggregate" for kind, _ in map(_classify_aggregate_line, reply.splitlines()))
+
+
 def merge_aggregate(draft: str, reply: str) -> str:
-    """Append an aggregation-checklist reply to the draft answer (mirrors ``merge_aggregate``
+    """Merge an aggregation-checklist reply into the draft answer (mirrors ``merge_aggregate``
     in ``src/ask.rs``).
 
-    The draft is kept verbatim: the checklist pass can only add lines. Bullet lines are appended
-    under the supplement heading, and any ``Aggregate:`` (corrected count or winner) or
-    ``Unavailable:`` line the reply carries is appended as its own paragraph. Ticked checklist
-    bullets are dropped. A ``NONE`` or empty reply leaves the draft unchanged; a prose-only reply
-    with neither bullets nor those lines is appended whole.
+    - An ``Aggregate:`` correction means the draft's count or winner is wrong: the reply is the
+      corrected answer (corrected sentence first, then the enumerated items) and **replaces**
+      the draft, so the draft's old figure is not kept beside the corrected one.
+    - An ``Unavailable:`` note is **prepended** so the answer leads with the caveat that the
+      sources do not state the exact asked value; the draft follows.
+    - Missing-item bullets are appended under "Additional items from the sources:"; ticked
+      checklist bullets (… ✓ / … ✔) are dropped, and a bulleted reply whose every bullet was
+      ticked adds nothing.
+    A ``NONE`` line leaves the draft unchanged unless the reply also carries bullets or a
+    special line (``NONE\\nAggregate: ...`` is a correction); a prose-only reply is appended
+    whole.
     """
     text = reply.strip()
     if not text:
         return draft
-    first = text.splitlines()[0].strip().strip("*_`. ").upper()
-    if first == "NONE":
-        return draft
-    bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line)]
-    bullets = [line for line in bullet_lines if not _is_ticked_bullet(line)]
-    special = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip().lower().startswith(("aggregate:", "unavailable:"))
-    ]
-    if bullet_lines and not bullets and not special:
-        return draft
-    out = draft.rstrip()
+    bullets: list[str] = []
+    bullet_lines = 0
+    aggregate: str | None = None
+    unavailable: str | None = None
+    prose: list[str] = []
+    for line in text.splitlines():
+        kind, cleaned = _classify_aggregate_line(line)
+        if kind == "aggregate":
+            if aggregate is None:
+                aggregate = cleaned
+        elif kind == "unavailable":
+            if unavailable is None:
+                unavailable = cleaned
+        elif kind == "bullet":
+            bullet_lines += 1
+            if not _is_ticked_bullet(cleaned):
+                bullets.append(cleaned)
+        else:
+            trimmed = line.strip()
+            if trimmed and not _is_none_line(trimmed):
+                prose.append(trimmed)
+    if aggregate is not None:
+        out = aggregate
+        if bullets:
+            out += "\n\n" + "\n".join(bullets)
+        if unavailable is not None:
+            out += "\n\n" + unavailable
+        return out
+    if unavailable is not None:
+        out = unavailable + "\n\n" + draft.rstrip()
+        if bullets:
+            out += "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
+        return out
     if bullets:
-        out += "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
-    for line in special:
-        out += "\n\n" + line
-    if not bullet_lines and not special:
-        out += "\n\n" + text
-    return out
+        return draft.rstrip() + "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
+    if bullet_lines:
+        return draft
+    if not prose:
+        return draft
+    return draft.rstrip() + "\n\n" + "\n".join(prose)
+
+
+def question_clause_count(question: str) -> int:
+    """Mirror of ``question_clause_count`` in ``src/ask.rs``: the number of interrogative-led
+    question clauses (split on ``?``, ``;``, ``. ``, `` and `` and ``, ``; a clause counts when
+    its first word is what/which/how/why/when/who/where)."""
+    normalized = question.lower()
+    for pat in (", and ", " and ", ". ", ", ", "?", ";"):
+        normalized = normalized.replace(pat, "\n")
+    count = 0
+    for line in normalized.splitlines():
+        words = re.findall(r"\w+", line)
+        if words and words[0] in ("what", "which", "how", "why", "when", "who", "where"):
+            count += 1
+    return count
 
 
 def is_aggregation_question(question: str) -> bool:
@@ -304,8 +384,8 @@ def is_aggregation_question(question: str) -> bool:
     True when the question asks for several items spread across the sources: a count or
     superlative over all sources ("how many", "which ... the most"), an explicit enumeration
     ("list every", "across all", "all"/"every"/"each"), a complete procedure ("complete SOP",
-    "end-to-end process", "procedure", "steps"), "which <plural noun>", or a multi-part question
-    (two or more interrogatives).
+    "end-to-end process", "procedure", "workflow"), "which <plural noun>", or a multi-part
+    question (two or more interrogative-led question clauses).
     """
     lower = question.lower()
     words = re.findall(r"\w+", lower)
@@ -335,9 +415,7 @@ def is_aggregation_question(question: str) -> bool:
         return True
     if any(w in words for w in ("all", "every", "each", "everything", "enumerate")):
         return True
-    if "end-to-end" in lower or any(
-        w in words for w in ("complete", "procedure", "process", "steps", "sop", "workflow")
-    ):
+    if "end-to-end" in lower or any(w in words for w in ("complete", "procedure", "workflow")):
         return True
     if any(
         words[i] == "which"
@@ -348,9 +426,7 @@ def is_aggregation_question(question: str) -> bool:
         for i in range(len(words) - 1)
     ):
         return True
-    return (
-        sum(1 for w in words if w in ("what", "which", "how", "why", "when", "who", "where")) >= 2
-    )
+    return question_clause_count(question) >= 2
 
 
 def parse_backoff(raw: str) -> tuple[float, ...]:

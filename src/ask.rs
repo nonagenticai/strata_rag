@@ -670,7 +670,7 @@ const SUPPLEMENT_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// weakest types (multi-document aggregation), and the counting rows qst_0437 (15 vs 16) and
 /// qst_0439 (5 vs 4) stay wrong under the flat supplement and additive passes. The text mirrors
 /// `VERIFY_AGGREGATE_PROMPT` in `eval/enterpriserag/prompts.py`.
-const VERIFY_AGGREGATE_PROMPT: &str = "You are given numbered sources, a question that asks for several items spread across the sources (a list, a count, a comparison, or everything that matches a condition), and a draft answer. Your job is only to make the draft answer complete, source by source. Work through the numbered sources in order: for each numbered source [n], find every specific item in that source that answers any part of the question — a name, value, number, date, condition, exception, step or fact — and check whether the draft answer already states it. Then output only the items the draft answer does not state, one per line, each starting with '- ' and ending with its [n] citation. Rules: - Check every numbered source, in order, including sources that look off-topic; never skip a source. - List only items the draft does not state; never repeat or paraphrase the draft. - Never contradict, correct or replace anything the draft states, except through the final 'Aggregate: ' line below. - When the question asks how many or which item has the most, apply the exact condition the question states (the period, team, product, region or event it names): enumerate only the items that satisfy it, with their [n] citations, leaving out near-misses such as accidental, planned-but-not-executed or out-of-period cases, then count the listed items; if the draft's count or winner differs from that enumeration, end the reply with a line starting 'Aggregate: ' that gives the corrected count or winner with its [n] citations. - Include every item of a list the draft covers only partly, and any step, condition or exception the draft leaves out. - When the question asks for an exact value, rate, number, threshold, name or identifier and the numbered sources do not state that exact value for the thing the question names, do not substitute a related figure: say on a line starting 'Unavailable: ' what is missing. - Output only the missing items, one per line, each starting with '- ' and ending with its [n] citation, and, when needed, the final 'Aggregate: ' or 'Unavailable: ' line. No preamble, no heading, no checklist of covered items, no commentary, no reasoning. If the draft already states every relevant item from every source, reply with exactly: NONE";
+const VERIFY_AGGREGATE_PROMPT: &str = "You are given numbered sources, a question that asks for several items spread across the sources (a list, a count, a comparison, or everything that matches a condition), and a draft answer. Your job is only to make the draft answer complete, source by source, and to state a count or winner the sources support. Work through the numbered sources in order: for each numbered source [n], find every specific item in that source that answers any part of the question — a name, value, number, date, condition, exception, step or fact — and check whether the draft answer already states it. Then output only the items the draft answer does not state, one per line, each starting with '- ' and ending with its [n] citation. Rules: - Check every numbered source, in order, including sources that look off-topic; never skip a source. - List only items the draft does not state; never repeat or paraphrase the draft. - Never contradict, correct or replace anything the draft states, except through the 'Aggregate: ' or 'Unavailable: ' lines below. - When sources describe the same topic with different figures (different versions, releases, dates or drafts), the governing source is the one matching the question's stated context (its named period, team, product, region, customer or document) or the newer authoritative document: never list another source's conflicting figure as a missing item, and never blend figures from different sources. - When the question asks how many or which item has the most, apply the exact condition the question states (the period, team, product, region or event it names): enumerate only the items that satisfy it, with their [n] citations, leaving out near-misses such as accidental, planned-but-not-executed or out-of-period cases, then count the listed items. If the draft's count or winner differs from that enumeration, reply with the corrected answer only: a first line starting 'Aggregate: ' that states the corrected count or winner in a full sentence with its [n] citations, followed by every matching item, one per line, each starting with '- ' and ending with its [n] citation; that reply replaces the draft, so it must answer the question completely on its own. - When the question asks for an exact value, rate, number, threshold, name or identifier and the numbered sources do not state that exact value for the thing the question names, do not substitute a related figure: start the reply with a line starting 'Unavailable: ' saying what is missing. - Include every item of a list the draft covers only partly, and any step, condition or exception the draft leaves out. - Output only the missing items (one per line, each starting with '- ' and ending with its [n] citation), the 'Aggregate: ' corrected answer, or the 'Unavailable: ' line. No preamble, no heading, no checklist of covered items, no commentary, no reasoning. If the draft already states every relevant item from every source and its count or winner is right, reply with exactly: NONE";
 
 /// Wall-clock bound on the aggregation-checklist call; a timeout keeps the draft answer.
 const AGGREGATE_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
@@ -718,12 +718,40 @@ impl AskVerify {
     }
 }
 
+/// The number of interrogative-led question clauses in `question`: the text is split on `?`,
+/// `;`, a sentence end (`. `), ` and ` (with or without a preceding comma) and `, `, and a
+/// clause counts when its first word is what/which/how/why/when/who/where. A question with two
+/// or more such clauses asks several things ("what caused X and what exception did we apply");
+/// an interrogative word inside a subordinate clause ("track when the stream ends") is not a
+/// clause of its own and does not count.
+fn question_clause_count(question: &str) -> usize {
+    let mut normalized = question.to_lowercase();
+    for pat in [", and ", " and ", ". ", ", ", "?", ";"] {
+        normalized = normalized.replace(pat, "\n");
+    }
+    normalized
+        .lines()
+        .filter(|line| {
+            let first = line
+                .trim()
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .find(|w| !w.is_empty())
+                .unwrap_or("");
+            matches!(
+                first,
+                "what" | "which" | "how" | "why" | "when" | "who" | "where"
+            )
+        })
+        .count()
+}
+
 /// True when the question asks for several items spread across the sources: a count or
 /// superlative over all sources ("how many", "which ... the most"), an explicit enumeration
 /// ("list every", "across all", "all"/"every"/"each"), a complete procedure ("complete SOP",
-/// "end-to-end process", "procedure", "steps"), or a multi-part question (two or more
-/// interrogatives: "what caused X and what exception did we apply"). Gates the
-/// `STRATA_ASK_VERIFY=aggregate` checklist pass: a single-fact question keeps the draft.
+/// "end-to-end process", "procedure", "workflow"), "which <plural noun>", or a multi-part
+/// question (two or more interrogative-led question clauses: "what caused X and what exception
+/// did we apply"). Gates the `STRATA_ASK_VERIFY=aggregate` checklist pass: a single-fact
+/// question keeps the draft.
 pub fn is_aggregation_question(question: &str) -> bool {
     let lower = question.to_lowercase();
     let words: Vec<&str> = lower
@@ -756,16 +784,9 @@ pub fn is_aggregation_question(question: &str) -> bool {
         return true;
     }
     if lower.contains("end-to-end")
-        || [
-            "complete",
-            "procedure",
-            "process",
-            "steps",
-            "sop",
-            "workflow",
-        ]
-        .iter()
-        .any(|w| has_word(w))
+        || ["complete", "procedure", "workflow"]
+            .iter()
+            .any(|w| has_word(w))
     {
         return true;
     }
@@ -782,16 +803,7 @@ pub fn is_aggregation_question(question: &str) -> bool {
     }) {
         return true;
     }
-    let interrogatives = words
-        .iter()
-        .filter(|w| {
-            matches!(
-                **w,
-                "what" | "which" | "how" | "why" | "when" | "who" | "where"
-            )
-        })
-        .count();
-    interrogatives >= 2
+    question_clause_count(question) >= 2
 }
 
 /// Strip bracketed citation markers such as `[1]`, `[2, 5]` and `[G1]` from a span.
@@ -1141,63 +1153,157 @@ pub fn merge_supplement(draft: &str, reply: &str) -> String {
     )
 }
 
-/// Merge an aggregation-checklist reply into the draft answer: keep the draft verbatim and
-/// append only the bullet lines of the reply (the missing items, under the supplement heading)
-/// and the `Aggregate:` / `Unavailable:` lines when the reply carries one. Ticked checklist
-/// bullets (`… ✓` / `… ✔`) are dropped like in [`merge_supplement`]. An empty or `NONE` reply
-/// returns the draft unchanged; a prose-only reply with neither bullets nor those lines is
-/// appended whole. Mirrors `merge_aggregate` in `eval/enterpriserag/replay_answer.py`.
+/// One line of an aggregation-checklist reply, classified after markdown normalisation.
+enum AggregateLine {
+    /// `Aggregate: …` — a corrected count or winner (the draft's is wrong).
+    Aggregate(String),
+    /// `Unavailable: …` — the sources do not state the exact value the question asks for.
+    Unavailable(String),
+    /// A missing-item bullet.
+    Bullet(String),
+    /// Anything else (preamble, `NONE`, prose).
+    Other,
+}
+
+/// Classify one reply line. Markdown around the label is accepted (`**Aggregate:** 16 items`,
+/// `### Aggregate: 16 items`, `- **Aggregate:** 16 items`, `**Unavailable:** …`): heading marks,
+/// a bullet marker and `*` / backtick emphasis are stripped from a special line's text. `_` is
+/// kept (identifiers such as `overall_timeout_ms`).
+fn classify_aggregate_line(line: &str) -> AggregateLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return AggregateLine::Other;
+    }
+    let mut s = trimmed.trim_start_matches('#').trim_start();
+    for marker in ["- ", "* ", "• ", "-", "•"] {
+        if let Some(rest) = s.strip_prefix(marker) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let cleaned: String = s.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+    let cleaned = cleaned.trim();
+    let lower = cleaned.to_lowercase();
+    if lower.starts_with("aggregate:") {
+        return AggregateLine::Aggregate(cleaned.to_string());
+    }
+    if lower.starts_with("unavailable:") {
+        return AggregateLine::Unavailable(cleaned.to_string());
+    }
+    if is_bullet_line(trimmed) {
+        return AggregateLine::Bullet(trimmed.to_string());
+    }
+    AggregateLine::Other
+}
+
+/// True when an aggregation-checklist reply carries an `Aggregate:` correction (in any markdown
+/// form): the reply then replaces the draft answer ([`merge_aggregate`]).
+pub fn reply_has_aggregate_correction(reply: &str) -> bool {
+    reply
+        .lines()
+        .any(|line| matches!(classify_aggregate_line(line), AggregateLine::Aggregate(_)))
+}
+
+/// True when a reply line is the `NONE` sentinel (markdown and a trailing period ignored).
+fn is_none_line(line: &str) -> bool {
+    let s: String = line
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '#'))
+        .collect();
+    s.trim().trim_end_matches('.').eq_ignore_ascii_case("none")
+}
+
+/// Merge an aggregation-checklist reply into the draft answer. The reply is classified line by
+/// line ([`classify_aggregate_line`], markdown-tolerant):
+/// - An `Aggregate: …` correction means the draft's count or winner is wrong. The reply is the
+///   corrected answer (corrected sentence first, then the enumerated items), so it **replaces**
+///   the draft: the draft's old figure is not kept beside the corrected one.
+/// - An `Unavailable: …` note is **prepended** to the draft, so the answer leads with the caveat
+///   that the sources do not state the exact asked value; the draft's body follows.
+/// - Missing-item bullets are appended under "Additional items from the sources:" with the draft
+///   kept verbatim; ticked checklist bullets (`… ✓` / `… ✔`) are dropped, and a bulleted reply
+///   whose every bullet was ticked adds nothing.
+/// A `NONE` line leaves the draft unchanged unless the reply also carries bullets or a special
+/// line (`NONE\nAggregate: …` is a correction). An empty reply or a `NONE`-only reply returns the
+/// draft unchanged; a prose-only reply with neither bullets nor special lines is appended whole.
+/// Mirrors `merge_aggregate` in `eval/enterpriserag/replay_answer.py`.
 pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     let text = reply.trim();
     if text.is_empty() {
         return draft.to_string();
     }
-    let first = text
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '.' | ' '))
-        .to_ascii_uppercase();
-    if first == "NONE" {
-        return draft.to_string();
+    let mut bullets: Vec<String> = Vec::new();
+    let mut bullet_lines = 0usize;
+    let mut aggregate: Option<String> = None;
+    let mut unavailable: Option<String> = None;
+    let mut prose: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match classify_aggregate_line(line) {
+            AggregateLine::Aggregate(s) => {
+                if aggregate.is_none() {
+                    aggregate = Some(s);
+                }
+            }
+            AggregateLine::Unavailable(s) => {
+                if unavailable.is_none() {
+                    unavailable = Some(s);
+                }
+            }
+            AggregateLine::Bullet(s) => {
+                bullet_lines += 1;
+                if !is_ticked_bullet(&s) {
+                    bullets.push(s);
+                }
+            }
+            AggregateLine::Other => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !is_none_line(trimmed) {
+                    prose.push(trimmed.to_string());
+                }
+            }
+        }
     }
-    let bullet_lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| is_bullet_line(line))
-        .collect();
-    let bullets: Vec<&str> = bullet_lines
-        .iter()
-        .copied()
-        .filter(|line| !is_ticked_bullet(line))
-        .collect();
-    let special: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.starts_with("aggregate:") || lower.starts_with("unavailable:")
-        })
-        .collect();
-    if !bullet_lines.is_empty() && bullets.is_empty() && special.is_empty() {
-        // A bulleted checklist whose every line was ticked: no fact to append.
-        return draft.to_string();
+    // 1. A correction replaces the draft: the corrected sentence first, then the items.
+    if let Some(agg) = aggregate {
+        let mut out = agg;
+        if !bullets.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&bullets.join("\n"));
+        }
+        if let Some(un) = unavailable {
+            out.push_str("\n\n");
+            out.push_str(&un);
+        }
+        return out;
     }
-    let mut out = draft.trim_end().to_string();
+    // 2. An unavailability note leads the answer; the draft follows.
+    if let Some(un) = unavailable {
+        let mut out = format!("{un}\n\n{}", draft.trim_end());
+        if !bullets.is_empty() {
+            out.push_str("\n\nAdditional items from the sources:\n");
+            out.push_str(&bullets.join("\n"));
+        }
+        return out;
+    }
+    // 3. Bullets only: append them to the draft.
     if !bullets.is_empty() {
-        out.push_str("\n\nAdditional items from the sources:\n");
-        out.push_str(&bullets.join("\n"));
+        return format!(
+            "{}\n\nAdditional items from the sources:\n{}",
+            draft.trim_end(),
+            bullets.join("\n")
+        );
     }
-    for line in &special {
-        out.push_str("\n\n");
-        out.push_str(line);
+    // 4. A bulleted checklist whose every line was ticked: nothing to add.
+    if bullet_lines > 0 {
+        return draft.to_string();
     }
-    if bullet_lines.is_empty() && special.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(text);
+    // 5. NONE only (or empty): the draft stands.
+    if prose.is_empty() {
+        return draft.to_string();
     }
-    out
+    // 6. A prose-only reply is appended whole (same rule as merge_supplement).
+    format!("{}\n\n{}", draft.trim_end(), prose.join("\n"))
 }
 
 /// The `[n]` / `[n, m]` citation numbers in `text`, in first-mention order — the same marker
@@ -1338,6 +1444,11 @@ pub(crate) async fn refine_aggregate_answer_with_timeout(
     let merged = merge_aggregate(&body, &reply);
     if merged == body {
         return raw_answer.to_string();
+    }
+    if reply_has_aggregate_correction(&reply) {
+        // The correction replaced the draft, so the draft's Short answer span (which stated the
+        // old count or winner) is not re-attached.
+        return merged;
     }
     match span {
         Some(span) => format!("{merged}\nShort answer: {span}"),
@@ -2791,6 +2902,9 @@ mod tests {
             "Never contradict, correct or replace anything the draft states",
             "starting 'Aggregate: '",
             "starting 'Unavailable: '",
+            "that reply replaces the draft, so it must answer the question completely on its own",
+            "never list another source's conflicting figure as a missing item",
+            "never blend figures from different sources",
             "reply with exactly: NONE",
         ] {
             assert!(
@@ -2801,28 +2915,70 @@ mod tests {
     }
 
     #[test]
-    fn merge_aggregate_keeps_the_draft_and_appends_bullets_and_special_lines() {
+    fn merge_aggregate_correction_replaces_the_draft() {
         let draft = "The Platform team has 15 items [1].";
         assert_eq!(merge_aggregate(draft, "NONE"), draft);
         assert_eq!(merge_aggregate(draft, " none. "), draft);
         assert_eq!(merge_aggregate(draft, ""), draft);
+        // An Aggregate: correction replaces the draft (the old figure is not kept beside it):
+        // the corrected sentence leads, then the enumerated items.
         let reply = "Checked every source:\n- One more item for Platform [4].\n- Another item [7].\nAggregate: 16 items for Platform [1][4][7].";
         let merged = merge_aggregate(draft, reply);
-        assert!(merged.starts_with(draft));
-        assert!(merged.contains("Additional items from the sources:"));
+        assert!(merged.starts_with("Aggregate: 16 items for Platform [1][4][7]."));
         assert!(merged.contains("- One more item for Platform [4]."));
-        assert!(merged.ends_with("Aggregate: 16 items for Platform [1][4][7]."));
+        assert!(!merged.contains("15 items"), "the old figure must be gone");
         assert!(!merged.contains("Checked every source"));
-        // A reply with only the Aggregate line appends only that line.
-        let only = merge_aggregate(draft, "Aggregate: 16 items for Platform [1].");
-        assert!(only.ends_with("\n\nAggregate: 16 items for Platform [1]."));
-        assert!(!only.contains("Additional items from the sources:"));
-        // An Unavailable line is appended too.
+        assert_eq!(
+            merge_aggregate(draft, "Aggregate: 16 items for Platform [1]."),
+            "Aggregate: 16 items for Platform [1]."
+        );
+        // An Unavailable: note is prepended so the caveat leads the answer; the draft follows.
         let unavail = merge_aggregate(draft, "Unavailable: the sources do not state the rate.");
-        assert!(unavail.ends_with("\n\nUnavailable: the sources do not state the rate."));
+        assert_eq!(
+            unavail,
+            "Unavailable: the sources do not state the rate.\n\nThe Platform team has 15 items [1]."
+        );
+        // Bullets only: appended to the draft (draft kept verbatim).
+        let bullets = merge_aggregate(draft, "- One more item [4].\n- Another item [7].");
+        assert!(bullets.starts_with(draft));
+        assert!(bullets.contains("Additional items from the sources:"));
+        assert!(bullets.contains("- One more item [4]."));
         // A prose-only reply is appended whole (same rule as merge_supplement).
         let prose = merge_aggregate(draft, "The sources also state the 50 MiB cap [2].");
         assert!(prose.ends_with("The sources also state the 50 MiB cap [2]."));
+    }
+
+    #[test]
+    fn merge_aggregate_parses_markdown_and_none_followed_by_special_lines() {
+        let draft = "The Platform team has 15 items [1].";
+        // Markdown around the Aggregate label: bold, heading, bulleted bold.
+        for reply in [
+            "**Aggregate:** 16 items for Platform [1][4].",
+            "### Aggregate: 16 items for Platform [1][4].",
+            "- **Aggregate:** 16 items for Platform [1][4].",
+            "- **Aggregate:** 16 items for Platform [1][4].\n- Extra item [7].",
+        ] {
+            let merged = merge_aggregate(draft, reply);
+            assert!(
+                merged.starts_with("Aggregate: 16 items for Platform [1][4]."),
+                "reply {reply:?} → {merged:?}"
+            );
+            assert!(!merged.contains("15 items"), "reply {reply:?} → {merged:?}");
+            assert!(!merged.contains('*'), "markdown stripped: {merged:?}");
+        }
+        // Bold Unavailable is recognised and prepended.
+        let unavail = merge_aggregate(draft, "**Unavailable:** the sources do not state the rate.");
+        assert_eq!(
+            unavail,
+            "Unavailable: the sources do not state the rate.\n\nThe Platform team has 15 items [1]."
+        );
+        // NONE followed by an Aggregate line is a correction, not a plain NONE.
+        let none_agg = merge_aggregate(draft, "NONE\nAggregate: 16 items for Platform [1].");
+        assert_eq!(none_agg, "Aggregate: 16 items for Platform [1].");
+        assert!(reply_has_aggregate_correction(
+            "NONE\n**Aggregate:** 16 items [1]."
+        ));
+        assert!(!reply_has_aggregate_correction("NONE\n- an item [1]."));
     }
 
     #[test]
@@ -2844,9 +3000,21 @@ mod tests {
             "Which region hosts the billing ledger?",
             "What is the capital of France?",
             "Who owns the on-call rotation for the scheduler team?",
+            // An interrogative word inside a subordinate clause is not a second question clause.
+            "What is the name of the new metric added so SRE can track when server-side streaming sessions get finalized due to hitting the time limit?",
+            // Bare process / sop / steps words are not aggregation cues.
+            "What is the expected turnaround time for security to approve access to a high risk internal tool role in Redwood's tool access governance process?",
+            "What is the recommended liability cap language in the procurement legal triage SOP for vendor contracts?",
         ] {
             assert!(!is_aggregation_question(q), "expected single-fact: {q}");
         }
+        assert_eq!(question_clause_count("What is the capital of France?"), 1);
+        assert_eq!(
+            question_clause_count(
+                "For the Proxima Bank 429 spike after priority routing rollout, what caused the throttling and what temporary policy exception did we apply, and how do we verify it is not burning the enterprise route SLOs?"
+            ),
+            3
+        );
     }
 
     #[test]
@@ -2910,18 +3078,23 @@ mod tests {
     #[test]
     fn merge_aggregate_drops_ticked_bullets() {
         let draft = "The Platform team has 15 items [1].";
+        // Ticked bullets are dropped; the Aggregate correction replaces the draft.
         let mixed = merge_aggregate(
             draft,
             "- covered item ✓\n- One more item [4].\nAggregate: 16 items [1][4].",
         );
-        assert!(mixed.contains("- One more item [4]."));
+        assert_eq!(mixed, "Aggregate: 16 items [1][4].\n\n- One more item [4].");
         assert!(!mixed.contains('✓'));
-        assert!(mixed.ends_with("Aggregate: 16 items [1][4]."));
-        // Every bullet ticked and no Aggregate:/Unavailable: line → the draft unchanged.
+        // Ticked bullets only (no correction) → the draft unchanged.
         assert_eq!(
             merge_aggregate(draft, "- covered item ✓\n- another ✔"),
             draft
         );
+        // Ticked bullets plus a real bullet → only the real bullet is appended.
+        let kept = merge_aggregate(draft, "- covered item ✓\n- Real item [4].");
+        assert!(kept.starts_with(draft));
+        assert!(kept.contains("- Real item [4]."));
+        assert!(!kept.contains('✓'));
     }
 
     #[test]
@@ -3078,17 +3251,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refine_aggregate_answer_appends_and_keeps_the_draft_on_error_and_timeout() {
+    async fn refine_aggregate_answer_applies_the_correction_and_keeps_the_draft_on_error_and_timeout()
+     {
         let inf = fake_chat(
             Ok("- One more item [4].\nAggregate: 16 items for Platform [1][4]."),
             false,
         );
         let draft = "The Platform team has 15 items [1].\nShort answer: Platform";
         let out = refine_aggregate_answer(&inf, "which team?", draft, "[1] doc", 512).await;
-        assert!(out.contains("Additional items from the sources:"));
+        // The correction replaces the draft and the draft's stale Short answer span is dropped.
+        assert!(out.starts_with("Aggregate: 16 items for Platform [1][4]."));
         assert!(out.contains("- One more item [4]."));
-        assert!(out.contains("Aggregate: 16 items for Platform [1][4]."));
-        assert!(out.ends_with("Short answer: Platform"));
+        assert!(!out.contains("15 items"));
+        assert!(!out.contains("Short answer:"));
+        // Bullets only: appended to the draft and the Short answer span is re-attached.
+        let bullets = fake_chat(Ok("- One more item [4]."), false);
+        let appended = refine_aggregate_answer(&bullets, "q", draft, "[1] doc", 512).await;
+        assert!(appended.starts_with("The Platform team has 15 items [1]."));
+        assert!(appended.contains("Additional items from the sources:"));
+        assert!(appended.ends_with("Short answer: Platform"));
+        // An Unavailable note leads the answer and the span is kept.
+        let unavailable = fake_chat(Ok("Unavailable: the sources do not state the rate."), false);
+        let led = refine_aggregate_answer(&unavailable, "q", draft, "[1] doc", 512).await;
+        assert!(led.starts_with("Unavailable: the sources do not state the rate.\n\n"));
+        assert!(led.ends_with("Short answer: Platform"));
         let err = fake_chat(Err("retryable: status 503"), false);
         assert_eq!(
             refine_aggregate_answer(&err, "q", draft, "[1] doc", 512).await,
