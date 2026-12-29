@@ -29,6 +29,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -224,13 +225,26 @@ def postprocess_answer(
     return body, span, cited
 
 
+def _is_bullet_line(line: str) -> bool:
+    s = line.strip()
+    return s[:2] in ("- ", "* ", "• ") or s[:1] in ("-", "•")
+
+
+def _is_ticked_bullet(line: str) -> bool:
+    """A ticked checklist item (``… ✓`` / ``… ✔``) is not a fact: the verification prompts
+    forbid check marks and a ticked line is a checklist item, never a fact."""
+    return line.rstrip().endswith(("✓", "✔"))
+
+
 def merge_supplement(draft: str, reply: str) -> str:
     """Append a supplement-pass reply (only missing facts) to the draft answer.
 
     The draft is kept verbatim: the supplement can only add lines. A reply of ``NONE`` (or one
     with no bullet lines and no text) leaves the draft unchanged. When the reply carries bullet
     lines (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble
-    or reasoning the model emitted is dropped; a prose-only reply is appended whole.
+    or reasoning the model emitted is dropped; a prose-only reply is appended whole. Ticked
+    checklist bullets (``… ✓`` / ``… ✔``) are dropped, and when the reply had bullet lines but
+    every one was ticked nothing is appended. Mirrors ``merge_supplement`` in ``src/ask.rs``.
     """
     text = reply.strip()
     if not text:
@@ -238,16 +252,224 @@ def merge_supplement(draft: str, reply: str) -> str:
     first = text.splitlines()[0].strip().strip("*_`. ").upper()
     if first == "NONE":
         return draft
-    bullets = [
-        line.strip()
-        for line in text.splitlines()
-        if (line.strip()[:2] in ("- ", "* ", "• ") or line.strip()[:1] in ("-", "•"))
-        and not line.strip().endswith(("✓", "✔"))
-    ]
+    bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line)]
+    bullets = [line for line in bullet_lines if not _is_ticked_bullet(line)]
+    if bullet_lines and not bullets:
+        # A bulleted checklist whose every line was ticked: no fact to append.
+        return draft
     body = "\n".join(bullets) if bullets else text
     if not body.strip():
         return draft
     return draft.rstrip() + "\n\nAdditional details from the sources:\n" + body.strip()
+
+
+def _classify_aggregate_line(line: str) -> tuple[str, str]:
+    """Classify one aggregation-checklist reply line: (kind, text).
+
+    ``kind`` is ``aggregate`` (a corrected count or winner), ``unavailable`` (the exact asked
+    value is not in the sources), ``bullet`` (a missing item) or ``other``. Markdown around the
+    label is accepted (``**Aggregate:** 16 items``, ``### Aggregate: 16``, ``- **Aggregate:**``,
+    ``**Unavailable:** ...``): heading marks, a bullet marker and ``*`` / backtick emphasis are
+    stripped from a special line's text (``_`` is kept: identifiers such as
+    ``overall_timeout_ms``).
+    """
+    trimmed = line.strip()
+    if not trimmed:
+        return ("other", "")
+    s = trimmed.lstrip("#").lstrip()
+    for marker in ("- ", "* ", "• ", "-", "•"):
+        if s.startswith(marker):
+            s = s[len(marker) :].lstrip()
+            break
+    cleaned = "".join(c for c in s if c not in "*`").strip()
+    lower = cleaned.lower()
+    if lower.startswith("aggregate:"):
+        return ("aggregate", cleaned)
+    if lower.startswith("unavailable:"):
+        return ("unavailable", cleaned)
+    if _is_bullet_line(trimmed):
+        return ("bullet", trimmed)
+    return ("other", trimmed)
+
+
+def _is_none_line(line: str) -> bool:
+    s = "".join(c for c in line.strip() if c not in "*_`#").strip().rstrip(".")
+    return s.upper() == "NONE"
+
+
+def reply_has_aggregate_correction(reply: str) -> bool:
+    """True when an aggregation reply carries an ``Aggregate:`` correction (any markdown form)."""
+    return any(kind == "aggregate" for kind, _ in map(_classify_aggregate_line, reply.splitlines()))
+
+
+def merge_aggregate(draft: str, reply: str) -> str:
+    """Merge an aggregation-checklist reply into the draft answer (mirrors ``merge_aggregate``
+    in ``src/ask.rs``).
+
+    - An ``Aggregate:`` correction means the draft's count or winner is wrong: the reply is the
+      corrected answer (corrected sentence first, then the enumerated items) and **replaces**
+      the draft, so the draft's old figure is not kept beside the corrected one.
+    - An ``Unavailable:`` note is **prepended** so the answer leads with the caveat that the
+      sources do not state the exact asked value; the draft follows.
+    - Missing-item bullets are appended under "Additional items from the sources:"; ticked
+      checklist bullets (… ✓ / … ✔) are dropped, and a bulleted reply whose every bullet was
+      ticked adds nothing.
+    A ``NONE`` line leaves the draft unchanged unless the reply also carries bullets or a
+    special line (``NONE\\nAggregate: ...`` is a correction); a prose-only reply is appended
+    whole.
+    """
+    text = reply.strip()
+    if not text:
+        return draft
+    bullets: list[str] = []
+    bullet_lines = 0
+    aggregate: str | None = None
+    unavailable: str | None = None
+    prose: list[str] = []
+    for line in text.splitlines():
+        kind, cleaned = _classify_aggregate_line(line)
+        if kind == "aggregate":
+            if aggregate is None:
+                aggregate = cleaned
+        elif kind == "unavailable":
+            if unavailable is None:
+                unavailable = cleaned
+        elif kind == "bullet":
+            bullet_lines += 1
+            if not _is_ticked_bullet(cleaned):
+                bullets.append(cleaned)
+        else:
+            trimmed = line.strip()
+            if trimmed and not _is_none_line(trimmed):
+                prose.append(trimmed)
+    if aggregate is not None:
+        out = aggregate
+        if bullets:
+            out += "\n\n" + "\n".join(bullets)
+        if unavailable is not None:
+            out += "\n\n" + unavailable
+        return out
+    if unavailable is not None:
+        out = unavailable + "\n\n" + draft.rstrip()
+        if bullets:
+            out += "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
+        return out
+    if bullets:
+        return draft.rstrip() + "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
+    if bullet_lines:
+        return draft
+    if not prose:
+        return draft
+    return draft.rstrip() + "\n\n" + "\n".join(prose)
+
+
+def citation_numbers(text: str) -> list[int]:
+    """The ``[n]`` / ``[n, m]`` citation numbers in ``text``, in first-mention order — the
+    marker syntax ``extract_citations`` parses (mirrors ``citation_numbers`` in src/ask.rs)."""
+    out: list[int] = []
+    i = 0
+    while True:
+        open_ = text.find("[", i)
+        if open_ < 0:
+            break
+        close = text.find("]", open_ + 1)
+        if close < 0:
+            break
+        inner = text[open_ + 1 : close]
+        nums: list[int] = []
+        ok = True
+        for part in inner.split(","):
+            part = part.strip()
+            if not part.isdigit():
+                ok = False
+                break
+            nums.append(int(part))
+        if not ok:
+            i = open_ + 1
+            continue
+        for n in nums:
+            if n not in out:
+                out.append(n)
+        i = close + 1
+    return out
+
+
+def preserve_draft_citations(draft: str, reply: str) -> str:
+    """Re-attach the draft's ``[n]`` citations that a rewriting verify pass dropped (mirrors
+    ``preserve_draft_citations`` in ``src/ask.rs``): any draft citation number missing from
+    ``reply`` is appended as a trailing ``Also cited: [n] …`` line; a reply that keeps every
+    draft citation is returned unchanged."""
+    kept = citation_numbers(reply)
+    missing = [n for n in citation_numbers(draft) if n not in kept]
+    if not missing:
+        return reply
+    return reply + "\n\nAlso cited: " + " ".join(f"[{n}]" for n in missing)
+
+
+def question_clause_count(question: str) -> int:
+    """Mirror of ``question_clause_count`` in ``src/ask.rs``: the number of interrogative-led
+    question clauses (split on ``?``, ``;``, ``. ``, `` and `` and ``, ``; a clause counts when
+    its first word is what/which/how/why/when/who/where)."""
+    normalized = question.lower()
+    for pat in (", and ", " and ", ". ", ", ", "?", ";"):
+        normalized = normalized.replace(pat, "\n")
+    count = 0
+    for line in normalized.splitlines():
+        words = re.findall(r"\w+", line)
+        if words and words[0] in ("what", "which", "how", "why", "when", "who", "where"):
+            count += 1
+    return count
+
+
+def is_aggregation_question(question: str) -> bool:
+    """Mirror of ``is_aggregation_question`` in ``src/ask.rs``: gates the aggregate pass.
+
+    True when the question asks for several items spread across the sources: a count or
+    superlative over all sources ("how many", "which ... the most"), an explicit enumeration
+    ("list every", "across all", "all"/"every"/"each"), a complete procedure ("complete SOP",
+    "end-to-end process", "procedure", "workflow"), "which <plural noun>", or a multi-part
+    question (two or more interrogative-led question clauses).
+    """
+    lower = question.lower()
+    words = re.findall(r"\w+", lower)
+
+    def has_pair(a: str, b: str) -> bool:
+        return any(words[i] == a and words[i + 1] == b for i in range(len(words) - 1))
+
+    if any(
+        has_pair(a, b)
+        for a, b in (
+            ("how", "many"),
+            ("how", "much"),
+            ("the", "most"),
+            ("the", "fewest"),
+            ("the", "least"),
+            ("highest", "number"),
+            ("largest", "number"),
+            ("greatest", "number"),
+            ("list", "all"),
+            ("list", "every"),
+            ("list", "the"),
+            ("name", "all"),
+            ("name", "every"),
+            ("across", "all"),
+        )
+    ):
+        return True
+    if any(w in words for w in ("all", "every", "each", "everything", "enumerate")):
+        return True
+    if "end-to-end" in lower or any(w in words for w in ("complete", "procedure", "workflow")):
+        return True
+    if any(
+        words[i] == "which"
+        and len(words[i + 1]) > 3
+        and words[i + 1].endswith("s")
+        and not words[i + 1].endswith("ss")
+        and words[i + 1] not in ("status", "process", "access", "address", "analysis", "basis")
+        for i in range(len(words) - 1)
+    ):
+        return True
+    return question_clause_count(question) >= 2
 
 
 def parse_backoff(raw: str) -> tuple[float, ...]:
@@ -333,8 +555,9 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         default=None,
         help="second chat pass over the draft with the same sources: 'strict' reviews and "
         "corrects the answer, 'additive' rewrites the answer adding facts the draft omits, "
-        "'supplement' returns only the missing facts and the caller appends them to the draft "
-        "(prompts.VERIFY_PROMPTS)",
+        "'supplement' returns only the missing facts and the caller appends them to the draft, "
+        "'aggregate' is the source-by-source checklist pass on aggregation questions only "
+        "(is_aggregation_question; mirrors STRATA_ASK_VERIFY=aggregate) (prompts.VERIFY_PROMPTS)",
     )
     ap.add_argument("--verify-prompt-file", type=Path, default=None)
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
@@ -382,6 +605,12 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     verify_prompt = (
         resolve_prompt("v11", args.verify_prompt_file) if args.verify_prompt_file else None
     ) or (VERIFY_PROMPTS[args.verify] if args.verify else None)
+    # The verify mode recorded in meta.json: off / additive / supplement / aggregate, or
+    # "custom" for a --verify-prompt-file without --verify.
+    # A --verify-prompt-file overrides the named variant's prompt, so the mode is "custom".
+    verify_mode = (
+        "custom" if args.verify_prompt_file is not None else (args.verify if args.verify else "off")
+    )
     backoff = parse_backoff(args.retry_backoff)
     snap, snap_info = build_snapshot(args, questions)
 
@@ -459,14 +688,25 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 latency_ms = res.latency_ms
                 attempts = res.attempts
                 finish = res.finish_reason
-                if verify_prompt is not None:
+                aggregate_question = is_aggregation_question(q.question)
+                if args.verify == "aggregate":
+                    meta["aggregate_question"] = aggregate_question
+                if verify_prompt is not None and not (
+                    args.verify == "aggregate" and not aggregate_question
+                ):
                     # The review pass reads the same numbered sources and the draft, and returns
                     # the corrected final answer. A failed review keeps the draft.
                     verify_messages = [
                         {"role": "system", "content": verify_prompt},
                         {
                             "role": "user",
-                            "content": messages[1]["content"] + "\n\nDraft answer:\n" + draft_body,
+                            # Same rendering as the server's verify user message in
+                            # src/ask.rs ("{sources}Question: {question}\n\nDraft
+                            # answer:\n{body}\n"), including the trailing newline.
+                            "content": messages[1]["content"]
+                            + "\n\nDraft answer:\n"
+                            + draft_body
+                            + "\n",
                         },
                     ]
                     try:
@@ -484,8 +724,17 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         )
                         if args.verify == "supplement":
                             raw_final = merge_supplement(draft_body, vres.text)
+                        elif args.verify == "aggregate":
+                            raw_final = merge_aggregate(draft_body, vres.text)
+                            if reply_has_aggregate_correction(vres.text):
+                                # A correction replaces the draft; keep the draft's [n] citations
+                                # the correction does not repeat (mirrors src/ask.rs
+                                # refine_aggregate_answer_with_timeout).
+                                raw_final = preserve_draft_citations(draft_body, raw_final)
                         else:
-                            raw_final = vres.text
+                            # additive / strict rewrite the draft: keep the draft's [n] citations
+                            # the rewrite dropped (mirrors src/ask.rs refine_additive_answer).
+                            raw_final = preserve_draft_citations(draft_body, vres.text)
                         latency_ms += vres.latency_ms
                         attempts += vres.attempts
                         finish = vres.finish_reason
@@ -507,6 +756,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         "latency_ms": round(latency_ms, 1),
                         "attempts": attempts,
                         "verify": verify_prompt is not None,
+                        "verify_mode": verify_mode,
                     }
                 )
                 return {"answer": answer_row, "replay": meta}
@@ -558,6 +808,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "temperature": args.temperature,
         "enable_reasoning": args.enable_reasoning,
         "verify": verify_prompt is not None,
+        "verify_mode": verify_mode,
         "context_max_chars": args.context_max_chars,
         "concurrency": args.concurrency,
         "retries": args.retries,

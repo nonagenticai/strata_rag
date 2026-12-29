@@ -79,15 +79,87 @@ def _extract_ask_rs_const(name: str) -> str | None:
 
 
 def test_verify_prompts_match_the_server_source() -> None:
-    """The server's additive and supplement verify prompts equal the replay variants."""
+    """The server's additive, supplement and aggregate verify prompts equal the replay variants."""
     additive = _extract_ask_rs_const("VERIFY_ADDITIVE_PROMPT")
     supplement = _extract_ask_rs_const("VERIFY_SUPPLEMENT_PROMPT")
-    if additive is None or supplement is None:
+    aggregate = _extract_ask_rs_const("VERIFY_AGGREGATE_PROMPT")
+    if additive is None or supplement is None or aggregate is None:
         pytest.skip("src/ask.rs not available in this checkout")
     assert additive == prompts.VERIFY_ADDITIVE_PROMPT
     assert supplement == prompts.VERIFY_SUPPLEMENT_PROMPT
+    assert aggregate == prompts.VERIFY_AGGREGATE_PROMPT
     assert additive == prompts.VERIFY_PROMPTS["additive"]
     assert supplement == prompts.VERIFY_PROMPTS["supplement"]
+    assert aggregate == prompts.VERIFY_PROMPTS["aggregate"]
+
+
+def test_merge_aggregate_matches_the_server_contract() -> None:
+    merge_aggregate = replay_answer.merge_aggregate
+
+    draft = "The Platform team has 15 items [1]."
+    assert merge_aggregate(draft, "NONE") == draft
+    assert merge_aggregate(draft, "") == draft
+    # An Aggregate: correction replaces the draft (the old figure is not kept beside it).
+    merged = merge_aggregate(
+        draft, "- One more item [4].\nAggregate: 16 items for Platform [1][4]."
+    )
+    assert merged == "Aggregate: 16 items for Platform [1][4].\n\n- One more item [4]."
+    assert "15 items" not in merged
+    assert merge_aggregate(draft, "Aggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    # An Unavailable: note is prepended; the draft follows.
+    unavail = merge_aggregate(draft, "Unavailable: the sources do not state the rate.")
+    assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
+    # Bullets only: appended to the draft.
+    bullets = merge_aggregate(draft, "- One more item [4].")
+    assert bullets == draft + "\n\nAdditional items from the sources:\n- One more item [4]."
+    prose = merge_aggregate(draft, "The sources also state the 50 MiB cap [2].")
+    assert prose == draft + "\n\nThe sources also state the 50 MiB cap [2]."
+
+
+def test_merge_aggregate_parses_markdown_and_none_followed_by_special_lines() -> None:
+    merge_aggregate = replay_answer.merge_aggregate
+    draft = "The Platform team has 15 items [1]."
+    for reply in (
+        "**Aggregate:** 16 items for Platform [1][4].",
+        "### Aggregate: 16 items for Platform [1][4].",
+        "- **Aggregate:** 16 items for Platform [1][4].",
+    ):
+        merged = merge_aggregate(draft, reply)
+        assert merged == "Aggregate: 16 items for Platform [1][4].", reply
+    unavail = merge_aggregate(draft, "**Unavailable:** the sources do not state the rate.")
+    assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
+    assert merge_aggregate(draft, "NONE\nAggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    assert replay_answer.reply_has_aggregate_correction("NONE\n**Aggregate:** 16 items [1].")
+    assert not replay_answer.reply_has_aggregate_correction("NONE\n- an item [1].")
+
+
+def test_is_aggregation_question_matches_the_server_cues() -> None:
+    is_aggregation_question = replay_answer.is_aggregation_question
+
+    assert is_aggregation_question(
+        "Across all incident postmortems, which Redwood team was assigned the most "
+        "follow-up action items?"
+    )
+    assert is_aggregation_question(
+        "How many weekly status updates for Project Orion marked the project as 'At Risk'?"
+    )
+    assert is_aggregation_question(
+        "For the Proxima Bank 429 spike, what caused the throttling and what temporary "
+        "policy exception did we apply?"
+    )
+    assert not is_aggregation_question("What is the default stream_idle_timeout_ms?")
+    assert not is_aggregation_question("Which region hosts the billing ledger?")
+    # An interrogative word inside a subordinate clause is not a second question clause.
+    assert not is_aggregation_question(
+        "What is the name of the new metric added so SRE can track when server-side "
+        "streaming sessions get finalized due to hitting the time limit?"
+    )
+    # Bare process / sop / steps words are not aggregation cues.
+    assert not is_aggregation_question(
+        "What is the expected turnaround time for security to approve access to a high risk "
+        "internal tool role in Redwood's tool access governance process?"
+    )
+    assert replay_answer.question_clause_count("What is the capital of France?") == 1
 
 
 def test_v11_prompt_lacks_the_v13_clauses_and_v16_has_them() -> None:
@@ -331,16 +403,43 @@ def test_merge_supplement_keeps_the_draft_and_appends_only_bullets() -> None:
     assert prose.endswith("The timeout is 30 s [2].")
 
 
+def test_merge_supplement_drops_ticked_bullets() -> None:
+    draft = "The limit is 10 MiB [1]."
+    # Ticked checklist bullets are not facts: drop them, keep the real bullets.
+    mixed = replay_answer.merge_supplement(
+        draft, "- covered item ✓\n- The total limit is 50 MiB [1]."
+    )
+    assert "- The total limit is 50 MiB [1]." in mixed
+    assert "✓" not in mixed and "covered item" not in mixed
+    # A checklist whose every bullet is ticked appends nothing (not the whole reply).
+    all_ticked = "- covered item ✓\n- another covered item ✔"
+    assert replay_answer.merge_supplement(draft, all_ticked) == draft
+
+
+def test_merge_aggregate_drops_ticked_bullets() -> None:
+    draft = "The Platform team has 15 items [1]."
+    mixed = replay_answer.merge_aggregate(
+        draft, "- covered item ✓\n- One more item [4].\nAggregate: 16 items [1][4]."
+    )
+    assert mixed == "Aggregate: 16 items [1][4].\n\n- One more item [4]."
+    assert "✓" not in mixed
+    assert replay_answer.merge_aggregate(draft, "- covered item ✓\n- another ✔") == draft
+    kept = replay_answer.merge_aggregate(draft, "- covered item ✓\n- Real item [4].")
+    assert kept == draft + "\n\nAdditional items from the sources:\n- Real item [4]."
+
+
 def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -> None:
     questions = _questions(tmp_path, ["qst_0001"])
     snap_path = tmp_path / "snapshot.jsonl"
     snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
     out = tmp_path / "out"
     calls: list[str] = []
+    user_calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         calls.append(body["messages"][0]["content"])
+        user_calls.append(body["messages"][1]["content"])
         if len(calls) == 1:
             return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
         return httpx.Response(
@@ -372,6 +471,9 @@ def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -
     assert rc == 0
     assert len(calls) == 2
     assert calls[1] == prompts.VERIFY_SUPPLEMENT_PROMPT
+    # The verify user message is the prompt's user message + the draft + a trailing newline
+    # (the same rendering as src/ask.rs's verify message).
+    assert user_calls[1] == user_calls[0] + "\n\nDraft answer:\nThe limit is 10 MiB [1].\n"
     answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
     assert answer["answer"].startswith("The limit is 10 MiB [1].")
     assert "The total limit is 50 MiB [2]." in answer["answer"]
@@ -379,6 +481,236 @@ def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -
     assert answer["document_ids"] == ["dsid_a", "dsid_b"]
     replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
     assert replay["verify"] is True
+    assert replay["verify_mode"] == "supplement"
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["verify"] is True
+    assert meta["verify_mode"] == "supplement"
+
+
+def test_replay_with_additive_verify_replaces_the_draft(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    calls: list[str] = []
+    user_calls: list[str] = []
+    draft = "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body["messages"][0]["content"])
+        user_calls.append(body["messages"][1]["content"])
+        if len(calls) == 1:
+            return httpx.Response(200, json=_chat_response(draft))
+        # The additive rewrite drops the draft's [2] citation.
+        return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "additive",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[1] == prompts.VERIFY_ADDITIVE_PROMPT
+    assert user_calls[1] == user_calls[0] + "\n\nDraft answer:\n" + draft + "\n"
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    # The additive pass replaces the draft with the rewritten answer, and the draft's dropped
+    # [2] citation is re-attached (same as src/ask.rs refine_additive_answer).
+    assert answer["answer"] == "The limit is 10 MiB [1].\n\nAlso cited: [2]"
+    assert answer["document_ids"] == ["dsid_a", "dsid_b"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify"] is True
+    assert replay["verify_mode"] == "additive"
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["verify"] is True
+    assert meta["verify_mode"] == "additive"
+
+
+def test_preserve_draft_citations_mirrors_the_server() -> None:
+    assert replay_answer.citation_numbers("a [1] b [2, 5] c [1] [x] [3]") == [1, 2, 5, 3]
+    assert replay_answer.citation_numbers("no markers") == []
+    draft = "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+    assert (
+        replay_answer.preserve_draft_citations(
+            draft, "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+        )
+        == "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+    )
+    assert (
+        replay_answer.preserve_draft_citations(draft, "The limit is 10 MiB [1].")
+        == "The limit is 10 MiB [1].\n\nAlso cited: [2]"
+    )
+    assert (
+        replay_answer.preserve_draft_citations(draft, "The limit is 10 MiB [1] and the cap [7].")
+        == "The limit is 10 MiB [1] and the cap [7].\n\nAlso cited: [2]"
+    )
+
+
+def test_replay_verify_prompt_file_records_custom_mode(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"),))])
+    prompt_file = tmp_path / "verify_prompt.txt"
+    prompt_file.write_text("Custom verify prompt.", encoding="utf-8")
+    out = tmp_path / "out"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "additive",
+                "--verify-prompt-file",
+                str(prompt_file),
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify"] is True
+    assert replay["verify_mode"] == "custom"
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["verify"] is True
+    assert meta["verify_mode"] == "custom"
+
+
+def test_replay_with_aggregate_verify_correction_keeps_draft_citations(tmp_path: Path) -> None:
+    path = tmp_path / "questions.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "question_id": "qst_0001",
+                "question_type": "completeness",
+                "source_types": ["slack"],
+                "question": "Across all incident postmortems, which Redwood team was assigned "
+                "the most follow-up action items?",
+                "expected_doc_ids": ["dsid_a"],
+                "gold_answer": "gold",
+                "answer_facts": ["fact"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    calls: list[str] = []
+    draft = "The Platform team has 15 items [1] and 16 follow-ups [2]."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body["messages"][0]["content"])
+        if len(calls) == 1:
+            return httpx.Response(200, json=_chat_response(draft))
+        # The correction replaces the draft and cites only [1].
+        return httpx.Response(200, json=_chat_response("Aggregate: 16 items for Platform [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(path),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "aggregate",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[1] == prompts.VERIFY_AGGREGATE_PROMPT
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    # The correction replaces the draft and the draft's dropped [2] is re-attached
+    # (mirrors src/ask.rs refine_aggregate_answer_with_timeout).
+    assert answer["answer"] == "Aggregate: 16 items for Platform [1].\n\nAlso cited: [2]"
+    assert answer["document_ids"] == ["dsid_a", "dsid_b"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify_mode"] == "aggregate"
+    assert replay["aggregate_question"] is True
+
+
+def test_replay_without_verify_records_off(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"),))])
+    out = tmp_path / "out"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify"] is False
+    assert replay["verify_mode"] == "off"
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["verify"] is False
+    assert meta["verify_mode"] == "off"
 
 
 def test_replay_from_snapshot_writes_erb_answers_and_meta(tmp_path: Path) -> None:
