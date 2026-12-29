@@ -291,3 +291,32 @@ Total ≈ 5 days plus one full run.
   `dsid_*`), e.g. `select source_id, source, title from documents where source_id in (…)`.
 - Pool ranks: `/private/tmp/erb_diag/docpool_ranks.json`; v12 traces: `traces_v12.json`,
   `ce_lab_full.json` in the same directory.
+
+## 7. Implementation — lane/erb-quality-098 (2026-12-29)
+
+Status: code landed on `lane/erb-quality-098` (tip `8165d2a`), **not measured**; bench stack
+stopped (replicas 0). Full record:
+[`erb-quality-implementation.md`](erb-quality-implementation.md) — slice commits and flags,
+recommended bench configuration with replay commands, honest ceiling, remaining work, and
+reproducibility. Summary:
+
+| slice | findings | commit | new env flags (default all off / unchanged) | Rust tests added |
+|---|---|---|---|---|
+| answer-fixes | F2, F4, F9, F10, F11 | `543142e` | `STRATA_ASK_EXPANSION_FAIR`, `STRATA_ASK_CONTINUE_TRUNCATED` | +13 |
+| retrieval-fixes | retrieval 1–7 | `dfc93a7` | `STRATA_LLM_RERANK_SCREEN_DIRECT`, `STRATA_CANDIDATE_MIN_RANK_WEIGHTED` | +19 |
+| source-match | M1 + M3 | `de32a62` | `STRATA_ASK_SOURCE_MATCH`, `STRATA_ASK_SOURCE_MATCH_DOCS`, `STRATA_ASK_MAX_DOCUMENTS` | +12 |
+| checklist | M2 | `1a657d7` | `STRATA_ASK_CHECKLIST` | +15 |
+| retrieval-design | retrieval 8–11 + IVFFlat knob | `2970452` | `STRATA_LLM_RERANK_CE_MAX_CHUNKS`, `STRATA_LLM_RERANK_DOC_PREFIX`, `STRATA_GRAPH_MAX_BRIDGE_DOCS`, `STRATA_IVFFLAT_PROBES` | +17 |
+| agg-retrieval | R1 | `8165d2a` | `STRATA_ASK_AGG_RETRIEVAL`, `STRATA_ASK_AGG_MAX_DOCUMENTS`, `STRATA_ASK_AGG_STEP_TOP_K`, `STRATA_ASK_AGG_SCORE_DELTA` | +11 |
+
+Lane lib tests: 610 passed, 0 failed, 2 ignored. Recommended next measured config keeps
+`STRATA_ASK_VERIFY=supplement`, `STRATA_LLM_RERANK_SCREEN_DOCS=1500`, `FINAL_CE=true`,
+`SHORTLIST_DOCS=1500`, `HEAD_DOCS=200`, `ORIG_DENSE_DOCS=2200`, `SCREEN_DENSE_CHUNK=true`,
+`SCREEN_DIRECT=true`, `STRATA_ASK_EXPANSION_FAIR=true`, `STRATA_ASK_CHECKLIST=quotes`,
+`STRATA_ASK_SOURCE_MATCH=rank`, `STRATA_ASK_CONTINUE_TRUNCATED=true`; `ASK_VERIFY=aggregate`,
+`CHECKLIST=repair`, `SOURCE_MATCH=select` + `MAX_DOCUMENTS`, `AGG_RETRIEVAL=topics`,
+`CE_MAX_CHUNKS`, `CE_NEAREST_CHUNKS`+`CE_RICH_FLOOR`, `DOC_PREFIX`, `SCREEN_DEEP_*`,
+`LLM_SCREEN_DOCS`, `CANDIDATE_MIN_RANK_WEIGHTED` are measure-first replays. Ceiling unchanged
+(§4): oracle470 96.6 (v11) / 97.37 (additive); 98 needs the answer stage above the measured
+oracle ceiling and ~100 % doc recall; realistic landing of measured/cheap mechanisms 88–92;
+judge noise ~±0.5 pt. No new measured score is claimed.
