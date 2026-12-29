@@ -231,6 +231,21 @@ pub struct Config {
     /// appended append-only (`crate::ask::refine_checklist_answer`). Off keeps the answer
     /// byte-identical.
     pub ask_checklist: crate::ask::AskChecklist,
+    /// `STRATA_ASK_AGG_RETRIEVAL` (default `off`): the aggregation-coverage retrieval pass —
+    /// `off` keeps retrieval, prompt and response byte-identical; `topics` runs up to 4 focused
+    /// sub-query retrieval steps for an aggregation question (`is_aggregation_question`), merges
+    /// their documents into the ask's sources and selects by score coverage
+    /// (`crate::ask::aggregate_retrieve_with`).
+    pub ask_agg_retrieval: crate::ask::AskAggRetrieval,
+    /// `STRATA_ASK_AGG_MAX_DOCUMENTS` (default 60, 50..=100): distinct-document ceiling of the
+    /// merged aggregation evidence and its coverage selection.
+    pub ask_agg_max_documents: usize,
+    /// `STRATA_ASK_AGG_STEP_TOP_K` (default 5, 1..=10): hits requested per aggregation sub-query
+    /// step.
+    pub ask_agg_step_top_k: usize,
+    /// `STRATA_ASK_AGG_SCORE_DELTA` (default 0.05, 0..=1): rerank-score band below the k-th
+    /// document's score within which further documents join the answer sources.
+    pub ask_agg_score_delta: f32,
     /// `STRATA_ASK_CONTINUE_TRUNCATED` (default false): when a synthesis answer ends with
     /// `finish_reason: "length"` and the request's `max_tokens` was below `MAX_ANSWER_TOKENS`,
     /// retry the generation once at `MAX_ANSWER_TOKENS` and keep the reply that did not hit
@@ -474,6 +489,10 @@ impl fmt::Debug for Config {
             .field("short_answer_extract", &self.short_answer_extract)
             .field("ask_verify", &self.ask_verify)
             .field("ask_checklist", &self.ask_checklist)
+            .field("ask_agg_retrieval", &self.ask_agg_retrieval)
+            .field("ask_agg_max_documents", &self.ask_agg_max_documents)
+            .field("ask_agg_step_top_k", &self.ask_agg_step_top_k)
+            .field("ask_agg_score_delta", &self.ask_agg_score_delta)
             .field("ask_continue_truncated", &self.ask_continue_truncated)
             .field("ask_source_match", &self.ask_source_match)
             .field("ask_source_match_docs", &self.ask_source_match_docs)
@@ -674,6 +693,26 @@ impl Config {
                 .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
             ask_checklist: crate::ask::AskChecklist::parse(get(env, "STRATA_ASK_CHECKLIST"))
                 .map_err(|e| config_err(format!("STRATA_ASK_CHECKLIST is invalid: {e}")))?,
+            ask_agg_retrieval: crate::ask::AskAggRetrieval::parse(get(
+                env,
+                "STRATA_ASK_AGG_RETRIEVAL",
+            ))
+            .map_err(|e| config_err(format!("STRATA_ASK_AGG_RETRIEVAL is invalid: {e}")))?,
+            ask_agg_max_documents: parse(
+                env,
+                "STRATA_ASK_AGG_MAX_DOCUMENTS",
+                &crate::ask::AGG_DEFAULT_MAX_DOCUMENTS.to_string(),
+            )?,
+            ask_agg_step_top_k: parse(
+                env,
+                "STRATA_ASK_AGG_STEP_TOP_K",
+                &crate::ask::AGG_DEFAULT_STEP_TOP_K.to_string(),
+            )?,
+            ask_agg_score_delta: parse(
+                env,
+                "STRATA_ASK_AGG_SCORE_DELTA",
+                &crate::ask::AGG_DEFAULT_SCORE_DELTA.to_string(),
+            )?,
             ask_continue_truncated: parse(env, "STRATA_ASK_CONTINUE_TRUNCATED", "false")?,
             ask_source_match: crate::ask::AskSourceMatch::parse(get(
                 env,
@@ -1028,6 +1067,31 @@ impl Config {
                 "STRATA_ASK_MAX_DOCUMENTS must be within [0, {}], got {}",
                 crate::ask::ASK_MAX_DOCUMENTS_MAX,
                 self.ask_max_documents
+            )));
+        }
+        if !(crate::ask::AGG_MAX_DOCUMENTS_MIN..=crate::ask::AGG_MAX_DOCUMENTS_MAX)
+            .contains(&self.ask_agg_max_documents)
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_AGG_MAX_DOCUMENTS must be within [{}, {}], got {}",
+                crate::ask::AGG_MAX_DOCUMENTS_MIN,
+                crate::ask::AGG_MAX_DOCUMENTS_MAX,
+                self.ask_agg_max_documents
+            )));
+        }
+        if self.ask_agg_step_top_k == 0 || self.ask_agg_step_top_k > crate::ask::AGG_STEP_TOP_K_MAX
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_AGG_STEP_TOP_K must be within [1, {}], got {}",
+                crate::ask::AGG_STEP_TOP_K_MAX,
+                self.ask_agg_step_top_k
+            )));
+        }
+        if !self.ask_agg_score_delta.is_finite() || !(0.0..=1.0).contains(&self.ask_agg_score_delta)
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_AGG_SCORE_DELTA must be within [0, 1], got {}",
+                self.ask_agg_score_delta
             )));
         }
         if self.ingest_concurrency == 0 {

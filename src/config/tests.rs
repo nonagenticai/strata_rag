@@ -776,6 +776,40 @@ fn ask_checklist_defaults_off_and_parses() {
 }
 
 #[test]
+fn ask_agg_retrieval_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Off);
+    assert_eq!(cfg.ask_agg_max_documents, 60);
+    assert_eq!(cfg.ask_agg_step_top_k, 5);
+    assert_eq!(cfg.ask_agg_score_delta, 0.05);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_AGG_RETRIEVAL", "off")])).unwrap();
+    assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Off);
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_ASK_AGG_RETRIEVAL", "topics"),
+        ("STRATA_ASK_AGG_MAX_DOCUMENTS", "80"),
+        ("STRATA_ASK_AGG_STEP_TOP_K", "8"),
+        ("STRATA_ASK_AGG_SCORE_DELTA", "0.1"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Topics);
+    assert_eq!(cfg.ask_agg_max_documents, 80);
+    assert_eq!(cfg.ask_agg_step_top_k, 8);
+    assert_eq!(cfg.ask_agg_score_delta, 0.1);
+    for bad in [
+        map(&[("STRATA_ASK_AGG_RETRIEVAL", "maybe")]),
+        map(&[("STRATA_ASK_AGG_RETRIEVAL", "true")]),
+        map(&[("STRATA_ASK_AGG_MAX_DOCUMENTS", "49")]),
+        map(&[("STRATA_ASK_AGG_MAX_DOCUMENTS", "101")]),
+        map(&[("STRATA_ASK_AGG_STEP_TOP_K", "0")]),
+        map(&[("STRATA_ASK_AGG_STEP_TOP_K", "11")]),
+        map(&[("STRATA_ASK_AGG_SCORE_DELTA", "1.5")]),
+        map(&[("STRATA_ASK_AGG_SCORE_DELTA", "-0.1")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn short_answer_extract_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert!(!cfg.short_answer_extract);

@@ -278,6 +278,12 @@ pub struct AskResponse {
     /// or repaired). Absent together with [`Self::checklist`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checklist_fired: Option<bool>,
+    /// The aggregation-coverage retrieval pass (`STRATA_ASK_AGG_RETRIEVAL=topics`): the number
+    /// of focused sub-query retrieval steps issued and how many distinct documents they added to
+    /// the final sources. Absent when the flag is `off`, when the question is not an aggregation
+    /// question (`is_aggregation_question`) or when the question did not split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agg_retrieval: Option<AggRetrievalInfo>,
     /// The provider's `finish_reason` for the synthesis reply (`"length"` = truncated at the
     /// token budget, `"stop"` = complete); absent when the provider reports none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +331,9 @@ pub struct PreparedAsk {
     pub(crate) match_lines: HashMap<Uuid, String>,
     /// The source-match outcome for `AskResponse::source_match` (`None` when off).
     pub(crate) source_match: Option<SourceMatchInfo>,
+    /// The aggregation-coverage retrieval outcome (`None` when the flag is off or the pass did
+    /// not run).
+    pub(crate) agg_retrieval: Option<AggRetrievalInfo>,
 }
 
 impl PreparedAsk {
@@ -1148,6 +1157,216 @@ fn cap_documents_for_question(
     cap_documents(results, max_docs)
 }
 
+// --- Aggregation-coverage retrieval (`STRATA_ASK_AGG_RETRIEVAL`) ---
+
+/// Distinct document ids of `results`, in first-appearance order.
+fn distinct_document_ids(results: &[QueryResult]) -> Vec<Uuid> {
+    let mut docs: Vec<Uuid> = Vec::new();
+    for r in results {
+        if !docs.contains(&r.document_id) {
+            docs.push(r.document_id);
+        }
+    }
+    docs
+}
+
+/// Alphanumeric word count of a sub-query fragment: a fragment with fewer than two words
+/// ("Python", "cost") is too weak to be a focused retrieval query on its own.
+fn subquery_word_count(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .count()
+}
+
+/// Deterministic focused sub-queries for an aggregation question, derived from
+/// [`crate::ask_checklist::question_subparts`]: at most `max` fragments (itself capped at
+/// [`AGG_MAX_SUBQUERIES`]), duplicates and trivial single-word fragments dropped. When the
+/// question does not split, or the split leaves fewer than two useful fragments, the trimmed
+/// question is returned as the single sub-query.
+pub fn aggregation_subqueries(question: &str, max: usize) -> Vec<String> {
+    let trimmed = question.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let limit = max.min(AGG_MAX_SUBQUERIES);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let parts = crate::ask_checklist::question_subparts(trimmed);
+    if parts.len() <= 1 {
+        return vec![trimmed.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() || subquery_word_count(part) < 2 {
+            continue;
+        }
+        if out.iter().any(|q| q.eq_ignore_ascii_case(part)) {
+            continue;
+        }
+        out.push(part.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    if out.len() < 2 && limit >= 2 {
+        return vec![trimmed.to_string()];
+    }
+    out
+}
+
+/// The focused step queries the aggregation-coverage pass issues for `question` under `mode`:
+/// empty when the flag is `off`, the question is not an aggregation question, or
+/// [`aggregation_subqueries`] fell back to the whole question (the base retrieval already ran
+/// it, so a step query would only repeat it).
+fn aggregation_step_subqueries(question: &str, mode: AskAggRetrieval) -> Vec<String> {
+    if mode == AskAggRetrieval::Off || !is_aggregation_question(question) {
+        return Vec::new();
+    }
+    let whole = question.trim();
+    aggregation_subqueries(question, AGG_MAX_SUBQUERIES)
+        .into_iter()
+        .filter(|q| !q.eq_ignore_ascii_case(whole))
+        .collect()
+}
+
+/// Coverage-based document selection for the answer sources: keep the chunks of the top-`k`
+/// distinct documents (first-appearance prompt order), then also keep any further document whose
+/// best rerank score is within `delta` of the k-th document's score, up to `cap` distinct
+/// documents in all (`0` = no cap). Never splits a document's chunks and preserves the input
+/// order of kept results. A `k` of `0` selects nothing; a missing score on the k-th document
+/// keeps the top-k only, and a further document with no score never qualifies.
+pub fn coverage_selection(
+    results: &[QueryResult],
+    k: usize,
+    delta: f32,
+    cap: usize,
+) -> Vec<QueryResult> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut docs: Vec<(Uuid, Option<f32>)> = Vec::new();
+    for r in results {
+        match docs.iter_mut().find(|(id, _)| *id == r.document_id) {
+            Some((_, score)) => {
+                if let Some(s) = r.scores.rerank {
+                    *score = Some((*score).map_or(s, |cur| cur.max(s)));
+                }
+            }
+            None => docs.push((r.document_id, r.scores.rerank)),
+        }
+    }
+    let limit = if cap == 0 { usize::MAX } else { cap };
+    let top = k.min(docs.len()).min(limit);
+    if top == 0 {
+        return Vec::new();
+    }
+    let threshold = docs.get(top - 1).and_then(|(_, s)| *s);
+    let mut kept: Vec<Uuid> = docs[..top].iter().map(|(id, _)| *id).collect();
+    if let Some(t) = threshold {
+        for (id, score) in &docs[top..] {
+            if kept.len() >= limit {
+                break;
+            }
+            if let Some(s) = *score
+                && t - s <= delta
+            {
+                kept.push(*id);
+            }
+        }
+    }
+    if kept.len() == docs.len() {
+        return results.to_vec();
+    }
+    results
+        .iter()
+        .filter(|r| kept.contains(&r.document_id))
+        .cloned()
+        .collect()
+}
+
+/// Tuning for one aggregation-coverage retrieval pass.
+#[derive(Debug, Clone, Copy)]
+struct AggRetrievalOpts {
+    /// Distinct-document ceiling for the merge and the coverage selection.
+    max_documents: usize,
+    /// Rerank-score band below the k-th document's score that still joins the prompt.
+    score_delta: f32,
+    /// CE rerank batch concurrency (`Config::rerank_batch_concurrency`).
+    concurrency: usize,
+}
+
+/// One aggregation-coverage retrieval pass over `base`: for each sub-query in `subqueries`
+/// (at most [`AGG_MAX_SUBQUERIES`]), `query_step` fetches its focused step results. A step
+/// query error, timeout or empty result is ignored (fail-soft). Step results are merged into
+/// `base` with [`merge_step_results`] (deduped by chunk, capped at `opts.max_documents` distinct
+/// documents); when any chunk was added, the merged evidence is reranked against the original
+/// question ([`rerank_merged`], one bounded CE call over the merged set — skipped when the
+/// deployment has no rerank provider or any platform source is present) and the step scores
+/// promoted ([`promote_step_scores`]), exactly as the multi-hop path does. Finally
+/// [`coverage_selection`] keeps the top-k documents (k = the distinct-document count of the base
+/// retrieval) plus every document within `opts.score_delta` of the k-th score, up to
+/// `opts.max_documents`.
+async fn aggregate_retrieve_with<F, Fut>(
+    inf: &InferenceHandle,
+    question: &str,
+    base: Vec<QueryResult>,
+    subqueries: &[String],
+    opts: AggRetrievalOpts,
+    mut query_step: F,
+) -> (Vec<QueryResult>, AggRetrievalInfo)
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<QueryResult>>>,
+{
+    let base_docs = distinct_document_ids(&base);
+    let k = base_docs.len();
+    let original_len = base.len();
+    let mut merged = base;
+    let mut step_best: HashMap<Uuid, f32> = HashMap::new();
+    let mut subqueries_run = 0usize;
+    for sub_q in subqueries.iter().take(AGG_MAX_SUBQUERIES) {
+        subqueries_run += 1;
+        match query_step(sub_q).await {
+            Ok(hits) if !hits.is_empty() => {
+                for hit in &hits {
+                    if let Some(score) = hit.scores.rerank {
+                        let entry = step_best.entry(hit.chunk_id).or_insert(score);
+                        if score > *entry {
+                            *entry = score;
+                        }
+                    }
+                }
+                let (next, _added) = merge_step_results(merged, &hits, opts.max_documents);
+                merged = next;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                subquery = %sub_q,
+                "aggregation step query failed; continuing with the sources so far"
+            ),
+        }
+    }
+    if merged.len() != original_len {
+        merged = rerank_merged(inf, question, merged, opts.concurrency).await;
+        merged = promote_step_scores(merged, &step_best);
+    }
+    let selected = coverage_selection(&merged, k, opts.score_delta, opts.max_documents);
+    let docs_added = distinct_document_ids(&selected)
+        .iter()
+        .filter(|d| !base_docs.contains(d))
+        .count();
+    (
+        selected,
+        AggRetrievalInfo {
+            subqueries: subqueries_run,
+            docs_added,
+        },
+    )
+}
+
 /// Source-match outcome reported on [`AskResponse::source_match`] when
 /// `STRATA_ASK_SOURCE_MATCH` is not `off`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1734,6 +1953,66 @@ impl AskChecklist {
             Self::Repair => "repair",
         }
     }
+}
+
+/// Most focused sub-queries one aggregation-coverage retrieval pass issues.
+pub const AGG_MAX_SUBQUERIES: usize = 4;
+/// Default distinct-document ceiling for the merged aggregation evidence (`STRATA_ASK_AGG_MAX_DOCUMENTS`).
+pub const AGG_DEFAULT_MAX_DOCUMENTS: usize = 60;
+/// Accepted range of `STRATA_ASK_AGG_MAX_DOCUMENTS`.
+pub const AGG_MAX_DOCUMENTS_MIN: usize = 50;
+pub const AGG_MAX_DOCUMENTS_MAX: usize = 100;
+/// Default hits requested per aggregation sub-query (`STRATA_ASK_AGG_STEP_TOP_K`).
+pub const AGG_DEFAULT_STEP_TOP_K: usize = 5;
+/// Accepted upper bound of `STRATA_ASK_AGG_STEP_TOP_K`.
+pub const AGG_STEP_TOP_K_MAX: usize = 10;
+/// Default rerank-score band below the k-th document's score within which further documents
+/// join the prompt (`STRATA_ASK_AGG_SCORE_DELTA`).
+pub const AGG_DEFAULT_SCORE_DELTA: f32 = 0.05;
+
+/// `STRATA_ASK_AGG_RETRIEVAL` (default `off`): the aggregation-coverage retrieval pass. `off`
+/// keeps retrieval, prompt and response byte-identical. `topics` applies, on aggregation
+/// questions only (`is_aggregation_question`) with a base retrieval, up to
+/// [`AGG_MAX_SUBQUERIES`] focused sub-query retrieval steps (`aggregation_subqueries`, mirrored
+/// on the multi-hop step `Engine::query` request), merges their documents into the ask's
+/// sources (`merge_step_results`, reranked against the original question and score-promoted like
+/// the multi-hop path), and selects documents by score coverage (`coverage_selection`). Runs in
+/// `Engine::prepare_ask`, so it applies to both the non-streaming `POST /api/ask` and the
+/// streaming `POST /api/ask/stream` paths (before generation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskAggRetrieval {
+    #[default]
+    Off,
+    Topics,
+}
+
+impl AskAggRetrieval {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") | Some("false") => Ok(Self::Off),
+            Some("topics") => Ok(Self::Topics),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "STRATA_ASK_AGG_RETRIEVAL must be off or topics; got {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Topics => "topics",
+        }
+    }
+}
+
+/// Diagnostics of the aggregation-coverage retrieval pass, reported on
+/// [`AskResponse::agg_retrieval`] when it ran.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AggRetrievalInfo {
+    /// Focused sub-query retrieval steps issued (at most [`AGG_MAX_SUBQUERIES`]).
+    pub subqueries: usize,
+    /// Distinct documents in the final sources that the base retrieval did not return.
+    pub docs_added: usize,
 }
 
 /// The number of interrogative-led question clauses in `question`: the text is split on `?`,
@@ -3218,6 +3497,66 @@ impl Engine {
             chunk_totals = totals;
         }
         let question = req.query.query.trim().to_string();
+        // Aggregation-coverage retrieval (`STRATA_ASK_AGG_RETRIEVAL=topics`): on an aggregation
+        // question with a base retrieval, issue up to `AGG_MAX_SUBQUERIES` focused sub-query
+        // steps (mirroring the multi-hop step request), merge their documents into the sources
+        // and select by score coverage. Fail-soft per sub-query; runs before source-match and
+        // before documents/messages are built, so prompt, documents and citations agree. Also
+        // reaches the streaming path, since `POST /api/ask/stream` calls `prepare_ask`.
+        let mut agg_retrieval: Option<AggRetrievalInfo> = None;
+        if self.cfg.ask_agg_retrieval != AskAggRetrieval::Off && !resp.results.is_empty() {
+            let step_subqueries =
+                aggregation_step_subqueries(&question, self.cfg.ask_agg_retrieval);
+            if !step_subqueries.is_empty() {
+                let query_base = req.query.clone();
+                let step_top_k = self.cfg.ask_agg_step_top_k;
+                let base_results = resp.results.clone();
+                let opts = AggRetrievalOpts {
+                    max_documents: self.cfg.ask_agg_max_documents,
+                    score_delta: self.cfg.ask_agg_score_delta,
+                    concurrency: self.cfg.rerank_batch_concurrency,
+                };
+                let (selected, info) = aggregate_retrieve_with(
+                    &inf,
+                    &question,
+                    resp.results.clone(),
+                    &step_subqueries,
+                    opts,
+                    |sub_q| {
+                        let mut sub = query_base.clone();
+                        sub.query = sub_q.to_string();
+                        sub.top_k = step_top_k;
+                        sub.expand = false;
+                        sub.llm_rerank = true;
+                        sub.rerank_candidates = Some(MULTI_HOP_STEP_RERANK_CANDIDATES);
+                        sub.candidate_pool = Some(MULTI_HOP_STEP_CANDIDATE_POOL);
+                        let engine = self;
+                        async move { engine.query(tenant, &sub).await.map(|r| r.results) }
+                    },
+                )
+                .await;
+                let changed = selected.len() != base_results.len()
+                    || selected
+                        .iter()
+                        .zip(&base_results)
+                        .any(|(a, b)| a.chunk_id != b.chunk_id);
+                let mut selected = selected;
+                if changed && self.cfg.ask_expand_documents && !selected.is_empty() {
+                    match self.expand_document_evidence(tenant, &selected).await {
+                        Ok(expanded) => {
+                            selected = expanded.results;
+                            chunk_totals = expanded.chunk_totals;
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "aggregation evidence expansion failed; keeping the merged sources"
+                        ),
+                    }
+                }
+                resp.results = selected;
+                agg_retrieval = Some(info);
+            }
+        }
         // Source match (`STRATA_ASK_SOURCE_MATCH`) and the single-fact document cap
         // (`STRATA_ASK_MAX_DOCUMENTS`) run after retrieval/expansion and before the documents,
         // prompt and citations are built, so all three agree. Reuses the ask's chat handle; a
@@ -3258,6 +3597,7 @@ impl Engine {
             chunk_totals,
             match_lines,
             source_match,
+            agg_retrieval,
         })
     }
 
@@ -3608,6 +3948,7 @@ impl Engine {
             source_match: prepared.source_match,
             checklist: checklist.map(|(mode, _)| mode.to_string()),
             checklist_fired: checklist.map(|(_, fired)| fired),
+            agg_retrieval: prepared.agg_retrieval,
             finish_reason,
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
@@ -5209,6 +5550,7 @@ mod tests {
             chunk_totals: HashMap::new(),
             match_lines: HashMap::new(),
             source_match: None,
+            agg_retrieval: None,
         }
     }
 
@@ -5995,5 +6337,496 @@ The backoff policy starts at 250 ms and doubles after each failure in the retry 
             msgs[1].content,
             "Sources:\n\n[1] (x · src)\na fact\n\nQuestion: q?"
         );
+    }
+
+    // --- R1: aggregation-coverage retrieval (`STRATA_ASK_AGG_RETRIEVAL`) ---
+
+    fn scored_result(doc: Uuid, chunk: Uuid, score: Option<f32>, text: &str) -> QueryResult {
+        let mut r = result(text, &["leaf"]);
+        r.document_id = doc;
+        r.chunk_id = chunk;
+        r.scores.rerank = score;
+        r
+    }
+
+    fn test_agg_opts(max_documents: usize) -> AggRetrievalOpts {
+        AggRetrievalOpts {
+            max_documents,
+            score_delta: AGG_DEFAULT_SCORE_DELTA,
+            concurrency: 4,
+        }
+    }
+
+    fn no_rerank_handle() -> InferenceHandle {
+        InferenceHandle::fake().with_fault(
+            "rerank",
+            crate::inference::LaneFault::Internal("rerank disabled for this test".to_string()),
+        )
+    }
+
+    #[test]
+    fn ask_agg_retrieval_parses_the_modes() {
+        assert_eq!(AskAggRetrieval::parse(None).unwrap(), AskAggRetrieval::Off);
+        assert_eq!(
+            AskAggRetrieval::parse(Some("off")).unwrap(),
+            AskAggRetrieval::Off
+        );
+        assert_eq!(
+            AskAggRetrieval::parse(Some("false")).unwrap(),
+            AskAggRetrieval::Off
+        );
+        assert_eq!(
+            AskAggRetrieval::parse(Some("topics")).unwrap(),
+            AskAggRetrieval::Topics
+        );
+        assert!(AskAggRetrieval::parse(Some("maybe")).is_err());
+        assert!(AskAggRetrieval::parse(Some("true")).is_err());
+        assert_eq!(AskAggRetrieval::Off.as_str(), "off");
+        assert_eq!(AskAggRetrieval::Topics.as_str(), "topics");
+    }
+
+    #[test]
+    fn aggregation_subqueries_splits_real_questions_and_falls_back() {
+        // Real EnterpriseRAG-Bench questions (eval/enterpriserag/data/questions.jsonl).
+        let q0025 = "In the enterprise tenant cutover go-live runbook, what latency threshold \
+triggers escalation based on the 95th percentile being too high, and how long does it need to \
+be sustained?";
+        let subs = aggregation_subqueries(q0025, 4);
+        assert_eq!(subs.len(), 3, "{subs:?}");
+        assert_eq!(subs[0], "In the enterprise tenant cutover go-live runbook");
+        assert!(
+            subs[1].starts_with("what latency threshold triggers escalation"),
+            "{subs:?}"
+        );
+        assert_eq!(subs[2], "how long does it need to be sustained");
+
+        let q0031 = "What is the operator procedure to put a private deployment tenant into \
+local-only telemetry mode and how can you verify the mode afterward?";
+        assert_eq!(
+            aggregation_subqueries(q0031, 4),
+            vec![
+                "What is the operator procedure to put a private deployment tenant into local-only telemetry mode",
+                "how can you verify the mode afterward",
+            ]
+        );
+
+        // Single-word fragments (Python, TypeScript, Go) are dropped as trivial.
+        let q0148 = "In the recent SDK update that added typed streaming errors and a \
+reconnecting iterator API across Python, TypeScript, and Go, what package versions were \
+released for each SDK?";
+        let subs = aggregation_subqueries(q0148, 4);
+        assert_eq!(subs.len(), 3, "{subs:?}");
+        assert!(
+            subs.iter().all(|s| s != "TypeScript" && s != "Go"),
+            "{subs:?}"
+        );
+
+        // At most `max` sub-queries, and never more than AGG_MAX_SUBQUERIES (4).
+        let q0436 = "Across Redwood's Go, Python, and TypeScript SDKs, which SDK has the \
+highest number of customer-reported auth-related bug reports, and what are the corresponding \
+support ticket IDs?";
+        let subs = aggregation_subqueries(q0436, 2);
+        assert_eq!(
+            subs,
+            vec!["Across Redwood's Go", "TypeScript SDKs"],
+            "{subs:?}"
+        );
+        let subs = aggregation_subqueries(q0436, 99);
+        assert_eq!(subs.len(), 4, "{subs:?}");
+        assert_eq!(subs[3], "what are the corresponding support ticket IDs");
+
+        // No split: fallback to the whole trimmed question (with its question mark).
+        let q0174 = "What are the required fields that each entry in the contract conformance \
+results ledger must include?";
+        assert_eq!(aggregation_subqueries(q0174, 4), vec![q0174.to_string()]);
+        assert_eq!(
+            aggregation_subqueries("What is the capital of France?", 4),
+            vec!["What is the capital of France?"]
+        );
+        assert!(aggregation_subqueries("   ", 4).is_empty());
+        assert!(aggregation_subqueries(q0025, 0).is_empty());
+    }
+
+    #[test]
+    fn aggregation_step_subqueries_gate_on_flag_aggregation_and_split() {
+        let agg = "What is the operator procedure to put a private deployment tenant into \
+local-only telemetry mode and how can you verify the mode afterward?";
+        let single = "What is the capital of France?";
+        assert!(aggregation_step_subqueries(agg, AskAggRetrieval::Off).is_empty());
+        assert!(aggregation_step_subqueries(single, AskAggRetrieval::Topics).is_empty());
+        let subs = aggregation_step_subqueries(agg, AskAggRetrieval::Topics);
+        assert_eq!(subs.len(), 2, "{subs:?}");
+        assert!(subs.iter().all(|s| !s.eq_ignore_ascii_case(agg)));
+        // An aggregation question that does not split falls back to the whole question, which
+        // the step pass skips (the base retrieval already ran it): no extra query.
+        let no_split = "What are the required fields that each entry in the contract conformance \
+results ledger must include?";
+        assert!(is_aggregation_question(no_split));
+        assert!(aggregation_step_subqueries(no_split, AskAggRetrieval::Topics).is_empty());
+    }
+
+    #[test]
+    fn coverage_selection_keeps_top_k_plus_delta_band_up_to_cap() {
+        let docs: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
+        let chunks: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
+        let scores = [0.90f32, 0.80, 0.72, 0.50, 0.30];
+        let rs: Vec<QueryResult> = (0..5)
+            .map(|i| scored_result(docs[i], chunks[i], Some(scores[i]), &format!("doc {i}")))
+            .collect();
+        // k = 2: docs 0 and 1 are the top-k; doc 2 (0.72) is within 0.1 of 0.80; 3, 4 are not.
+        let out = coverage_selection(&rs, 2, 0.1, 0);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1], docs[2]]);
+        // delta 0.05: 0.80 - 0.72 = 0.08 > 0.05 -> top-k only.
+        let out = coverage_selection(&rs, 2, 0.05, 0);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1]]);
+        // cap bounds the total distinct documents (top-k + band).
+        let band = vec![
+            scored_result(docs[0], chunks[0], Some(0.90), "doc 0"),
+            scored_result(docs[1], chunks[1], Some(0.80), "doc 1"),
+            scored_result(docs[2], chunks[2], Some(0.79), "doc 2"),
+            scored_result(docs[3], chunks[3], Some(0.78), "doc 3"),
+        ];
+        let out = coverage_selection(&band, 2, 0.05, 3);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1], docs[2]]);
+        // Ties at the k-th score qualify even with delta 0.
+        let tied = vec![
+            scored_result(docs[0], chunks[0], Some(0.8), "doc 0"),
+            scored_result(docs[1], chunks[1], Some(0.8), "doc 1"),
+            scored_result(docs[2], chunks[2], Some(0.8), "doc 2"),
+        ];
+        let out = coverage_selection(&tied, 1, 0.0, 0);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1], docs[2]]);
+        // k beyond the document count / no-op keeps every result in input order.
+        assert_eq!(layout(&coverage_selection(&rs, 10, 0.05, 60)), layout(&rs));
+        // All chunks of a kept document stay (best chunk score per document), input order holds.
+        let interleaved = vec![
+            scored_result(docs[0], chunks[0], Some(0.90), "a1"),
+            scored_result(docs[1], chunks[1], Some(0.88), "b1"),
+            scored_result(docs[0], Uuid::now_v7(), Some(0.70), "a2"),
+            scored_result(docs[2], chunks[2], Some(0.10), "c1"),
+        ];
+        let out = coverage_selection(&interleaved, 1, 0.05, 60);
+        let texts: Vec<&str> = out.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["a1", "b1", "a2"]);
+        // Missing scores: a missing k-th score keeps the top-k only; a further document with no
+        // score never qualifies.
+        let missing = vec![
+            scored_result(docs[0], chunks[0], Some(0.9), "d0"),
+            scored_result(docs[1], chunks[1], None, "d1"),
+            scored_result(docs[2], chunks[2], Some(0.9), "d2"),
+        ];
+        assert_eq!(
+            doc_order(&coverage_selection(&missing, 2, 0.1, 0)),
+            vec![docs[0], docs[1]]
+        );
+        let missing_extra = vec![
+            scored_result(docs[0], chunks[0], Some(0.9), "d0"),
+            scored_result(docs[1], chunks[1], None, "d1"),
+        ];
+        assert_eq!(
+            doc_order(&coverage_selection(&missing_extra, 1, 0.5, 0)),
+            vec![docs[0]]
+        );
+        // k = 0 selects nothing.
+        assert!(coverage_selection(&rs, 0, 0.05, 0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_merges_dedupes_and_selects_by_coverage() {
+        let inf = no_rerank_handle();
+        let base_doc = [Uuid::now_v7(), Uuid::now_v7()];
+        let base_chunk = [Uuid::now_v7(), Uuid::now_v7()];
+        let base = vec![
+            scored_result(base_doc[0], base_chunk[0], Some(0.90), "base zero"),
+            scored_result(base_doc[1], base_chunk[1], Some(0.80), "base one"),
+        ];
+        let new_near = Uuid::now_v7();
+        let new_near_chunk = Uuid::now_v7();
+        let new_far = Uuid::now_v7();
+        let new_far_chunk = Uuid::now_v7();
+        let dup_hit = scored_result(base_doc[0], base_chunk[0], Some(0.95), "base zero");
+        let mut seen_queries: Vec<String> = Vec::new();
+        let step_results = vec![
+            Ok(vec![
+                scored_result(new_near, new_near_chunk, Some(0.78), "near step doc"),
+                dup_hit,
+            ]),
+            Ok(vec![scored_result(
+                new_far,
+                new_far_chunk,
+                Some(0.10),
+                "far step doc",
+            )]),
+        ];
+        let mut iter = step_results.into_iter();
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "aggregation question",
+            base.clone(),
+            &["sub one".to_string(), "sub two".to_string()],
+            test_agg_opts(60),
+            |q| {
+                seen_queries.push(q.to_string());
+                let next = iter.next().unwrap_or_else(|| Ok(Vec::new()));
+                async move { next }
+            },
+        )
+        .await;
+        assert_eq!(seen_queries, vec!["sub one", "sub two"]);
+        // Deduped by chunk; doc far below the k-th score dropped; one new doc added.
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 2,
+                docs_added: 1
+            }
+        );
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(doc_order(&out), vec![base_doc[0], base_doc[1], new_near]);
+        assert!(out.iter().all(|r| r.chunk_id != new_far_chunk));
+        assert_eq!(
+            out.iter().filter(|r| r.chunk_id == base_chunk[0]).count(),
+            1
+        );
+        // The duplicate hit's higher step score was promoted onto the base chunk.
+        let promoted = out
+            .iter()
+            .find(|r| r.chunk_id == base_chunk[0])
+            .expect("base chunk");
+        assert_eq!(promoted.scores.rerank, Some(0.95));
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_is_fail_soft_and_caps_extra_queries() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let c0 = Uuid::now_v7();
+        let base = vec![scored_result(d0, c0, Some(0.90), "base")];
+        let d1 = Uuid::now_v7();
+        let c1 = Uuid::now_v7();
+        let mut calls: Vec<String> = Vec::new();
+        let mut responses = vec![
+            Err(StrataError::Model("step query failed".to_string())),
+            Ok(Vec::new()),
+            Ok(vec![scored_result(d1, c1, Some(0.88), "added")]),
+        ];
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &[
+                "one".into(),
+                "two".into(),
+                "three".into(),
+                "four".into(),
+                "five".into(),
+            ],
+            test_agg_opts(60),
+            |q| {
+                calls.push(q.to_string());
+                let next = if responses.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    responses.remove(0)
+                };
+                async move { next }
+            },
+        )
+        .await;
+        // At most AGG_MAX_SUBQUERIES (4) step queries, even for 5 sub-queries.
+        assert_eq!(calls, vec!["one", "two", "three", "four"]);
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 4,
+                docs_added: 1
+            }
+        );
+        assert_eq!(doc_order(&out), vec![d0, d1]);
+
+        // Every step query failing leaves the base results unchanged.
+        let mut fail = |_q: &str| async {
+            Err::<Vec<QueryResult>, StrataError>(StrataError::Model("down".to_string()))
+        };
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &["one".to_string(), "two".to_string()],
+            test_agg_opts(60),
+            &mut fail,
+        )
+        .await;
+        assert_eq!(layout(&out), layout(&base));
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 2,
+                docs_added: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_with_no_subqueries_keeps_the_base_without_step_calls() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let base = vec![scored_result(d0, Uuid::now_v7(), Some(0.9), "base")];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &[],
+            test_agg_opts(60),
+            |_q: &str| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok::<Vec<QueryResult>, StrataError>(Vec::new()) }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(layout(&out), layout(&base));
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 0,
+                docs_added: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregation_documents_prompt_and_citations_renumber_in_prompt_order() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let base_chunk = Uuid::now_v7();
+        let base = vec![scored_result(
+            d0,
+            base_chunk,
+            Some(0.90),
+            "Base document passage.",
+        )];
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let c1 = Uuid::now_v7();
+        let c2 = Uuid::now_v7();
+        let question = "What is the operator procedure to put a private deployment tenant into \
+local-only telemetry mode and how can you verify the mode afterward?";
+        let subs = aggregation_step_subqueries(question, AskAggRetrieval::Topics);
+        assert_eq!(subs.len(), 2);
+        let step_results = vec![
+            vec![
+                scored_result(d1, c1, Some(0.88), "First added document passage."),
+                scored_result(d2, c2, Some(0.87), "Second added document passage."),
+            ],
+            vec![],
+        ];
+        let mut iter = step_results.into_iter();
+        let (selected, info) = aggregate_retrieve_with(
+            &inf,
+            question,
+            base,
+            &subs,
+            test_agg_opts(AGG_DEFAULT_MAX_DOCUMENTS),
+            |_q| {
+                let next = iter.next().unwrap_or_default();
+                async move { Ok(next) }
+            },
+        )
+        .await;
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 2,
+                docs_added: 2
+            }
+        );
+        let docs = documents(&selected);
+        assert_eq!(docs.len(), 3);
+        assert_eq!(
+            docs.iter().map(|d| d.number).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(docs[1].document_id, d1);
+        assert_eq!(docs[2].document_id, d2);
+        let msgs = build_prompt_mode_full(
+            AnswerMode::Synthesis,
+            question,
+            &selected,
+            None,
+            None,
+            false,
+            None,
+        );
+        let user = &msgs[1].content;
+        assert!(
+            user.contains("[1] (leaf · src)\nBase document passage."),
+            "{user}"
+        );
+        assert!(
+            user.contains("[2] (leaf · src)\nFirst added document passage."),
+            "{user}"
+        );
+        assert!(
+            user.contains("[3] (leaf · src)\nSecond added document passage."),
+            "{user}"
+        );
+        // Citation markers resolve against the renumbered prompt-order documents.
+        let citations = extract_citations("Answered by [1] and [3].", &docs);
+        assert_eq!(citations, vec![base_chunk, c2]);
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_respects_the_max_documents_cap() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let base = vec![scored_result(d0, Uuid::now_v7(), Some(0.90), "base")];
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let mut iter = vec![vec![
+            scored_result(d1, Uuid::now_v7(), Some(0.89), "added one"),
+            scored_result(d2, Uuid::now_v7(), Some(0.88), "added two"),
+        ]]
+        .into_iter();
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &["sub".to_string()],
+            test_agg_opts(2),
+            |_q| {
+                let next = iter.next().unwrap_or_default();
+                async move { Ok(next) }
+            },
+        )
+        .await;
+        // The merged set never holds more than 2 distinct documents: only the first added
+        // document joins; the second is dropped at the cap.
+        assert_eq!(doc_order(&out), vec![d0, d1]);
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 1,
+                docs_added: 1
+            }
+        );
+    }
+
+    #[test]
+    fn finish_ask_reports_agg_retrieval_additively_when_present() {
+        let prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off", None);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert!(json.get("agg_retrieval").is_none(), "{json}");
+        let mut prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
+        prepared.agg_retrieval = Some(AggRetrievalInfo {
+            subqueries: 2,
+            docs_added: 3,
+        });
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off", None);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["agg_retrieval"]["subqueries"], 2);
+        assert_eq!(json["agg_retrieval"]["docs_added"], 3);
     }
 }
