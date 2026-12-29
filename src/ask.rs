@@ -264,6 +264,15 @@ pub struct AskResponse {
     /// `"supplement"` or `"aggregate"`. `"off"` when none ran (including an `aggregate` server
     /// default on a question that is not an aggregation question, and the streaming path).
     pub verify: String,
+    /// The deterministic evidence-checklist stage (`STRATA_ASK_CHECKLIST`) that ran after the
+    /// answer: `"quotes"` or `"repair"`. Absent when the flag is `off`, on the streaming path,
+    /// and for non-synthesis answer modes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checklist: Option<String>,
+    /// Whether the checklist stage actually changed the answer (uncovered evidence was appended
+    /// or repaired). Absent together with [`Self::checklist`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checklist_fired: Option<bool>,
     /// The provider's `finish_reason` for the synthesis reply (`"length"` = truncated at the
     /// token budget, `"stop"` = complete); absent when the provider reports none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -823,6 +832,58 @@ impl AskVerify {
             Self::Additive => "additive",
             Self::Supplement => "supplement",
             Self::Aggregate => "aggregate",
+        }
+    }
+}
+
+/// `STRATA_ASK_CHECKLIST=repair`: one bounded chat call over the question, the draft answer
+/// and only the uncovered source sentences the deterministic checklist found
+/// (`refine_checklist_answer`, `crate::ask_checklist`). The reply is a bullet list of missing
+/// details merged append-only with `merge_supplement`; fail-soft keeps the draft. The text
+/// mirrors `VERIFY_CHECKLIST_PROMPT` in `eval/enterpriserag/prompts.py`.
+const VERIFY_CHECKLIST_PROMPT: &str = "You are given a question, a draft answer and a short list of uncovered source sentences, each with its [n] source number. These sentences are details from the sources that the draft answer does not state. Your job is only to add the details those sentences state that answer any part of the question and are missing from the draft, as bullet lines. Rules: - Use only the listed sentences; do not add facts from anywhere else. - List only details the draft does not already state; never repeat or paraphrase the draft. - Never contradict, correct, replace or question anything the draft states. - Keep each detail short and state its exact value, name, identifier, number, date, unit or condition. - Output only the missing details, one per line, each starting with '- ' and ending with its [n] citation. No preamble, no heading, no check marks, no commentary, no reasoning. If none of the listed sentences adds a detail the draft is missing, reply with exactly: NONE";
+
+/// Wall-clock bound on the checklist repair call; a timeout keeps the draft answer.
+const CHECKLIST_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// `STRATA_ASK_CHECKLIST` (default `off`): the deterministic evidence-checklist stage run after
+/// a synthesis answer and after any `STRATA_ASK_VERIFY` pass. `off` keeps the answer
+/// byte-identical. `quotes` appends the uncovered source sentences verbatim under
+/// `Additional details from the sources:` with their `[n]` citations (zero extra chat calls,
+/// `crate::ask_checklist::apply_checklist_quotes`); `repair` sends only the uncovered sentences
+/// with the question and draft to one bounded chat call whose missing-fact bullets are appended
+/// via `merge_supplement` (`refine_checklist_answer`), fail-soft. Single-fact questions restrict
+/// the evidence to the source numbers the draft already cites (so a near-duplicate's conflicting
+/// value is never appended); aggregation questions (`is_aggregation_question`) use every
+/// source.
+///
+/// Scope: the stage runs in [`Engine::ask`] (the non-streaming `POST /api/ask` path) only, like
+/// [`AskVerify`]; the streaming path (`Engine::ask_prepared`) does not run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskChecklist {
+    #[default]
+    Off,
+    Quotes,
+    Repair,
+}
+
+impl AskChecklist {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") | Some("false") => Ok(Self::Off),
+            Some("quotes") => Ok(Self::Quotes),
+            Some("repair") => Ok(Self::Repair),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "STRATA_ASK_CHECKLIST must be off, quotes or repair; got {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Quotes => "quotes",
+            Self::Repair => "repair",
         }
     }
 }
@@ -1704,6 +1765,129 @@ pub(crate) async fn refine_additive_answer_with_timeout(
     }
 }
 
+/// The numbered sources for the checklist stage (`STRATA_ASK_CHECKLIST`): one
+/// [`crate::ask_checklist::ChecklistSource`] per document in prompt order (the `[n]` numbering
+/// `source_block` uses), with the document's included chunk texts joined by newlines.
+pub fn checklist_sources(results: &[QueryResult]) -> Vec<crate::ask_checklist::ChecklistSource> {
+    group_documents(results)
+        .iter()
+        .enumerate()
+        .map(|(n, idx)| {
+            let first = &results[idx[0]];
+            crate::ask_checklist::ChecklistSource {
+                number: n + 1,
+                title: first.title.clone(),
+                text: idx
+                    .iter()
+                    .map(|&i| results[i].text.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }
+        })
+        .collect()
+}
+
+/// One bounded chat call for the checklist repair pass (`STRATA_ASK_CHECKLIST=repair`): the
+/// system prompt is [`VERIFY_CHECKLIST_PROMPT`] and the user message is the question, the draft
+/// body and only the uncovered sentences ([`crate::ask_checklist::checklist_user_message`]).
+/// `None` on error, timeout, blank reply or a truncated reply (`finish_reason == "length"`).
+async fn checklist_chat(
+    inf: &InferenceHandle,
+    question: &str,
+    body: &str,
+    uncovered: &[crate::ask_checklist::Evidence],
+    max_tokens: u32,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: VERIFY_CHECKLIST_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: crate::ask_checklist::checklist_user_message(question, body, uncovered),
+        },
+    ];
+    match tokio::time::timeout(timeout, inf.chat_outcome(&messages, max_tokens)).await {
+        Ok(Ok(reply)) => {
+            if reply.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    "checklist repair reply was truncated (finish_reason=length); keeping the draft answer"
+                );
+                return None;
+            }
+            let text = reply.text.trim().to_string();
+            (!text.is_empty()).then_some(text)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "checklist repair failed; keeping the draft answer");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("checklist repair timed out; keeping the draft answer");
+            None
+        }
+    }
+}
+
+/// Checklist repair (`STRATA_ASK_CHECKLIST=repair`): deterministically find the uncovered source
+/// sentences for the question and the draft (`crate::ask_checklist::checklist_uncovered`), send
+/// only those sentences with the question and draft to one bounded chat call, and append the
+/// reply's missing-detail bullets with `merge_supplement` (the draft's `Short answer:` span is
+/// re-attached). Returns `(answer, fired)`; no uncovered evidence makes no chat call, and a
+/// failed, timed-out, blank, truncated (`finish_reason == "length"`) or `NONE` reply keeps
+/// `raw_answer` unchanged with `fired == false`.
+pub async fn refine_checklist_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    max_tokens: u32,
+) -> (String, bool) {
+    refine_checklist_answer_with_timeout(
+        inf,
+        question,
+        raw_answer,
+        sources,
+        max_tokens,
+        CHECKLIST_VERIFY_TIMEOUT,
+    )
+    .await
+}
+
+/// [`refine_checklist_answer`] with an explicit wall-clock bound (tests use a short one).
+pub(crate) async fn refine_checklist_answer_with_timeout(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    max_tokens: u32,
+    timeout: std::time::Duration,
+) -> (String, bool) {
+    let (body, span) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return (raw_answer.to_string(), false);
+    }
+    let uncovered = crate::ask_checklist::checklist_uncovered(question, &body, sources);
+    if uncovered.is_empty() {
+        return (raw_answer.to_string(), false);
+    }
+    let Some(reply) = checklist_chat(inf, question, &body, &uncovered, max_tokens, timeout).await
+    else {
+        return (raw_answer.to_string(), false);
+    };
+    let merged = merge_supplement(&body, &reply);
+    if merged == body {
+        return (raw_answer.to_string(), false);
+    }
+    let out = match span {
+        Some(span) => format!("{merged}\nShort answer: {span}"),
+        None => merged,
+    };
+    (out, true)
+}
+
 /// `[n]` / `[n, m]` markers → the chunk ids of the `n`th document, 1-based, out-of-range ignored,
 /// deduped, first-mention order.
 pub fn extract_citations(answer: &str, documents: &[AskDocument]) -> Vec<Uuid> {
@@ -2442,12 +2626,45 @@ impl Engine {
             }
             AnswerMode::Legacy => (answer, "off"),
         };
+        // `STRATA_ASK_CHECKLIST` runs after the verify stage (so it catches the verify pass's
+        // misses) on synthesis answers only; like `AskVerify`, it runs on the non-streaming
+        // path only (see `AskChecklist`).
+        let (answer, checklist) = if prepared.answer_mode == AnswerMode::Synthesis
+            && self.cfg.ask_checklist != AskChecklist::Off
+        {
+            let sources = checklist_sources(&prepared.resp.results);
+            match self.cfg.ask_checklist {
+                AskChecklist::Quotes => {
+                    let (out, fired) = crate::ask_checklist::apply_checklist_quotes(
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                    );
+                    (out, Some((AskChecklist::Quotes.as_str(), fired)))
+                }
+                AskChecklist::Repair => {
+                    let (out, fired) = refine_checklist_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await;
+                    (out, Some((AskChecklist::Repair.as_str(), fired)))
+                }
+                AskChecklist::Off => (answer, None),
+            }
+        } else {
+            (answer, None)
+        };
         Ok(Self::finish_ask(
             prepared,
             answer,
             elapsed_ms(t),
             synthesis_finish_reason,
             verify,
+            checklist,
         ))
     }
 
@@ -2455,6 +2672,7 @@ impl Engine {
     /// delta as it arrives; the returned answer, citations and timings are the same `ask` returns.
     ///
     /// The answer-stage verification passes (`STRATA_ASK_VERIFY`: additive, supplement, aggregate)
+    /// and the deterministic evidence-checklist stage (`STRATA_ASK_CHECKLIST`: quotes, repair)
     /// run in [`Self::ask`] (the non-streaming `POST /api/ask` path) only, not here. The streaming
     /// path forwards each generated delta to the client as it arrives, so a post-generation verify
     /// call would rewrite or append text after the client had already received the draft deltas
@@ -2477,6 +2695,7 @@ impl Engine {
             elapsed_ms(t),
             finish_reason,
             "off",
+            None,
         ))
     }
 
@@ -2486,6 +2705,7 @@ impl Engine {
         generate: u64,
         finish_reason: Option<String>,
         verify: &str,
+        checklist: Option<(&str, bool)>,
     ) -> AskResponse {
         // Markers are parsed BEFORE `split_short_answer` removes the trailing `Short answer:`
         // line (a citation written only in that line still counts) and BEFORE `with_source_urls`
@@ -2507,6 +2727,8 @@ impl Engine {
             strategy: prepared.strategy.as_str().to_string(),
             answer_mode: prepared.answer_mode.as_str().to_string(),
             verify: verify.to_string(),
+            checklist: checklist.map(|(mode, _)| mode.to_string()),
+            checklist_fired: checklist.map(|(_, fired)| fired),
             finish_reason,
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
@@ -3585,6 +3807,7 @@ mod tests {
     struct ScriptedChat {
         replies: std::sync::Mutex<std::collections::VecDeque<(String, Option<String>)>>,
         seen_max_tokens: std::sync::Mutex<Vec<u32>>,
+        seen_messages: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
     }
 
     impl crate::inference::Chat for ScriptedChat {
@@ -3599,11 +3822,12 @@ mod tests {
 
         fn complete_outcome<'a>(
             &'a self,
-            _messages: &'a [ChatMessage],
+            messages: &'a [ChatMessage],
             max_tokens: u32,
             _routed: Option<&'a crate::clients::chat::RouterIdentity>,
         ) -> crate::routing::BoxFut<'a, Result<crate::clients::chat::ChatReply>> {
             self.seen_max_tokens.lock().unwrap().push(max_tokens);
+            self.seen_messages.lock().unwrap().push(messages.to_vec());
             let reply = self.replies.lock().unwrap().pop_front();
             Box::pin(async move {
                 let (text, finish_reason) =
@@ -3645,6 +3869,7 @@ mod tests {
                     .collect(),
             ),
             seen_max_tokens: std::sync::Mutex::new(Vec::new()),
+            seen_messages: std::sync::Mutex::new(Vec::new()),
         });
         let inf = InferenceHandle::fake().with_chat(chat.clone());
         (inf, chat)
@@ -4128,6 +4353,7 @@ mod tests {
             12,
             Some("length".to_string()),
             "supplement",
+            None,
         );
         assert_eq!(resp.finish_reason.as_deref(), Some("length"));
         assert_eq!(resp.answer_mode, "synthesis");
@@ -4141,10 +4367,26 @@ mod tests {
         assert_eq!(json["verify"], "supplement");
         // No finish_reason: the field is omitted from the response JSON.
         let prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
-        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off");
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off", None);
         assert_eq!(resp.answer_mode, "legacy");
         let json = serde_json::to_value(&resp).unwrap();
         assert!(json.get("finish_reason").is_none(), "{json}");
+        // Off / not-run: the checklist fields are absent (additive, byte-identical JSON).
+        assert!(json.get("checklist").is_none(), "{json}");
+        assert!(json.get("checklist_fired").is_none(), "{json}");
+        // Checklist ran: mode and fired are reported additively.
+        let prepared = prepared_for_finish(AnswerMode::Synthesis, Vec::new());
+        let resp = Engine::finish_ask(
+            prepared,
+            "answer".to_string(),
+            1,
+            None,
+            "off",
+            Some(("quotes", true)),
+        );
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["checklist"], "quotes");
+        assert_eq!(json["checklist_fired"], true);
     }
 
     // --- F9: fail-soft document expansion ---
@@ -4171,5 +4413,191 @@ mod tests {
         assert_eq!(kept[0].chunk_id, rs[0].chunk_id);
         assert_eq!(kept[0].text, "ranked chunk text");
         assert!(totals.is_empty());
+    }
+
+    // --- M2: deterministic evidence checklist (`STRATA_ASK_CHECKLIST`) ---
+
+    #[test]
+    fn ask_checklist_parses_the_modes() {
+        assert_eq!(AskChecklist::parse(None).unwrap(), AskChecklist::Off);
+        assert_eq!(AskChecklist::parse(Some("off")).unwrap(), AskChecklist::Off);
+        assert_eq!(
+            AskChecklist::parse(Some("false")).unwrap(),
+            AskChecklist::Off
+        );
+        assert_eq!(
+            AskChecklist::parse(Some("quotes")).unwrap(),
+            AskChecklist::Quotes
+        );
+        assert_eq!(
+            AskChecklist::parse(Some("repair")).unwrap(),
+            AskChecklist::Repair
+        );
+        assert!(AskChecklist::parse(Some("maybe")).is_err());
+        assert!(AskChecklist::parse(Some("true")).is_err());
+        assert_eq!(AskChecklist::Off.as_str(), "off");
+        assert_eq!(AskChecklist::Quotes.as_str(), "quotes");
+        assert_eq!(AskChecklist::Repair.as_str(), "repair");
+    }
+
+    #[test]
+    fn checklist_prompt_states_the_repair_contract() {
+        for needle in [
+            "Use only the listed sentences",
+            "List only details the draft does not already state",
+            "Never contradict, correct, replace or question anything the draft states",
+            "each starting with '- '",
+            "reply with exactly: NONE",
+        ] {
+            assert!(
+                VERIFY_CHECKLIST_PROMPT.contains(needle),
+                "missing {needle:?}"
+            );
+        }
+    }
+
+    fn checklist_source(
+        number: usize,
+        title: &str,
+        text: &str,
+    ) -> crate::ask_checklist::ChecklistSource {
+        crate::ask_checklist::ChecklistSource {
+            number,
+            title: Some(title.to_string()),
+            text: text.to_string(),
+        }
+    }
+
+    const CHECKLIST_QUESTION: &str = "What is the request timeout and the backoff policy?";
+    const CHECKLIST_SOURCE_TEXT: &str = "The request timeout is 45 seconds for every production workspace. \
+The backoff policy starts at 250 ms and doubles after each failure in the retry loop.";
+    const CHECKLIST_DRAFT: &str =
+        "The request timeout is 45 seconds [1].\nShort answer: 45 seconds";
+
+    #[tokio::test]
+    async fn refine_checklist_answer_sends_only_uncovered_sentences_and_appends() {
+        let sources = vec![checklist_source(1, "Guide", CHECKLIST_SOURCE_TEXT)];
+        let (inf, chat) = scripted_chat(&[(
+            "- The backoff policy starts at 250 ms and doubles after each failure [1].",
+            None,
+        )]);
+        let (out, fired) =
+            refine_checklist_answer(&inf, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512).await;
+        assert!(fired, "{out}");
+        assert!(out.starts_with("The request timeout is 45 seconds [1]."));
+        assert!(out.contains(
+            "Additional details from the sources:\n- The backoff policy starts at 250 ms and doubles after each failure [1]."
+        ));
+        assert!(out.ends_with("Short answer: 45 seconds"));
+        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![512]);
+        // The repair user message carries the question, the draft body and ONLY the uncovered
+        // sentence (source 1's covered timeout sentence is absent).
+        let messages = chat.seen_messages.lock().unwrap().clone();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0][0].role, "system");
+        assert_eq!(messages[0][0].content, VERIFY_CHECKLIST_PROMPT);
+        assert_eq!(messages[0][1].role, "user");
+        let user = &messages[0][1].content;
+        assert!(user.starts_with(&format!("Question: {CHECKLIST_QUESTION}\n\nDraft answer:\nThe request timeout is 45 seconds [1].\n\nUncovered source sentences (numbered by source):\n")), "{user}");
+        assert!(
+            user.contains("- The backoff policy starts at 250 ms and doubles after each failure in the retry loop. [1]\n"),
+            "{user}"
+        );
+        assert!(
+            !user.contains("request timeout is 45 seconds for every production workspace"),
+            "{user}"
+        );
+
+        // A NONE reply keeps the draft verbatim and is not "fired".
+        let (inf, _) = scripted_chat(&[("NONE", None)]);
+        let (out, fired) =
+            refine_checklist_answer(&inf, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512).await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+
+        // A draft that covers every salient token makes no chat call at all.
+        let (inf, chat) = scripted_chat(&[]);
+        let full = "The request timeout is 45 seconds [1]. The backoff policy starts at 250 ms and doubles after each failure [1].";
+        let (out, fired) =
+            refine_checklist_answer(&inf, CHECKLIST_QUESTION, full, &sources, 512).await;
+        assert!(!fired);
+        assert_eq!(out, full);
+        assert!(chat.seen_max_tokens.lock().unwrap().is_empty());
+        assert!(chat.seen_messages.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refine_checklist_answer_keeps_the_draft_on_error_timeout_and_truncation() {
+        let sources = vec![checklist_source(1, "Guide", CHECKLIST_SOURCE_TEXT)];
+        let err = fake_chat(Err("retryable: status 503"), false);
+        let (out, fired) =
+            refine_checklist_answer(&err, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512).await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+        let hang = fake_chat(Ok("- never seen [1]"), true);
+        let (out, fired) = refine_checklist_answer_with_timeout(
+            &hang,
+            CHECKLIST_QUESTION,
+            CHECKLIST_DRAFT,
+            &sources,
+            512,
+            SHORT,
+        )
+        .await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+        // A truncated reply (finish_reason == "length") is corrupt and rejected.
+        let truncated = fake_chat_with_finish(
+            Ok("- The backoff policy starts at 250 ms [1]."),
+            false,
+            Some("length"),
+        );
+        let (out, fired) = refine_checklist_answer(
+            &truncated,
+            CHECKLIST_QUESTION,
+            CHECKLIST_DRAFT,
+            &sources,
+            512,
+        )
+        .await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+        // A blank reply keeps the draft.
+        let blank = fake_chat(Ok("   "), false);
+        let (out, fired) =
+            refine_checklist_answer(&blank, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512)
+                .await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+    }
+
+    #[test]
+    fn checklist_sources_number_documents_in_prompt_order() {
+        let doc = Uuid::now_v7();
+        let rs = vec![
+            chunk_of(doc, "first passage", 0, &["library"]),
+            result("other document passage", &["library"]),
+            chunk_of(doc, "second passage", 1, &["library"]),
+        ];
+        let sources = checklist_sources(&rs);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].number, 1);
+        assert_eq!(sources[0].text, "first passage\nsecond passage");
+        assert_eq!(sources[1].number, 2);
+        assert_eq!(sources[1].text, "other document passage");
+    }
+
+    #[test]
+    fn checklist_off_leaves_the_built_prompt_byte_identical() {
+        // The checklist flag never touches the synthesis prompt or the source block: building
+        // the prompt with the default config equals the literal historical user message.
+        let cfg = crate::config::Config::from_map(&std::collections::HashMap::new()).unwrap();
+        assert_eq!(cfg.ask_checklist, AskChecklist::Off);
+        let rs = vec![result("a fact", &["x"])];
+        let msgs = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
+        assert_eq!(
+            msgs[1].content,
+            "Sources:\n\n[1] (x · src)\na fact\n\nQuestion: q?"
+        );
     }
 }

@@ -207,6 +207,13 @@ pub struct Config {
     /// complete answer (`crate::ask::refine_additive_answer`), `aggregate` runs the
     /// source-by-source checklist on aggregation questions (`crate::ask::refine_aggregate_answer`).
     pub ask_verify: crate::ask::AskVerify,
+    /// `STRATA_ASK_CHECKLIST` (default `off`): the deterministic evidence-checklist stage run
+    /// after a synthesis answer and after any `STRATA_ASK_VERIFY` pass — `quotes` appends the
+    /// uncovered source sentences verbatim with their `[n]` citations (zero extra chat calls),
+    /// `repair` sends only the uncovered sentences to one bounded chat call whose bullets are
+    /// appended append-only (`crate::ask::refine_checklist_answer`). Off keeps the answer
+    /// byte-identical.
+    pub ask_checklist: crate::ask::AskChecklist,
     /// `STRATA_ASK_CONTINUE_TRUNCATED` (default false): when a synthesis answer ends with
     /// `finish_reason: "length"` and the request's `max_tokens` was below `MAX_ANSWER_TOKENS`,
     /// retry the generation once at `MAX_ANSWER_TOKENS` and keep the reply that did not hit
@@ -389,6 +396,7 @@ impl fmt::Debug for Config {
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
             .field("short_answer_extract", &self.short_answer_extract)
             .field("ask_verify", &self.ask_verify)
+            .field("ask_checklist", &self.ask_checklist)
             .field("ask_continue_truncated", &self.ask_continue_truncated)
             .field("llm_rerank_screen_docs", &self.llm_rerank_screen_docs)
             .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
@@ -571,6 +579,8 @@ impl Config {
             short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
             ask_verify: crate::ask::AskVerify::parse(get(env, "STRATA_ASK_VERIFY"))
                 .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
+            ask_checklist: crate::ask::AskChecklist::parse(get(env, "STRATA_ASK_CHECKLIST"))
+                .map_err(|e| config_err(format!("STRATA_ASK_CHECKLIST is invalid: {e}")))?,
             ask_continue_truncated: parse(env, "STRATA_ASK_CONTINUE_TRUNCATED", "false")?,
             llm_rerank_screen_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DOCS", "0")?,
             llm_rerank_shortlist_docs: parse(

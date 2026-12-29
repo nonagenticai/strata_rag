@@ -875,3 +875,396 @@ def test_replay_rejects_missing_snapshot_row_and_bad_arguments(tmp_path: Path) -
         replay_answer.parse_args(["--out", "o", "--concurrency", "0"])
     with pytest.raises(SystemExit):
         replay_answer.parse_args(["--out", "o", "--retries", "-1"])
+
+
+# --- deterministic evidence checklist (STRATA_ASK_CHECKLIST) ---------------------------------
+
+
+def _single_question(tmp_path: Path, question: str, qid: str = "qst_0001") -> Path:
+    path = tmp_path / "questions.jsonl"
+    row = {
+        "question_id": qid,
+        "question_type": "basic",
+        "source_types": ["slack"],
+        "question": question,
+        "expected_doc_ids": ["dsid_a"],
+        "gold_answer": "gold",
+        "answer_facts": ["fact"],
+    }
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    return path
+
+
+def test_checklist_prompt_matches_the_server_source() -> None:
+    """The server's checklist repair prompt equals the replay literal (no silent drift)."""
+    checklist = _extract_ask_rs_const("VERIFY_CHECKLIST_PROMPT")
+    if checklist is None:
+        pytest.skip("src/ask.rs not available in this checkout")
+    assert checklist == prompts.VERIFY_CHECKLIST_PROMPT
+    assert checklist == prompts.VERIFY_PROMPTS["checklist"]
+
+
+def test_checklist_question_subparts_and_sentences_match_the_server() -> None:
+    assert replay_answer.question_subparts(
+        "What are the timeout, the retry limit and the backoff policy?"
+    ) == ["What are the timeout", "the retry limit", "the backoff policy"]
+    assert replay_answer.question_subparts(
+        "For the Proxima Bank 429 spike, what caused the throttling and what temporary "
+        "policy exception did we apply, and how do we verify it?"
+    ) == [
+        "For the Proxima Bank 429 spike",
+        "what caused the throttling",
+        "what temporary policy exception did we apply",
+        "how do we verify it",
+    ]
+    assert replay_answer.question_subparts("What is the capital of France?") == [
+        "What is the capital of France"
+    ]
+    # Abbreviations and initials do not end a sentence; newlines and `;` do; 40-400 chars kept.
+    sentences = replay_answer.split_sentences(
+        "Configure the timeout in the client, e.g. 30 seconds for the default profile. "
+        "The service also retries twice before returning an error to the caller."
+    )
+    assert len(sentences) == 2, sentences
+    assert "e.g. 30 seconds" in sentences[0]
+    sentences = replay_answer.split_sentences(
+        "The document was signed by Dr. Jane Smith on behalf of the Platform team. "
+        "It takes effect on the first day of the next quarter.\n"
+        "This one is far too short."
+    )
+    assert len(sentences) == 2, sentences
+    assert sentences[0].endswith("Platform team.")
+    assert sentences[1].startswith("It takes effect")
+
+
+def test_checklist_salient_tokens_normalise_units_and_values() -> None:
+    salient = replay_answer.salient_tokens
+    assert salient("The latency is 2.80s.") == ["2.8", "s"]
+    assert salient("The latency is 2.8 seconds.") == ["2.8", "s"]
+    assert salient("The window is 4\u20136 weeks.") == ["4-6"]
+    assert salient("It runs on h200\u201380.") == ["h200-80"]
+    assert salient("It runs on h200-80.") == ["h200-80"]
+    assert salient("The error rate is 0.5%.") == ["0.5", "percent"]
+    assert salient("The error rate is 0.5 percent.") == ["0.5", "percent"]
+    assert salient("The timeout is 500ms.") == ["500", "ms"]
+    assert salient("The timeout is 500 milliseconds.") == ["500", "ms"]
+    assert salient("The budget is $1,200 per month.") == ["usd", "1200"]
+    assert salient("The budget is 1200 USD per month.") == ["1200", "usd"]
+    assert salient("The limit is 10 MiB.") == ["10", "mib"]
+
+
+def test_checklist_coverage_render_and_source_restriction() -> None:
+    sources = [
+        replay_answer.ChecklistSource(
+            1,
+            "Plan A",
+            "The retention window is 30 days for all workspace backups and the archive "
+            "is purged after 45 days in the primary region.",
+        ),
+        replay_answer.ChecklistSource(
+            2,
+            "Plan B",
+            "The retention window is 90 days for all workspace backups and the archive "
+            "is purged after 180 days in the primary region.",
+        ),
+    ]
+    # Single-fact: only the cited source's uncovered sentence is appended.
+    out, fired = replay_answer.apply_checklist_quotes(
+        "What is the retention window?", "The retention window is 30 days [1].", sources
+    )
+    assert fired
+    assert "45 days" in out and "90 days" not in out and "180 days" not in out
+    assert "[1]" in out and "[2]" not in out
+    # Idempotent: the appended answer now covers every salient token.
+    again, fired_again = replay_answer.apply_checklist_quotes(
+        "What is the retention window?", out, sources
+    )
+    assert not fired_again and again == out
+    # Normalised coverage: 2.80s vs 2.8 seconds etc. cover the sentence.
+    ev = [
+        replay_answer.Evidence(
+            1, "The request timeout is 2.80s for every production workspace."
+        ),
+    ]
+    assert replay_answer.uncovered_evidence(
+        "The request timeout is 2.8 seconds [1].", ev
+    ) == []
+    assert len(replay_answer.uncovered_evidence("Nothing relevant here.", ev)) == 1
+    # Aggregation questions use every source.
+    agg, fired = replay_answer.apply_checklist_quotes(
+        "What is the retention window for all plans?",
+        "The retention window is 30 days [1].",
+        sources,
+    )
+    assert fired and "90 days" in agg and "[2]" in agg
+    # Render: header + `- sentence [n]`, deduped, ticked lines skipped.
+    evidence = [
+        replay_answer.Evidence(1, "A fact with 45 days."),
+        replay_answer.Evidence(1, "A fact with 45 days."),
+        replay_answer.Evidence(2, "A ticked checklist line ✓"),
+    ]
+    assert replay_answer.render_checklist(evidence) == (
+        "Additional details from the sources:\n- A fact with 45 days. [1]"
+    )
+
+
+def test_checklist_evidence_caps_and_dedupes() -> None:
+    many = [
+        replay_answer.ChecklistSource(
+            n,
+            "Guide",
+            f"The service quota is {n}0 requests per minute for the production cluster.",
+        )
+        for n in range(1, 31)
+    ]
+    ev = replay_answer.evidence_sentences(many, ["What is the service quota?"])
+    assert len(ev) == 24
+    assert ev[0].number == 1 and ev[23].number == 24
+    # One source, one subpart: at most 3 sentences.
+    text = (
+        "The scheduler timeout is 45 seconds for the queue. "
+        "The scheduler timeout also applies to the 30-second background sweep. "
+        "The scheduler timeout for the batch path is 90 seconds by default. "
+        "The scheduler timeout for the interactive path is 15 seconds by default. "
+        "The scheduler timeout for the streaming path is 120 seconds by default."
+    )
+    ev = replay_answer.evidence_sentences(
+        [replay_answer.ChecklistSource(1, "Guide", text)],
+        ["What is the scheduler timeout?"],
+    )
+    assert len(ev) == 3, ev
+    assert ev[0].sentence.endswith("for the queue.")
+    assert ev[1].sentence.endswith("background sweep.")
+
+
+def test_replay_with_checklist_quotes_appends_without_a_second_chat_call(
+    tmp_path: Path,
+) -> None:
+    questions = _single_question(tmp_path, "What is the retention window?")
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Plan A",
+        chunks=(
+            Chunk(
+                0,
+                "The retention window is 30 days for all workspace backups and the archive "
+                "is purged after 45 days in the primary region.",
+            ),
+        ),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    out = tmp_path / "out"
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json=_chat_response(
+                "The retention window is 30 days [1].\nShort answer: 30 days"
+            ),
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "checklist-quotes",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 1, "quotes mode makes no extra chat call"
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert "The retention window is 30 days [1]." in answer["answer"]
+    assert "Additional details from the sources:" in answer["answer"]
+    assert "45 days" in answer["answer"]
+    assert answer["document_ids"] == ["dsid_a"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify_mode"] == "checklist-quotes"
+    assert replay["checklist"] is True
+    assert replay["checklist_fired"] is True
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["checklist"] is True
+
+
+def test_replay_with_checklist_repair_sends_only_uncovered_sentences(
+    tmp_path: Path,
+) -> None:
+    question = "What is the request timeout and the backoff policy?"
+    questions = _single_question(tmp_path, question)
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Guide",
+        chunks=(
+            Chunk(
+                0,
+                "The request timeout is 45 seconds for every production workspace. "
+                "The backoff policy starts at 250 ms and doubles after each failure in the "
+                "retry loop.",
+            ),
+        ),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    out = tmp_path / "out"
+    system_calls: list[str] = []
+    user_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        system_calls.append(body["messages"][0]["content"])
+        user_calls.append(body["messages"][1]["content"])
+        if len(system_calls) == 1:
+            return httpx.Response(
+                200,
+                json=_chat_response(
+                    "The request timeout is 45 seconds [1].\nShort answer: 45 seconds"
+                ),
+            )
+        return httpx.Response(
+            200,
+            json=_chat_response(
+                "- The backoff policy starts at 250 ms and doubles after each failure [1]."
+            ),
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "checklist",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(system_calls) == 2
+    assert system_calls[1] == prompts.VERIFY_CHECKLIST_PROMPT
+    assert user_calls[1].startswith(
+        f"Question: {question}\n\nDraft answer:\nThe request timeout is 45 seconds [1]."
+        "\n\nUncovered source sentences (numbered by source):\n"
+    ), user_calls[1]
+    assert (
+        "- The backoff policy starts at 250 ms and doubles after each failure in the retry "
+        "loop. [1]\n" in user_calls[1]
+    )
+    assert "request timeout is 45 seconds for every production workspace" not in user_calls[1]
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"].startswith("The request timeout is 45 seconds [1].")
+    assert "Additional details from the sources:" in answer["answer"]
+    assert "250 ms" in answer["answer"]
+    assert answer["document_ids"] == ["dsid_a"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify_mode"] == "checklist"
+    assert replay["checklist"] is True
+    assert replay["checklist_fired"] is True
+    assert replay["short_answer"] == "45 seconds"
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["checklist"] is True
+
+
+@pytest.mark.parametrize(
+    ("reply", "finish", "status"),
+    [
+        ("NONE", "stop", 200),
+        ("- The backoff policy starts at 250 ms and doubles after each failure [1].", "length", 200),
+        ("bad", "stop", 422),
+    ],
+)
+def test_replay_checklist_repair_is_fail_soft(
+    tmp_path: Path, reply: str, finish: str, status: int
+) -> None:
+    question = "What is the request timeout and the backoff policy?"
+    questions = _single_question(tmp_path, question)
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Guide",
+        chunks=(
+            Chunk(
+                0,
+                "The request timeout is 45 seconds for every production workspace. "
+                "The backoff policy starts at 250 ms and doubles after each failure in the "
+                "retry loop.",
+            ),
+        ),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    out = tmp_path / "out"
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200, json=_chat_response("The request timeout is 45 seconds [1].")
+            )
+        if status >= 400:
+            return httpx.Response(status, json={"error": {"code": "bad"}})
+        return httpx.Response(200, json=_chat_response(reply, finish))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "checklist",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"] == "The request timeout is 45 seconds [1]."
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["checklist_fired"] is False
+    if status >= 400:
+        assert "checklist_error" in replay
+    if finish == "length":
+        assert replay.get("checklist_truncated") is True

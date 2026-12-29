@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod ask;
+pub mod ask_checklist;
 pub mod backfill;
 pub mod bench;
 pub mod cli;

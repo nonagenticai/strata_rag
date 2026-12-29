@@ -303,11 +303,30 @@ VERIFY_AGGREGATE_PROMPT = (
     "item from every source and its count or winner is right, reply with exactly: NONE"
 )
 
+# Deterministic evidence-checklist repair pass (STRATA_ASK_CHECKLIST=repair): one bounded
+# chat call over the question, the draft answer and only the uncovered source sentences.
+# Mirrors VERIFY_CHECKLIST_PROMPT in src/ask.rs.
+VERIFY_CHECKLIST_PROMPT = (
+    "You are given a question, a draft answer and a short list of uncovered source "
+    "sentences, each with its [n] source number. These sentences are details from the "
+    "sources that the draft answer does not state. Your job is only to add the details "
+    "those sentences state that answer any part of the question and are missing from the "
+    "draft, as bullet lines. Rules: - Use only the listed sentences; do not add facts from "
+    "anywhere else. - List only details the draft does not already state; never repeat or "
+    "paraphrase the draft. - Never contradict, correct, replace or question anything the "
+    "draft states. - Keep each detail short and state its exact value, name, identifier, "
+    "number, date, unit or condition. - Output only the missing details, one per line, each "
+    "starting with '- ' and ending with its [n] citation. No preamble, no heading, no check "
+    "marks, no commentary, no reasoning. If none of the listed sentences adds a detail the "
+    "draft is missing, reply with exactly: NONE"
+)
+
 VERIFY_PROMPTS: dict[str, str] = {
     "strict": VERIFY_SYSTEM_PROMPT,
     "additive": VERIFY_ADDITIVE_PROMPT,
     "supplement": VERIFY_SUPPLEMENT_PROMPT,
     "aggregate": VERIFY_AGGREGATE_PROMPT,
+    "checklist": VERIFY_CHECKLIST_PROMPT,
 }
 
 PROMPTS: dict[str, str] = {
