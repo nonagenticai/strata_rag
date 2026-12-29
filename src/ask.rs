@@ -726,7 +726,7 @@ pub fn is_aggregation_question(question: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
-    let has_word = |w: &str| words.iter().any(|x| *x == w);
+    let has_word = |w: &str| words.contains(&w);
     if has_pair("how", "many")
         || has_pair("how", "much")
         || has_pair("the", "most")
