@@ -52,6 +52,7 @@ from prompts import (
 from questions import Question, load_questions
 from snapshot import (
     DEFAULT_CONTEXT_MAX_CHARS,
+    DEFAULT_EXPANSION_FAIR,
     Chunk,
     Doc,
     PgCorpus,
@@ -59,9 +60,11 @@ from snapshot import (
     SnapshotRow,
     extract_citations,
     gold_snapshot_rows,
-    included_chunks,
+    included_chunks_for_documents,
+    limit_snapshot_rows,
     load_snapshot,
     render_messages,
+    source_budget_stats,
     split_short_answer,
 )
 
@@ -818,13 +821,25 @@ def source_match_candidates(
 
 
 def match_lines_for_documents(
-    terms: QuestionTerms, documents: Sequence[Doc], max_docs: int
+    terms: QuestionTerms,
+    documents: Sequence[Doc],
+    max_docs: int,
+    *,
+    included: Sequence[Sequence[Chunk]] | None = None,
 ) -> dict[str, str]:
     """Deterministic match lines for the top-``max_docs`` documents keyed by dsid (mirrors
-    ``match_lines_for_results`` in ``src/ask.rs``)."""
+    ``match_lines_for_results`` in ``src/ask.rs``).
+
+    The server computes these on the expanded results, so ``included`` (aligned with
+    ``documents``) restricts the scanned text to the chunks the context budget kept; absent,
+    every chunk of the document is scanned.
+    """
     lines: dict[str, str] = {}
-    for doc in documents[:max_docs]:
-        text = "\n".join(c.text for c in sorted(doc.chunks, key=lambda c: c.ord))
+    if included is not None and len(included) != len(documents):
+        raise ValueError("included chunks must align with documents")
+    for i, doc in enumerate(documents[:max_docs]):
+        chunks = included[i] if included is not None else doc.chunks
+        text = "\n".join(c.text for c in sorted(chunks, key=lambda c: c.ord))
         line = source_match_line(terms, doc.title, text)
         if line:
             lines[doc.dsid] = line
@@ -950,7 +965,12 @@ def _strip_thousands(text: str) -> str:
     out: list[str] = []
     n = len(text)
     for i, c in enumerate(text):
-        if c == "," and 0 < i < n - 1 and _is_ascii_digit(text[i - 1]) and _is_ascii_digit(text[i + 1]):
+        if (
+            c == ","
+            and 0 < i < n - 1
+            and _is_ascii_digit(text[i - 1])
+            and _is_ascii_digit(text[i + 1])
+        ):
             continue
         out.append(c)
     return "".join(out)
@@ -1117,7 +1137,7 @@ def salient_tokens(text: str) -> list[str]:
             flags[i] = True
     seen: set[str] = set()
     out: list[str] = []
-    for entry, rare in zip(entries, flags):
+    for entry, rare in zip(entries, flags, strict=True):
         if not rare:
             continue
         for piece in entry["pieces"]:  # type: ignore[union-attr]
@@ -1221,9 +1241,8 @@ def split_sentences(text: str) -> list[str]:
         elif ch in ("!", "?"):
             if nxt is None or nxt.isspace():
                 boundary = (i + 1, i + 1)
-        elif ch == ".":
-            if (nxt is None or nxt.isspace()) and not _is_abbreviation_dot(text, i):
-                boundary = (i + 1, i + 1)
+        elif ch == "." and (nxt is None or nxt.isspace()) and not _is_abbreviation_dot(text, i):
+            boundary = (i + 1, i + 1)
         if boundary is not None:
             _push_sentence(text, start, boundary[0], out)
             start = boundary[1]
@@ -1364,12 +1383,25 @@ def _cited_numbers(text: str) -> set[int]:
 
 
 def checklist_sources(
-    documents: Sequence[Doc], *, context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS
+    documents: Sequence[Doc],
+    *,
+    context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    fair: bool = DEFAULT_EXPANSION_FAIR,
+    included: Sequence[Sequence[Chunk]] | None = None,
 ) -> list[ChecklistSource]:
-    """The numbered sources for the checklist stage from snapshot documents."""
+    """The numbered sources for the checklist stage from snapshot documents.
+
+    Mirrors ``checklist_sources`` in src/ask.rs: the chunks the global document-context budget
+    kept (same allocation as the prompt renderer), in ``ord`` order, joined by newlines.
+    """
+    if included is None:
+        included = included_chunks_for_documents(
+            documents, context_max_chars=context_max_chars, fair=fair
+        )
+    elif len(included) != len(documents):
+        raise ValueError("included chunks must align with documents")
     out: list[ChecklistSource] = []
-    for n, doc in enumerate(documents, 1):
-        chunks = included_chunks(doc, context_max_chars)
+    for n, (doc, chunks) in enumerate(zip(documents, included, strict=True), 1):
         text = "\n".join(c.text.strip() for c in chunks)
         out.append(ChecklistSource(number=n, title=doc.title, text=text))
     return out
@@ -1461,6 +1493,7 @@ def build_snapshot(
     """The per-question prompt documents: a snapshot file, or the gold documents (oracle)."""
     if args.gold_only and args.snapshot is not None:
         raise ReplayError("--gold-only and --snapshot are mutually exclusive")
+    info: dict[str, Any]
     if args.gold_only:
         corpus = PgCorpus(
             host=args.pg_host,
@@ -1473,16 +1506,22 @@ def build_snapshot(
         if missing:
             log(f"WARNING: {len(missing)} gold dsid(s) not found in the bench corpus")
         info = {"mode": "gold-only", "gold_dsids_missing": missing}
-        return {r.question_id: r for r in rows}, info
-    if args.snapshot is None:
-        raise ReplayError("pass --snapshot FILE or --gold-only")
-    snap = load_snapshot(args.snapshot)
-    missing_q = [q.question_id for q in questions if q.question_id not in snap]
-    if missing_q:
-        raise ReplayError(
-            f"{len(missing_q)} question(s) missing from the snapshot: {', '.join(missing_q[:5])}"
-        )
-    info = {"mode": "snapshot", "snapshot": str(args.snapshot)}
+        snap = {r.question_id: r for r in rows}
+    else:
+        if args.snapshot is None:
+            raise ReplayError("pass --snapshot FILE or --gold-only")
+        snap = load_snapshot(args.snapshot)
+        missing_q = [q.question_id for q in questions if q.question_id not in snap]
+        if missing_q:
+            raise ReplayError(
+                f"{len(missing_q)} question(s) missing from the snapshot: "
+                f"{', '.join(missing_q[:5])}"
+            )
+        info = {"mode": "snapshot", "snapshot": str(args.snapshot)}
+    top_docs = getattr(args, "top_docs", 0)
+    if top_docs > 0:
+        snap = limit_snapshot_rows(snap, top_docs)
+        info["top_docs"] = top_docs
     return snap, info
 
 
@@ -1552,7 +1591,30 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--retries", type=int, default=3)
     ap.add_argument("--retry-backoff", default=",".join(str(int(s)) for s in DEFAULT_RETRY_BACKOFF))
-    ap.add_argument("--context-max-chars", type=int, default=DEFAULT_CONTEXT_MAX_CHARS)
+    ap.add_argument(
+        "--context-max-chars",
+        type=int,
+        default=DEFAULT_CONTEXT_MAX_CHARS,
+        help="mirror STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS: the single global character budget "
+        "for all documents' prompt chunks (ranked plus expanded; default 160000, the server "
+        "default)",
+    )
+    ap.add_argument(
+        "--expansion-fair",
+        action="store_true",
+        default=DEFAULT_EXPANSION_FAIR,
+        help="mirror STRATA_ASK_EXPANSION_FAIR: fair-share document expansion before rank-1 "
+        "surplus, partial passage labels and chunk-overlap stripping (default off, the server "
+        "default)",
+    )
+    ap.add_argument(
+        "--top-docs",
+        type=int,
+        default=0,
+        help="limit each snapshot row to its first this-many documents in retrieval rank order "
+        "(0 = off; cannot pad a snapshot that holds fewer documents, e.g. a cited-docs-only "
+        "snapshot)",
+    )
     ap.add_argument("--timeout-s", type=float, default=600.0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
@@ -1573,6 +1635,10 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         ap.error("--max-docs must be >= 0")
     if args.source_match_docs < 1:
         ap.error("--source-match-docs must be >= 1")
+    if args.context_max_chars < 0:
+        ap.error("--context-max-chars must be >= 0")
+    if args.top_docs < 0:
+        ap.error("--top-docs must be >= 0")
     return args
 
 
@@ -1635,6 +1701,22 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             async with sem:
                 row = snap.get(q.question_id)
                 documents = list(row.documents) if row else []
+                # The server's document-evidence expansion (one global budget, fair-share when
+                # STRATA_ASK_EXPANSION_FAIR) runs on the full retrieval results before
+                # source-match reordering and the document cap: allocate first and carry each
+                # document's included chunks with it.
+                included_by_dsid = {
+                    doc.dsid: chunks
+                    for doc, chunks in zip(
+                        documents,
+                        included_chunks_for_documents(
+                            documents,
+                            context_max_chars=args.context_max_chars,
+                            fair=args.expansion_fair,
+                        ),
+                        strict=True,
+                    )
+                }
                 aggregate_question = is_aggregation_question(q.question)
                 meta: dict[str, Any] = {
                     "question_id": q.question_id,
@@ -1645,7 +1727,10 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 if args.source_match != "off":
                     terms = question_terms(q.question)
                     match_lines = match_lines_for_documents(
-                        terms, documents, args.source_match_docs
+                        terms,
+                        documents,
+                        args.source_match_docs,
+                        included=[included_by_dsid[d.dsid] for d in documents],
                     )
                     candidates = source_match_candidates(documents, args.source_match_docs)
                     matched: list[int] = []
@@ -1677,15 +1762,32 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                     meta["source_match_mode"] = args.source_match
                     meta["source_match_matched"] = matched
                 documents = cap_documents_for_question(documents, q.question, args.max_docs)
+                included = [included_by_dsid[doc.dsid] for doc in documents]
                 messages = render_messages(
                     system_prompt,
                     q.question,
                     documents,
                     context_max_chars=args.context_max_chars,
+                    fair=args.expansion_fair,
                     match_lines=match_lines or None,
+                    included=included,
+                )
+                budget = source_budget_stats(
+                    documents,
+                    context_max_chars=args.context_max_chars,
+                    fair=args.expansion_fair,
+                    included=included,
                 )
                 meta["n_documents"] = len(documents)
                 meta["prompt_chars"] = sum(len(m["content"]) for m in messages)
+                # The budget/mode used and whether the global cap truncated the prompt sources
+                # (or the always-kept ranked chunks alone exceed the budget).
+                meta["context_max_chars"] = args.context_max_chars
+                meta["expansion_fair"] = args.expansion_fair
+                meta["source_chars"] = budget.source_chars
+                meta["source_chars_available"] = budget.source_chars_available
+                meta["prompt_truncated"] = budget.prompt_truncated
+                meta["prompt_over_budget"] = budget.prompt_over_budget
                 checklist_fired = False
                 answer_row = {"question_id": q.question_id, "answer": "", "document_ids": []}
                 try:
@@ -1771,7 +1873,10 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                     # no chat call; checklist (repair) sends only those sentences to one bounded
                     # chat call and merges the bullets append-only (merge_supplement).
                     cl_sources = checklist_sources(
-                        documents, context_max_chars=args.context_max_chars
+                        documents,
+                        context_max_chars=args.context_max_chars,
+                        fair=args.expansion_fair,
+                        included=included,
                     )
                     answer_body, answer_span = split_short_answer(raw_final)
                     if checklist_mode == "checklist-quotes":
@@ -1875,6 +1980,13 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             af.write(json.dumps(out["answer"], ensure_ascii=False) + "\n")
             rf.write(json.dumps(out["replay"], ensure_ascii=False) + "\n")
 
+    replay_rows = [out["replay"] for out in ordered]
+    source_chars_values = [
+        r["source_chars"] for r in replay_rows if isinstance(r.get("source_chars"), int)
+    ]
+    prompt_chars_values = [
+        r["prompt_chars"] for r in replay_rows if isinstance(r.get("prompt_chars"), int)
+    ]
     meta = {
         "started_at": started_at,
         "finished_at": datetime.now(UTC).isoformat(),
@@ -1894,9 +2006,17 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "verify_mode": verify_mode,
         "checklist": checklist_mode is not None,
         "context_max_chars": args.context_max_chars,
+        "expansion_fair": getattr(args, "expansion_fair", DEFAULT_EXPANSION_FAIR),
+        "top_docs": getattr(args, "top_docs", 0),
         "max_docs": args.max_docs,
         "source_match_mode": args.source_match,
         "source_match_docs": args.source_match_docs,
+        "n_prompt_truncated": sum(1 for r in replay_rows if r.get("prompt_truncated") is True),
+        "n_prompt_over_budget": sum(
+            1 for r in replay_rows if r.get("prompt_over_budget") is True
+        ),
+        "max_source_chars": max(source_chars_values, default=0),
+        "max_replayed_prompt_chars": max(prompt_chars_values, default=0),
         "concurrency": args.concurrency,
         "retries": args.retries,
         "tenant": args.tenant,

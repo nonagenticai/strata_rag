@@ -17,11 +17,25 @@ Snapshot row (JSONL, one per question)::
         "chunks": [{"ord": 0, "text": "…", "page_start": null, "page_end": null}, …]}]}
 
 ``chunks`` are all the document's chunks in ``ord`` order; ``ranked_ords`` are the chunks the
-retrieval ranked for this document (they always fit the document-context budget, as in the
-server's ``expand_document_evidence``). The gold-only snapshot builder (``--gold-only`` in
-``replay_answer.py``) reads the bench corpus straight from its Postgres (``pg-bench``): a
-``documents`` row per ``source_id`` (the ERB ``dsid``) with its ``chunks`` in order and the store
-path from the ``stores`` parent chain.
+retrieval ranked for this document (as in the server's ``expand_document_evidence``: ranked
+chunks are always kept and counted against the ``ask_document_context_max_chars`` budget). The
+gold-only snapshot builder (``--gold-only`` in ``replay_answer.py``) reads the bench corpus
+straight from its Postgres (``pg-bench``): a ``documents`` row per ``source_id`` (the ERB
+``dsid``) with its ``chunks`` in order and the store path from the ``stores`` parent chain.
+
+The source rendering mirrors the server's ``expand_document_evidence`` + ``source_block_full``
+(``src/ask.rs``): one **global** ``context_max_chars`` budget across all documents (default
+160,000, ``STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS``), ranked chunks pre-counted, then expansion
+in document (rank) order; with ``fair`` (``STRATA_ASK_EXPANSION_FAIR``, default false) the
+fair-share two-pass allocation, the ``partial (k of m passages; not the whole document)`` label
+suffix and chunk-overlap stripping are replicated.
+
+Snapshot caveat: the committed ``results/2026-12-28-dev120-answer`` snapshot was built from the
+documents the v11 full run **cited** (``cited_docs_only``; median 4 docs, mean 6.9, max 50) —
+not the real 50-document prompt the server sees (``top_k=50``, ``max_chunks_per_document=1``).
+A faithful 50-doc snapshot comes from ``replay_retrieval.py --snapshot-out`` (it records the
+pre-filter ``/api/query`` results) while the bench stack is up; ``replay_answer.py --top-docs N``
+trims a larger snapshot to its first N ranked documents per question.
 
 The server's prompt post-processing is replicated too so the replay output matches an
 ``/api/ask`` answer: the trailing ``Short answer:`` line is split off (``split_short_answer``)
@@ -40,8 +54,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# The bench server's STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS: the whole-document expansion budget.
+# The bench server's STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS: the whole-document expansion budget
+# (ranked chunks plus every expanded chunk added, counted globally across all documents).
 DEFAULT_CONTEXT_MAX_CHARS = 160_000
+# The bench server's STRATA_ASK_EXPANSION_FAIR default: false (off is byte-identical).
+DEFAULT_EXPANSION_FAIR = False
+# src/ask.rs EXPANSION_FAIR_MIN_CHARS: minimum per-document fair share of added characters.
+EXPANSION_FAIR_MIN_CHARS = 1_000
+# src/ask.rs overlap_suffix_prefix_len MIN_OVERLAP_CHARS.
+OVERLAP_MIN_CHARS = 20
 SHORT_ANSWER_MAX_CHARS = 300
 
 
@@ -175,48 +196,194 @@ def source_label(
     return label
 
 
-def included_chunks(doc: Doc, budget: int) -> list[Chunk]:
-    """The document's chunks that fit the context budget, in ``ord`` order.
+def overlap_suffix_prefix_len(previous: str, next_text: str) -> int:
+    """Longest suffix of ``previous`` that is an exact prefix of ``next_text`` (in characters).
 
-    Mirrors ``Engine::expand_document_evidence``: the ranked chunks are always kept, then the
-    remaining chunks in ``ord`` order while the running character count stays within ``budget``
-    (a chunk that does not fit ends the document's expansion).
+    Mirrors ``overlap_suffix_prefix_len`` in src/ask.rs: an overlap shorter than 20 characters
+    is ignored (returns 0); otherwise the longest exact shared boundary is returned.
     """
-    ranked = set(doc.ranked_ords)
-    ordered = sorted(doc.chunks, key=lambda c: c.ord)
-    kept: dict[int, Chunk] = {}
-    used = 0
-    for c in ordered:
-        if c.ord in ranked:
-            kept[c.ord] = c
-            used += len(c.text)
-    for c in ordered:
-        if c.ord in kept:
-            continue
-        if used + len(c.text) > budget:
-            break
-        kept[c.ord] = c
-        used += len(c.text)
-    return [kept[o] for o in sorted(kept)]
+    max_overlap = min(len(previous), len(next_text))
+    if max_overlap < OVERLAP_MIN_CHARS:
+        return 0
+    for chars in range(max_overlap, OVERLAP_MIN_CHARS - 1, -1):
+        if previous.endswith(next_text[:chars]):
+            return chars
+    return 0
+
+
+def included_chunks_for_documents(
+    documents: Sequence[Doc],
+    *,
+    context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    fair: bool = DEFAULT_EXPANSION_FAIR,
+) -> list[list[Chunk]]:
+    """Per-document chunks included in the prompt under the server's global context budget.
+
+    Mirrors ``Engine::expand_document_evidence`` + ``allocate_extra_chunks`` in ``src/ask.rs``:
+
+    * every ranked chunk is kept and counted against ``context_max_chars`` (even when the ranked
+      chunks alone exceed the cap);
+    * without ``fair``, unranked chunks are added in document (rank) order, each document's
+      chunks in ``ord`` order, while the running total fits ``context_max_chars``; the first
+      chunk that does not fit ends that document's expansion;
+    * with ``fair`` (``STRATA_ASK_EXPANSION_FAIR``), pass 1 gives every document in rank order up
+      to ``max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)`` added characters (``remaining``
+      is the budget left after the ranked chunks); pass 2 distributes the remaining global
+      budget in rank order for the remaining chunks. The global cap is never exceeded.
+
+    Returned chunks per document are in ``ord`` order (as ``group_documents`` renders them).
+    """
+    included_lists: list[list[Chunk]] = []
+    candidate_lists: list[list[Chunk]] = []
+    chars = 0
+    for doc in documents:
+        ranked = set(doc.ranked_ords)
+        ordered = sorted(doc.chunks, key=lambda c: c.ord)
+        seen_ords: set[int] = set()
+        included: list[Chunk] = []
+        for c in ordered:
+            if c.ord in ranked and c.ord not in seen_ords:
+                seen_ords.add(c.ord)
+                included.append(c)
+                chars += len(c.text)
+        candidates: list[Chunk] = []
+        for c in ordered:
+            if c.ord in seen_ords:
+                continue
+            seen_ords.add(c.ord)
+            candidates.append(c)
+        included_lists.append(included)
+        candidate_lists.append(candidates)
+    if not fair:
+        for included, candidates in zip(included_lists, candidate_lists, strict=True):
+            idx = 0
+            while idx < len(candidates):
+                length = len(candidates[idx].text)
+                if chars + length > context_max_chars:
+                    break
+                chars += length
+                included.append(candidates[idx])
+                idx += 1
+    else:
+        n_docs = max(len(documents), 1)
+        remaining = max(context_max_chars - chars, 0)
+        share = max(remaining // n_docs, EXPANSION_FAIR_MIN_CHARS)
+        cursors: list[int] = []
+        for included, candidates in zip(included_lists, candidate_lists, strict=True):
+            idx = 0
+            spent = 0
+            while idx < len(candidates):
+                length = len(candidates[idx].text)
+                if spent + length > share:
+                    break
+                if chars + length > context_max_chars:
+                    break
+                spent += length
+                chars += length
+                included.append(candidates[idx])
+                idx += 1
+            cursors.append(idx)
+        for included, candidates, start in zip(
+            included_lists, candidate_lists, cursors, strict=True
+        ):
+            idx = start
+            while idx < len(candidates):
+                length = len(candidates[idx].text)
+                if chars + length > context_max_chars:
+                    break
+                chars += length
+                included.append(candidates[idx])
+                idx += 1
+    return [sorted(chunks, key=lambda c: c.ord) for chunks in included_lists]
+
+
+def included_chunks(
+    doc: Doc,
+    budget: int = DEFAULT_CONTEXT_MAX_CHARS,
+    *,
+    fair: bool = DEFAULT_EXPANSION_FAIR,
+) -> list[Chunk]:
+    """Single-document convenience wrapper around ``included_chunks_for_documents``.
+
+    One document gets the whole global ``budget``; across several documents they share one.
+    """
+    return included_chunks_for_documents([doc], context_max_chars=budget, fair=fair)[0]
+
+
+@dataclass(frozen=True)
+class SourceBudgetStats:
+    """Prompt-source budget usage: whether the global cap dropped chunks or was exceeded."""
+
+    context_max_chars: int
+    expansion_fair: bool
+    source_chars: int
+    source_chars_available: int
+    prompt_truncated: bool
+    prompt_over_budget: bool
+
+
+def source_budget_stats(
+    documents: Sequence[Doc],
+    *,
+    context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    fair: bool = DEFAULT_EXPANSION_FAIR,
+    included: Sequence[Sequence[Chunk]] | None = None,
+) -> SourceBudgetStats:
+    """Budget usage of the rendered documents (mirrors the server's global ``chars`` counter).
+
+    ``source_chars`` is the raw chunk-text length the server counts against
+    ``context_max_chars``; ``source_chars_available`` is every chunk of the rendered documents.
+    ``prompt_truncated`` is true when the budget excluded at least one chunk (the server would
+    truncate this snapshot); ``prompt_over_budget`` is true when the always-kept ranked chunks
+    alone exceed the cap.
+    """
+    if included is None:
+        included = included_chunks_for_documents(
+            documents, context_max_chars=context_max_chars, fair=fair
+        )
+    elif len(included) != len(documents):
+        raise ValueError("included chunks must align with documents")
+    source_chars = sum(len(c.text) for chunks in included for c in chunks)
+    available = sum(len(c.text) for doc in documents for c in doc.chunks)
+    return SourceBudgetStats(
+        context_max_chars=context_max_chars,
+        expansion_fair=fair,
+        source_chars=source_chars,
+        source_chars_available=available,
+        prompt_truncated=source_chars < available,
+        prompt_over_budget=source_chars > context_max_chars,
+    )
 
 
 def source_block(
     documents: Sequence[Doc],
     *,
-    context_max_chars: int,
+    context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    fair: bool = DEFAULT_EXPANSION_FAIR,
     match_lines: Mapping[str, str] | None = None,
+    included: Sequence[Sequence[Chunk]] | None = None,
 ) -> str:
     """``Sources:`` block: one ``[n] (label)`` per document, its chunks blank-line separated.
 
-    ``match_lines`` maps a document's ``dsid`` to its deterministic source-match line; absent or
-    empty keeps the historical byte-identical block.
+    Mirrors ``source_block_full`` in src/ask.rs. ``match_lines`` maps a document's ``dsid`` to
+    its deterministic source-match line; with ``fair`` a document whose expansion was truncated
+    gets the `` · partial (k of m passages; not the whole document)`` label suffix and
+    consecutive chunks are stitched without repeating an exact suffix/prefix overlap of at least
+    20 characters. ``included`` supplies precomputed ``included_chunks_for_documents`` output
+    aligned with ``documents`` (used when the server expanded before reordering/limiting the
+    documents). Absent or empty options keep the historical byte-identical block.
     """
+    if included is None:
+        included = included_chunks_for_documents(
+            documents, context_max_chars=context_max_chars, fair=fair
+        )
+    elif len(included) != len(documents):
+        raise ValueError("included chunks must align with documents")
     lines = match_lines or {}
     user = "Sources:\n\n"
     if not documents:
         user += "(no sources found)\n\n"
-    for n, doc in enumerate(documents, 1):
-        chunks = included_chunks(doc, context_max_chars)
+    for n, (doc, chunks) in enumerate(zip(documents, included, strict=True), 1):
         starts = [c.page_start for c in chunks if c.page_start is not None]
         ends = [c.page_end for c in chunks if c.page_end is not None]
         page_start = (
@@ -224,8 +391,25 @@ def source_block(
         )
         page_end = doc.page_end if doc.page_end is not None else (max(ends) if ends else None)
         match_line = lines.get(doc.dsid)
-        user += f"[{n}] ({source_label(doc, page_start, page_end, match_line)})\n"
-        user += "\n\n".join(c.text.rstrip() for c in chunks)
+        label = source_label(doc, page_start, page_end, match_line)
+        total_chunks = len(doc.chunks)
+        if fair and total_chunks > len(chunks):
+            label += (
+                f" · partial ({len(chunks)} of {total_chunks} passages; "
+                "not the whole document)"
+            )
+        user += f"[{n}] ({label})\n"
+        previous: str | None = None
+        rendered: list[str] = []
+        for c in chunks:
+            text = c.text.rstrip()
+            if fair and previous is not None:
+                overlap = overlap_suffix_prefix_len(previous, text)
+                rendered.append(text[overlap:])
+            else:
+                rendered.append(text)
+            previous = text
+        user += "\n\n".join(rendered)
         user += "\n\n"
     return user
 
@@ -236,11 +420,17 @@ def render_messages(
     documents: Sequence[Doc],
     *,
     context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    fair: bool = DEFAULT_EXPANSION_FAIR,
     match_lines: Mapping[str, str] | None = None,
+    included: Sequence[Sequence[Chunk]] | None = None,
 ) -> list[dict[str, str]]:
     """The exact ``[system, user]`` messages the server's synthesis prompt builds."""
     user = source_block(
-        documents, context_max_chars=context_max_chars, match_lines=match_lines
+        documents,
+        context_max_chars=context_max_chars,
+        fair=fair,
+        match_lines=match_lines,
+        included=included,
     )
     user += "Question: "
     user += question
@@ -248,6 +438,20 @@ def render_messages(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user},
     ]
+
+
+def limit_snapshot_rows(snap: Mapping[str, SnapshotRow], top_docs: int) -> dict[str, SnapshotRow]:
+    """Keep the first ``top_docs`` documents of every snapshot row (``<= 0`` is off).
+
+    Snapshots record documents in retrieval rank order. Trimming a larger snapshot to the
+    server's real prompt size (``top_k = 50``) uses ``top_docs=50``; a snapshot that holds
+    fewer documents (e.g. only the cited docs) cannot be padded by this helper.
+    """
+    if top_docs <= 0:
+        return dict(snap)
+    return {
+        qid: SnapshotRow(row.question_id, row.documents[:top_docs]) for qid, row in snap.items()
+    }
 
 
 # ---------------------------------------------------------------------------------------------

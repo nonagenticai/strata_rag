@@ -28,7 +28,7 @@ reimplemented here.
 | `devset.py` | freezes the fixed stratified dev set (`data/dev120.jsonl` + `data/dev120.manifest.json`) from the v11 scored run |
 | `paired.py` | paired per-question W/L/T + mean delta of two `score.json` runs, overall and per dev-set bucket |
 | `prompts.py` | the server's synthesis system prompt as fixed variants (`v11`, `v16`) for answer-only replays |
-| `snapshot.py` | retrieval snapshot format, the server's prompt rendering (`Sources:` block, labels, context budget), answer post-processing, bench-Postgres gold lookup |
+| `snapshot.py` | retrieval snapshot format, the server's prompt rendering (`Sources:` block, labels, global context budget, fair-share/partial/overlap mode), answer post-processing, bench-Postgres gold lookup |
 | `replay_answer.py` | answer-only replay: snapshot (or gold documents) → prompt variant → chat → ERB answers; `--gold-only` measures the answer-stage ceiling |
 | `replay_retrieval.py` | retrieval-only replay (`POST /api/query`) + the selector funnel (shortlist/chosen positions) parsed from the server's `strata::selector` debug log |
 | `tests/` | offline pytest suite (respx + tmp_path; no network, no real ERB checkout) |
@@ -252,6 +252,24 @@ dev set with cheap replays first; a full run is the final proof only
   `http://127.0.0.1:18099/v1`, the bench stack's ir-proxy tunnel) with the bearer token from
   `--token-file`/`--token-key` (default `~/.config/strata-rag/licenses.env`, `VLLM_LICENSE_TOKEN`).
   Score the output with `score.py` + `judge_shim.py` as for a full run.
+  Prompt rendering mirrors `src/ask.rs` (`expand_document_evidence` + `source_block_full`):
+  `--context-max-chars` (default 160000, `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS`) is one
+  **global** budget across all documents with ranked chunks counted first and expansion in
+  document rank order; `--expansion-fair` (default off, `STRATA_ASK_EXPANSION_FAIR`) enables
+  fair-share expansion, partial passage labels and chunk-overlap stripping. Every `replay.jsonl`
+  row records `context_max_chars`, `expansion_fair`, `source_chars`,
+  `source_chars_available`, `prompt_truncated` (the global budget dropped chunks) and
+  `prompt_over_budget` (ranked chunks alone exceed the cap); `meta.json` aggregates
+  `n_prompt_truncated`, `n_prompt_over_budget`, `max_source_chars` and
+  `max_replayed_prompt_chars`.
+  **Snapshot caveat:** the `results/2026-12-28-dev120-answer` snapshot holds the documents the
+  v11 run cited (post-`cited_docs_only`: median 4 docs, mean 6.9, max 50), not the server's
+  real top-50 prompt (`top_k=50`, `max_chunks_per_document=1`), so it understates prompt clutter
+  and truncation. When the bench stack is up, build a representative 50-doc snapshot from the
+  pre-filter retrieval results with `replay_retrieval.py --snapshot-out FILE` (same request
+  knobs; default `--top-k 50`) and pass it to `replay_answer.py --snapshot FILE`. `--top-docs N`
+  trims a larger snapshot to its first N ranked documents per row (it cannot pad a small
+  cited-docs-only snapshot).
 - **Retrieval-only replay** — `replay_retrieval.py` runs `POST /api/query` with the benchmark's
   request knobs and records the gold document's position in the returned top-k
   (`gold_positions`). With `--server-log FILE` (the bench server's stdout captured while the
