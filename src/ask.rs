@@ -1224,6 +1224,7 @@ fn is_none_line(line: &str) -> bool {
 /// - Missing-item bullets are appended under "Additional items from the sources:" with the draft
 ///   kept verbatim; ticked checklist bullets (`… ✓` / `… ✔`) are dropped, and a bulleted reply
 ///   whose every bullet was ticked adds nothing.
+///
 /// A `NONE` line leaves the draft unchanged unless the reply also carries bullets or a special
 /// line (`NONE\nAggregate: …` is a correction). An empty reply or a `NONE`-only reply returns the
 /// draft unchanged; a prose-only reply with neither bullets nor special lines is appended whole.
