@@ -327,6 +327,16 @@ pub struct ScreenOpts {
     /// representative chunk plus the two dense-nearest chunks lifts the gold document's CE
     /// score to 0.63-0.99 for 8 of the 10 zero-recall rows the CE screen had missed.
     pub ce_nearest_chunks: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK` (default false): score each screened document's
+    /// cross-encoder passage from the chunk nearest the original question vector instead of the
+    /// representative chunk (the candidate chunk with the most distinct question terms). The
+    /// representative chunk is the wrong chunk for several documents the screen misses: on the
+    /// v11 zero-recall EnterpriseRAG-Bench rows the same gold document scores 0.056 vs 0.748
+    /// (qst_0043), 0.458 vs 0.974 (qst_0058), 0.593 vs 0.970 (qst_0091) and 0.441 vs 0.750
+    /// (qst_0110) with the representative chunk vs the dense-nearest chunk. The screen reads one
+    /// chunk per document either way, so the cost is unchanged; the representative chunk remains
+    /// the fallback when the fetch fails or returns nothing.
+    pub screen_dense_chunk: bool,
 }
 
 impl ScreenOpts {
@@ -352,6 +362,7 @@ impl ScreenOpts {
         llm_final_ce: false,
         llm_orig_dense_docs: 0,
         ce_nearest_chunks: 0,
+        screen_dense_chunk: false,
     };
 }
 
@@ -1254,18 +1265,55 @@ pub async fn search_groups_ef_with_pool(
             };
             let ce_docs = candidate_docs.len().min(screen.docs);
             let mut ids: Vec<Uuid> = Vec::with_capacity(ce_docs);
-            let mut passages: Vec<String> = Vec::with_capacity(ce_docs);
             for doc_id in &candidate_docs[..ce_docs] {
+                if by_doc.contains_key(doc_id) {
+                    ids.push(*doc_id);
+                }
+            }
+            // `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK`: the screen passage is the chunk nearest the
+            // original question vector instead of the representative chunk (the candidate chunk
+            // with the most question terms). One chunk per document either way, so the screen
+            // cost is unchanged; the representative chunk is the fallback.
+            let nearest: HashMap<Uuid, String> = if screen.screen_dense_chunk {
+                match groups.iter().find_map(|g| g.q_vecs.first()) {
+                    Some(v) => match crate::db::search::fetch_document_chunks_by_similarity(
+                        pool, owners, &ids, v, 1,
+                    )
+                    .await
+                    {
+                        Ok(rows) => {
+                            let mut m: HashMap<Uuid, String> = HashMap::new();
+                            for (doc_id, text) in rows {
+                                m.entry(doc_id).or_insert(text);
+                            }
+                            m
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "screen nearest chunk fetch failed; using the representative chunk"
+                            );
+                            HashMap::new()
+                        }
+                    },
+                    None => HashMap::new(),
+                }
+            } else {
+                HashMap::new()
+            };
+            let mut passages: Vec<String> = Vec::with_capacity(ids.len());
+            for doc_id in &ids {
                 let Some(chunks) = by_doc.get(doc_id) else {
                     continue;
                 };
                 let best = chunks[0];
                 let title = selector_title(best.chunk.title.as_deref(), title_chars);
+                let body =
+                    screen_passage_body(nearest.get(doc_id).map(String::as_str), &best.chunk.text);
                 passages.push(rerank_passage(
                     (!title.is_empty()).then_some(title.as_str()),
-                    &best.chunk.text,
+                    body,
                 ));
-                ids.push(*doc_id);
             }
             let screened: Vec<Uuid> = match rerank_screen(inf, q_text, &passages).await {
                 Ok(scores) if scores.len() == ids.len() => {
@@ -2619,6 +2667,15 @@ fn rerank_passage(title: Option<&str>, text: &str) -> String {
     }
 }
 
+/// The body of one cross-encoder screen passage: the question-nearest chunk when it was fetched
+/// and is not blank, else the document's representative chunk.
+fn screen_passage_body<'a>(nearest: Option<&'a str>, rep: &'a str) -> &'a str {
+    match nearest {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => rep,
+    }
+}
+
 /// The documents one refinement pass re-scores: the first `docs` by retrieval order (per-list
 /// quota and fused order before the chunk-score sort) union the top `docs` by current best-chunk
 /// rerank score, de-duplicated and capped at `2 * docs`. Retrieval order keeps a document whose
@@ -3790,6 +3847,13 @@ mod tests {
         );
         assert_eq!(rerank_passage(Some("   "), "body"), "body");
         assert_eq!(rerank_passage(None, "body"), "body");
+    }
+
+    #[test]
+    fn screen_passage_body_prefers_the_nearest_chunk_and_falls_back_to_the_representative() {
+        assert_eq!(screen_passage_body(Some("nearest"), "rep"), "nearest");
+        assert_eq!(screen_passage_body(Some("   "), "rep"), "rep");
+        assert_eq!(screen_passage_body(None, "rep"), "rep");
     }
 
     #[test]
