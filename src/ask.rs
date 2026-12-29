@@ -264,6 +264,11 @@ pub struct AskResponse {
     /// `"supplement"` or `"aggregate"`. `"off"` when none ran (including an `aggregate` server
     /// default on a question that is not an aggregation question, and the streaming path).
     pub verify: String,
+    /// The source-match pass that ran when `STRATA_ASK_SOURCE_MATCH` is not `off`: its mode
+    /// (`"rank"` or `"select"`) and the matched source numbers; absent when source matching is
+    /// off (the response is unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_match: Option<SourceMatchInfo>,
     /// The provider's `finish_reason` for the synthesis reply (`"length"` = truncated at the
     /// token budget, `"stop"` = complete); absent when the provider reports none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,19 +311,25 @@ pub struct PreparedAsk {
     /// expansion; empty when expansion did not run or failed. Used (only with
     /// `STRATA_ASK_EXPANSION_FAIR`) to mark a document the prompt shows only partly.
     pub(crate) chunk_totals: HashMap<Uuid, usize>,
+    /// Deterministic source-match line per top-N document id (only when
+    /// `STRATA_ASK_SOURCE_MATCH` is not `off`); empty otherwise.
+    pub(crate) match_lines: HashMap<Uuid, String>,
+    /// The source-match outcome for `AskResponse::source_match` (`None` when off).
+    pub(crate) source_match: Option<SourceMatchInfo>,
 }
 
 impl PreparedAsk {
     /// The `Sources:` block for this ask's sources: fair-mode partial markers and overlap
-    /// stripping when `fair` is on, byte-identical to [`source_block`] when off.
+    /// stripping when `fair` is on, deterministic source-match lines when source matching is on,
+    /// byte-identical to [`source_block`] when both are off.
     fn sources_block(&self, fair: bool) -> String {
-        if !fair {
-            return source_block(&self.resp.results);
-        }
-        source_block_ex(
+        source_block_full(
             &self.resp.results,
-            (!self.chunk_totals.is_empty()).then_some(&self.chunk_totals),
-            true,
+            PromptSourceOpts {
+                chunk_totals: (!self.chunk_totals.is_empty()).then_some(&self.chunk_totals),
+                fair,
+                match_lines: (!self.match_lines.is_empty()).then_some(&self.match_lines),
+            },
         )
     }
 }
@@ -473,6 +484,790 @@ fn apply_rerank_scores(mut results: Vec<QueryResult>, scores: &[f32]) -> Vec<Que
     results
 }
 
+// --- Source-match commitment (STRATA_ASK_SOURCE_MATCH) and the single-fact document cap
+// (STRATA_ASK_MAX_DOCUMENTS) ---
+
+pub const SOURCE_MATCH_DEFAULT_DOCS: usize = 20;
+pub const SOURCE_MATCH_MAX_DOCS: usize = 200;
+pub const ASK_MAX_DOCUMENTS_MAX: usize = 50;
+
+/// `STRATA_ASK_SOURCE_MATCH` (default `off`): the answer-stage source-match commitment.
+///
+/// - `off` keeps the prompt, the chat calls and the response byte-identical (no match line, no
+///   extra chat call, no document reordering or capping from this flag).
+/// - `rank` adds a deterministic match line to the label of each of the top
+///   `STRATA_ASK_SOURCE_MATCH_DOCS` sources (`source_match_line`), then makes one bounded chat
+///   call (`SOURCE_MATCH_PROMPT`, max_tokens 120, timeout 60 s) asking which sources match the
+///   question. Matched sources move to the front of the prompt (stable; every source remains and
+///   is renumbered `[1..]` in prompt order, so citations stay valid). Fail-soft: an error,
+///   timeout or invalid JSON keeps the original order.
+/// - `select` ranks matched sources first like `rank`, and then keeps only the first
+///   `STRATA_ASK_MAX_DOCUMENTS` documents (the matched sources first, then the remaining sources
+///   in their existing order), dropping the rest from `results`, `documents` and the prompt. It
+///   applies only to non-aggregation questions (`!is_aggregation_question`); aggregation
+///   questions keep every source. When the model names no match it falls back to the plain cap
+///   (`cap_documents`). Risk: `select` can drop the gold document when retrieval ranked it below
+///   the cap or the model picked a wrong/near-duplicate source, so it is gated to single-fact
+///   questions and the cap defaults to `0` (off) in `STRATA_ASK_MAX_DOCUMENTS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskSourceMatch {
+    #[default]
+    Off,
+    Rank,
+    Select,
+}
+
+impl AskSourceMatch {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") | Some("false") => Ok(Self::Off),
+            Some("rank") => Ok(Self::Rank),
+            Some("select") => Ok(Self::Select),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "STRATA_ASK_SOURCE_MATCH must be off, rank or select; got {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Rank => "rank",
+            Self::Select => "select",
+        }
+    }
+}
+
+/// The source-match chat contract: input is the question and a compact numbered list of the top
+/// `STRATA_ASK_SOURCE_MATCH_DOCS` sources (`[k] source · title · first 160 chars of its best
+/// chunk`); output is strict JSON `{"match":[k,...],"reason":"..."}` (empty `match` when no
+/// source matches). Mirrors `SOURCE_MATCH_PROMPT` in `eval/enterpriserag/prompts.py`.
+const SOURCE_MATCH_PROMPT: &str = "You are given a question and a numbered list of candidate sources. Each source line has the form [k] source · title · excerpt. Identify which source numbers describe the same entity, period, product and figures the question names, and pick none if no source matches. Output strict JSON only, in exactly this form: {\"match\":[k,...],\"reason\":\"...\"} where match lists the matching source numbers from the list (an empty list when none match) and reason is one short sentence. Do not output any other text.";
+
+const SOURCE_MATCH_MAX_TOKENS: u32 = 120;
+const SOURCE_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const SOURCE_MATCH_EXCERPT_CHARS: usize = 160;
+
+/// The rare terms and literal phrases extracted from a question for the deterministic
+/// source-match line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionTerms {
+    /// Rare question terms (lowercased, first-appearance order): numbers/dates, identifiers,
+    /// capitalised tokens and quoted strings.
+    pub terms: Vec<String>,
+    /// Literal content-word phrases (2–3 contiguous words) and quoted strings, lowercased; used
+    /// to test whether the question's wording appears in a source title.
+    pub phrases: Vec<String>,
+}
+
+fn question_stopwords() -> &'static [&'static str] {
+    &[
+        "a",
+        "about",
+        "after",
+        "all",
+        "also",
+        "am",
+        "an",
+        "and",
+        "answer",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "before",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "describe",
+        "did",
+        "do",
+        "does",
+        "done",
+        "during",
+        "each",
+        "every",
+        "explain",
+        "find",
+        "for",
+        "from",
+        "give",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "here",
+        "him",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "less",
+        "list",
+        "may",
+        "me",
+        "might",
+        "more",
+        "most",
+        "must",
+        "my",
+        "name",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "over",
+        "per",
+        "please",
+        "question",
+        "questions",
+        "shall",
+        "she",
+        "show",
+        "so",
+        "some",
+        "tell",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "under",
+        "us",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "would",
+        "yes",
+        "you",
+        "your",
+    ]
+}
+
+fn is_question_stopword(word: &str) -> bool {
+    question_stopwords().contains(&word)
+}
+
+fn is_question_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+')
+}
+
+/// Split the question's quoted strings (`"…"`, `'…'`, `` `…` ``) out of the text. Returns the
+/// quoted contents (trimmed, lowercased, whitespace collapsed, first-appearance order) and the
+/// question with every quoted span replaced by spaces.
+fn split_quoted_strings(question: &str) -> (Vec<String>, String) {
+    let chars: Vec<char> = question.chars().collect();
+    let mut quoted = Vec::new();
+    let mut masked = String::with_capacity(question.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let starts_quote = c == '"'
+            || c == '`'
+            || (c == '\''
+                && (i == 0 || !chars[i - 1].is_alphanumeric())
+                && i + 1 < chars.len()
+                && !chars[i + 1].is_whitespace()
+                && chars[i + 1] != '\'');
+        if starts_quote && let Some(rel) = chars[i + 1..].iter().position(|&q| q == c) {
+            let end = i + 1 + rel;
+            let content: String = chars[i + 1..end].iter().collect();
+            let cleaned = collapse_whitespace(content.trim()).to_lowercase();
+            if !cleaned.is_empty() {
+                quoted.push(cleaned);
+            }
+            for _ in i..=end {
+                masked.push(' ');
+            }
+            i = end + 1;
+            continue;
+        }
+        masked.push(c);
+        i += 1;
+    }
+    (quoted, masked)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn normalize_space_lower(text: &str) -> String {
+    collapse_whitespace(text).to_lowercase()
+}
+
+fn tokenize_question_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for c in text.chars() {
+        if is_question_token_char(c) {
+            current.push(c);
+        } else if !current.is_empty() {
+            let trimmed = current.trim_matches(|c| matches!(c, '.' | '-' | ':' | '/' | '+'));
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_string());
+            }
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        let trimmed = current.trim_matches(|c| matches!(c, '.' | '-' | ':' | '/' | '+'));
+        if !trimmed.is_empty() {
+            tokens.push(trimmed.to_string());
+        }
+    }
+    tokens
+}
+
+/// Extract the question's rare terms (numbers, dates, identifiers, capitalised tokens and quoted
+/// strings) and literal phrases. Pure and deterministic.
+pub fn question_terms(question: &str) -> QuestionTerms {
+    let (quoted, masked) = split_quoted_strings(question);
+    let mut terms: Vec<String> = Vec::new();
+    let mut phrases: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, value: &str| {
+        if !value.is_empty() && !list.iter().any(|v| v == value) {
+            list.push(value.to_string());
+        }
+    };
+    for q in &quoted {
+        push_unique(&mut terms, q);
+        if phrases.len() < 64 {
+            push_unique(&mut phrases, q);
+        }
+    }
+    let tokens = tokenize_question_tokens(&masked);
+    let mut words: Vec<(String, bool)> = Vec::new();
+    for token in &tokens {
+        let lower = token.to_lowercase();
+        let has_digit = token.chars().any(|c| c.is_ascii_digit());
+        let has_identifier_char = token.contains('_')
+            || token.contains('/')
+            || token.contains('.')
+            || token.contains(':');
+        let capitalised = token.chars().next().is_some_and(|c| c.is_uppercase());
+        if has_digit
+            || has_identifier_char
+            || (capitalised && token.chars().count() >= 2 && !is_question_stopword(&lower))
+        {
+            push_unique(&mut terms, &lower);
+        }
+        let alphabetic = !token.is_empty() && token.chars().all(|c| c.is_alphanumeric());
+        let is_content = alphabetic && lower.chars().count() >= 2 && !is_question_stopword(&lower);
+        words.push((lower, is_content));
+    }
+    let mut collected: Vec<String> = Vec::new();
+    for n in [3usize, 2usize] {
+        if words.len() < n {
+            continue;
+        }
+        for window in words.windows(n) {
+            if window.iter().all(|(_, content)| *content) {
+                let phrase = window
+                    .iter()
+                    .map(|(w, _)| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !collected.contains(&phrase) {
+                    collected.push(phrase);
+                }
+            }
+        }
+    }
+    for phrase in collected {
+        if phrases.len() >= 64 {
+            break;
+        }
+        push_unique(&mut phrases, &phrase);
+    }
+    QuestionTerms { terms, phrases }
+}
+
+/// True when `term` occurs in the lowercased `haystack`, honouring a word boundary at an
+/// alphanumeric/underscore end of the term (so `5` does not match `50`).
+fn contains_rare_term(haystack: &str, term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    let is_boundary_char = |c: char| c.is_alphanumeric() || c == '_';
+    let first_bound = term.chars().next().is_some_and(is_boundary_char);
+    let last_bound = term.chars().last().is_some_and(is_boundary_char);
+    for (idx, _) in haystack.match_indices(term) {
+        let before_ok = !first_bound
+            || haystack[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_boundary_char(c));
+        let end = idx + term.len();
+        let after_ok = !last_bound
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_boundary_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// The deterministic match line for one source: how many of the question's rare terms appear in
+/// the title or text (`3/5 question terms`) and which literal question phrases appear in the
+/// title (`title phrases: "…"`). Returns an empty string when the question has no terms/phrases.
+/// Pure and deterministic; never asserts an ordering claim.
+pub fn source_match_line(terms: &QuestionTerms, title: Option<&str>, text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !terms.terms.is_empty() {
+        let hay = normalize_space_lower(&format!("{}\n{}", title.unwrap_or(""), text));
+        let matched = terms
+            .terms
+            .iter()
+            .filter(|term| contains_rare_term(&hay, term))
+            .count();
+        parts.push(format!("{matched}/{} question terms", terms.terms.len()));
+    }
+    if let Some(title) = title {
+        let hay = normalize_space_lower(title);
+        let mut found: Vec<String> = Vec::new();
+        for phrase in &terms.phrases {
+            if found
+                .iter()
+                .any(|f| f != phrase && f.contains(phrase.as_str()))
+            {
+                continue;
+            }
+            if contains_rare_term(&hay, phrase) && !found.iter().any(|f| f == phrase) {
+                found.push(phrase.clone());
+            }
+        }
+        let cleaned: Vec<String> = found
+            .iter()
+            .filter(|p| {
+                !found
+                    .iter()
+                    .any(|other| other != *p && other.contains(p.as_str()))
+            })
+            .cloned()
+            .collect();
+        if !cleaned.is_empty() {
+            let quoted: Vec<String> = cleaned.iter().take(3).map(|p| format!("\"{p}\"")).collect();
+            parts.push(format!("title phrases: {}", quoted.join(", ")));
+        }
+    }
+    parts.join("; ")
+}
+
+/// Deterministic match lines for the top `top_n` documents of `results` (selector/CE order),
+/// keyed by document id. Documents beyond the top `top_n` get no line.
+fn match_lines_for_results(
+    terms: &QuestionTerms,
+    results: &[QueryResult],
+    top_n: usize,
+) -> HashMap<Uuid, String> {
+    let mut out = HashMap::new();
+    for idx in group_documents(results).iter().take(top_n) {
+        let first = &results[idx[0]];
+        let mut text = String::new();
+        for &i in idx {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&results[i].text);
+        }
+        let line = source_match_line(terms, first.title.as_deref(), &text);
+        if !line.is_empty() {
+            out.insert(first.document_id, line);
+        }
+    }
+    out
+}
+
+/// One candidate line sent to the source-match chat call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceMatchCandidate {
+    number: usize,
+    text: String,
+}
+
+impl SourceMatchCandidate {
+    fn line(&self) -> String {
+        format!("[{}] {}", self.number, self.text)
+    }
+}
+
+fn source_excerpt(text: &str) -> String {
+    collapse_whitespace(text)
+        .chars()
+        .take(SOURCE_MATCH_EXCERPT_CHARS)
+        .collect()
+}
+
+/// The compact top-`top_n` source list for the source-match chat call: `[k] source · title ·
+/// first 160 chars of its best (best-ranked) chunk`, keyed by the original selector/CE document
+/// order.
+fn source_match_candidates(results: &[QueryResult], top_n: usize) -> Vec<SourceMatchCandidate> {
+    let mut out = Vec::new();
+    for (n, idx) in group_documents(results).iter().take(top_n).enumerate() {
+        let first = &results[idx[0]];
+        // The document's first appearance in the ranked results is its best chunk.
+        let best = idx
+            .iter()
+            .copied()
+            .min()
+            .map(|i| &results[i])
+            .unwrap_or(first);
+        let mut parts: Vec<String> = Vec::new();
+        let source = first.source.trim();
+        if !source.is_empty() {
+            parts.push(source.to_string());
+        }
+        if let Some(title) = first
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            parts.push(title.to_string());
+        }
+        let excerpt = source_excerpt(&best.text);
+        if !excerpt.is_empty() {
+            parts.push(excerpt);
+        }
+        out.push(SourceMatchCandidate {
+            number: n + 1,
+            text: parts.join(" · "),
+        });
+    }
+    out
+}
+
+fn source_match_user_message(question: &str, candidates: &[SourceMatchCandidate]) -> String {
+    let mut out = format!("Question: {question}\n\nSources:\n");
+    if candidates.is_empty() {
+        out.push_str("(no sources found)\n");
+    }
+    for c in candidates {
+        out.push_str(&c.line());
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_json_fence(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("```") {
+        return Some(trimmed.to_string());
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let open = lines[0].trim_start().strip_prefix("```")?;
+    if !open.trim().is_empty() && !open.trim().eq_ignore_ascii_case("json") {
+        return None;
+    }
+    if lines[lines.len() - 1].trim() != "```" {
+        return None;
+    }
+    let inner = lines[1..lines.len() - 1].join("\n");
+    if inner.trim().is_empty() || inner.contains("```") {
+        return None;
+    }
+    Some(inner)
+}
+
+fn json_number_to_index(value: &serde_json::Value) -> Option<usize> {
+    let n = value.as_u64()?;
+    usize::try_from(n).ok()
+}
+
+/// Parse a source-match reply into 1-based source numbers `1..=n_docs`. Accepts a JSON object
+/// `{"match":[k,...],"reason":"..."}`, the same JSON inside one markdown code fence, or a bare
+/// JSON list `[k,...]`. Rejects prose or extra text around the JSON, non-integer values,
+/// out-of-range numbers (`0` or `> n_docs`) and duplicate numbers; returns `None` on any
+/// rejection. Pure.
+pub fn parse_source_match(reply: &str, n_docs: usize) -> Option<Vec<usize>> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = strip_json_fence(trimmed)?;
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let numbers: Vec<usize> = match &value {
+        serde_json::Value::Object(map) => map
+            .get("match")?
+            .as_array()?
+            .iter()
+            .map(json_number_to_index)
+            .collect::<Option<Vec<_>>>()?,
+        serde_json::Value::Array(list) => list
+            .iter()
+            .map(json_number_to_index)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let mut seen: HashSet<usize> = HashSet::new();
+    for &n in &numbers {
+        if n == 0 || n > n_docs || !seen.insert(n) {
+            return None;
+        }
+    }
+    Some(numbers)
+}
+
+/// Moves the documents named by `matched` (1-based document numbers in the input's
+/// first-appearance order, as returned by the source-match model) to the front of the result
+/// list. Keeps every chunk of a document together, preserves the relative order of the matched
+/// documents, the unmatched documents and each document's chunks, and keeps every result. An
+/// empty or wholly out-of-range match list is a no-op (the input order is returned unchanged).
+pub fn reorder_documents(results: &[QueryResult], matched: &[usize]) -> Vec<QueryResult> {
+    let mut doc_ids: Vec<Uuid> = Vec::new();
+    let mut indices_by_doc: HashMap<Uuid, Vec<usize>> = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        if !indices_by_doc.contains_key(&r.document_id) {
+            doc_ids.push(r.document_id);
+        }
+        indices_by_doc.entry(r.document_id).or_default().push(i);
+    }
+    let matched_set: HashSet<usize> = matched
+        .iter()
+        .copied()
+        .filter(|&k| k >= 1 && k <= doc_ids.len())
+        .collect();
+    if matched_set.is_empty() {
+        return results.to_vec();
+    }
+    let mut order: Vec<Uuid> = Vec::with_capacity(doc_ids.len());
+    for (n, id) in doc_ids.iter().enumerate() {
+        if matched_set.contains(&(n + 1)) {
+            order.push(*id);
+        }
+    }
+    for (n, id) in doc_ids.iter().enumerate() {
+        if !matched_set.contains(&(n + 1)) {
+            order.push(*id);
+        }
+    }
+    let mut out = Vec::with_capacity(results.len());
+    for id in order {
+        for &i in &indices_by_doc[&id] {
+            out.push(results[i].clone());
+        }
+    }
+    out
+}
+
+/// Keep the chunks of the first `max_docs` distinct documents (first-appearance document order),
+/// dropping every result of later documents. Keeps the original order of the kept results,
+/// never splits a document's chunks, and returns the input order unchanged when `max_docs` is
+/// `0` (off) or the results already carry at most `max_docs` distinct documents.
+pub fn cap_documents(results: &[QueryResult], max_docs: usize) -> Vec<QueryResult> {
+    if max_docs == 0 {
+        return results.to_vec();
+    }
+    let mut kept: Vec<Uuid> = Vec::new();
+    for r in results {
+        if !kept.contains(&r.document_id) {
+            if kept.len() >= max_docs {
+                break;
+            }
+            kept.push(r.document_id);
+        }
+    }
+    if kept.len()
+        == results
+            .iter()
+            .map(|r| r.document_id)
+            .collect::<HashSet<_>>()
+            .len()
+    {
+        return results.to_vec();
+    }
+    results
+        .iter()
+        .filter(|r| kept.contains(&r.document_id))
+        .cloned()
+        .collect()
+}
+
+/// [`cap_documents`] gated to single-fact questions: aggregation questions
+/// (`is_aggregation_question`) are exempt and keep every document, and `max_docs == 0` is off.
+fn cap_documents_for_question(
+    results: &[QueryResult],
+    question: &str,
+    max_docs: usize,
+) -> Vec<QueryResult> {
+    if max_docs == 0 || is_aggregation_question(question) {
+        return results.to_vec();
+    }
+    cap_documents(results, max_docs)
+}
+
+/// Source-match outcome reported on [`AskResponse::source_match`] when
+/// `STRATA_ASK_SOURCE_MATCH` is not `off`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SourceMatchInfo {
+    /// `"rank"` or `"select"`.
+    pub mode: String,
+    /// 1-based source numbers (in the compact top-N list sent to the model, i.e. the original
+    /// selector/CE document order) that the model matched; empty when it matched none or the
+    /// call failed.
+    pub matched: Vec<usize>,
+}
+
+async fn match_sources_with_timeout(
+    inf: &InferenceHandle,
+    question: &str,
+    candidates: &[SourceMatchCandidate],
+    timeout: std::time::Duration,
+) -> Option<Vec<usize>> {
+    if candidates.is_empty() {
+        return Some(Vec::new());
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: SOURCE_MATCH_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: source_match_user_message(question, candidates),
+        },
+    ];
+    let reply = match tokio::time::timeout(
+        timeout,
+        inf.chat_outcome(&messages, SOURCE_MATCH_MAX_TOKENS),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => {
+            if reply.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    "source-match reply was truncated; keeping the original source order"
+                );
+                return None;
+            }
+            reply.text
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                "source-match call failed; keeping the original source order"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("source-match call timed out; keeping the original source order");
+            return None;
+        }
+    };
+    let parsed = parse_source_match(&reply, candidates.len());
+    if parsed.is_none() {
+        tracing::warn!("source-match reply was not valid JSON; keeping the original source order");
+    }
+    parsed
+}
+
+/// Apply the source-match pass (`mode`) and the single-fact document cap (`max_documents`) to
+/// the retrieved `results`: returns the (possibly reordered/capped) results, the deterministic
+/// match line per top-N document id, and the response outcome (`None` when `mode` is `Off`).
+/// Fail-soft: a failed, timed-out or invalid source-match reply keeps the original order.
+async fn apply_source_match_and_limit_with_timeout(
+    inf: &InferenceHandle,
+    question: &str,
+    results: Vec<QueryResult>,
+    mode: AskSourceMatch,
+    source_match_docs: usize,
+    max_documents: usize,
+    timeout: std::time::Duration,
+) -> (
+    Vec<QueryResult>,
+    HashMap<Uuid, String>,
+    Option<SourceMatchInfo>,
+) {
+    let mut results = results;
+    let mut match_lines = HashMap::new();
+    let mut info = None;
+    if mode != AskSourceMatch::Off {
+        let terms = question_terms(question);
+        match_lines = match_lines_for_results(&terms, &results, source_match_docs);
+        let candidates = source_match_candidates(&results, source_match_docs);
+        let matched = match_sources_with_timeout(inf, question, &candidates, timeout).await;
+        let matched_numbers = matched.clone().unwrap_or_default();
+        if let Some(indices) = matched.as_deref()
+            && !indices.is_empty()
+        {
+            results = reorder_documents(&results, indices);
+        }
+        info = Some(SourceMatchInfo {
+            mode: mode.as_str().to_string(),
+            matched: matched_numbers,
+        });
+    }
+    results = cap_documents_for_question(&results, question, max_documents);
+    (results, match_lines, info)
+}
+
+async fn apply_source_match_and_limit(
+    inf: &InferenceHandle,
+    question: &str,
+    results: Vec<QueryResult>,
+    mode: AskSourceMatch,
+    source_match_docs: usize,
+    max_documents: usize,
+) -> (
+    Vec<QueryResult>,
+    HashMap<Uuid, String>,
+    Option<SourceMatchInfo>,
+) {
+    apply_source_match_and_limit_with_timeout(
+        inf,
+        question,
+        results,
+        mode,
+        source_match_docs,
+        max_documents,
+        SOURCE_MATCH_TIMEOUT,
+    )
+    .await
+}
+
 /// The bracketed label of one source: its store path, then the document title and pages when known
 /// (`library / physics · Survey · p. 2–3`), so the answer can name where a statement comes from.
 /// With `layered` (platform sources present) prefixed by its layer (spec platform-knowledge §6.4):
@@ -560,20 +1355,26 @@ fn overlap_suffix_prefix_len(previous: &str, next: &str) -> usize {
     0
 }
 
-/// [`source_block`] with the fair-expansion prompt behaviour (`STRATA_ASK_EXPANSION_FAIR`):
-/// when `fair` is on,
-/// - a document that shows fewer chunks than `chunk_totals` says the store has gets a
-///   ` · partial (k of m passages; not the whole document)` label suffix (the `Sources:` line is
-///   the only place the warning lives; the system prompt stays unchanged);
-/// - consecutive chunks of one document are stitched without repeating an exact suffix/prefix
-///   overlap of at least 20 characters ([`overlap_suffix_prefix_len`]).
-///
-/// When `fair` is off the output is byte-identical to the historical block.
-fn source_block_ex(
-    results: &[QueryResult],
-    chunk_totals: Option<&HashMap<Uuid, usize>>,
+/// Options for [`source_block_full`]: the fair-expansion flags and the deterministic
+/// source-match lines (keyed by document id).
+struct PromptSourceOpts<'a> {
+    chunk_totals: Option<&'a HashMap<Uuid, usize>>,
     fair: bool,
-) -> String {
+    match_lines: Option<&'a HashMap<Uuid, String>>,
+}
+
+/// [`source_block`] with the fair-expansion prompt behaviour (`STRATA_ASK_EXPANSION_FAIR`) and
+/// optional deterministic source-match lines (`STRATA_ASK_SOURCE_MATCH`):
+/// - when `fair` is on, a document that shows fewer chunks than `chunk_totals` says the store
+///   has gets a ` · partial (k of m passages; not the whole document)` label suffix (the
+///   `Sources:` line is the only place the warning lives; the system prompt stays unchanged),
+///   and consecutive chunks of one document are stitched without repeating an exact
+///   suffix/prefix overlap of at least 20 characters ([`overlap_suffix_prefix_len`]);
+/// - when `match_lines` is given, a document with a line gets ` · <line>` appended to its label
+///   after the existing parts.
+///
+/// When both are off the output is byte-identical to the historical block.
+fn source_block_full(results: &[QueryResult], opts: PromptSourceOpts<'_>) -> String {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
     let mut user = String::from("Sources:\n\n");
     if results.is_empty() {
@@ -582,8 +1383,17 @@ fn source_block_ex(
     for (n, idx) in group_documents(results).iter().enumerate() {
         let first = &results[idx[0]];
         let mut label = source_label(first, merged_pages(results, idx), layered);
-        if fair
-            && let Some(total) = chunk_totals.and_then(|counts| counts.get(&first.document_id))
+        if let Some(lines) = opts.match_lines
+            && let Some(line) = lines.get(&first.document_id)
+            && !line.is_empty()
+        {
+            label.push_str(" · ");
+            label.push_str(line);
+        }
+        if opts.fair
+            && let Some(total) = opts
+                .chunk_totals
+                .and_then(|counts| counts.get(&first.document_id))
             && *total > idx.len()
         {
             label.push_str(&format!(
@@ -599,7 +1409,9 @@ fn source_block_ex(
                 user.push_str("\n\n");
             }
             let text = results[i].text.trim_end();
-            if fair && let Some(prior) = previous {
+            if opts.fair
+                && let Some(prior) = previous
+            {
                 let overlap = overlap_suffix_prefix_len(prior, text);
                 user.push_str(&text[overlap..]);
             } else {
@@ -610,6 +1422,22 @@ fn source_block_ex(
         user.push_str("\n\n");
     }
     user
+}
+
+/// [`source_block_full`] with only the fair-expansion options (no source-match lines).
+fn source_block_ex(
+    results: &[QueryResult],
+    chunk_totals: Option<&HashMap<Uuid, usize>>,
+    fair: bool,
+) -> String {
+    source_block_full(
+        results,
+        PromptSourceOpts {
+            chunk_totals,
+            fair,
+            match_lines: None,
+        },
+    )
 }
 
 /// The user message: the source block, then the optional scaffold reasoning notes, then the
@@ -654,11 +1482,31 @@ fn build_prompt_mode_ex(
     chunk_totals: Option<&HashMap<Uuid, usize>>,
     fair: bool,
 ) -> Vec<ChatMessage> {
+    build_prompt_mode_full(mode, query, results, instructions, chunk_totals, fair, None)
+}
+
+/// [`build_prompt_mode_ex`] plus the deterministic source-match lines ([`source_block_full`]).
+fn build_prompt_mode_full(
+    mode: AnswerMode,
+    query: &str,
+    results: &[QueryResult],
+    instructions: Option<&str>,
+    chunk_totals: Option<&HashMap<Uuid, usize>>,
+    fair: bool,
+    match_lines: Option<&HashMap<Uuid, String>>,
+) -> Vec<ChatMessage> {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
-    let block = if fair {
-        source_block_ex(results, chunk_totals, true)
-    } else {
-        source_block(results)
+    let block = match match_lines {
+        Some(lines) => source_block_full(
+            results,
+            PromptSourceOpts {
+                chunk_totals,
+                fair,
+                match_lines: Some(lines),
+            },
+        ),
+        None if fair => source_block_ex(results, chunk_totals, true),
+        None => source_block(results),
     };
     let user = assemble_user(&block, None, query);
     vec![
@@ -2185,15 +3033,30 @@ impl Engine {
             resp.results = results;
             chunk_totals = totals;
         }
-        let documents = documents(&resp.results);
         let question = req.query.query.trim().to_string();
-        let messages = build_prompt_mode_ex(
+        // Source match (`STRATA_ASK_SOURCE_MATCH`) and the single-fact document cap
+        // (`STRATA_ASK_MAX_DOCUMENTS`) run after retrieval/expansion and before the documents,
+        // prompt and citations are built, so all three agree. Reuses the ask's chat handle; a
+        // failed source-match call is fail-soft and keeps the original order.
+        let (results, match_lines, source_match) = apply_source_match_and_limit(
+            &inf,
+            &question,
+            resp.results,
+            self.cfg.ask_source_match,
+            self.cfg.ask_source_match_docs,
+            self.cfg.ask_max_documents,
+        )
+        .await;
+        resp.results = results;
+        let documents = documents(&resp.results);
+        let messages = build_prompt_mode_full(
             answer_mode,
             &question,
             &resp.results,
             req.instructions.as_deref(),
             (!chunk_totals.is_empty()).then_some(&chunk_totals),
             self.cfg.ask_expansion_fair,
+            (!match_lines.is_empty()).then_some(&match_lines),
         );
         Ok(PreparedAsk {
             inf,
@@ -2209,6 +3072,8 @@ impl Engine {
             expand_documents: self.cfg.ask_expand_documents,
             answer_mode,
             chunk_totals,
+            match_lines,
+            source_match,
         })
     }
 
@@ -2320,7 +3185,20 @@ impl Engine {
                                 ),
                             }
                         }
-                        prepared.resp.results = merged;
+                        // Re-apply source match and the single-fact cap to the rebuilt evidence
+                        // so the prompt, documents and citations stay consistent.
+                        let (limited, match_lines, source_match) = apply_source_match_and_limit(
+                            &prepared.inf,
+                            &prepared.question,
+                            merged,
+                            self.cfg.ask_source_match,
+                            self.cfg.ask_source_match_docs,
+                            self.cfg.ask_max_documents,
+                        )
+                        .await;
+                        prepared.resp.results = limited;
+                        prepared.match_lines = match_lines;
+                        prepared.source_match = source_match;
                         prepared.documents = documents(&prepared.resp.results);
                         let layered = prepared
                             .resp
@@ -2507,6 +3385,7 @@ impl Engine {
             strategy: prepared.strategy.as_str().to_string(),
             answer_mode: prepared.answer_mode.as_str().to_string(),
             verify: verify.to_string(),
+            source_match: prepared.source_match,
             finish_reason,
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
@@ -4103,6 +4982,8 @@ mod tests {
             expand_documents: false,
             answer_mode,
             chunk_totals: HashMap::new(),
+            match_lines: HashMap::new(),
+            source_match: None,
         }
     }
 
@@ -4139,6 +5020,17 @@ mod tests {
         assert_eq!(json["finish_reason"], "length");
         assert_eq!(json["answer_mode"], "synthesis");
         assert_eq!(json["verify"], "supplement");
+        assert!(json.get("source_match").is_none(), "{json}");
+        // Source-match info is serialized additively when present.
+        let mut prepared = prepared_for_finish(AnswerMode::Synthesis, Vec::new());
+        prepared.source_match = Some(SourceMatchInfo {
+            mode: "rank".to_string(),
+            matched: vec![2, 5],
+        });
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off");
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["source_match"]["mode"], "rank");
+        assert_eq!(json["source_match"]["matched"], serde_json::json!([2, 5]));
         // No finish_reason: the field is omitted from the response JSON.
         let prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
         let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off");
@@ -4171,5 +5063,509 @@ mod tests {
         assert_eq!(kept[0].chunk_id, rs[0].chunk_id);
         assert_eq!(kept[0].text, "ranked chunk text");
         assert!(totals.is_empty());
+    }
+
+    // --- M1: source-match commitment + M3: single-fact document cap ---
+
+    fn layout(results: &[QueryResult]) -> Vec<(Uuid, Uuid, i32, String)> {
+        results
+            .iter()
+            .map(|r| (r.document_id, r.chunk_id, r.ord, r.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn ask_source_match_parses_the_modes() {
+        assert_eq!(AskSourceMatch::parse(None).unwrap(), AskSourceMatch::Off);
+        assert_eq!(
+            AskSourceMatch::parse(Some("off")).unwrap(),
+            AskSourceMatch::Off
+        );
+        assert_eq!(
+            AskSourceMatch::parse(Some("false")).unwrap(),
+            AskSourceMatch::Off
+        );
+        assert_eq!(
+            AskSourceMatch::parse(Some("rank")).unwrap(),
+            AskSourceMatch::Rank
+        );
+        assert_eq!(
+            AskSourceMatch::parse(Some("select")).unwrap(),
+            AskSourceMatch::Select
+        );
+        assert!(AskSourceMatch::parse(Some("maybe")).is_err());
+        assert_eq!(AskSourceMatch::Off.as_str(), "off");
+        assert_eq!(AskSourceMatch::Rank.as_str(), "rank");
+        assert_eq!(AskSourceMatch::Select.as_str(), "select");
+    }
+
+    #[test]
+    fn source_match_prompt_states_the_json_contract() {
+        for needle in [
+            "strict JSON only",
+            "\"match\"",
+            "\"reason\"",
+            "source numbers",
+            "empty list when none match",
+        ] {
+            assert!(SOURCE_MATCH_PROMPT.contains(needle), "missing {needle:?}");
+        }
+        assert!(!SOURCE_MATCH_PROMPT.contains("relevance order"));
+    }
+
+    #[test]
+    fn parse_source_match_accepts_json_fences_bare_lists_and_rejects_bad_replies() {
+        assert_eq!(
+            parse_source_match("{\"match\":[2,4],\"reason\":\"same entity\"}", 5),
+            Some(vec![2, 4])
+        );
+        assert_eq!(
+            parse_source_match("```json\n{\"match\":[1],\"reason\":\"ok\"}\n```", 3),
+            Some(vec![1])
+        );
+        assert_eq!(
+            parse_source_match("```\n{\"match\":[3]}\n```", 3),
+            Some(vec![3])
+        );
+        assert_eq!(parse_source_match("[1, 3]", 3), Some(vec![1, 3]));
+        assert_eq!(parse_source_match("{\"match\":[]}", 3), Some(vec![]));
+        for bad in [
+            "",
+            "   ",
+            "Sources 2 and 3 match.",
+            "The match is [1] because it names the same entity.",
+            "{\"match\":[1]} because it matches",
+            "{\"match\":[0]}",
+            "{\"match\":[4]}",
+            "{\"match\":[2,2]}",
+            "{\"match\":[\"2\"]}",
+            "{\"match\":\"2\"}",
+            "{\"reason\":\"no match key\"}",
+            "{\"match\":[1, 2.5]}",
+            "{\"match\":[-1]}",
+            "not json at all",
+            "```json\n{\"match\":[1]}\n",
+            "```json\n{\"match\":[1]}\n``` trailing prose",
+        ] {
+            assert_eq!(parse_source_match(bad, 3), None, "reply: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn question_terms_extract_rare_terms_and_title_phrases() {
+        let terms =
+            question_terms("What is the \"Retention Policy\" for Project Orion in 2026-02-14?");
+        assert_eq!(
+            terms.terms,
+            vec!["retention policy", "project", "orion", "2026-02-14"]
+        );
+        assert!(terms.phrases.contains(&"retention policy".to_string()));
+        assert!(terms.phrases.contains(&"project orion".to_string()));
+        // Stopwords ("what", "is", "the") are not rare terms or content phrases.
+        assert!(!terms.terms.contains(&"what".to_string()));
+        // A number matches on a word boundary: 5 does not match 50.
+        let number = question_terms("What is the limit for project 5?");
+        assert_eq!(number.terms, vec!["5"]);
+        let line = source_match_line(
+            &terms,
+            Some("Retention Policy for Project Orion"),
+            "Effective 2026-02-14.",
+        );
+        assert_eq!(
+            line,
+            "4/4 question terms; title phrases: \"retention policy\", \"project orion\""
+        );
+        let line = source_match_line(&terms, Some("Retention Policy"), "Effective 2026-03-01.");
+        assert_eq!(
+            line,
+            "1/4 question terms; title phrases: \"retention policy\""
+        );
+        assert_eq!(
+            source_match_line(&question_terms("What is 5?"), None, "The limit is 50."),
+            "0/1 question terms"
+        );
+        assert_eq!(
+            source_match_line(&question_terms("What is 5?"), None, "The limit is 5."),
+            "1/1 question terms"
+        );
+        // No rare terms and no phrases: no line.
+        assert_eq!(question_terms("What is this?").terms.len(), 0);
+        assert_eq!(
+            source_match_line(&question_terms("What is this?"), None, "anything"),
+            ""
+        );
+    }
+
+    #[test]
+    fn source_match_candidates_list_top_docs_with_bounded_excerpts() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let mut first = chunk_of(a, "best ranked chunk text", 1, &["leaf"]);
+        first.title = Some("Thread A".to_string());
+        first.source = "slack".to_string();
+        let mut second = chunk_of(a, "other chunk", 0, &["leaf"]);
+        second.title = Some("Thread A".to_string());
+        second.source = "slack".to_string();
+        let mut other = result("other doc", &["leaf"]);
+        other.document_id = b;
+        other.title = Some("Title B".to_string());
+        let rs = vec![first, other, second];
+        let candidates = source_match_candidates(&rs, 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].number, 1);
+        assert_eq!(
+            candidates[0].line(),
+            "[1] slack · Thread A · best ranked chunk text"
+        );
+        let long = "word ".repeat(80);
+        let mut big = result(&long, &["leaf"]);
+        big.title = None;
+        let excerpt = source_match_candidates(&[big], 20);
+        let line = excerpt[0].line();
+        let body = line.strip_prefix("[1] src · ").unwrap_or(&line);
+        assert_eq!(body.chars().count(), SOURCE_MATCH_EXCERPT_CHARS);
+        // The compact user message carries the question then the numbered list.
+        let msg = source_match_user_message("What is X?", &candidates);
+        assert!(msg.starts_with("Question: What is X?\n\nSources:\n[1] slack · Thread A"));
+        assert_eq!(
+            source_match_user_message("q?", &[]),
+            "Question: q?\n\nSources:\n(no sources found)\n"
+        );
+    }
+
+    #[test]
+    fn reorder_documents_is_stable_groups_chunks_and_is_a_noop_when_empty() {
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let d3 = Uuid::now_v7();
+        let c1a = chunk_of(d1, "d1 a", 0, &["l"]);
+        let c2 = chunk_of(d2, "d2", 0, &["l"]);
+        let c1b = chunk_of(d1, "d1 b", 1, &["l"]);
+        let c3 = chunk_of(d3, "d3", 0, &["l"]);
+        let rs = vec![c1a.clone(), c2.clone(), c1b.clone(), c3.clone()];
+        // Empty / invalid match: exact input order (no-op).
+        assert_eq!(layout(&reorder_documents(&rs, &[])), layout(&rs));
+        assert_eq!(layout(&reorder_documents(&rs, &[99])), layout(&rs));
+        // Matched doc 2 moves first; all chunks remain, doc 1's chunks stay together in order.
+        let reordered = reorder_documents(&rs, &[2]);
+        assert_eq!(
+            layout(&reordered),
+            layout(&[c2.clone(), c1a.clone(), c1b.clone(), c3.clone()])
+        );
+        assert_eq!(reordered.len(), rs.len());
+        // Matched document order is stable (original order, not the model's list order).
+        let reordered = reorder_documents(&rs, &[3, 1]);
+        assert_eq!(
+            layout(&reordered),
+            layout(&[c1a.clone(), c1b.clone(), c3.clone(), c2.clone()])
+        );
+    }
+
+    #[test]
+    fn cap_documents_keeps_order_whole_docs_and_aggregation_is_exempt() {
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let d3 = Uuid::now_v7();
+        let rs = vec![
+            chunk_of(d1, "d1 a", 0, &["l"]),
+            chunk_of(d2, "d2 a", 0, &["l"]),
+            chunk_of(d1, "d1 b", 1, &["l"]),
+            chunk_of(d3, "d3 a", 0, &["l"]),
+            chunk_of(d2, "d2 b", 1, &["l"]),
+        ];
+        // Off (0), under the cap, and at the cap: byte-identical order.
+        assert_eq!(layout(&cap_documents(&rs, 0)), layout(&rs));
+        assert_eq!(layout(&cap_documents(&rs, 3)), layout(&rs));
+        assert_eq!(layout(&cap_documents(&rs, 10)), layout(&rs));
+        // Cap 2 keeps every chunk of the first two documents in original order.
+        let capped = cap_documents(&rs, 2);
+        assert_eq!(capped.len(), 4);
+        assert_eq!(
+            layout(&capped),
+            layout(&[rs[0].clone(), rs[1].clone(), rs[2].clone(), rs[4].clone()])
+        );
+        assert!(capped.iter().all(|r| r.document_id != d3));
+        // Cap 1 keeps only doc 1's chunks (never splits a document).
+        let capped = cap_documents(&rs, 1);
+        assert_eq!(layout(&capped), layout(&[rs[0].clone(), rs[2].clone()]));
+        // Aggregation questions are exempt; single-fact questions are capped.
+        let agg = "How many incidents mention Project Orion?";
+        let single = "What is the default stream_idle_timeout_ms?";
+        assert!(is_aggregation_question(agg));
+        assert!(!is_aggregation_question(single));
+        assert_eq!(
+            layout(&cap_documents_for_question(&rs, agg, 2)),
+            layout(&rs)
+        );
+        assert_eq!(
+            layout(&cap_documents_for_question(&rs, single, 2)),
+            layout(&cap_documents(&rs, 2))
+        );
+        assert_eq!(
+            layout(&cap_documents_for_question(&rs, single, 0)),
+            layout(&rs)
+        );
+    }
+
+    #[test]
+    fn source_match_and_cap_are_byte_identical_when_off() {
+        let mut r = result("Photons are light.", &["library", "physics"]);
+        r.title = Some("Survey".to_string());
+        r.page_start = Some(2);
+        r.page_end = Some(3);
+        let rs = vec![r.clone()];
+        let msgs = build_prompt_mode(AnswerMode::Synthesis, "What is a photon?", &rs, None);
+        assert_eq!(
+            msgs[1].content,
+            "Sources:\n\n[1] (library / physics · src · Survey · p. 2–3)\nPhotons are light.\n\nQuestion: What is a photon?"
+        );
+        assert!(!msgs[1].content.contains("question terms"));
+        let empty: HashMap<Uuid, String> = HashMap::new();
+        let full = build_prompt_mode_full(
+            AnswerMode::Synthesis,
+            "What is a photon?",
+            &rs,
+            None,
+            None,
+            false,
+            Some(&empty),
+        );
+        assert_eq!(full[1].content, msgs[1].content);
+        assert_eq!(
+            build_prompt_mode_ex(
+                AnswerMode::Synthesis,
+                "What is a photon?",
+                &rs,
+                None,
+                None,
+                false
+            )[1]
+            .content,
+            msgs[1].content
+        );
+        let mut match_lines = HashMap::new();
+        match_lines.insert(r.document_id, "2/3 question terms".to_string());
+        let on = build_prompt_mode_full(
+            AnswerMode::Synthesis,
+            "What is a photon?",
+            &rs,
+            None,
+            None,
+            false,
+            Some(&match_lines),
+        );
+        assert!(
+            on[1]
+                .content
+                .contains("[1] (library / physics · src · Survey · p. 2–3 · 2/3 question terms)\n")
+        );
+        // The deterministic line is appended after the existing label parts and makes no
+        // ordering claim.
+        assert!(!on[1].content.contains("relevance order"));
+        // M3 off / under cap leaves the prompt byte-identical too.
+        assert_eq!(layout(&cap_documents(&rs, 0)), layout(&rs));
+        assert_eq!(layout(&cap_documents(&rs, 5)), layout(&rs));
+    }
+
+    #[tokio::test]
+    async fn source_match_call_is_fail_soft_and_parses() {
+        let rs = vec![
+            result("alpha chunk", &["leaf"]),
+            result("beta chunk", &["leaf"]),
+        ];
+        let candidates = source_match_candidates(&rs, 20);
+        let (inf, chat) = scripted_chat(&[("{\"match\":[2],\"reason\":\"same\"}", None)]);
+        assert_eq!(
+            match_sources_with_timeout(&inf, "q?", &candidates, SHORT).await,
+            Some(vec![2])
+        );
+        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![120]);
+        // Invalid / prose reply keeps the original order.
+        let bad = fake_chat(Ok("Source 2 is the match."), false);
+        assert_eq!(
+            match_sources_with_timeout(&bad, "q?", &candidates, SHORT).await,
+            None
+        );
+        // Error and timeout are fail-soft.
+        let err = fake_chat(Err("provider down"), false);
+        assert_eq!(
+            match_sources_with_timeout(&err, "q?", &candidates, SHORT).await,
+            None
+        );
+        let hang = fake_chat(Ok("{\"match\":[1]}"), true);
+        assert_eq!(
+            match_sources_with_timeout(&hang, "q?", &candidates, SHORT).await,
+            None
+        );
+        // A truncated reply is not applied.
+        let trunc = fake_chat_with_finish(Ok("{\"match\":[1]}"), false, Some("length"));
+        assert_eq!(
+            match_sources_with_timeout(&trunc, "q?", &candidates, SHORT).await,
+            None
+        );
+        // No documents: no chat call.
+        let (inf, chat) = scripted_chat(&[]);
+        assert_eq!(
+            match_sources_with_timeout(&inf, "q?", &[], SHORT).await,
+            Some(vec![])
+        );
+        assert!(chat.seen_max_tokens.lock().unwrap().is_empty());
+    }
+
+    async fn source_match_results_fixture() -> (Vec<QueryResult>, [Uuid; 4]) {
+        let d = [
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        ];
+        let rs = vec![
+            chunk_of(d[0], "doc one Project Orion", 0, &["leaf"]),
+            chunk_of(d[1], "doc two Project Orion", 0, &["leaf"]),
+            chunk_of(d[2], "doc three", 0, &["leaf"]),
+            chunk_of(d[3], "doc four", 0, &["leaf"]),
+        ];
+        (rs, d)
+    }
+
+    fn doc_order(results: &[QueryResult]) -> Vec<Uuid> {
+        let mut docs: Vec<Uuid> = Vec::new();
+        for r in results {
+            if !docs.contains(&r.document_id) {
+                docs.push(r.document_id);
+            }
+        }
+        docs
+    }
+
+    #[tokio::test]
+    async fn source_match_rank_and_select_reorder_and_cap_with_aggregation_exemption() {
+        let single = "What is the limit for Project Orion in 2026-02-14?";
+        let aggregation = "How many incidents mention Project Orion?";
+        let matched_reply = "{\"match\":[2],\"reason\":\"names Project Orion\"}";
+        // rank: matched doc 2 moves first, all 4 docs remain, match lines on every top doc.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[(matched_reply, None)]);
+        let (out, lines, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Rank,
+            20,
+            0,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[1], d[0], d[2], d[3]]);
+        assert_eq!(lines.len(), 4);
+        assert!(lines.values().any(|l| l.contains("question terms")));
+        let info = info.expect("source match info");
+        assert_eq!(info.mode, "rank");
+        assert_eq!(info.matched, vec![2]);
+
+        // select (default cap 2): matched doc 2 first, then doc 1; docs 3 and 4 dropped.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[(matched_reply, None)]);
+        let (out, _, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Select,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[1], d[0]]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(info.unwrap().mode, "select");
+
+        // select on an aggregation question keeps every source (only ordering changes).
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[(matched_reply, None)]);
+        let (out, _, _) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            aggregation,
+            rs,
+            AskSourceMatch::Select,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[1], d[0], d[2], d[3]]);
+        assert_eq!(out.len(), 4);
+
+        // No matches: no reorder, plain cap in selector order.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[("{\"match\":[],\"reason\":\"none\"}", None)]);
+        let (out, _, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Select,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[0], d[1]]);
+        assert!(info.unwrap().matched.is_empty());
+
+        // Invalid reply: fail-soft to plain cap in original order.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[("I think source 2 matches.", None)]);
+        let (out, _, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Rank,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[0], d[1]]);
+        assert!(info.unwrap().matched.is_empty());
+    }
+
+    #[tokio::test]
+    async fn source_match_off_makes_no_chat_call_and_applies_only_the_cap() {
+        let single = "What is the limit for Project Orion in 2026-02-14?";
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, chat) = scripted_chat(&[]);
+        let (out, lines, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs.clone(),
+            AskSourceMatch::Off,
+            20,
+            0,
+            SHORT,
+        )
+        .await;
+        assert_eq!(layout(&out), layout(&rs));
+        assert!(lines.is_empty());
+        assert!(info.is_none());
+        assert!(
+            chat.seen_max_tokens.lock().unwrap().is_empty(),
+            "no source-match chat call when off"
+        );
+        // M3 alone caps single-fact questions in selector order.
+        let (inf, chat) = scripted_chat(&[]);
+        let (out, lines, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Off,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[0], d[1]]);
+        assert!(lines.is_empty());
+        assert!(info.is_none());
+        assert!(chat.seen_max_tokens.lock().unwrap().is_empty());
     }
 }

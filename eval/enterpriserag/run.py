@@ -893,6 +893,13 @@ async def answer_one(
                 if not args.retrieval_only and isinstance(resp.get("finish_reason"), str)
                 else None
             ),
+            # Source-match mode and matched source numbers (`AskResponse.source_match`); None
+            # when the server flag is off or the server predates the field.
+            "source_match": (
+                resp.get("source_match")
+                if not args.retrieval_only and isinstance(resp.get("source_match"), dict)
+                else None
+            ),
             "answer_chars": len(answer) if not args.retrieval_only else None,
             "n_citations": len(citations),
             "n_results": len(results),
@@ -1188,6 +1195,7 @@ async def run_async(
             strategies_seen: set[str] = set()
             answer_modes_seen: set[str] = set()
             verify_seen: set[str] = set()
+            source_match_modes_seen: set[str] = set()
 
             async def one(q: Question) -> tuple[dict[str, Any], dict[str, Any]]:
                 async with sem:
@@ -1214,6 +1222,11 @@ async def run_async(
                         answer_modes_seen.add(row["answer_mode"])
                     if isinstance(row.get("verify"), str):
                         verify_seen.add(row["verify"])
+                    if (
+                        isinstance(row.get("source_match"), dict)
+                        and isinstance(row["source_match"].get("mode"), str)
+                    ):
+                        source_match_modes_seen.add(row["source_match"]["mode"])
                 rf.flush()
                 af.flush()
                 done_count = len(resume_ok)
@@ -1229,6 +1242,11 @@ async def run_async(
                             answer_modes_seen.add(row["answer_mode"])
                         if isinstance(row.get("verify"), str):
                             verify_seen.add(row["verify"])
+                        if (
+                            isinstance(row.get("source_match"), dict)
+                            and isinstance(row["source_match"].get("mode"), str)
+                        ):
+                            source_match_modes_seen.add(row["source_match"]["mode"])
                         rf.write(json.dumps(row, ensure_ascii=False) + "\n")
                         af.write(json.dumps(ans, ensure_ascii=False) + "\n")
                         rf.flush()
@@ -1259,6 +1277,8 @@ async def run_async(
                 meta["answer_modes_seen"] = sorted(answer_modes_seen)
             if verify_seen:
                 meta["verify_seen"] = sorted(verify_seen)
+            if source_match_modes_seen:
+                meta["source_match_modes_seen"] = sorted(source_match_modes_seen)
 
             if not args.no_score:
                 summary = score.score_run(

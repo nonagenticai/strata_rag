@@ -303,6 +303,19 @@ VERIFY_AGGREGATE_PROMPT = (
     "item from every source and its count or winner is right, reply with exactly: NONE"
 )
 
+# Source-match pass (STRATA_ASK_SOURCE_MATCH): one bounded chat call over the compact top-N
+# source list (`[k] source · title · first 160 chars of best chunk`) asks which source numbers
+# describe the same entity/period/product/figures the question names; reply is strict JSON
+# {"match":[k,...],"reason":"..."}. Mirrors SOURCE_MATCH_PROMPT in src/ask.rs.
+SOURCE_MATCH_PROMPT = (
+    "You are given a question and a numbered list of candidate sources. Each source line has the "
+    "form [k] source · title · excerpt. Identify which source numbers describe the same entity, "
+    "period, product and figures the question names, and pick none if no source matches. Output "
+    'strict JSON only, in exactly this form: {"match":[k,...],"reason":"..."} where match lists '
+    "the matching source numbers from the list (an empty list when none match) and reason is one "
+    "short sentence. Do not output any other text."
+)
+
 VERIFY_PROMPTS: dict[str, str] = {
     "strict": VERIFY_SYSTEM_PROMPT,
     "additive": VERIFY_ADDITIVE_PROMPT,

@@ -216,6 +216,22 @@ pub struct Config {
     /// retry the generation once at `MAX_ANSWER_TOKENS` and keep the reply that did not hit
     /// `length` (or the longer text if both did). Fail-soft: a failed retry keeps the first reply.
     pub ask_continue_truncated: bool,
+    /// `STRATA_ASK_SOURCE_MATCH` (default `off`): the answer-stage source-match commitment —
+    /// `off` is byte-identical; `rank` appends the deterministic match line to the top-N source
+    /// labels and makes one bounded chat call (`SOURCE_MATCH_PROMPT`) moving matched sources to
+    /// the front of the prompt (all sources remain, renumbered `[1..]` in prompt order);
+    /// `select` additionally drops documents beyond `ask_max_documents` on single-fact questions
+    /// (`!is_aggregation_question`) — risk: it can drop the gold document.
+    pub ask_source_match: crate::ask::AskSourceMatch,
+    /// `STRATA_ASK_SOURCE_MATCH_DOCS` (default 20, 1..=200): how many top sources by selector/CE
+    /// order get a deterministic match line and enter the source-match chat call.
+    pub ask_source_match_docs: usize,
+    /// `STRATA_ASK_MAX_DOCUMENTS` (default 0 = off, 0..=50): when above 0, a single-fact
+    /// question (`!is_aggregation_question`) keeps only the first this-many documents (in the
+    /// current selector/CE rank order — after source-match ranking when that flag is on) and
+    /// drops the rest from `results`, `documents`, citations and the prompt; aggregation
+    /// questions are exempt.
+    pub ask_max_documents: usize,
     /// `STRATA_LLM_RERANK_SCREEN_DOCS` (default 0 = off): when above 0 and a request sets
     /// `llm_rerank`, the first this-many candidate documents (retrieval order) are scored by the
     /// rerank provider on a short passage (title + evidence excerpt) before the listwise LLM
@@ -422,6 +438,9 @@ impl fmt::Debug for Config {
             .field("short_answer_extract", &self.short_answer_extract)
             .field("ask_verify", &self.ask_verify)
             .field("ask_continue_truncated", &self.ask_continue_truncated)
+            .field("ask_source_match", &self.ask_source_match)
+            .field("ask_source_match_docs", &self.ask_source_match_docs)
+            .field("ask_max_documents", &self.ask_max_documents)
             .field("llm_rerank_screen_docs", &self.llm_rerank_screen_docs)
             .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
             .field("llm_rerank_screen_direct", &self.llm_rerank_screen_direct)
@@ -609,6 +628,17 @@ impl Config {
             ask_verify: crate::ask::AskVerify::parse(get(env, "STRATA_ASK_VERIFY"))
                 .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
             ask_continue_truncated: parse(env, "STRATA_ASK_CONTINUE_TRUNCATED", "false")?,
+            ask_source_match: crate::ask::AskSourceMatch::parse(get(
+                env,
+                "STRATA_ASK_SOURCE_MATCH",
+            ))
+            .map_err(|e| config_err(format!("STRATA_ASK_SOURCE_MATCH is invalid: {e}")))?,
+            ask_source_match_docs: parse(
+                env,
+                "STRATA_ASK_SOURCE_MATCH_DOCS",
+                &crate::ask::SOURCE_MATCH_DEFAULT_DOCS.to_string(),
+            )?,
+            ask_max_documents: parse(env, "STRATA_ASK_MAX_DOCUMENTS", "0")?,
             llm_rerank_screen_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DOCS", "0")?,
             llm_rerank_shortlist_docs: parse(
                 env,
@@ -910,6 +940,22 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_EXACT_SCAN_MAX_CHUNKS must be within [0, {MAX_EXACT_SCAN_MAX_CHUNKS}], got {}",
                 self.exact_scan_max_chunks
+            )));
+        }
+        if self.ask_source_match_docs == 0
+            || self.ask_source_match_docs > crate::ask::SOURCE_MATCH_MAX_DOCS
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_SOURCE_MATCH_DOCS must be within [1, {}], got {}",
+                crate::ask::SOURCE_MATCH_MAX_DOCS,
+                self.ask_source_match_docs
+            )));
+        }
+        if self.ask_max_documents > crate::ask::ASK_MAX_DOCUMENTS_MAX {
+            return Err(config_err(format!(
+                "STRATA_ASK_MAX_DOCUMENTS must be within [0, {}], got {}",
+                crate::ask::ASK_MAX_DOCUMENTS_MAX,
+                self.ask_max_documents
             )));
         }
         if self.ingest_concurrency == 0 {

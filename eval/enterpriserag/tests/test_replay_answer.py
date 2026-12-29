@@ -75,7 +75,9 @@ def _extract_ask_rs_const(name: str) -> str | None:
     m = re.search(rf'const {name}: &str = "(.*?)";\n', src, re.S)
     if not m:
         return None
-    return re.sub(r"\\\n\s*", "", m.group(1))
+    joined = re.sub(r"\\\n\s*", "", m.group(1))
+    # Decode the Rust string escapes (e.g. \" in the JSON contract of SOURCE_MATCH_PROMPT).
+    return json.loads(f'"{joined}"')
 
 
 def test_verify_prompts_match_the_server_source() -> None:
@@ -91,6 +93,16 @@ def test_verify_prompts_match_the_server_source() -> None:
     assert additive == prompts.VERIFY_PROMPTS["additive"]
     assert supplement == prompts.VERIFY_PROMPTS["supplement"]
     assert aggregate == prompts.VERIFY_PROMPTS["aggregate"]
+
+
+def test_source_match_prompt_matches_the_server_source() -> None:
+    """The server's source-match prompt equals the replay variant (strict JSON contract)."""
+    literal = _extract_ask_rs_const("SOURCE_MATCH_PROMPT")
+    if literal is None:
+        pytest.skip("src/ask.rs not available in this checkout")
+    assert literal == prompts.SOURCE_MATCH_PROMPT
+    assert '{"match":[k,...],"reason":"..."}' in literal
+    assert "strict JSON only" in literal
 
 
 def test_merge_aggregate_matches_the_server_contract() -> None:
@@ -224,6 +236,97 @@ def test_source_block_lists_each_document_once_with_chunks_in_ord_order() -> Non
 
 def test_source_block_empty_says_no_sources() -> None:
     assert snapshot.source_block([], context_max_chars=100) == "Sources:\n\n(no sources found)\n\n"
+
+
+def test_source_label_and_block_append_match_lines_only_when_given() -> None:
+    doc = _doc()
+    assert snapshot.source_label(doc, None, None) == (
+        "root / group-slack / leaf-1 · slack · Thread title"
+    )
+    assert snapshot.source_label(doc, None, None, "2/3 question terms") == (
+        "root / group-slack / leaf-1 · slack · Thread title · 2/3 question terms"
+    )
+    block = snapshot.source_block(
+        [doc], context_max_chars=10_000, match_lines={"dsid_aaa": "2/3 question terms"}
+    )
+    assert block.startswith(
+        "Sources:\n\n[1] (root / group-slack / leaf-1 · slack · Thread title · "
+        "2/3 question terms)\n"
+    )
+
+
+def test_source_match_helpers_mirror_the_server() -> None:
+    terms = replay_answer.question_terms(
+        'What is the "Retention Policy" for Project Orion in 2026-02-14?'
+    )
+    assert terms.terms == ("retention policy", "project", "orion", "2026-02-14")
+    assert "retention policy" in terms.phrases
+    assert "project orion" in terms.phrases
+    assert (
+        replay_answer.source_match_line(
+            terms, "Retention Policy for Project Orion", "Effective 2026-02-14."
+        )
+        == '4/4 question terms; title phrases: "retention policy", "project orion"'
+    )
+    assert (
+        replay_answer.source_match_line(terms, "Retention Policy", "Effective 2026-03-01.")
+        == '1/4 question terms; title phrases: "retention policy"'
+    )
+    five = replay_answer.question_terms("What is 5?")
+    assert five.terms == ("5",)
+    assert replay_answer.source_match_line(five, None, "The limit is 50.") == (
+        "0/1 question terms"
+    )
+    assert replay_answer.source_match_line(five, None, "The limit is 5.") == (
+        "1/1 question terms"
+    )
+    # Candidates and match lines.
+    docs = [
+        _doc("dsid_a", source="slack", title="Thread A"),
+        _doc("dsid_b", source="gmail", title="Thread B"),
+    ]
+    cands = replay_answer.source_match_candidates(docs, 20)
+    assert cands[0][0] == 1 and cands[0][1] == "dsid_a"
+    assert cands[0][2].startswith("[1] slack · Thread A · first chunk")
+    lines = replay_answer.match_lines_for_documents(
+        replay_answer.question_terms("What is Thread?"), docs, 20
+    )
+    assert set(lines) == {"dsid_a", "dsid_b"}
+    # Parser: JSON object, fenced JSON, bare list; rejects prose/out-of-range/dupes.
+    parse = replay_answer.parse_source_match
+    assert parse('{"match":[2,4],"reason":"same"}', 5) == [2, 4]
+    assert parse('```json\n{"match":[1],"reason":"ok"}\n```', 3) == [1]
+    assert parse("[1, 3]", 3) == [1, 3]
+    assert parse('{"match":[]}', 3) == []
+    for bad in (
+        "",
+        "Sources 2 and 3 match.",
+        '{"match":[0]}',
+        '{"match":[4]}',
+        '{"match":[2,2]}',
+        '{"match":["2"]}',
+        '{"match":[1]} because it matches',
+        "not json",
+    ):
+        assert parse(bad, 3) is None, bad
+    # Reorder / cap.
+    docs3 = [_doc("a"), _doc("b"), _doc("c")]
+    assert [d.dsid for d in replay_answer.reorder_documents(docs3, [2])] == ["b", "a", "c"]
+    assert [d.dsid for d in replay_answer.reorder_documents(docs3, [3, 1])] == [
+        "a",
+        "c",
+        "b",
+    ]
+    assert [d.dsid for d in replay_answer.reorder_documents(docs3, [])] == ["a", "b", "c"]
+    assert [d.dsid for d in replay_answer.cap_documents(docs3, 0)] == ["a", "b", "c"]
+    assert [d.dsid for d in replay_answer.cap_documents(docs3, 2)] == ["a", "b"]
+    assert [d.dsid for d in replay_answer.cap_documents(docs3, 5)] == ["a", "b", "c"]
+    assert [
+        d.dsid for d in replay_answer.cap_documents_for_question(docs3, "How many incidents?", 1)
+    ] == ["a", "b", "c"]
+    assert [
+        d.dsid for d in replay_answer.cap_documents_for_question(docs3, "What is the limit?", 1)
+    ] == ["a"]
 
 
 def test_included_chunks_keeps_ranked_then_fills_in_ord_order() -> None:
@@ -852,6 +955,285 @@ def test_replay_records_an_error_row_and_resume_skips_completed(tmp_path: Path) 
     assert answers["qst_0001"]["answer"] == "Answer [1]."
 
 
+def _three_doc_snapshot(tmp_path: Path) -> Path:
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(
+        snap_path,
+        [
+            SnapshotRow(
+                "qst_0001",
+                (
+                    _doc("dsid_a", title="Title A"),
+                    _doc("dsid_b", title="Title B"),
+                    _doc("dsid_c", title="Title C"),
+                ),
+            )
+        ],
+    )
+    return snap_path
+
+
+def _aggregation_question_file(tmp_path: Path) -> Path:
+    path = tmp_path / "questions.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "question_id": "qst_0001",
+                "question_type": "completeness",
+                "source_types": ["slack"],
+                "question": "How many reports mention Project Orion?",
+                "expected_doc_ids": ["dsid_a"],
+                "gold_answer": "gold",
+                "answer_facts": ["fact"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_replay_max_docs_caps_single_fact_documents(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    prompts_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts_seen.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--max-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(prompts_seen) == 1
+    assert "Title A" in prompts_seen[0] and "Title B" in prompts_seen[0]
+    assert "Title C" not in prompts_seen[0]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 2
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["max_docs"] == 2
+
+
+def test_replay_max_docs_is_exempt_for_aggregation_questions(tmp_path: Path) -> None:
+    questions = _aggregation_question_file(tmp_path)
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    prompts_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts_seen.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--max-docs",
+                "1",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(prompts_seen) == 1
+    assert "Title A" in prompts_seen[0]
+    assert "Title B" in prompts_seen[0]
+    assert "Title C" in prompts_seen[0]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 3
+
+
+def test_replay_source_match_rank_reorders_and_appends_match_lines(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        system = body["messages"][0]["content"]
+        user = body["messages"][1]["content"]
+        calls.append((system, user))
+        if system == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(
+                200, json=_chat_response('{"match":[2],"reason":"same entity"}')
+            )
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "rank",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[0][0] == prompts.SOURCE_MATCH_PROMPT
+    assert "Question: Question qst_0001?" in calls[0][1]
+    assert "[1] slack · Title A · first chunk" in calls[0][1]
+    assert "[2] slack · Title B · first chunk" in calls[0][1]
+    synth = calls[1][1]
+    assert synth.index("Title B") < synth.index("Title A") < synth.index("Title C")
+    assert re.search(r"\[1\] \([^\n]*Title B[^\n]*0/1 question terms", synth)
+    assert re.search(r"\[2\] \([^\n]*Title A[^\n]*0/1 question terms", synth)
+    assert "0/1 question terms" in synth
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    # Renumbered in prompt order: [1] is doc B after the rank reorder.
+    assert answers[0]["document_ids"] == ["dsid_b"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["source_match_mode"] == "rank"
+    assert replay["source_match_matched"] == [2]
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["source_match_mode"] == "rank"
+
+
+def test_replay_source_match_select_caps_and_invalid_reply_falls_back(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+
+    # select + max-docs 2 with a valid match: doc C is moved first, then doc A; doc B drops.
+    out = tmp_path / "out_select"
+    synth_prompts: list[str] = []
+    sm_calls = 0
+
+    def select_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sm_calls
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            sm_calls += 1
+            return httpx.Response(200, json=_chat_response('{"match":[3],"reason":"same"}'))
+        synth_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=select_handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "select",
+                "--max-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert sm_calls == 1
+    assert "Title C" in synth_prompts[0] and "Title A" in synth_prompts[0]
+    assert "Title B" not in synth_prompts[0]
+    assert synth_prompts[0].index("Title C") < synth_prompts[0].index("Title A")
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    assert answers[0]["document_ids"] == ["dsid_c"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 2
+    assert replay["source_match_matched"] == [3]
+
+    # Invalid reply: fail-soft to the plain cap in original order (docs A, B).
+    out2 = tmp_path / "out_bad"
+    synth_prompts.clear()
+
+    def bad_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(200, json=_chat_response("I think source 2 matches."))
+        synth_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=bad_handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "select",
+                "--max-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out2),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert "Title A" in synth_prompts[0] and "Title B" in synth_prompts[0]
+    assert "Title C" not in synth_prompts[0]
+    replay2 = json.loads((out2 / "replay.jsonl").read_text().splitlines()[0])
+    assert replay2["source_match_matched"] == []
+    assert "source_match_error" in replay2
+
+
 def test_replay_rejects_missing_snapshot_row_and_bad_arguments(tmp_path: Path) -> None:
     questions = _questions(tmp_path, ["qst_0001"])
     snap_path = tmp_path / "snapshot.jsonl"
@@ -875,3 +1257,7 @@ def test_replay_rejects_missing_snapshot_row_and_bad_arguments(tmp_path: Path) -
         replay_answer.parse_args(["--out", "o", "--concurrency", "0"])
     with pytest.raises(SystemExit):
         replay_answer.parse_args(["--out", "o", "--retries", "-1"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--max-docs", "-1"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--source-match-docs", "0"])

@@ -42,10 +42,11 @@ from typing import Any
 import httpx
 
 from constants import QUESTIONS_FILE
-from prompts import PROMPTS, VERIFY_PROMPTS, resolve_prompt
+from prompts import PROMPTS, SOURCE_MATCH_PROMPT, VERIFY_PROMPTS, resolve_prompt
 from questions import Question, load_questions
 from snapshot import (
     DEFAULT_CONTEXT_MAX_CHARS,
+    Chunk,
     Doc,
     PgCorpus,
     PgCorpusError,
@@ -482,6 +483,361 @@ def is_aggregation_question(question: str) -> bool:
     return question_clause_count(question) >= 2
 
 
+# --- Source-match commitment + single-fact document cap (mirrors src/ask.rs) ----------------
+
+SOURCE_MATCH_EXCERPT_CHARS = 160
+SOURCE_MATCH_MAX_TOKENS = 120
+
+_QUESTION_STOPWORDS = frozenset(
+    {
+        "a", "about", "after", "all", "also", "am", "an", "and", "answer", "any", "are", "as",
+        "at", "be", "been", "before", "being", "but", "by", "can", "could", "describe", "did",
+        "do", "does", "done", "during", "each", "every", "explain", "find", "for", "from",
+        "give", "had", "has", "have", "he", "her", "here", "him", "his", "how", "i", "if", "in",
+        "into", "is", "it", "its", "less", "list", "may", "me", "might", "more", "most", "must",
+        "my", "name", "no", "not", "of", "on", "or", "our", "over", "per", "please", "question",
+        "questions", "shall", "she", "show", "so", "some", "tell", "than", "that", "the",
+        "their", "them", "then", "there", "these", "they", "this", "those", "to", "under", "us",
+        "was", "we", "were", "what", "when", "where", "which", "who", "whom", "whose", "why",
+        "will", "with", "would", "yes", "you", "your",
+    }
+)
+
+
+@dataclass(frozen=True)
+class QuestionTerms:
+    """Rare question terms (numbers/dates, identifiers, capitalised tokens, quoted strings) and
+    literal phrases; mirrors ``QuestionTerms`` / ``question_terms`` in ``src/ask.rs``."""
+
+    terms: tuple[str, ...]
+    phrases: tuple[str, ...]
+
+
+def _is_question_token_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_-./:+"
+
+
+def _trim_question_token(raw: str) -> str:
+    return raw.strip(".-:/+")
+
+
+def _collapse_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _normalize_space_lower(text: str) -> str:
+    return _collapse_whitespace(text).lower()
+
+
+def _split_quoted_strings(question: str) -> tuple[list[str], str]:
+    chars = list(question)
+    quoted: list[str] = []
+    masked: list[str] = []
+    i = 0
+    while i < len(chars):
+        c = chars[i]
+        starts_quote = c in ('"', "`") or (
+            c == "'"
+            and (i == 0 or not chars[i - 1].isalnum())
+            and i + 1 < len(chars)
+            and not chars[i + 1].isspace()
+            and chars[i + 1] != "'"
+        )
+        if starts_quote:
+            close = next((j for j in range(i + 1, len(chars)) if chars[j] == c), None)
+            if close is not None:
+                content = "".join(chars[i + 1 : close])
+                cleaned = _collapse_whitespace(content.strip()).lower()
+                if cleaned:
+                    quoted.append(cleaned)
+                masked.extend(" " for _ in range(i, close + 1))
+                i = close + 1
+                continue
+        masked.append(c)
+        i += 1
+    return quoted, "".join(masked)
+
+
+def _tokenize_question(text: str) -> list[str]:
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in text:
+        if _is_question_token_char(ch):
+            current.append(ch)
+        elif current:
+            trimmed = _trim_question_token("".join(current))
+            if trimmed:
+                tokens.append(trimmed)
+            current = []
+    if current:
+        trimmed = _trim_question_token("".join(current))
+        if trimmed:
+            tokens.append(trimmed)
+    return tokens
+
+
+def question_terms(question: str) -> QuestionTerms:
+    """Mirror of ``question_terms`` in ``src/ask.rs``: extract the question's rare terms and
+    literal phrases (pure, deterministic)."""
+    quoted, masked = _split_quoted_strings(question)
+    terms: list[str] = []
+    phrases: list[str] = []
+
+    def push_unique(values: list[str], value: str) -> None:
+        if value and value not in values:
+            values.append(value)
+
+    for q in quoted:
+        push_unique(terms, q)
+        if len(phrases) < 64:
+            push_unique(phrases, q)
+    words: list[tuple[str, bool]] = []
+    for token in _tokenize_question(masked):
+        lower = token.lower()
+        has_digit = any(ch in "0123456789" for ch in token)
+        has_identifier_char = any(ch in "_/.:" for ch in token)
+        capitalised = bool(token) and token[0].isupper()
+        if (
+            has_digit
+            or has_identifier_char
+            or (capitalised and len(token) >= 2 and lower not in _QUESTION_STOPWORDS)
+        ):
+            push_unique(terms, lower)
+        alphabetic = bool(token) and all(ch.isalnum() for ch in token)
+        is_content = alphabetic and len(lower) >= 2 and lower not in _QUESTION_STOPWORDS
+        words.append((lower, is_content))
+    collected: list[str] = []
+    for n in (3, 2):
+        for start in range(len(words) - n + 1):
+            window = words[start : start + n]
+            if all(content for _, content in window):
+                phrase = " ".join(word for word, _ in window)
+                if phrase not in collected:
+                    collected.append(phrase)
+    for phrase in collected:
+        if len(phrases) >= 64:
+            break
+        push_unique(phrases, phrase)
+    return QuestionTerms(tuple(terms), tuple(phrases))
+
+
+def contains_rare_term(haystack: str, term: str) -> bool:
+    """Mirror of ``contains_rare_term`` in ``src/ask.rs`` (word-boundary aware)."""
+    if not term:
+        return False
+
+    def is_boundary_char(ch: str) -> bool:
+        return ch.isalnum() or ch == "_"
+
+    first_bound = is_boundary_char(term[0])
+    last_bound = is_boundary_char(term[-1])
+    start = 0
+    while True:
+        idx = haystack.find(term, start)
+        if idx < 0:
+            return False
+        end = idx + len(term)
+        before_ok = not first_bound or idx == 0 or not is_boundary_char(haystack[idx - 1])
+        after_ok = not last_bound or end == len(haystack) or not is_boundary_char(haystack[end])
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
+def source_match_line(terms: QuestionTerms, title: str | None, text: str) -> str:
+    """Mirror of ``source_match_line`` in ``src/ask.rs``: ``N/M question terms`` plus the literal
+    question phrases found in the title; empty when the question has no terms/phrases."""
+    parts: list[str] = []
+    if terms.terms:
+        hay = _normalize_space_lower(f"{title or ''}\n{text}")
+        matched = sum(1 for term in terms.terms if contains_rare_term(hay, term))
+        parts.append(f"{matched}/{len(terms.terms)} question terms")
+    if title is not None:
+        hay = _normalize_space_lower(title)
+        found: list[str] = []
+        for phrase in terms.phrases:
+            if any(other != phrase and phrase in other for other in found):
+                continue
+            if contains_rare_term(hay, phrase) and phrase not in found:
+                found.append(phrase)
+        cleaned = [
+            p for p in found if not any(other != p and p in other for other in found)
+        ]
+        if cleaned:
+            quoted = ", ".join(f'"{p}"' for p in cleaned[:3])
+            parts.append(f"title phrases: {quoted}")
+    return "; ".join(parts)
+
+
+def _strip_json_fence(text: str) -> str | None:
+    trimmed = text.strip()
+    if not trimmed.startswith("```"):
+        return trimmed
+    lines = trimmed.splitlines()
+    if len(lines) < 2:
+        return None
+    open_tag = lines[0].lstrip()[3:]
+    if open_tag.strip() and open_tag.strip().lower() != "json":
+        return None
+    if lines[-1].strip() != "```":
+        return None
+    inner = "\n".join(lines[1:-1])
+    if not inner.strip() or "```" in inner:
+        return None
+    return inner
+
+
+def parse_source_match(reply: str, n_docs: int) -> list[int] | None:
+    """Mirror of ``parse_source_match`` in ``src/ask.rs``: accept a JSON object with ``match``, a
+    fenced JSON object, or a bare JSON list; reject prose, non-integers, out-of-range numbers and
+    duplicates."""
+    trimmed = reply.strip()
+    if not trimmed:
+        return None
+    body = _strip_json_fence(trimmed)
+    if body is None:
+        return None
+    try:
+        value = json.loads(body.strip())
+    except (ValueError, TypeError):
+        return None
+    if isinstance(value, dict):
+        raw = value.get("match")
+        if not isinstance(raw, list):
+            return None
+        numbers = raw
+    elif isinstance(value, list):
+        numbers = value
+    else:
+        return None
+    out: list[int] = []
+    seen: set[int] = set()
+    for n in numbers:
+        if isinstance(n, bool) or not isinstance(n, int):
+            return None
+        if n == 0 or n > n_docs or n in seen:
+            return None
+        seen.add(n)
+        out.append(n)
+    return out
+
+
+def reorder_documents(documents: Sequence[Doc], matched: Sequence[int]) -> list[Doc]:
+    """Move the 1-based ``matched`` documents to the front, stable, keeping every document and
+    the relative order of the matched and unmatched groups; empty/invalid is a no-op. Mirrors
+    ``reorder_documents`` in ``src/ask.rs``."""
+    docs = list(documents)
+    order: list[str] = []
+    by_dsid: dict[str, list[Doc]] = {}
+    for doc in docs:
+        if doc.dsid not in by_dsid:
+            order.append(doc.dsid)
+            by_dsid[doc.dsid] = []
+        by_dsid[doc.dsid].append(doc)
+    matched_set = {k for k in matched if 1 <= k <= len(order)}
+    if not matched_set:
+        return docs
+    reordered = [d for i, d in enumerate(order, 1) if i in matched_set] + [
+        d for i, d in enumerate(order, 1) if i not in matched_set
+    ]
+    out: list[Doc] = []
+    for dsid in reordered:
+        out.extend(by_dsid[dsid])
+    return out
+
+
+def cap_documents(documents: Sequence[Doc], max_docs: int) -> list[Doc]:
+    """Keep the first ``max_docs`` distinct documents in order; ``max_docs <= 0`` is off and
+    ``n_docs <= max_docs`` is unchanged. Mirrors ``cap_documents`` in ``src/ask.rs``."""
+    if max_docs <= 0:
+        return list(documents)
+    kept: list[str] = []
+    for doc in documents:
+        if doc.dsid not in kept:
+            if len(kept) >= max_docs:
+                break
+            kept.append(doc.dsid)
+    if len(kept) == len({doc.dsid for doc in documents}):
+        return list(documents)
+    return [doc for doc in documents if doc.dsid in kept]
+
+
+def cap_documents_for_question(
+    documents: Sequence[Doc], question: str, max_docs: int
+) -> list[Doc]:
+    """``cap_documents`` gated to single-fact questions (aggregation questions are exempt);
+    mirrors ``cap_documents_for_question`` in ``src/ask.rs``."""
+    if max_docs <= 0 or is_aggregation_question(question):
+        return list(documents)
+    return cap_documents(documents, max_docs)
+
+
+def _source_excerpt(text: str, limit: int = SOURCE_MATCH_EXCERPT_CHARS) -> str:
+    return _collapse_whitespace(text)[:limit]
+
+
+def _best_chunk(doc: Doc) -> Chunk | None:
+    by_ord = {c.ord: c for c in doc.chunks}
+    for ranked in doc.ranked_ords:
+        if ranked in by_ord:
+            return by_ord[ranked]
+    ordered = sorted(doc.chunks, key=lambda c: c.ord)
+    return ordered[0] if ordered else None
+
+
+def source_match_candidates(
+    documents: Sequence[Doc], max_docs: int
+) -> list[tuple[int, str, str]]:
+    """The compact top-``max_docs`` source list for the source-match call: ``(k, dsid, line)``
+    with ``line`` ``[k] source · title · first 160 chars of best chunk`` (mirrors
+    ``source_match_candidates`` in ``src/ask.rs``)."""
+    out: list[tuple[int, str, str]] = []
+    for n, doc in enumerate(documents[:max_docs], 1):
+        parts: list[str] = []
+        source = doc.source.strip()
+        if source:
+            parts.append(source)
+        title = (doc.title or "").strip()
+        if title:
+            parts.append(title)
+        chunk = _best_chunk(doc)
+        if chunk is not None:
+            excerpt = _source_excerpt(chunk.text)
+            if excerpt:
+                parts.append(excerpt)
+        line = (f"[{n}] " + " · ".join(parts)).rstrip()
+        out.append((n, doc.dsid, line))
+    return out
+
+
+def match_lines_for_documents(
+    terms: QuestionTerms, documents: Sequence[Doc], max_docs: int
+) -> dict[str, str]:
+    """Deterministic match lines for the top-``max_docs`` documents keyed by dsid (mirrors
+    ``match_lines_for_results`` in ``src/ask.rs``)."""
+    lines: dict[str, str] = {}
+    for doc in documents[:max_docs]:
+        text = "\n".join(c.text for c in sorted(doc.chunks, key=lambda c: c.ord))
+        line = source_match_line(terms, doc.title, text)
+        if line:
+            lines[doc.dsid] = line
+    return lines
+
+
+def source_match_chat_messages(
+    question: str, candidates: Sequence[tuple[int, str, str]]
+) -> list[dict[str, str]]:
+    """The source-match chat messages (mirrors ``source_match_user_message`` in ``src/ask.rs``)."""
+    if candidates:
+        lines = "".join(f"{line}\n" for _, _, line in candidates)
+    else:
+        lines = "(no sources found)\n"
+    return [
+        {"role": "system", "content": SOURCE_MATCH_PROMPT},
+        {"role": "user", "content": f"Question: {question}\n\nSources:\n{lines}"},
+    ]
+
+
 def parse_backoff(raw: str) -> tuple[float, ...]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     try:
@@ -570,6 +926,28 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         "(is_aggregation_question; mirrors STRATA_ASK_VERIFY=aggregate) (prompts.VERIFY_PROMPTS)",
     )
     ap.add_argument("--verify-prompt-file", type=Path, default=None)
+    ap.add_argument(
+        "--max-docs",
+        type=int,
+        default=0,
+        help="cap single-fact (non-aggregation) questions to the first this-many snapshot "
+        "documents (mirrors STRATA_ASK_MAX_DOCUMENTS; 0 = off, aggregation questions exempt)",
+    )
+    ap.add_argument(
+        "--source-match",
+        choices=["off", "rank", "select"],
+        default="off",
+        help="mirror STRATA_ASK_SOURCE_MATCH: 'rank' appends the deterministic match line and "
+        "moves matched sources to the front via one chat call; 'select' also drops documents "
+        "beyond --max-docs on single-fact questions",
+    )
+    ap.add_argument(
+        "--source-match-docs",
+        type=int,
+        default=20,
+        help="top-N documents considered by the source-match line/call (mirrors "
+        "STRATA_ASK_SOURCE_MATCH_DOCS, default 20)",
+    )
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--max-tokens", type=int, default=2048)
@@ -603,6 +981,10 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         ap.error("--retries must be >= 0")
     if args.max_tokens < 1:
         ap.error("--max-tokens must be >= 1")
+    if args.max_docs < 0:
+        ap.error("--max-docs must be >= 0")
+    if args.source_match_docs < 1:
+        ap.error("--source-match-docs must be >= 1")
     return args
 
 
@@ -662,19 +1044,57 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             async with sem:
                 row = snap.get(q.question_id)
                 documents = list(row.documents) if row else []
+                aggregate_question = is_aggregation_question(q.question)
+                meta: dict[str, Any] = {
+                    "question_id": q.question_id,
+                    "question_type": q.question_type,
+                    "prompt": args.prompt,
+                }
+                match_lines: dict[str, str] = {}
+                if args.source_match != "off":
+                    terms = question_terms(q.question)
+                    match_lines = match_lines_for_documents(
+                        terms, documents, args.source_match_docs
+                    )
+                    candidates = source_match_candidates(documents, args.source_match_docs)
+                    matched: list[int] = []
+                    if candidates:
+                        try:
+                            sm_res = await chat_complete(
+                                http,
+                                url,
+                                headers,
+                                model=args.model,
+                                messages=source_match_chat_messages(q.question, candidates),
+                                max_tokens=SOURCE_MATCH_MAX_TOKENS,
+                                temperature=args.temperature,
+                                enable_reasoning=args.enable_reasoning,
+                                retries=args.retries,
+                                backoff=backoff,
+                            )
+                            parsed = parse_source_match(sm_res.text, len(candidates))
+                            if parsed is None:
+                                meta["source_match_error"] = "invalid JSON reply"
+                            else:
+                                matched = parsed
+                            meta["source_match_latency_ms"] = round(sm_res.latency_ms, 1)
+                            meta["source_match_attempts"] = sm_res.attempts
+                        except Exception as e:
+                            meta["source_match_error"] = f"{type(e).__name__}: {e}"[:300]
+                    if matched:
+                        documents = reorder_documents(documents, matched)
+                    meta["source_match_mode"] = args.source_match
+                    meta["source_match_matched"] = matched
+                documents = cap_documents_for_question(documents, q.question, args.max_docs)
                 messages = render_messages(
                     system_prompt,
                     q.question,
                     documents,
                     context_max_chars=args.context_max_chars,
+                    match_lines=match_lines or None,
                 )
-                meta: dict[str, Any] = {
-                    "question_id": q.question_id,
-                    "question_type": q.question_type,
-                    "prompt": args.prompt,
-                    "n_documents": len(documents),
-                    "prompt_chars": sum(len(m["content"]) for m in messages),
-                }
+                meta["n_documents"] = len(documents)
+                meta["prompt_chars"] = sum(len(m["content"]) for m in messages)
                 answer_row = {"question_id": q.question_id, "answer": "", "document_ids": []}
                 try:
                     res = await chat_complete(
@@ -698,7 +1118,6 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 latency_ms = res.latency_ms
                 attempts = res.attempts
                 finish = res.finish_reason
-                aggregate_question = is_aggregation_question(q.question)
                 if args.verify == "aggregate":
                     meta["aggregate_question"] = aggregate_question
                 if verify_prompt is not None and not (
@@ -820,6 +1239,9 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "verify": verify_prompt is not None,
         "verify_mode": verify_mode,
         "context_max_chars": args.context_max_chars,
+        "max_docs": args.max_docs,
+        "source_match_mode": args.source_match,
+        "source_match_docs": args.source_match_docs,
         "concurrency": args.concurrency,
         "retries": args.retries,
         "tenant": args.tenant,

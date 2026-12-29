@@ -151,8 +151,14 @@ def write_snapshot(path: Path, rows: Iterable[SnapshotRow]) -> int:
 # ---------------------------------------------------------------------------------------------
 
 
-def source_label(doc: Doc, page_start: int | None, page_end: int | None) -> str:
-    """``source_label`` in src/ask.rs: store path, source type, title, merged page span."""
+def source_label(
+    doc: Doc,
+    page_start: int | None,
+    page_end: int | None,
+    match_line: str | None = None,
+) -> str:
+    """``source_label`` in src/ask.rs: store path, source type, title, merged page span, then the
+    optional deterministic source-match line appended after the existing parts."""
     label = " / ".join(doc.store_path)
     source = doc.source.strip()
     if source:
@@ -164,6 +170,8 @@ def source_label(doc: Doc, page_start: int | None, page_end: int | None) -> str:
         label += f" · p. {page_start}–{page_end}"
     elif page_start is not None:
         label += f" · p. {page_start}"
+    if match_line:
+        label += f" · {match_line}"
     return label
 
 
@@ -192,8 +200,18 @@ def included_chunks(doc: Doc, budget: int) -> list[Chunk]:
     return [kept[o] for o in sorted(kept)]
 
 
-def source_block(documents: Sequence[Doc], *, context_max_chars: int) -> str:
-    """``Sources:`` block: one ``[n] (label)`` per document, its chunks blank-line separated."""
+def source_block(
+    documents: Sequence[Doc],
+    *,
+    context_max_chars: int,
+    match_lines: Mapping[str, str] | None = None,
+) -> str:
+    """``Sources:`` block: one ``[n] (label)`` per document, its chunks blank-line separated.
+
+    ``match_lines`` maps a document's ``dsid`` to its deterministic source-match line; absent or
+    empty keeps the historical byte-identical block.
+    """
+    lines = match_lines or {}
     user = "Sources:\n\n"
     if not documents:
         user += "(no sources found)\n\n"
@@ -205,7 +223,8 @@ def source_block(documents: Sequence[Doc], *, context_max_chars: int) -> str:
             doc.page_start if doc.page_start is not None else (min(starts) if starts else None)
         )
         page_end = doc.page_end if doc.page_end is not None else (max(ends) if ends else None)
-        user += f"[{n}] ({source_label(doc, page_start, page_end)})\n"
+        match_line = lines.get(doc.dsid)
+        user += f"[{n}] ({source_label(doc, page_start, page_end, match_line)})\n"
         user += "\n\n".join(c.text.rstrip() for c in chunks)
         user += "\n\n"
     return user
@@ -217,9 +236,12 @@ def render_messages(
     documents: Sequence[Doc],
     *,
     context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    match_lines: Mapping[str, str] | None = None,
 ) -> list[dict[str, str]]:
     """The exact ``[system, user]`` messages the server's synthesis prompt builds."""
-    user = source_block(documents, context_max_chars=context_max_chars)
+    user = source_block(
+        documents, context_max_chars=context_max_chars, match_lines=match_lines
+    )
     user += "Question: "
     user += question
     return [
