@@ -363,6 +363,49 @@ def merge_aggregate(draft: str, reply: str) -> str:
     return draft.rstrip() + "\n\n" + "\n".join(prose)
 
 
+def citation_numbers(text: str) -> list[int]:
+    """The ``[n]`` / ``[n, m]`` citation numbers in ``text``, in first-mention order — the
+    marker syntax ``extract_citations`` parses (mirrors ``citation_numbers`` in src/ask.rs)."""
+    out: list[int] = []
+    i = 0
+    while True:
+        open_ = text.find("[", i)
+        if open_ < 0:
+            break
+        close = text.find("]", open_ + 1)
+        if close < 0:
+            break
+        inner = text[open_ + 1 : close]
+        nums: list[int] = []
+        ok = True
+        for part in inner.split(","):
+            part = part.strip()
+            if not part.isdigit():
+                ok = False
+                break
+            nums.append(int(part))
+        if not ok:
+            i = open_ + 1
+            continue
+        for n in nums:
+            if n not in out:
+                out.append(n)
+        i = close + 1
+    return out
+
+
+def preserve_draft_citations(draft: str, reply: str) -> str:
+    """Re-attach the draft's ``[n]`` citations that a rewriting verify pass dropped (mirrors
+    ``preserve_draft_citations`` in ``src/ask.rs``): any draft citation number missing from
+    ``reply`` is appended as a trailing ``Also cited: [n] …`` line; a reply that keeps every
+    draft citation is returned unchanged."""
+    kept = citation_numbers(reply)
+    missing = [n for n in citation_numbers(draft) if n not in kept]
+    if not missing:
+        return reply
+    return reply + "\n\nAlso cited: " + " ".join(f"[{n}]" for n in missing)
+
+
 def question_clause_count(question: str) -> int:
     """Mirror of ``question_clause_count`` in ``src/ask.rs``: the number of interrogative-led
     question clauses (split on ``?``, ``;``, ``. ``, `` and `` and ``, ``; a clause counts when
@@ -564,8 +607,9 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     ) or (VERIFY_PROMPTS[args.verify] if args.verify else None)
     # The verify mode recorded in meta.json: off / additive / supplement / aggregate, or
     # "custom" for a --verify-prompt-file without --verify.
+    # A --verify-prompt-file overrides the named variant's prompt, so the mode is "custom".
     verify_mode = (
-        args.verify if args.verify else ("custom" if args.verify_prompt_file is not None else "off")
+        "custom" if args.verify_prompt_file is not None else (args.verify if args.verify else "off")
     )
     backoff = parse_backoff(args.retry_backoff)
     snap, snap_info = build_snapshot(args, questions)
@@ -683,7 +727,9 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         elif args.verify == "aggregate":
                             raw_final = merge_aggregate(draft_body, vres.text)
                         else:
-                            raw_final = vres.text
+                            # additive / strict rewrite the draft: keep the draft's [n] citations
+                            # the rewrite dropped (mirrors src/ask.rs refine_additive_answer).
+                            raw_final = preserve_draft_citations(draft_body, vres.text)
                         latency_ms += vres.latency_ms
                         attempts += vres.attempts
                         finish = vres.finish_reason

@@ -494,16 +494,16 @@ def test_replay_with_additive_verify_replaces_the_draft(tmp_path: Path) -> None:
     out = tmp_path / "out"
     calls: list[str] = []
     user_calls: list[str] = []
+    draft = "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         calls.append(body["messages"][0]["content"])
         user_calls.append(body["messages"][1]["content"])
         if len(calls) == 1:
-            return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
-        return httpx.Response(
-            200, json=_chat_response("The limit is 10 MiB [1] and the cap is 50 MiB [2].")
-        )
+            return httpx.Response(200, json=_chat_response(draft))
+        # The additive rewrite drops the draft's [2] citation.
+        return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
 
     with respx.mock(assert_all_called=False) as mock:
         mock.post(ASK_URL).mock(side_effect=handler)
@@ -530,10 +530,11 @@ def test_replay_with_additive_verify_replaces_the_draft(tmp_path: Path) -> None:
     assert rc == 0
     assert len(calls) == 2
     assert calls[1] == prompts.VERIFY_ADDITIVE_PROMPT
-    assert user_calls[1] == user_calls[0] + "\n\nDraft answer:\nThe limit is 10 MiB [1].\n"
+    assert user_calls[1] == user_calls[0] + "\n\nDraft answer:\n" + draft + "\n"
     answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
-    # The additive pass replaces the draft with the rewritten answer.
-    assert answer["answer"] == "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+    # The additive pass replaces the draft with the rewritten answer, and the draft's dropped
+    # [2] citation is re-attached (same as src/ask.rs refine_additive_answer).
+    assert answer["answer"] == "The limit is 10 MiB [1].\n\nAlso cited: [2]"
     assert answer["document_ids"] == ["dsid_a", "dsid_b"]
     replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
     assert replay["verify"] is True
@@ -541,6 +542,70 @@ def test_replay_with_additive_verify_replaces_the_draft(tmp_path: Path) -> None:
     meta = json.loads((out / "meta.json").read_text())
     assert meta["verify"] is True
     assert meta["verify_mode"] == "additive"
+
+
+def test_preserve_draft_citations_mirrors_the_server() -> None:
+    assert replay_answer.citation_numbers("a [1] b [2, 5] c [1] [x] [3]") == [1, 2, 5, 3]
+    assert replay_answer.citation_numbers("no markers") == []
+    draft = "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+    assert (
+        replay_answer.preserve_draft_citations(
+            draft, "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+        )
+        == "The limit is 10 MiB [1] and the cap is 50 MiB [2]."
+    )
+    assert (
+        replay_answer.preserve_draft_citations(draft, "The limit is 10 MiB [1].")
+        == "The limit is 10 MiB [1].\n\nAlso cited: [2]"
+    )
+    assert (
+        replay_answer.preserve_draft_citations(draft, "The limit is 10 MiB [1] and the cap [7].")
+        == "The limit is 10 MiB [1] and the cap [7].\n\nAlso cited: [2]"
+    )
+
+
+def test_replay_verify_prompt_file_records_custom_mode(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"),))])
+    prompt_file = tmp_path / "verify_prompt.txt"
+    prompt_file.write_text("Custom verify prompt.", encoding="utf-8")
+    out = tmp_path / "out"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "additive",
+                "--verify-prompt-file",
+                str(prompt_file),
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify"] is True
+    assert replay["verify_mode"] == "custom"
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["verify"] is True
+    assert meta["verify_mode"] == "custom"
 
 
 def test_replay_without_verify_records_off(tmp_path: Path) -> None:

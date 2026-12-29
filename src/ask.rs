@@ -1448,8 +1448,10 @@ pub(crate) async fn refine_aggregate_answer_with_timeout(
     }
     if reply_has_aggregate_correction(&reply) {
         // The correction replaced the draft, so the draft's Short answer span (which stated the
-        // old count or winner) is not re-attached.
-        return merged;
+        // old count or winner) is not re-attached. The draft's [n] citations that the corrected
+        // answer does not repeat are re-attached, so the correction does not drop a document
+        // from `finish_ask`'s citation list (cited-docs-only recall).
+        return preserve_draft_citations(&body, &merged);
     }
     match span {
         Some(span) => format!("{merged}\nShort answer: {span}"),
@@ -3179,7 +3181,9 @@ mod tests {
         assert!(out.starts_with("The limit is 10 MiB [1]."));
         assert!(out.contains("Additional details from the sources:"));
         assert!(out.contains("- The total limit is 50 MiB [2]."));
-        assert!(out.ends_with("Short answer: 10 MiB [1]"));
+        // `split_short_answer` strips citation markers from the span, so the re-attached line
+        // carries the cleaned span (no [1]).
+        assert!(out.ends_with("Short answer: 10 MiB"));
         // A NONE reply keeps the draft verbatim (including its Short answer line).
         let none = fake_chat(Ok("NONE"), false);
         let kept = refine_supplement_answer(&none, "q", draft, "[1] doc", 512).await;
@@ -3276,6 +3280,29 @@ mod tests {
         let led = refine_aggregate_answer(&unavailable, "q", draft, "[1] doc", 512).await;
         assert!(led.starts_with("Unavailable: the sources do not state the rate.\n\n"));
         assert!(led.ends_with("Short answer: Platform"));
+        // A correction that omits a draft [n] re-attaches it (the citation list keeps the draft's
+        // document: cited-docs-only recall).
+        let draft_two = "The Platform team has 15 items [1] and 16 follow-ups [2].";
+        let partial = fake_chat(Ok("Aggregate: 16 items for Platform [1]."), false);
+        let corrected = refine_aggregate_answer(&partial, "q", draft_two, "[1] doc", 512).await;
+        assert_eq!(
+            corrected,
+            "Aggregate: 16 items for Platform [1].\n\nAlso cited: [2]"
+        );
+        let doc = |n: usize| AskDocument {
+            number: n,
+            document_id: Uuid::now_v7(),
+            store_path: Vec::new(),
+            layer: Layer::Tenant,
+            pack: None,
+            source: String::new(),
+            title: Some(format!("doc {n}")),
+            page_start: None,
+            page_end: None,
+            chunk_ids: vec![Uuid::now_v7()],
+        };
+        let documents = vec![doc(1), doc(2)];
+        assert_eq!(extract_citations(&corrected, &documents).len(), 2);
         let err = fake_chat(Err("retryable: status 503"), false);
         assert_eq!(
             refine_aggregate_answer(&err, "q", draft, "[1] doc", 512).await,
