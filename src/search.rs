@@ -2428,7 +2428,7 @@ fn nearest_texts_joined(rep_ce: &str, texts: &[String]) -> String {
     let mut extra: Vec<&str> = Vec::new();
     for t in texts {
         let t = t.as_str();
-        if t.trim().is_empty() || rep_ce.ends_with(t) || extra.iter().any(|e| *e == t) {
+        if t.trim().is_empty() || rep_ce.ends_with(t) || extra.contains(&t) {
             continue;
         }
         extra.push(t);
@@ -2443,6 +2443,7 @@ fn nearest_texts_joined(rep_ce: &str, texts: &[String]) -> String {
 /// With `rich_floor` (`STRATA_LLM_RERANK_CE_RICH_FLOOR`) the top `2 * max_pick` documents are
 /// also scored on the representative-chunk passage alone and keep the higher score. A mismatched
 /// score count is an error (the caller falls back to the LLM ordering call).
+#[allow(clippy::too_many_arguments)]
 async fn ce_rank_docs(
     inf: &InferenceHandle,
     question: &str,
@@ -4592,17 +4593,36 @@ mod llm_snippet_tests {
 
     #[test]
     fn screen_batches_splits_pairs_into_batches_and_merge_picks_dedups() {
-        let pairs: Vec<(Uuid, String)> = (1u128..=5).map(|n| (id(n), format!("doc {n}"))).collect();
+        let pairs: Vec<(Uuid, String)> = (1u128..=5)
+            .map(|n| (Uuid::from_u128(n), format!("doc {n}")))
+            .collect();
         let batches = screen_batches(&pairs, 2);
         assert_eq!(batches.len(), 3);
         assert_eq!(batches[0].len(), 2);
         assert_eq!(batches[2].len(), 1);
-        assert_eq!(batches[0][0].0, id(1));
+        assert_eq!(batches[0][0].0, Uuid::from_u128(1));
         assert!(screen_batches(&pairs, 0).is_empty());
 
-        let mut picked: Vec<Uuid> = vec![id(4), id(3)];
-        merge_picks(&mut picked, &[id(3), id(1), id(4), id(2), id(2)]);
-        assert_eq!(picked, vec![id(4), id(3), id(1), id(2)]);
+        let mut picked: Vec<Uuid> = vec![Uuid::from_u128(4), Uuid::from_u128(3)];
+        merge_picks(
+            &mut picked,
+            &[
+                Uuid::from_u128(3),
+                Uuid::from_u128(1),
+                Uuid::from_u128(4),
+                Uuid::from_u128(2),
+                Uuid::from_u128(2),
+            ],
+        );
+        assert_eq!(
+            picked,
+            vec![
+                Uuid::from_u128(4),
+                Uuid::from_u128(3),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2)
+            ]
+        );
     }
 
     #[test]
