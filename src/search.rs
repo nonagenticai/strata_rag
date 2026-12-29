@@ -782,9 +782,6 @@ pub struct SearchTimings {
     /// Screening batches (LLM screen or CE screen / deep band) that still failed after their
     /// bounded retry; their picks/scores fell back to ordering last. Additive diagnostic counter.
     pub screen_failed_batches: u32,
-    /// Query-time graph augmentation wall time (`QueryRequest::graph` /
-    /// `STRATA_GRAPH_AUGMENT`); 0 when the stage did not run. Additive field.
-    pub graph: u64,
 }
 
 pub(crate) fn elapsed_ms(t: Instant) -> u64 {
@@ -1382,7 +1379,6 @@ pub async fn search_groups_ef_with_pool(
                 rerank: 0,
                 passes,
                 screen_failed_batches: 0,
-                graph: 0,
             },
             group_searches,
         ));
@@ -1397,6 +1393,9 @@ pub async fn search_groups_ef_with_pool(
     // The CE screen's own scores/passages for `STRATA_LLM_RERANK_SCREEN_DIRECT` (empty when the
     // flag is off, so the final CE scores every document exactly as before).
     let mut screened_reuse: ScreenScores = ScreenScores::default();
+    // True when the CE screen ran, succeeded on every batch and may be taken directly as the
+    // final CE selection (`screen_direct_eligible`); false on every other path.
+    let mut screen_direct_selection = false;
     // The screen's own body text (the nearest chunk when `screen_dense_chunk` is on) per
     // screened document, so the final CE passage matches the screen passage.
     let mut screen_bodies: HashMap<Uuid, String> = HashMap::new();
@@ -1561,50 +1560,70 @@ pub async fn search_groups_ef_with_pool(
                 ));
             }
             screen_bodies = bodies;
+            let screen_result = rerank_screen(inf, q_text, &passages).await;
+            let screen_all_failed = screen_result.all_failed();
             let ScreenRerank {
                 scores: screen_scores,
                 failed_batches: screen_failed,
-            } = rerank_screen(inf, q_text, &passages).await;
+                total_batches: screen_total,
+            } = screen_result;
             screen_failed_batches = screen_failed_batches.saturating_add(screen_failed);
-            let screen_score_count = screen_scores.len();
-            let screened: Vec<Uuid> = if screen_score_count == ids.len() {
-                let mut ranked: Vec<(Uuid, f32)> = ids.iter().copied().zip(screen_scores).collect();
-                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                // Diagnostic (RUST_LOG=strata::selector=debug): the full screened ranking
-                // with scores, in 100-document parts so one log line stays small. A missed
-                // document can then be traced to the screen order (absent from the ranking)
-                // or to its CE rank (present, ranked below the shortlist cut).
-                let parts = ranked.len().div_ceil(100);
-                for (part, chunk) in ranked.chunks(100).enumerate() {
-                    let line: Vec<String> =
-                        chunk.iter().map(|(id, s)| format!("{id}:{s:.4}")).collect();
-                    tracing::debug!(
-                        target: "strata::selector",
-                        question = %q_text,
-                        part,
-                        parts,
-                        ranked = %line.join(","),
-                        "cross-encoder screen ranked"
-                    );
-                }
-                if screen.screen_direct {
-                    for (id, score) in &ranked {
-                        screened_reuse.scores.insert(*id, *score);
+            let screened: Vec<Uuid> = match screen_ranked_order(
+                &ids,
+                &screen_scores,
+                screen_failed,
+                screen_total,
+            ) {
+                Some(ranked) => {
+                    // Diagnostic (RUST_LOG=strata::selector=debug): the full screened ranking
+                    // with scores, in 100-document parts so one log line stays small. A missed
+                    // document can then be traced to the screen order (absent from the ranking)
+                    // or to its CE rank (present, ranked below the shortlist cut).
+                    let parts = ranked.len().div_ceil(100);
+                    for (part, chunk) in ranked.chunks(100).enumerate() {
+                        let line: Vec<String> = chunk
+                            .iter()
+                            .map(|(id, s, _)| format!("{id}:{s:.4}"))
+                            .collect();
+                        tracing::debug!(
+                            target: "strata::selector",
+                            question = %q_text,
+                            part,
+                            parts,
+                            ranked = %line.join(","),
+                            "cross-encoder screen ranked"
+                        );
                     }
-                    for (i, id) in ids.iter().enumerate() {
-                        if let Some(passage) = passages.get(i) {
-                            screened_reuse.passages.insert(*id, passage.clone());
+                    if screen.screen_direct {
+                        // Cache only real screen scores: a failed batch's `f32::MIN`
+                        // placeholder must never be reused as a final CE score.
+                        for (id, score, pos) in &ranked {
+                            if *score > f32::MIN {
+                                screened_reuse.scores.insert(*id, *score);
+                                if let Some(passage) = passages.get(*pos) {
+                                    screened_reuse.passages.insert(*id, passage.clone());
+                                }
+                            }
                         }
                     }
+                    ranked.into_iter().map(|(id, _, _)| id).collect()
                 }
-                ranked.into_iter().map(|(id, _)| id).collect()
-            } else {
-                tracing::warn!(
-                    got = screen_score_count,
-                    want = ids.len(),
-                    "cross-encoder screen returned a mismatched score count; using the retrieval-order shortlist"
-                );
-                Vec::new()
+                None => {
+                    if screen_all_failed {
+                        tracing::warn!(
+                            failed_batches = screen_failed,
+                            total_batches = screen_total,
+                            "cross-encoder screen failed on every batch; using the retrieval-order shortlist"
+                        );
+                    } else {
+                        tracing::warn!(
+                            got = screen_scores.len(),
+                            want = ids.len(),
+                            "cross-encoder screen returned a mismatched score count; using the retrieval-order shortlist"
+                        );
+                    }
+                    Vec::new()
+                }
             };
             // The rank-major list head and the LLM screen picks are computed whether or not the
             // CE screen succeeded: a failed or empty CE screen must not disable the LLM screen
@@ -1674,11 +1693,14 @@ pub async fn search_groups_ef_with_pool(
                 };
                 // `STRATA_LLM_RERANK_SCREEN_DIRECT`: with identical screen/final passages the
                 // final selection reads the screen's full order directly; the deep band (a
-                // different, short passage) is not needed. `screen_direct_order` unions the
-                // screen ranking with the rank-major head so head documents are not lost.
-                let direct = screen.screen_direct
-                    && screen.llm_final_ce
-                    && screen_passage_matches_final_ce(&screen);
+                // different, short passage) is not needed. `screen_direct_eligible` requires the
+                // screen to have run and succeeded on every batch, `llm_final_ce` without
+                // `llm_skip_final`, and a non-empty screened order — with `SCREEN_DOCS=0` or a
+                // failed screen the normal path must run instead. `screen_direct_order` unions
+                // the screen ranking with the rank-major head so head documents are not lost.
+                let direct =
+                    screen_direct_eligible(&screen, screen_failed, !screened_order.is_empty());
+                screen_direct_selection = direct;
                 let deep_picks: Vec<Uuid> = {
                     let band: &[Uuid] = if direct {
                         &[]
@@ -1740,33 +1762,41 @@ pub async fn search_groups_ef_with_pool(
                         let ScreenRerank {
                             scores: deep_scores,
                             failed_batches: deep_failed,
+                            total_batches: deep_total,
                         } = rerank_screen(inf, q_text, &d_passages).await;
                         screen_failed_batches = screen_failed_batches.saturating_add(deep_failed);
-                        let deep_score_count = deep_scores.len();
-                        if deep_score_count == d_ids.len() {
-                            let mut ranked: Vec<(Uuid, f32)> =
-                                d_ids.iter().copied().zip(deep_scores).collect();
-                            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                            let picks: Vec<Uuid> = ranked
-                                .into_iter()
-                                .take(deep_keep)
-                                .map(|(id, _)| id)
-                                .collect();
-                            tracing::debug!(
-                                target: "strata::selector",
-                                question = %q_text,
-                                band = d_ids.len(),
-                                picks = picks.len(),
-                                "cross-encoder deep screen"
-                            );
-                            picks
-                        } else {
-                            tracing::warn!(
-                                got = deep_score_count,
-                                want = d_ids.len(),
-                                "cross-encoder deep screen returned a mismatched score count; skipping the deep band"
-                            );
-                            Vec::new()
+                        match screen_ranked_order(&d_ids, &deep_scores, deep_failed, deep_total) {
+                            Some(ranked) => {
+                                let picks: Vec<Uuid> = ranked
+                                    .into_iter()
+                                    .take(deep_keep)
+                                    .map(|(id, _, _)| id)
+                                    .collect();
+                                tracing::debug!(
+                                    target: "strata::selector",
+                                    question = %q_text,
+                                    band = d_ids.len(),
+                                    picks = picks.len(),
+                                    "cross-encoder deep screen"
+                                );
+                                picks
+                            }
+                            None => {
+                                if deep_total > 0 && deep_failed >= deep_total {
+                                    tracing::warn!(
+                                        failed_batches = deep_failed,
+                                        total_batches = deep_total,
+                                        "cross-encoder deep screen failed on every batch; skipping the deep band"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        got = deep_scores.len(),
+                                        want = d_ids.len(),
+                                        "cross-encoder deep screen returned a mismatched score count; skipping the deep band"
+                                    );
+                                }
+                                Vec::new()
+                            }
                         }
                     }
                 };
@@ -1793,11 +1823,9 @@ pub async fn search_groups_ef_with_pool(
                     screen.head_docs,
                 );
                 if direct {
-                    screen_direct_order(
-                        &screened_order,
-                        &head,
-                        ce_window.saturating_add(screen.head_docs),
-                    )
+                    // Same total ceiling as the non-direct shortlist (`SCREEN_MAX_DOCS`), so the
+                    // direct path cannot return more documents than the normal union.
+                    screen_direct_order(&screened_order, &head, SCREEN_MAX_DOCS)
                 } else {
                     screened_shortlist_or_union(
                         &screened_order,
@@ -1992,6 +2020,7 @@ pub async fn search_groups_ef_with_pool(
             &final_prompt,
             &strict_prompt,
             screen,
+            screen_direct_selection,
             rerank_concurrency,
             &screened_reuse,
             &mut screen_failed_batches,
@@ -2299,7 +2328,6 @@ pub async fn search_groups_ef_with_pool(
             rerank: elapsed_ms(t_rerank),
             passes,
             screen_failed_batches,
-            graph: 0,
         },
         group_searches,
     ))
@@ -2812,6 +2840,57 @@ fn screen_passage_matches_final_ce(screen: &ScreenOpts) -> bool {
         && !LLM_RERANK_CE_DENSE_CHUNK
 }
 
+/// True when the screen's order may be taken directly as the final CE selection
+/// (`STRATA_LLM_RERANK_SCREEN_DIRECT`): the screen must actually have run (`screen.docs > 0` and
+/// a non-empty screened shortlist), every screen batch must have succeeded (`failed_batches ==
+/// 0`), the final selection must be the cross-encoder (`llm_final_ce`, not `llm_skip_final`,
+/// which returns the shortlist ids for the caller's chunk rerank) and the screen and final CE
+/// passages must be byte-identical (`screen_passage_matches_final_ce`). Without all of these the
+/// direct path would return retrieval-order documents with no CE or LLM ordering at all.
+fn screen_direct_eligible(
+    screen: &ScreenOpts,
+    failed_batches: u32,
+    screened_non_empty: bool,
+) -> bool {
+    screen.screen_direct
+        && screen.llm_final_ce
+        && !screen.llm_skip_final
+        && screen.docs > 0
+        && screen.shortlist_docs > 0
+        && screened_non_empty
+        && failed_batches == 0
+        && screen_passage_matches_final_ce(screen)
+}
+
+/// The screen's ranked order from its scores: `(doc_id, score, input_index)` best first. `None`
+/// when the screen is unusable — every batch failed after its retry (`total_batches > 0` and
+/// `failed_batches >= total_batches`) or the score count does not match `ids` — so the caller
+/// takes the retrieval-order shortlist fallback instead of ranking `f32::MIN` placeholders by
+/// UUID. The sort is stable on the score alone: equal scores (including failed-batch documents at
+/// `f32::MIN`) keep their input (retrieval) order.
+fn screen_ranked_order(
+    ids: &[Uuid],
+    scores: &[f32],
+    failed_batches: u32,
+    total_batches: u32,
+) -> Option<Vec<(Uuid, f32, usize)>> {
+    if total_batches > 0 && failed_batches >= total_batches {
+        return None;
+    }
+    if scores.len() != ids.len() {
+        return None;
+    }
+    let mut ranked: Vec<(Uuid, f32, usize)> = ids
+        .iter()
+        .copied()
+        .zip(scores.iter().copied())
+        .enumerate()
+        .map(|(i, (id, score))| (id, score, i))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Some(ranked)
+}
+
 /// The CE screen window: `screen_docs`, widened when a deployment configures
 /// `STRATA_LLM_RERANK_ORIG_DENSE_DOCS` so the rank-major head, the original-dense head and one
 /// variant dense head all fit and a configured knob is never silently truncated by the window.
@@ -2883,7 +2962,13 @@ fn screen_score_reuse(entries: &[(Uuid, String)], screen: &ScreenScores) -> Vec<
         .iter()
         .map(|(id, passage)| {
             if screen.passages.get(id).is_some_and(|p| p == passage) {
-                screen.scores.get(id).copied()
+                // `f32::MIN` is the failed-batch placeholder, never a real CE score: it must not
+                // be reused as a final CE score.
+                screen
+                    .scores
+                    .get(id)
+                    .copied()
+                    .filter(|score| *score > f32::MIN)
             } else {
                 None
             }
@@ -3431,15 +3516,23 @@ async fn llm_screen_picks(
             )
         }))
         .await;
+        // Keep each batch's picks in batch order: a batch retried successfully after a sibling
+        // failed is merged at its own position, not after the later batches of the same wave
+        // (screening order is the documented pick order, relevant when the `llm_final_docs` cap
+        // cuts the picks).
+        let mut outcomes: Vec<Option<Vec<Uuid>>> = Vec::with_capacity(wave.len());
+        let mut retry_indices: Vec<usize> = Vec::new();
         let mut retry: Vec<&[(Uuid, String)]> = Vec::new();
-        for (batch, result) in wave.iter().zip(results) {
+        for (i, (batch, result)) in wave.iter().zip(results).enumerate() {
             match result {
-                Ok(ids) => merge_picks(&mut picked, &ids),
+                Ok(ids) => outcomes.push(Some(ids)),
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
                         "llm rerank screening batch failed; retrying it once"
                     );
+                    outcomes.push(None);
+                    retry_indices.push(i);
                     retry.push(*batch);
                 }
             }
@@ -3456,9 +3549,9 @@ async fn llm_screen_picks(
                 )
             }))
             .await;
-            for result in retried {
+            for (i, result) in retry_indices.into_iter().zip(retried) {
                 match result {
-                    Ok(ids) => merge_picks(&mut picked, &ids),
+                    Ok(ids) => outcomes[i] = Some(ids),
                     Err(err) => {
                         *failed_batches = (*failed_batches).saturating_add(1);
                         tracing::warn!(
@@ -3469,6 +3562,9 @@ async fn llm_screen_picks(
                     }
                 }
             }
+        }
+        for ids in outcomes.into_iter().flatten() {
+            merge_picks(&mut picked, &ids);
         }
     }
     picked
@@ -3519,10 +3615,13 @@ async fn llm_final_ordering(
 /// then the union of the picks is ordered by a final call over the longer excerpts. With
 /// `screen.llm_final_ce` the final ordering is a cross-encoder ranking of the same shortlist
 /// (`ce_rank_shortlist`) instead of the LLM call; a failed cross-encoder call falls back to the
-/// LLM. `screen.llm_skip_final` is honoured on BOTH branches: the final ordering step is skipped
-/// and the shortlist ids (single-call branch) or screening picks (long-shortlist branch) are
-/// returned as-is for the caller's chunk rerank. `strict_prompt` retries only the final ordering
-/// call over the same document pairs (`llm_final_ordering`).
+/// LLM. `screen.llm_skip_final` is honoured FIRST on BOTH branches: the final ordering step is
+/// skipped and the shortlist ids (single-call branch) or screening picks (long-shortlist branch)
+/// are returned as-is for the caller's chunk rerank. `direct` (computed at the call site by
+/// [`screen_direct_eligible`]) means the CE screen ran, succeeded and scored the identical final
+/// passage, so its top documents are the final selection without a duplicate CE pass; when false
+/// the normal selection path runs. `strict_prompt` retries only the final ordering call over the
+/// same document pairs (`llm_final_ordering`).
 #[allow(clippy::too_many_arguments)]
 async fn llm_select_shortlist(
     inf: &InferenceHandle,
@@ -3535,6 +3634,7 @@ async fn llm_select_shortlist(
     prompt: &str,
     strict_prompt: &str,
     screen: ScreenOpts,
+    direct: bool,
     rerank_concurrency: usize,
     screen_scores: &ScreenScores,
     failed_batches: &mut u32,
@@ -3555,20 +3655,23 @@ async fn llm_select_shortlist(
     } else {
         screen.llm_final_docs
     };
-    // `STRATA_LLM_RERANK_SCREEN_DIRECT`: when the screen and final CE passages are identical the
-    // screen's full document order IS the final ranking; take its top documents directly instead
-    // of paying a duplicate CE pass over the shortlist.
-    if screen.screen_direct && screen.llm_final_ce && screen_passage_matches_final_ce(&screen) {
-        return Ok(docs.iter().take(max_pick).map(|d| d.doc_id).collect());
-    }
-    // `STRATA_LLM_RERANK_SKIP_FINAL` on the single-call branch (shortlist <= batch_docs): skip
-    // the final ordering step and return the shortlist ids as-is for the caller's chunk rerank
-    // (the long-shortlist branch below already honoured it).
+    // `STRATA_LLM_RERANK_SKIP_FINAL`: honoured FIRST on both branches. A shortlist within one
+    // screening batch returns its ids as-is for the caller's chunk rerank; a longer shortlist
+    // screens the batches and returns the screening picks (below), never a CE or LLM ordering
+    // call.
     if screen.llm_skip_final && docs.len() <= batch_docs {
         return Ok(docs.iter().map(|d| d.doc_id).collect());
     }
+    // `STRATA_LLM_RERANK_SCREEN_DIRECT`: when the call site confirmed the CE screen ran to
+    // completion on the byte-identical final passage, the screen's full document order IS the
+    // final ranking; take its top documents directly instead of paying a duplicate CE pass over
+    // the shortlist. `direct` already requires `llm_final_ce`, `!llm_skip_final`, `docs > 0`, a
+    // non-empty screened order and zero failed screen batches.
+    if direct {
+        return Ok(docs.iter().take(max_pick).map(|d| d.doc_id).collect());
+    }
     let mut ce_failed = false;
-    if screen.llm_final_ce {
+    if screen.llm_final_ce && !screen.llm_skip_final {
         let ids: Vec<Uuid> = docs.iter().map(|d| d.doc_id).collect();
         match ce_rank_shortlist(
             inf,
@@ -4888,22 +4991,35 @@ pub(crate) async fn rerank_batched(
 }
 
 /// The screening rerank result: one score per passage in input order (`f32::MIN` for a passage
-/// whose batch failed after its retry) plus the count of failed batches.
+/// whose batch failed after its retry), the count of failed batches and the total batches run.
 struct ScreenRerank {
     scores: Vec<f32>,
     failed_batches: u32,
+    total_batches: u32,
+}
+
+impl ScreenRerank {
+    /// True when every screening batch failed after its retry: the result carries no usable
+    /// ranking and the caller must fall back to the retrieval-order shortlist.
+    fn all_failed(&self) -> bool {
+        self.total_batches > 0 && self.failed_batches >= self.total_batches
+    }
 }
 
 /// Scores the candidate-document screening passages: sequential provider calls of at most
 /// [`SCREEN_BATCH_SIZE`] passages (input order preserved). A local rerank service serialises
 /// concurrent calls and is 2–5× slower with 4–8 in flight, so one batch at a time keeps it at
-/// full throughput. Each batch is retried once; a batch that still fails is not fatal: its
-/// documents receive `f32::MIN` (so they rank after every scored document, in retrieval order)
-/// and count in `failed_batches` — a partial screen is never thrown away.
+/// full throughput. Each batch is retried once; a partial failure is not fatal: the failed
+/// batch's documents receive `f32::MIN` (so they rank after every scored document, in retrieval
+/// order) and count in `failed_batches` — a partial screen is never thrown away. When EVERY
+/// batch fails the caller checks [`ScreenRerank::all_failed`] and takes the retrieval-order
+/// fallback instead of treating the `f32::MIN` placeholders as scores.
 async fn rerank_screen(inf: &InferenceHandle, query: &str, passages: &[String]) -> ScreenRerank {
     let mut scores = Vec::with_capacity(passages.len());
     let mut failed_batches = 0u32;
+    let mut total_batches = 0u32;
     for batch in passages.chunks(SCREEN_BATCH_SIZE) {
+        total_batches = total_batches.saturating_add(1);
         match rerank_one_batch(inf, query, batch).await {
             Ok(part) => scores.extend(part),
             Err(err) => {
@@ -4911,6 +5027,7 @@ async fn rerank_screen(inf: &InferenceHandle, query: &str, passages: &[String]) 
                 tracing::warn!(
                     error = %err,
                     failed_batches,
+                    total_batches,
                     "cross-encoder screen batch failed after retry; ranking its documents last"
                 );
                 scores.extend(std::iter::repeat_n(f32::MIN, batch.len()));
@@ -4920,6 +5037,7 @@ async fn rerank_screen(inf: &InferenceHandle, query: &str, passages: &[String]) 
     ScreenRerank {
         scores,
         failed_batches,
+        total_batches,
     }
 }
 
@@ -6172,22 +6290,108 @@ mod llm_snippet_tests {
     }
 
     #[test]
+    fn screen_direct_eligible_requires_a_completed_screen() {
+        let base = ScreenOpts {
+            docs: 1500,
+            shortlist_docs: 1500,
+            screen_direct: true,
+            llm_final_ce: true,
+            ..ScreenOpts::OFF
+        };
+        assert!(screen_direct_eligible(&base, 0, true));
+        // `STRATA_LLM_RERANK_SCREEN_DOCS=0` (default): no screen ran -> not direct.
+        assert!(!screen_direct_eligible(
+            &ScreenOpts { docs: 0, ..base },
+            0,
+            true
+        ));
+        assert!(!screen_direct_eligible(
+            &ScreenOpts {
+                shortlist_docs: 0,
+                ..base
+            },
+            0,
+            true
+        ));
+        // A failed screen batch, an empty screened order, no final CE, skip_final or a differing
+        // passage all disable the direct path.
+        assert!(!screen_direct_eligible(&base, 1, true));
+        assert!(!screen_direct_eligible(&base, 0, false));
+        assert!(!screen_direct_eligible(
+            &ScreenOpts {
+                llm_final_ce: false,
+                ..base
+            },
+            0,
+            true
+        ));
+        assert!(!screen_direct_eligible(
+            &ScreenOpts {
+                llm_skip_final: true,
+                ..base
+            },
+            0,
+            true
+        ));
+        assert!(!screen_direct_eligible(
+            &ScreenOpts {
+                screen_dense_chunk: true,
+                ..base
+            },
+            0,
+            true
+        ));
+        assert!(!screen_direct_eligible(
+            &ScreenOpts {
+                screen_direct: false,
+                ..base
+            },
+            0,
+            true
+        ));
+    }
+
+    #[test]
+    fn screen_ranked_order_rejects_total_failure_and_keeps_input_order_on_ties() {
+        // All batches failed: no usable ranking (caller takes the retrieval-order fallback).
+        assert!(screen_ranked_order(&[id(1), id(2)], &[f32::MIN, f32::MIN], 1, 1).is_none());
+        // Score-count mismatch: no ranking.
+        assert!(screen_ranked_order(&[id(1), id(2)], &[0.5], 0, 1).is_none());
+        // Equal scores keep the input (retrieval) order, not the UUID order.
+        let ranked = screen_ranked_order(&[id(3), id(1), id(2)], &[0.5, 0.5, 0.9], 0, 1).unwrap();
+        let order: Vec<Uuid> = ranked.iter().map(|(doc, _, _)| *doc).collect();
+        assert_eq!(order, vec![id(2), id(3), id(1)]);
+        // A partial failure ranks the failed batch's documents last in input order.
+        let ranked =
+            screen_ranked_order(&[id(3), id(1), id(2)], &[f32::MIN, 0.4, f32::MIN], 1, 2).unwrap();
+        let order: Vec<Uuid> = ranked.iter().map(|(doc, _, _)| *doc).collect();
+        assert_eq!(order, vec![id(1), id(3), id(2)]);
+        // Single-batch screen is not "all failed" when its batch succeeded.
+        assert!(screen_ranked_order(&[id(1)], &[0.5], 0, 1).is_some());
+        assert!(screen_ranked_order(&[], &[], 0, 0).is_some());
+    }
+
+    #[test]
     fn screen_score_reuse_only_reuses_byte_identical_passages() {
         let mut screen = ScreenScores::default();
         screen.scores.insert(id(1), 0.9);
         screen.scores.insert(id(2), 0.4);
+        screen.scores.insert(id(4), f32::MIN);
         screen.passages.insert(id(1), "t\nsame".to_string());
         screen.passages.insert(id(2), "t\nscreen".to_string());
+        screen.passages.insert(id(4), "t\nsame".to_string());
         let entries = vec![
             (id(1), "t\nsame".to_string()),
             (id(2), "t\nfinal".to_string()),
             (id(3), "t\nunscreened".to_string()),
+            (id(4), "t\nsame".to_string()),
         ];
         let reuse = screen_score_reuse(&entries, &screen);
-        assert_eq!(reuse, vec![Some(0.9), None, None]);
+        // The `f32::MIN` failed-batch sentinel is never reused as a final CE score.
+        assert_eq!(reuse, vec![Some(0.9), None, None, None]);
         // An empty ScreenScores (flag off) never reuses a score.
         let none = screen_score_reuse(&entries, &ScreenScores::default());
-        assert_eq!(none, vec![None, None, None]);
+        assert_eq!(none, vec![None, None, None, None]);
     }
 
     #[test]
@@ -6447,6 +6651,39 @@ mod llm_snippet_tests {
                     Ok(reply)
                 }
             })
+        }
+
+        fn complete_stream<'a>(
+            &'a self,
+            messages: &'a [ChatMessage],
+            max_tokens: u32,
+            routed: Option<&'a crate::clients::chat::RouterIdentity>,
+            _on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            self.complete(messages, max_tokens, routed)
+        }
+
+        fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A chat stub that always returns `reply` and counts completed calls.
+    struct ReplyChat {
+        reply: String,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::inference::Chat for ReplyChat {
+        fn complete<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reply = self.reply.clone();
+            Box::pin(async move { Ok(reply) })
         }
 
         fn complete_stream<'a>(
@@ -6745,6 +6982,7 @@ mod llm_snippet_tests {
             "prompt",
             "strict",
             screen,
+            false,
             4,
             &ScreenScores::default(),
             &mut failed,
@@ -6752,6 +6990,175 @@ mod llm_snippet_tests {
         .await
         .expect("skip_final returns the shortlist ids as-is");
         assert_eq!(out, vec![id(1), id(2)]);
+    }
+
+    #[tokio::test]
+    async fn skip_final_long_shortlist_with_final_ce_skips_the_ce_and_returns_picks() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .expect("lazy pool");
+        // A reranker that fails if called: skip_final must not run the CE pass even with
+        // FINAL_CE=true and a long shortlist (> batch_docs).
+        struct FailingReranker;
+        impl crate::inference::Reranker for FailingReranker {
+            fn score(&mut self, _query: &str, _passages: &[String]) -> Result<Vec<f32>> {
+                Err(StrataError::GenerationUnavailable("must not rerank".into()))
+            }
+        }
+        // Two screening batches (docs 1,2 and doc 3); each reply picks its batch's first doc.
+        let chat = std::sync::Arc::new(ReplyChat {
+            reply: r#"{"docs":[1]}"#.to_string(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let inf = InferenceHandle::in_process(
+            Box::new(crate::inference::FakeEmbedder),
+            Box::new(FailingReranker),
+        )
+        .with_chat(chat.clone());
+        let docs = vec![
+            candidate(1, "A", "A\nrep"),
+            candidate(2, "B", "B\nrep"),
+            candidate(3, "C", "C\nrep"),
+        ];
+        let screen = ScreenOpts {
+            llm_skip_final: true,
+            llm_final_ce: true,
+            llm_batch_docs: 2,
+            llm_screen_concurrency: 1,
+            llm_screen_pick: 5,
+            ..ScreenOpts::OFF
+        };
+        let mut failed = 0u32;
+        let out = llm_select_shortlist(
+            &inf,
+            &pool,
+            Tenant::new(Uuid::from_u128(1)).unwrap().into(),
+            None,
+            "q",
+            &docs,
+            5,
+            "prompt",
+            "strict",
+            screen,
+            false,
+            4,
+            &ScreenScores::default(),
+            &mut failed,
+        )
+        .await
+        .expect("skip_final long shortlist returns the screening picks");
+        assert_eq!(out, vec![id(1), id(3)]);
+        assert_eq!(chat.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn screen_direct_with_screen_docs_zero_runs_the_normal_selection() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .expect("lazy pool");
+        // SCREEN_DOCS=0 with SCREEN_DIRECT=true and FINAL_CE=true: the screen never ran, so the
+        // normal path must run (the CE attempt fails here and falls back to the LLM ordering
+        // call, which returns doc 2). The buggy direct early return would have returned [1, 2]
+        // in retrieval order without any CE or LLM ordering.
+        let screen = ScreenOpts {
+            docs: 0,
+            shortlist_docs: 40,
+            screen_direct: true,
+            llm_final_ce: true,
+            llm_batch_docs: 10,
+            ..ScreenOpts::OFF
+        };
+        let direct = screen_direct_eligible(&screen, 0, true);
+        assert!(!direct, "SCREEN_DOCS=0 is never direct");
+        let chat = std::sync::Arc::new(ReplyChat {
+            reply: r#"{"docs":[2]}"#.to_string(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let inf = InferenceHandle::in_process(
+            Box::new(crate::inference::FakeEmbedder),
+            Box::new(MarkerReranker),
+        )
+        .with_chat(chat.clone());
+        let docs = vec![
+            candidate(1, "A", "A\nFAIL rep"),
+            candidate(2, "B", "B\nFAIL rep"),
+        ];
+        let mut failed = 0u32;
+        let out = llm_select_shortlist(
+            &inf,
+            &pool,
+            Tenant::new(Uuid::from_u128(1)).unwrap().into(),
+            None,
+            "q",
+            &docs,
+            2,
+            "prompt",
+            "strict",
+            screen,
+            direct,
+            4,
+            &ScreenScores::default(),
+            &mut failed,
+        )
+        .await
+        .expect("normal selection path");
+        assert_eq!(out, vec![id(2)]);
+        assert_eq!(
+            chat.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the LLM ordering call ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_selection_returns_the_screen_order_without_a_ce_call() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let screen = ScreenOpts {
+            docs: 10,
+            shortlist_docs: 10,
+            screen_direct: true,
+            llm_final_ce: true,
+            llm_batch_docs: 10,
+            ..ScreenOpts::OFF
+        };
+        assert!(screen_direct_eligible(&screen, 0, true));
+        struct FailingReranker;
+        impl crate::inference::Reranker for FailingReranker {
+            fn score(&mut self, _query: &str, _passages: &[String]) -> Result<Vec<f32>> {
+                Err(StrataError::GenerationUnavailable("must not rerank".into()))
+            }
+        }
+        let inf = InferenceHandle::in_process(
+            Box::new(crate::inference::FakeEmbedder),
+            Box::new(FailingReranker),
+        );
+        let docs = vec![
+            candidate(1, "A", "A\nrep"),
+            candidate(2, "B", "B\nrep"),
+            candidate(3, "C", "C\nrep"),
+        ];
+        let mut failed = 0u32;
+        let out = llm_select_shortlist(
+            &inf,
+            &pool,
+            Tenant::new(Uuid::from_u128(1)).unwrap().into(),
+            None,
+            "q",
+            &docs,
+            2,
+            "prompt",
+            "strict",
+            screen,
+            true,
+            4,
+            &ScreenScores::default(),
+            &mut failed,
+        )
+        .await
+        .expect("direct selection");
+        assert_eq!(out, vec![id(1), id(2)], "top_k of the screen order");
     }
 
     #[tokio::test]
@@ -6898,9 +7305,13 @@ mod llm_snippet_tests {
         let out = rerank_screen(&inf, "q", &passages).await;
         assert_eq!(out.scores, vec![0.5, 0.5]);
         assert_eq!(out.failed_batches, 0);
+        assert_eq!(out.total_batches, 1);
+        assert!(!out.all_failed());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-        // Permanent failure: the batch is retried once, then its documents get f32::MIN.
+        // Permanent failure: the batch is retried once, then its documents get f32::MIN. Every
+        // batch failed, which is reported explicitly so the caller takes the retrieval-order
+        // fallback instead of ranking f32::MIN placeholders.
         let inf = InferenceHandle::in_process(
             Box::new(crate::inference::FakeEmbedder),
             Box::new(FlakyReranker {
@@ -6911,6 +7322,8 @@ mod llm_snippet_tests {
         let out = rerank_screen(&inf, "q", &passages).await;
         assert_eq!(out.scores, vec![f32::MIN, f32::MIN]);
         assert_eq!(out.failed_batches, 1);
+        assert_eq!(out.total_batches, 1);
+        assert!(out.all_failed());
     }
 
     #[tokio::test]

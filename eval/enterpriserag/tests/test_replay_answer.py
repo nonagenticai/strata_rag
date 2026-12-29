@@ -95,6 +95,18 @@ def test_verify_prompts_match_the_server_source() -> None:
     assert aggregate == prompts.VERIFY_PROMPTS["aggregate"]
 
 
+def test_verify_max_tokens_mirrors_the_server_budget() -> None:
+    """Mirror of src/ask.rs verify_max_tokens: clamp(4096, MAX_ANSWER_TOKENS=8192)."""
+    assert replay_answer.MAX_ANSWER_TOKENS == 8192
+    assert replay_answer.VERIFY_MIN_TOKENS == 4096
+    assert replay_answer.verify_max_tokens(512) == 4096
+    assert replay_answer.verify_max_tokens(2048) == 4096
+    assert replay_answer.verify_max_tokens(4096) == 4096
+    assert replay_answer.verify_max_tokens(7000) == 7000
+    assert replay_answer.verify_max_tokens(8192) == 8192
+    assert replay_answer.verify_max_tokens(12000) == 8192
+
+
 def test_source_match_prompt_matches_the_server_source() -> None:
     """The server's source-match prompt equals the replay variant (strict JSON contract)."""
     literal = _extract_ask_rs_const("SOURCE_MATCH_PROMPT")
@@ -614,6 +626,153 @@ def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -
     meta = json.loads((out / "meta.json").read_text())
     assert meta["verify"] is True
     assert meta["verify_mode"] == "supplement"
+
+
+def test_replay_verify_floored_budget_rejects_truncation_and_keeps_finish(
+    tmp_path: Path,
+) -> None:
+    """A verify call uses max(4096, --max-tokens) <= 8192; a truncated verify keeps the draft;
+    the recorded finish_reason is the synthesis reply's, with the verify one stored separately."""
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    bodies: list[dict[str, object]] = []
+    draft = "The limit is 10 MiB [1]."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if len(bodies) == 1:
+            # Synthesis reply is truncated at the small --max-tokens (512).
+            return httpx.Response(200, json=_chat_response(draft, "length"))
+        return httpx.Response(
+            200, json=_chat_response("- The total limit is 50 MiB [2].", "length")
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "supplement",
+                "--max-tokens",
+                "512",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(bodies) == 2
+    assert bodies[0]["max_tokens"] == 512, "synthesis uses --max-tokens"
+    assert bodies[1]["max_tokens"] == 4096, "verify floors at 4096"
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"] == draft, "a truncated verify reply is not applied"
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["finish_reason"] == "length", "the synthesis finish_reason is preserved"
+    assert replay["verify_finish_reason"] == "length"
+    assert replay["verify_truncated"] is True
+
+
+def test_replay_verify_does_not_clobber_the_answer_finish_reason(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1].", "length"))
+        return httpx.Response(
+            200, json=_chat_response("- The total limit is 50 MiB [2].", "stop")
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "supplement",
+                "--max-tokens",
+                "9000",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["finish_reason"] == "length", (
+        "the verify reply's finish_reason is not recorded here"
+    )
+    assert replay["verify_finish_reason"] == "stop"
+    assert replay.get("verify_truncated") is None
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert "50 MiB" in answer["answer"], "a non-truncated verify reply is applied"
+
+    # An oversized --max-tokens is capped at MAX_ANSWER_TOKENS for the verify call.
+    bodies: list[int] = []
+
+    def capped(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body["max_tokens"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    out2 = tmp_path / "out2"
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=capped)
+        assert (
+            replay_answer.main(
+                [
+                    "--questions",
+                    str(questions),
+                    "--snapshot",
+                    str(snap_path),
+                    "--prompt",
+                    "v11",
+                    "--verify",
+                    "supplement",
+                    "--max-tokens",
+                    "9000",
+                    "--chat-url",
+                    CHAT_URL,
+                    "--token",
+                    "test-token",
+                    "--out",
+                    str(out2),
+                    "--concurrency",
+                    "1",
+                ]
+            )
+            == 0
+        )
+    assert bodies == [9000, 8192], bodies
 
 
 def test_replay_with_additive_verify_replaces_the_draft(tmp_path: Path) -> None:
@@ -1145,6 +1304,54 @@ def test_replay_source_match_rank_reorders_and_appends_match_lines(tmp_path: Pat
     assert replay["source_match_matched"] == [2]
     meta = json.loads((out / "meta.json").read_text())
     assert meta["source_match_mode"] == "rank"
+
+
+def test_replay_source_match_truncated_reply_is_rejected(tmp_path: Path) -> None:
+    """Mirrors match_sources_with_timeout in src/ask.rs: finish_reason=length discards the reply."""
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    synth_prompt: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(
+                200,
+                json=_chat_response('{"match":[2],"reason":"same entity"}', "length"),
+            )
+        synth_prompt.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "rank",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(synth_prompt) == 1
+    # Original order kept: Title A is still before Title B.
+    assert synth_prompt[0].index("Title A") < synth_prompt[0].index("Title B")
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["source_match_matched"] == []
+    assert replay["source_match_error"] == "truncated reply"
 
 
 def test_replay_source_match_select_caps_and_invalid_reply_falls_back(tmp_path: Path) -> None:
@@ -1723,9 +1930,11 @@ def test_replay_with_checklist_repair_sends_only_uncovered_sentences(
     out = tmp_path / "out"
     system_calls: list[str] = []
     user_calls: list[str] = []
+    token_budgets: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
+        token_budgets.append(body["max_tokens"])
         system_calls.append(body["messages"][0]["content"])
         user_calls.append(body["messages"][1]["content"])
         if len(system_calls) == 1:
@@ -1766,6 +1975,8 @@ def test_replay_with_checklist_repair_sends_only_uncovered_sentences(
         )
     assert rc == 0
     assert len(system_calls) == 2
+    assert token_budgets[0] == 2048, "synthesis uses the default --max-tokens"
+    assert token_budgets[1] == 4096, "checklist repair floors at 4096 tokens"
     assert system_calls[1] == prompts.VERIFY_CHECKLIST_PROMPT
     assert user_calls[1].startswith(
         f"Question: {question}\n\nDraft answer:\nThe request timeout is 45 seconds [1]."
@@ -1867,3 +2078,7 @@ def test_replay_checklist_repair_is_fail_soft(
         assert "checklist_error" in replay
     if finish == "length":
         assert replay.get("checklist_truncated") is True
+        assert replay["checklist_finish_reason"] == "length"
+    if status < 400:
+        assert replay["checklist_finish_reason"] == finish
+    assert replay["finish_reason"] == "stop", "the synthesis finish_reason is preserved"

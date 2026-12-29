@@ -78,36 +78,36 @@ fn pick_bridge_chunk(chunks: Vec<ChunkText>, terms: &HashSet<String>) -> Option<
     scored.into_iter().next().map(|(_, c)| c)
 }
 
-/// Merges reranked bridge rows into `results` without ever dropping a base result: a bridge row
-/// is accepted only when there is room below `top_k` (`results.len() < top_k`) or its CE score
-/// strictly beats the weakest (k-th) base score, so a lower-scoring bridge never displaces a base
-/// result. At most `bridge_cap` bridge rows are appended; the merged list is ordered by rerank
-/// score (stable, base results ahead on ties). Base results are never removed, so the returned
-/// list is the base results plus up to `bridge_cap` accepted bridge rows.
+/// Merges reranked bridge rows into `results` and returns at most `top_k` results without ever
+/// dropping a base result below the base count (unless the base alone exceeds `top_k`). Bridge
+/// rows only fill the room below `top_k` (`top_k.saturating_sub(results.len())`):
+///
+/// - when the base already fills `top_k` no bridge enters, even one scoring above the base;
+/// - when base rows carry no comparable rerank score the room rule alone decides — there is no
+///   `f32::MIN` threshold that would accept every bridge;
+/// - at most `bridge_cap` and at most `room` bridges are appended; the highest-scoring bridges
+///   win and the lowest-scoring bridge rows are dropped first.
+///
+/// The merged list is ordered by rerank score (stable, base results ahead on ties, rows without
+/// a rerank score below every reranked row).
 fn merge_bridge_results(
     results: Vec<QueryResult>,
     bridges: Vec<(QueryResult, f32)>,
     top_k: usize,
     bridge_cap: usize,
 ) -> Vec<QueryResult> {
-    if bridge_cap == 0 || bridges.is_empty() {
-        return results;
+    let room = top_k.saturating_sub(results.len());
+    let cap = bridge_cap.min(room);
+    if cap == 0 || bridges.is_empty() {
+        let mut out = results;
+        if out.len() > top_k {
+            out.truncate(top_k);
+        }
+        return out;
     }
-    let base_len = results.len();
-    let threshold = if base_len >= top_k && top_k > 0 {
-        results
-            .iter()
-            .map(|r| r.scores.rerank.unwrap_or(f32::MIN))
-            .fold(f32::INFINITY, f32::min)
-    } else {
-        f32::NEG_INFINITY
-    };
-    let mut accepted: Vec<(QueryResult, f32)> = bridges
-        .into_iter()
-        .filter(|(_, score)| *score > threshold)
-        .collect();
+    let mut accepted: Vec<(QueryResult, f32)> = bridges;
     accepted.sort_by(|a, b| b.1.total_cmp(&a.1));
-    accepted.truncate(bridge_cap);
+    accepted.truncate(cap);
     let mut merged = results;
     for (mut row, score) in accepted {
         row.scores.rerank = Some(score);
@@ -122,6 +122,9 @@ fn merge_bridge_results(
         );
         b.total_cmp(&a)
     });
+    if merged.len() > top_k {
+        merged.truncate(top_k);
+    }
     merged
 }
 
@@ -370,16 +373,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn higher_scoring_bridge_enters_and_base_docs_are_kept() {
+    async fn higher_scoring_bridge_enters_only_into_room_below_top_k() {
         let base = vec![
             result(1, Some(0.9), "base a"),
             result(2, Some(0.8), "base b"),
         ];
-        let bridges = vec![result(9, None, "HIGH bridge")];
-        let out = score_and_merge_bridges(&handle(), "q", base, bridges, 2, 8, false)
-            .await
-            .expect("merge");
-        // The bridge ranks first; both base documents are still present (never lost).
+        // Base fills top_k=2: no room, so even a higher-scoring bridge does not displace a base
+        // document and the result stays at top_k.
+        let out = score_and_merge_bridges(
+            &handle(),
+            "q",
+            base.clone(),
+            vec![result(9, None, "HIGH bridge")],
+            2,
+            8,
+            false,
+        )
+        .await
+        .expect("merge");
+        assert_eq!(doc_ids(&out), vec![1, 2]);
+        assert_eq!(out.len(), 2, "capped at top_k");
+
+        // With room (top_k=3) the bridge ranks first and both base documents are kept.
+        let out = score_and_merge_bridges(
+            &handle(),
+            "q",
+            base,
+            vec![result(9, None, "HIGH bridge")],
+            3,
+            8,
+            false,
+        )
+        .await
+        .expect("merge");
+        assert_eq!(out.len(), 3);
         assert_eq!(out[0].document_id.as_u128(), 9);
         assert_eq!(out[0].scores.rerank, Some(0.95));
         assert!(out.iter().any(|r| r.document_id.as_u128() == 1));
@@ -413,6 +440,76 @@ mod tests {
             .await
             .expect("merge");
         assert_eq!(doc_ids(&out), vec![1, 10, 9]);
+    }
+
+    #[tokio::test]
+    async fn merged_result_never_exceeds_top_k_and_drops_lowest_bridges_first() {
+        // Base has 8 rows, top_k=10: room for 2 bridges of the 8 offered; the highest-scoring
+        // two enter and the total is exactly top_k, with every base row kept.
+        let base: Vec<QueryResult> = (1..=8)
+            .map(|i| result(i, Some(0.9 - i as f32 * 0.01), &format!("base {i}")))
+            .collect();
+        let bridges: Vec<QueryResult> = (10..18)
+            .map(|i| {
+                let text = match i {
+                    10 => "HIGH bridge",
+                    11 => "MID bridge",
+                    12 => "LOW bridge",
+                    _ => "LOW bridge",
+                };
+                result(i, None, text)
+            })
+            .collect();
+        let out = score_and_merge_bridges(&handle(), "q", base.clone(), bridges, 10, 8, false)
+            .await
+            .expect("merge");
+        assert_eq!(out.len(), 10, "{:?}", doc_ids(&out));
+        for b in &base {
+            assert!(
+                out.iter().any(|r| r.document_id == b.document_id),
+                "base doc {} dropped: {:?}",
+                b.document_id.as_u128(),
+                doc_ids(&out)
+            );
+        }
+        // The two highest-scoring bridges (docs 10 HIGH, 11 MID) are the ones that enter.
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 10));
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 11));
+        assert!(!out.iter().any(|r| r.document_id.as_u128() == 12));
+    }
+
+    #[test]
+    fn unscored_base_rows_do_not_accept_every_bridge() {
+        // Full unscored base: no room and no comparable score -> no bridge accepted.
+        let base = vec![result(1, None, "base a"), result(2, None, "base b")];
+        let out = merge_bridge_results(base, vec![(result(9, None, "HIGH"), 0.95)], 2, 8);
+        assert_eq!(doc_ids(&out), vec![1, 2]);
+
+        // Unscored base with room: the room rule fills the remaining slots.
+        let base = vec![result(1, None, "base a")];
+        let out = merge_bridge_results(
+            base,
+            vec![
+                (result(9, None, "LOW"), 0.1),
+                (result(10, None, "MID"), 0.5),
+            ],
+            3,
+            8,
+        );
+        assert_eq!(out.len(), 3, "{:?}", doc_ids(&out));
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 1));
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 9));
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 10));
+    }
+
+    #[test]
+    fn base_larger_than_top_k_is_capped_at_top_k() {
+        let base: Vec<QueryResult> = (1..=4)
+            .map(|i| result(i, Some(0.9 - i as f32 * 0.1), "base"))
+            .collect();
+        let out = merge_bridge_results(base, vec![(result(9, None, "HIGH"), 0.95)], 2, 8);
+        assert_eq!(out.len(), 2, "{:?}", doc_ids(&out));
+        assert!(out.iter().all(|r| r.document_id.as_u128() <= 4));
     }
 
     #[test]

@@ -158,6 +158,18 @@ class ChatResult:
     latency_ms: float
 
 
+# Mirrors ``verify_max_tokens`` in ``src/ask.rs``: a verify / checklist-repair call's output budget
+# is the draft's budget floored at 4096 tokens and capped at ``MAX_ANSWER_TOKENS`` (8192), so a
+# small synthesis ``--max-tokens`` never truncates the verify reply.
+VERIFY_MIN_TOKENS = 4096
+MAX_ANSWER_TOKENS = 8192
+
+
+def verify_max_tokens(draft_max_tokens: int) -> int:
+    """The verify / checklist token budget (mirror of ``verify_max_tokens`` in src/ask.rs)."""
+    return min(max(draft_max_tokens, VERIFY_MIN_TOKENS), MAX_ANSWER_TOKENS)
+
+
 async def chat_complete(
     http: httpx.AsyncClient,
     url: str,
@@ -1661,6 +1673,8 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "custom" if args.verify_prompt_file is not None else (args.verify if args.verify else "off")
     )
     backoff = parse_backoff(args.retry_backoff)
+    # Verify passes and checklist repair share the server's floored/capped budget.
+    verify_budget = verify_max_tokens(args.max_tokens)
     snap, snap_info = build_snapshot(args, questions)
 
     token = args.token or load_token(args.token_file, args.token_key)
@@ -1748,11 +1762,16 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                                 retries=args.retries,
                                 backoff=backoff,
                             )
-                            parsed = parse_source_match(sm_res.text, len(candidates))
-                            if parsed is None:
-                                meta["source_match_error"] = "invalid JSON reply"
+                            if sm_res.finish_reason == "length":
+                                # Mirrors match_sources_with_timeout in src/ask.rs: a truncated
+                                # reply is rejected and the original source order is kept.
+                                meta["source_match_error"] = "truncated reply"
                             else:
-                                matched = parsed
+                                parsed = parse_source_match(sm_res.text, len(candidates))
+                                if parsed is None:
+                                    meta["source_match_error"] = "invalid JSON reply"
+                                else:
+                                    matched = parsed
                             meta["source_match_latency_ms"] = round(sm_res.latency_ms, 1)
                             meta["source_match_attempts"] = sm_res.attempts
                         except Exception as e:
@@ -1841,13 +1860,24 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             headers,
                             model=args.model,
                             messages=verify_messages,
-                            max_tokens=args.max_tokens,
+                            max_tokens=verify_budget,
                             temperature=args.temperature,
                             enable_reasoning=args.enable_reasoning,
                             retries=args.retries,
                             backoff=backoff,
                         )
-                        if args.verify == "supplement":
+                        latency_ms += vres.latency_ms
+                        attempts += vres.attempts
+                        meta["verify_latency_ms"] = round(vres.latency_ms, 1)
+                        meta["verify_chars"] = len(vres.text)
+                        # The answer's own finish_reason is the synthesis reply's; the verify
+                        # reply's is recorded separately.
+                        meta["verify_finish_reason"] = vres.finish_reason
+                        if vres.finish_reason == "length":
+                            # Mirrors verify_chat in src/ask.rs: a truncated verify reply is
+                            # corrupt and is never applied; keep the draft.
+                            meta["verify_truncated"] = True
+                        elif args.verify == "supplement":
                             raw_final = merge_supplement(draft_body, vres.text)
                         elif args.verify == "aggregate":
                             raw_final = merge_aggregate(draft_body, vres.text)
@@ -1860,11 +1890,6 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             # additive / strict rewrite the draft: keep the draft's [n] citations
                             # the rewrite dropped (mirrors src/ask.rs refine_additive_answer).
                             raw_final = preserve_draft_citations(draft_body, vres.text)
-                        latency_ms += vres.latency_ms
-                        attempts += vres.attempts
-                        finish = vres.finish_reason
-                        meta["verify_latency_ms"] = round(vres.latency_ms, 1)
-                        meta["verify_chars"] = len(vres.text)
                     except Exception as e:
                         meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
                 if checklist_mode is not None:
@@ -1904,7 +1929,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                                     headers,
                                     model=args.model,
                                     messages=cl_messages,
-                                    max_tokens=args.max_tokens,
+                                    max_tokens=verify_budget,
                                     temperature=args.temperature,
                                     enable_reasoning=args.enable_reasoning,
                                     retries=args.retries,
@@ -1912,6 +1937,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                                 )
                                 meta["checklist_latency_ms"] = round(cres.latency_ms, 1)
                                 meta["checklist_chars"] = len(cres.text)
+                                meta["checklist_finish_reason"] = cres.finish_reason
                                 if cres.finish_reason == "length":
                                     meta["checklist_truncated"] = True
                                 elif cres.text.strip():

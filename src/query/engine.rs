@@ -1127,7 +1127,7 @@ impl Engine {
         let candidate_pool = req
             .candidate_pool
             .map_or(self.cfg.candidate_pool, |n| n.min(self.cfg.candidate_pool));
-        let (hits, mut st, searches) = if leaves.is_empty() {
+        let (hits, st, searches) = if leaves.is_empty() {
             // An empty tree or a childless router routes no leaves: a valid empty result. A caller
             // naming an empty scope is rejected earlier (`validate`), and `search_groups_ef` now
             // errors on a supplied group set with nothing searchable in it, so answer this
@@ -1268,7 +1268,6 @@ impl Engine {
             .iter()
             .all(|leaf| r.layer(*leaf) != Some(Layer::Platform));
         if (req.graph || self.cfg.graph_augment) && tenant_only_leaves && !results.is_empty() {
-            let t_graph = Instant::now();
             match super::graph::augment(
                 self,
                 tenant,
@@ -1290,7 +1289,6 @@ impl Engine {
                     tracing::warn!(error = %err, "graph augmentation failed; keeping base results")
                 }
             }
-            st.graph = st.graph.saturating_add(elapsed_ms(t_graph));
         }
         routing.leaves = leaves;
 

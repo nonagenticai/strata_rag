@@ -419,7 +419,9 @@ fn merge_step_results(
         }
         if !documents.contains(&r.document_id) {
             if documents.len() >= max_documents {
-                break;
+                // Skip the further document's rows, but keep scanning: later rows may be extra
+                // chunks of documents already merged (they still fit the cap).
+                continue;
             }
             documents.push(r.document_id);
         }
@@ -3214,7 +3216,9 @@ struct ExpandedEvidence {
 /// a document's fair share is `max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)` added
 /// characters, where `remaining` is the budget left after the ranked chunks (roughly one short
 /// chunk). When the equal share is at least this floor, the pass-1 shares fit the remaining
-/// budget, so every document gets its share before any document takes the surplus.
+/// budget, so every document gets its share before any document takes the surplus. When
+/// `remaining < n_docs * EXPANSION_FAIR_MIN_CHARS` the floor is dropped and the share is the
+/// equal share `remaining / n_docs`, so an early document cannot spend a later document's share.
 const EXPANSION_FAIR_MIN_CHARS: usize = 1_000;
 
 /// Choose the extra (unranked) chunks to add for `document_ids` (rank order), within `cap` total
@@ -3225,12 +3229,13 @@ const EXPANSION_FAIR_MIN_CHARS: usize = 1_000;
 /// taken in `ord` order while the running total fits `cap`; the first chunk that does not fit
 /// ends that document's expansion.
 ///
-/// With `fair` on, two passes: (1) every document in `document_ids` may add chunks up to
-/// `max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)` characters (the budget `remaining` left
-/// after the ranked chunks) — documents in rank order, chunks in `ord` order, stopping that
-/// document at the first chunk that does not fit its share; (2) the remaining global budget is
-/// distributed over the documents in rank order for their remaining chunks. The global `cap` is
-/// never exceeded.
+/// With `fair` on, two passes: (1) every document in `document_ids` may add chunks up to its
+/// share — `max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)` characters, or just the equal
+/// share `remaining / n_docs` when `remaining < n_docs * EXPANSION_FAIR_MIN_CHARS` so the floor
+/// cannot exceed the budget (`remaining` is the budget left after the ranked chunks) — documents
+/// in rank order, chunks in `ord` order, stopping that document at the first chunk that does not
+/// fit its share; (2) the remaining global budget is distributed over the documents in rank
+/// order for their remaining chunks. The global `cap` is never exceeded.
 fn allocate_extra_chunks(
     document_ids: &[Uuid],
     ranked_chars: usize,
@@ -3289,7 +3294,14 @@ fn allocate_extra_chunks(
     // and cannot starve the late-ranked documents.
     let n_docs = document_ids.len().max(1);
     let remaining = cap.saturating_sub(ranked_chars);
-    let share = (remaining / n_docs).max(EXPANSION_FAIR_MIN_CHARS);
+    let equal_share = remaining / n_docs;
+    // Below `n_docs * floor` the floor would hand an early document more than the equal share
+    // and starve the later ones; use the equal share there.
+    let share = if remaining < n_docs.saturating_mul(EXPANSION_FAIR_MIN_CHARS) {
+        equal_share
+    } else {
+        equal_share.max(EXPANSION_FAIR_MIN_CHARS)
+    };
     for doc in document_ids {
         let mut idx = 0usize;
         if let Some(list) = candidates.get(doc) {
@@ -4527,6 +4539,21 @@ mod tests {
         let (merged, added) = merge_step_results(vec![seed], &extra, 2);
         assert_eq!(merged.len(), 2, "the seed plus exactly one new document");
         assert_eq!(added, 1);
+
+        // At the document cap, a new document's rows are skipped without breaking: a later
+        // extra chunk of a document already in the base is still merged.
+        let doc_a = Uuid::now_v7();
+        let doc_b = Uuid::now_v7();
+        let base = vec![chunk_of(doc_a, "base", 0, &["x"])];
+        let extra = vec![
+            chunk_of(doc_b, "new document", 0, &["x"]),
+            chunk_of(doc_a, "extra chunk of base doc", 1, &["x"]),
+        ];
+        let (merged, added) = merge_step_results(base, &extra, 1);
+        assert_eq!(added, 0, "no new document enters at the cap");
+        assert_eq!(merged.len(), 2, "the base document's extra chunk is kept");
+        assert_eq!(merged[1].text, "extra chunk of base doc");
+        assert!(merged.iter().all(|r| r.document_id != doc_b));
     }
 
     #[test]
@@ -5385,6 +5412,33 @@ mod tests {
         assert_eq!(count(docs[2]), 0);
         let total_chars: usize = 300 + added.iter().map(|c| c.text.chars().count()).sum::<usize>();
         assert_eq!(total_chars, 10_300);
+    }
+
+    #[test]
+    fn allocate_extra_chunks_fair_small_budget_shares_before_rank_one() {
+        // 3 documents, 400-char extra chunks, remaining budget 1,600 < 3 * 1,000 floor.
+        // Without dropping the floor the share would be 1,000: rank 1 and rank 2 would take
+        // two chunks each (1,600) and rank 3 would get none. With the equal share (533) each
+        // document takes one chunk first, then rank 1 takes the surplus chunk.
+        let docs: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let mut ranked = HashSet::new();
+        let mut fetched = Vec::new();
+        for &doc in &docs {
+            ranked.insert((doc, 0));
+            for ord in 0..5 {
+                fetched.push(chunk_text(doc, ord, &"x".repeat(400)));
+            }
+        }
+        let (added, totals) = allocate_extra_chunks(&docs, 1_200, &ranked, fetched, 2_800, true);
+        for &doc in &docs {
+            assert_eq!(totals[&doc], 5);
+        }
+        let count = |doc: Uuid| added.iter().filter(|c| c.document_id == doc).count();
+        assert_eq!(count(docs[0]), 2, "rank 1 gets the surplus chunk");
+        assert_eq!(count(docs[1]), 1);
+        assert_eq!(count(docs[2]), 1, "the last document is not starved");
+        let added_chars: usize = added.iter().map(|c| c.text.chars().count()).sum();
+        assert_eq!(added_chars, 1_600);
     }
 
     #[test]
