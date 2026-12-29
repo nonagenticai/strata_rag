@@ -96,19 +96,51 @@ fn merge_bridge_results(
     top_k: usize,
     bridge_cap: usize,
 ) -> Vec<QueryResult> {
-    let room = top_k.saturating_sub(results.len());
-    let cap = bridge_cap.min(room);
-    if cap == 0 || bridges.is_empty() {
-        let mut out = results;
-        if out.len() > top_k {
-            out.truncate(top_k);
-        }
-        return out;
+    if top_k == 0 {
+        return Vec::new();
     }
-    let mut accepted: Vec<(QueryResult, f32)> = bridges;
-    accepted.sort_by(|a, b| b.1.total_cmp(&a.1));
-    accepted.truncate(cap);
-    let mut merged = results;
+    let mut base = results;
+    // Base rows beyond top_k are already over budget: keep the first top_k base rows and accept
+    // no bridge row.
+    if base.len() > top_k {
+        base.truncate(top_k);
+        return base;
+    }
+    if bridge_cap == 0 || bridges.is_empty() {
+        return base;
+    }
+    let room = top_k.saturating_sub(base.len());
+    let mut scored: Vec<(QueryResult, f32)> = bridges;
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let accepted: Vec<(QueryResult, f32)> = if room > 0 {
+        // Room below top_k: the highest-scoring bridges fill the remaining slots (the final sort
+        // and truncate below keeps the total at top_k).
+        scored.into_iter().take(bridge_cap).collect()
+    } else {
+        // Base fills top_k. A bridge may replace only the weakest base row, and only when its
+        // score is strictly higher; when any base row carries no rerank score there is nothing to
+        // compare against, so no bridge is accepted.
+        let Some(weakest) = base
+            .iter()
+            .map(|r| r.scores.rerank)
+            .collect::<Option<Vec<f32>>>()
+        else {
+            return base;
+        };
+        let weakest = weakest
+            .into_iter()
+            .min_by(|a, b| a.total_cmp(b))
+            .unwrap_or(f32::MIN);
+        scored
+            .into_iter()
+            .filter(|(_, score)| *score > weakest)
+            .take(bridge_cap)
+            .collect()
+    };
+    if accepted.is_empty() {
+        return base;
+    }
+    let mut merged = base;
     for (mut row, score) in accepted {
         row.scores.rerank = Some(score);
         merged.push(row);
@@ -373,13 +405,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn higher_scoring_bridge_enters_only_into_room_below_top_k() {
+    async fn higher_scoring_bridge_replaces_only_the_weakest_base_doc_when_full() {
         let base = vec![
             result(1, Some(0.9), "base a"),
             result(2, Some(0.8), "base b"),
         ];
-        // Base fills top_k=2: no room, so even a higher-scoring bridge does not displace a base
-        // document and the result stays at top_k.
+        // Base fills top_k=2: a strictly higher-scoring bridge replaces the weakest base row
+        // (doc 2), never the stronger one, and the result stays at top_k.
         let out = score_and_merge_bridges(
             &handle(),
             "q",
@@ -391,8 +423,9 @@ mod tests {
         )
         .await
         .expect("merge");
-        assert_eq!(doc_ids(&out), vec![1, 2]);
+        assert_eq!(doc_ids(&out), vec![9, 1]);
         assert_eq!(out.len(), 2, "capped at top_k");
+        assert_eq!(out[0].scores.rerank, Some(0.95));
 
         // With room (top_k=3) the bridge ranks first and both base documents are kept.
         let out = score_and_merge_bridges(

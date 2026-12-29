@@ -286,12 +286,8 @@ def test_source_match_helpers_mirror_the_server() -> None:
     )
     five = replay_answer.question_terms("What is 5?")
     assert five.terms == ("5",)
-    assert replay_answer.source_match_line(five, None, "The limit is 50.") == (
-        "0/1 question terms"
-    )
-    assert replay_answer.source_match_line(five, None, "The limit is 5.") == (
-        "1/1 question terms"
-    )
+    assert replay_answer.source_match_line(five, None, "The limit is 50.") == ("0/1 question terms")
+    assert replay_answer.source_match_line(five, None, "The limit is 5.") == ("1/1 question terms")
     # Candidates and match lines.
     docs = [
         _doc("dsid_a", source="slack", title="Thread A"),
@@ -349,9 +345,7 @@ def test_included_chunks_uses_one_global_budget_across_documents() -> None:
     doc_b = _doc("dsid_b", chunks=chunks_b, ranked_ords=(0,))
     # Ranked chunks: 10 + 10 = 20; budget 50 leaves room for 3 more in rank order.
     # Rank 1 takes all its unranked chunks (30 chars); rank 2 gets none.
-    included = snapshot.included_chunks_for_documents(
-        [doc_a, doc_b], context_max_chars=50
-    )
+    included = snapshot.included_chunks_for_documents([doc_a, doc_b], context_max_chars=50)
     assert [[c.ord for c in chunks] for chunks in included] == [[0, 1, 2, 3], [0]]
     # The per-document budget trap would have included all four chunks of both documents.
     assert sum(len(chunks) for chunks in included) == 5
@@ -529,9 +523,7 @@ def test_merge_supplement_keeps_the_draft_and_appends_only_bullets() -> None:
     prose = replay_answer.merge_supplement(draft, "The timeout is 30 s [2].")
     assert prose.endswith("The timeout is 30 s [2].")
     # A NONE first line does not discard bullets that follow it (mirrors merge_aggregate).
-    none_bullets = replay_answer.merge_supplement(
-        draft, "NONE\n- The total limit is 50 MiB [2]."
-    )
+    none_bullets = replay_answer.merge_supplement(draft, "NONE\n- The total limit is 50 MiB [2].")
     assert none_bullets.startswith(draft)
     assert "Additional details from the sources:" in none_bullets
     assert "- The total limit is 50 MiB [2]." in none_bullets
@@ -698,9 +690,7 @@ def test_replay_verify_does_not_clobber_the_answer_finish_reason(tmp_path: Path)
         calls += 1
         if calls == 1:
             return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1].", "length"))
-        return httpx.Response(
-            200, json=_chat_response("- The total limit is 50 MiB [2].", "stop")
-        )
+        return httpx.Response(200, json=_chat_response("- The total limit is 50 MiB [2].", "stop"))
 
     with respx.mock(assert_all_called=False) as mock:
         mock.post(ASK_URL).mock(side_effect=handler)
@@ -1258,9 +1248,7 @@ def test_replay_source_match_rank_reorders_and_appends_match_lines(tmp_path: Pat
         user = body["messages"][1]["content"]
         calls.append((system, user))
         if system == prompts.SOURCE_MATCH_PROMPT:
-            return httpx.Response(
-                200, json=_chat_response('{"match":[2],"reason":"same entity"}')
-            )
+            return httpx.Response(200, json=_chat_response('{"match":[2],"reason":"same entity"}'))
         return httpx.Response(200, json=_chat_response("Answer [1]."))
 
     with respx.mock(assert_all_called=False) as mock:
@@ -1565,9 +1553,7 @@ def test_replay_records_budget_mode_and_prompt_truncation(tmp_path: Path) -> Non
     assert meta["n_prompt_truncated"] == 0
 
     # Fair mode on: same tight cap, plus the partial marker in the label.
-    replay, meta, prompt = run(
-        tmp_path / "fair", "--context-max-chars", "20", "--expansion-fair"
-    )
+    replay, meta, prompt = run(tmp_path / "fair", "--context-max-chars", "20", "--expansion-fair")
     assert replay["expansion_fair"] is True
     assert meta["expansion_fair"] is True
     assert replay["source_chars"] == 20
@@ -1679,6 +1665,8 @@ def test_replay_expands_before_source_match_reorder_and_cap(tmp_path: Path) -> N
     assert replay["source_chars"] == 10
     assert replay["source_chars_available"] == 40
     assert replay["prompt_truncated"] is True
+
+
 # --- deterministic evidence checklist (STRATA_ASK_CHECKLIST) ---------------------------------
 
 
@@ -1784,13 +1772,9 @@ def test_checklist_coverage_render_and_source_restriction() -> None:
     assert not fired_again and again == out
     # Normalised coverage: 2.80s vs 2.8 seconds etc. cover the sentence.
     ev = [
-        replay_answer.Evidence(
-            1, "The request timeout is 2.80s for every production workspace."
-        ),
+        replay_answer.Evidence(1, "The request timeout is 2.80s for every production workspace."),
     ]
-    assert replay_answer.uncovered_evidence(
-        "The request timeout is 2.8 seconds [1].", ev
-    ) == []
+    assert replay_answer.uncovered_evidence("The request timeout is 2.8 seconds [1].", ev) == []
     assert len(replay_answer.uncovered_evidence("Nothing relevant here.", ev)) == 1
     # Aggregation questions use every source.
     agg, fired = replay_answer.apply_checklist_quotes(
@@ -1865,9 +1849,7 @@ def test_replay_with_checklist_quotes_appends_without_a_second_chat_call(
         calls.append(body["messages"][0]["content"])
         return httpx.Response(
             200,
-            json=_chat_response(
-                "The retention window is 30 days [1].\nShort answer: 30 days"
-            ),
+            json=_chat_response("The retention window is 30 days [1].\nShort answer: 30 days"),
         )
 
     with respx.mock(assert_all_called=False) as mock:

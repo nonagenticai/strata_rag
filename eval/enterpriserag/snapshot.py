@@ -395,8 +395,7 @@ def source_block(
         total_chunks = len(doc.chunks)
         if fair and total_chunks > len(chunks):
             label += (
-                f" · partial ({len(chunks)} of {total_chunks} passages; "
-                "not the whole document)"
+                f" · partial ({len(chunks)} of {total_chunks} passages; not the whole document)"
             )
         user += f"[{n}] ({label})\n"
         previous: str | None = None

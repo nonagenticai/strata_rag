@@ -573,9 +573,9 @@ const SOURCE_MATCH_EXCERPT_CHARS: usize = 160;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuestionTerms {
     /// Rare question terms (lowercased, first-appearance order): numbers/dates, identifiers,
-    /// capitalised tokens and quoted strings.
+    /// capitalised tokens and quoted spans.
     pub terms: Vec<String>,
-    /// Literal content-word phrases (2–3 contiguous words) and quoted strings, lowercased; used
+    /// Literal content-word phrases (2–3 contiguous words) and quoted spans, lowercased; used
     /// to test whether the question's wording appears in a source title.
     pub phrases: Vec<String>,
 }
@@ -701,10 +701,10 @@ fn is_question_token_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+')
 }
 
-/// Split the question's quoted strings (`"…"`, `'…'`, `` `…` ``) out of the text. Returns the
+/// Split the question's quoted spans (`"…"`, `'…'`, `` `…` ``) out of the text. Returns the
 /// quoted contents (trimmed, lowercased, whitespace collapsed, first-appearance order) and the
 /// question with every quoted span replaced by spaces.
-fn split_quoted_strings(question: &str) -> (Vec<String>, String) {
+fn split_quoted_spans(question: &str) -> (Vec<String>, String) {
     let chars: Vec<char> = question.chars().collect();
     let mut quoted = Vec::new();
     let mut masked = String::with_capacity(question.len());
@@ -776,9 +776,9 @@ fn tokenize_question_tokens(text: &str) -> Vec<String> {
 }
 
 /// Extract the question's rare terms (numbers, dates, identifiers, capitalised tokens and quoted
-/// strings) and literal phrases. Pure and deterministic.
+/// spans) and literal phrases. Pure and deterministic.
 pub fn question_terms(question: &str) -> QuestionTerms {
-    let (quoted, masked) = split_quoted_strings(question);
+    let (quoted, masked) = split_quoted_spans(question);
     let mut terms: Vec<String> = Vec::new();
     let mut phrases: Vec<String> = Vec::new();
     let push_unique = |list: &mut Vec<String>, value: &str| {
@@ -5285,7 +5285,7 @@ mod tests {
 
     #[test]
     fn overlap_suffix_prefix_len_finds_the_longest_shared_boundary() {
-        let shared = "four five six seven eight"; // 25 chars
+        let shared = "four five six xeven eight"; // 25 chars
         let prev = format!("one two three {shared}");
         let next = format!("{shared} nine ten");
         let k = overlap_suffix_prefix_len(&prev, &next);

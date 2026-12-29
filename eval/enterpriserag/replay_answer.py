@@ -279,11 +279,7 @@ def merge_supplement(draft: str, reply: str) -> str:
     if bullet_lines and not bullets:
         # A bulleted checklist whose every line was ticked: no fact to append.
         return draft
-    prose = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip() and not _is_none_line(line)
-    ]
+    prose = [line.strip() for line in text.splitlines() if line.strip() and not _is_none_line(line)]
     body = "\n".join(bullets) if bullets else "\n".join(prose)
     if not body.strip():
         return draft
@@ -512,16 +508,114 @@ SOURCE_MATCH_MAX_TOKENS = 120
 
 _QUESTION_STOPWORDS = frozenset(
     {
-        "a", "about", "after", "all", "also", "am", "an", "and", "answer", "any", "are", "as",
-        "at", "be", "been", "before", "being", "but", "by", "can", "could", "describe", "did",
-        "do", "does", "done", "during", "each", "every", "explain", "find", "for", "from",
-        "give", "had", "has", "have", "he", "her", "here", "him", "his", "how", "i", "if", "in",
-        "into", "is", "it", "its", "less", "list", "may", "me", "might", "more", "most", "must",
-        "my", "name", "no", "not", "of", "on", "or", "our", "over", "per", "please", "question",
-        "questions", "shall", "she", "show", "so", "some", "tell", "than", "that", "the",
-        "their", "them", "then", "there", "these", "they", "this", "those", "to", "under", "us",
-        "was", "we", "were", "what", "when", "where", "which", "who", "whom", "whose", "why",
-        "will", "with", "would", "yes", "you", "your",
+        "a",
+        "about",
+        "after",
+        "all",
+        "also",
+        "am",
+        "an",
+        "and",
+        "answer",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "before",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "describe",
+        "did",
+        "do",
+        "does",
+        "done",
+        "during",
+        "each",
+        "every",
+        "explain",
+        "find",
+        "for",
+        "from",
+        "give",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "here",
+        "him",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "less",
+        "list",
+        "may",
+        "me",
+        "might",
+        "more",
+        "most",
+        "must",
+        "my",
+        "name",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "over",
+        "per",
+        "please",
+        "question",
+        "questions",
+        "shall",
+        "she",
+        "show",
+        "so",
+        "some",
+        "tell",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "under",
+        "us",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "would",
+        "yes",
+        "you",
+        "your",
     }
 )
 
@@ -682,9 +776,7 @@ def source_match_line(terms: QuestionTerms, title: str | None, text: str) -> str
                 continue
             if contains_rare_term(hay, phrase) and phrase not in found:
                 found.append(phrase)
-        cleaned = [
-            p for p in found if not any(other != p and p in other for other in found)
-        ]
+        cleaned = [p for p in found if not any(other != p and p in other for other in found)]
         if cleaned:
             quoted = ", ".join(f'"{p}"' for p in cleaned[:3])
             parts.append(f"title phrases: {quoted}")
@@ -784,9 +876,7 @@ def cap_documents(documents: Sequence[Doc], max_docs: int) -> list[Doc]:
     return [doc for doc in documents if doc.dsid in kept]
 
 
-def cap_documents_for_question(
-    documents: Sequence[Doc], question: str, max_docs: int
-) -> list[Doc]:
+def cap_documents_for_question(documents: Sequence[Doc], question: str, max_docs: int) -> list[Doc]:
     """``cap_documents`` gated to single-fact questions (aggregation questions are exempt);
     mirrors ``cap_documents_for_question`` in ``src/ask.rs``."""
     if max_docs <= 0 or is_aggregation_question(question):
@@ -807,9 +897,7 @@ def _best_chunk(doc: Doc) -> Chunk | None:
     return ordered[0] if ordered else None
 
 
-def source_match_candidates(
-    documents: Sequence[Doc], max_docs: int
-) -> list[tuple[int, str, str]]:
+def source_match_candidates(documents: Sequence[Doc], max_docs: int) -> list[tuple[int, str, str]]:
     """The compact top-``max_docs`` source list for the source-match call: ``(k, dsid, line)``
     with ``line`` ``[k] source · title · first 160 chars of best chunk`` (mirrors
     ``source_match_candidates`` in ``src/ask.rs``)."""
@@ -884,24 +972,188 @@ _SENTENCE_MAX_CHARS = 400
 
 _STOPWORDS = frozenset(
     {
-        "a", "about", "above", "after", "again", "against", "al", "all", "almost", "along",
-        "already", "also", "although", "always", "am", "among", "an", "and", "another", "any",
-        "anyone", "anything", "are", "around", "as", "at", "be", "because", "been", "before",
-        "being", "below", "between", "both", "but", "by", "can", "cannot", "could", "did", "do",
-        "does", "doing", "done", "down", "during", "each", "either", "else", "enough", "etc",
-        "even", "ever", "every", "everything", "few", "for", "from", "further", "had", "has",
-        "have", "having", "he", "her", "here", "hers", "herself", "him", "himself", "his", "how",
-        "however", "i", "if", "in", "into", "is", "it", "its", "itself", "just", "least", "less",
-        "many", "may", "me", "might", "more", "most", "much", "must", "my", "myself", "near",
-        "neither", "no", "nor", "not", "now", "of", "off", "on", "once", "only", "or", "other",
-        "others", "our", "ours", "ourselves", "out", "over", "own", "per", "perhaps", "quite",
-        "rather", "really", "same", "she", "should", "since", "so", "some", "someone",
-        "something", "sometimes", "such", "than", "that", "the", "their", "theirs", "them",
-        "themselves", "then", "there", "therefore", "these", "they", "this", "those", "though",
-        "through", "thus", "to", "too", "under", "unless", "until", "up", "upon", "us", "very",
-        "via", "vs", "was", "we", "were", "what", "whatever", "when", "where", "whether",
-        "which", "while", "who", "whom", "whose", "why", "will", "with", "within", "without",
-        "would", "yet", "you", "your", "yours", "yourself", "yourselves",
+        "a",
+        "about",
+        "above",
+        "after",
+        "again",
+        "against",
+        "al",
+        "all",
+        "almost",
+        "along",
+        "already",
+        "also",
+        "although",
+        "always",
+        "am",
+        "among",
+        "an",
+        "and",
+        "another",
+        "any",
+        "anyone",
+        "anything",
+        "are",
+        "around",
+        "as",
+        "at",
+        "be",
+        "because",
+        "been",
+        "before",
+        "being",
+        "below",
+        "between",
+        "both",
+        "but",
+        "by",
+        "can",
+        "cannot",
+        "could",
+        "did",
+        "do",
+        "does",
+        "doing",
+        "done",
+        "down",
+        "during",
+        "each",
+        "either",
+        "else",
+        "enough",
+        "etc",
+        "even",
+        "ever",
+        "every",
+        "everything",
+        "few",
+        "for",
+        "from",
+        "further",
+        "had",
+        "has",
+        "have",
+        "having",
+        "he",
+        "her",
+        "here",
+        "hers",
+        "herself",
+        "him",
+        "himself",
+        "his",
+        "how",
+        "however",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "itself",
+        "just",
+        "least",
+        "less",
+        "many",
+        "may",
+        "me",
+        "might",
+        "more",
+        "most",
+        "much",
+        "must",
+        "my",
+        "myself",
+        "near",
+        "neither",
+        "no",
+        "nor",
+        "not",
+        "now",
+        "of",
+        "off",
+        "on",
+        "once",
+        "only",
+        "or",
+        "other",
+        "others",
+        "our",
+        "ours",
+        "ourselves",
+        "out",
+        "over",
+        "own",
+        "per",
+        "perhaps",
+        "quite",
+        "rather",
+        "really",
+        "same",
+        "she",
+        "should",
+        "since",
+        "so",
+        "some",
+        "someone",
+        "something",
+        "sometimes",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "themselves",
+        "then",
+        "there",
+        "therefore",
+        "these",
+        "they",
+        "this",
+        "those",
+        "though",
+        "through",
+        "thus",
+        "to",
+        "too",
+        "under",
+        "unless",
+        "until",
+        "up",
+        "upon",
+        "us",
+        "very",
+        "via",
+        "vs",
+        "was",
+        "we",
+        "were",
+        "what",
+        "whatever",
+        "when",
+        "where",
+        "whether",
+        "which",
+        "while",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "within",
+        "without",
+        "would",
+        "yet",
+        "you",
+        "your",
+        "yours",
+        "yourself",
+        "yourselves",
     }
 )
 
@@ -1079,9 +1331,7 @@ def _canonicalize_token(raw: str) -> list[str]:
 
 def canonical_tokens(text: str) -> list[str]:
     """Canonical tokens of ``text`` (mirrors ``canonical_tokens`` in src/ask_checklist.rs)."""
-    cleaned = _strip_thousands(
-        _strip_possessives(_normalize_dashes(text)).lower()
-    )
+    cleaned = _strip_thousands(_strip_possessives(_normalize_dashes(text)).lower())
     out: list[str] = []
     for _start, _end, raw in _raw_token_spans(cleaned):
         out.extend(_canonicalize_token(raw))
@@ -1206,9 +1456,33 @@ def question_subparts(question: str) -> list[str]:
 
 _ABBREVIATIONS = frozenset(
     {
-        "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "inc",
-        "ltd", "co", "corp", "no", "fig", "approx", "dept", "est", "al", "u.s", "u.k", "u.n",
-        "a.m", "p.m",
+        "e.g",
+        "i.e",
+        "etc",
+        "vs",
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "prof",
+        "sr",
+        "jr",
+        "st",
+        "inc",
+        "ltd",
+        "co",
+        "corp",
+        "no",
+        "fig",
+        "approx",
+        "dept",
+        "est",
+        "al",
+        "u.s",
+        "u.k",
+        "u.n",
+        "a.m",
+        "p.m",
     }
 )
 
@@ -1267,9 +1541,7 @@ def _content_terms(text: str) -> list[tuple[str, int, bool]]:
     seen: set[str] = set()
     out: list[tuple[str, int, bool]] = []
     for token in canonical_tokens(text):
-        if token in _STOPWORDS or (
-            len(token) == 1 and not (token.isascii() and token.isdigit())
-        ):
+        if token in _STOPWORDS or (len(token) == 1 and not (token.isascii() and token.isdigit())):
             continue
         if token in seen:
             continue
@@ -1453,9 +1725,7 @@ def apply_checklist_quotes(
     return out, True
 
 
-def checklist_user_message(
-    question: str, draft_body: str, uncovered: Sequence[Evidence]
-) -> str:
+def checklist_user_message(question: str, draft_body: str, uncovered: Sequence[Evidence]) -> str:
     """The repair call's user message (mirrors ``checklist_user_message`` in src/ask.rs)."""
     out = (
         f"Question: {question}\n\nDraft answer:\n{draft_body}\n\n"
@@ -1660,9 +1930,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     if not questions:
         raise ReplayError("no questions selected")
     system_prompt = resolve_prompt(args.prompt, args.system_prompt_file)
-    checklist_mode = (
-        args.verify if args.verify in ("checklist", "checklist-quotes") else None
-    )
+    checklist_mode = args.verify if args.verify in ("checklist", "checklist-quotes") else None
     verify_prompt = (
         resolve_prompt("v11", args.verify_prompt_file) if args.verify_prompt_file else None
     ) or (VERIFY_PROMPTS.get(args.verify) if args.verify else None)
@@ -1909,9 +2177,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             q.question, raw_final, cl_sources
                         )
                     else:
-                        cl_uncovered = checklist_uncovered(
-                            q.question, answer_body, cl_sources
-                        )
+                        cl_uncovered = checklist_uncovered(q.question, answer_body, cl_sources)
                         if cl_uncovered:
                             cl_messages = [
                                 {"role": "system", "content": VERIFY_CHECKLIST_PROMPT},
@@ -2038,9 +2304,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "source_match_mode": args.source_match,
         "source_match_docs": args.source_match_docs,
         "n_prompt_truncated": sum(1 for r in replay_rows if r.get("prompt_truncated") is True),
-        "n_prompt_over_budget": sum(
-            1 for r in replay_rows if r.get("prompt_over_budget") is True
-        ),
+        "n_prompt_over_budget": sum(1 for r in replay_rows if r.get("prompt_over_budget") is True),
         "max_source_chars": max(source_chars_values, default=0),
         "max_replayed_prompt_chars": max(prompt_chars_values, default=0),
         "concurrency": args.concurrency,

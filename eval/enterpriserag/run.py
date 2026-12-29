@@ -897,8 +897,7 @@ async def answer_one(
             ),
             "checklist_fired": (
                 resp.get("checklist_fired")
-                if not args.retrieval_only
-                and isinstance(resp.get("checklist_fired"), bool)
+                if not args.retrieval_only and isinstance(resp.get("checklist_fired"), bool)
                 else None
             ),
             "finish_reason": (
@@ -1236,9 +1235,8 @@ async def run_async(
                         answer_modes_seen.add(row["answer_mode"])
                     if isinstance(row.get("verify"), str):
                         verify_seen.add(row["verify"])
-                    if (
-                        isinstance(row.get("source_match"), dict)
-                        and isinstance(row["source_match"].get("mode"), str)
+                    if isinstance(row.get("source_match"), dict) and isinstance(
+                        row["source_match"].get("mode"), str
                     ):
                         source_match_modes_seen.add(row["source_match"]["mode"])
                     if isinstance(row.get("checklist"), str):
@@ -1258,9 +1256,8 @@ async def run_async(
                             answer_modes_seen.add(row["answer_mode"])
                         if isinstance(row.get("verify"), str):
                             verify_seen.add(row["verify"])
-                        if (
-                            isinstance(row.get("source_match"), dict)
-                            and isinstance(row["source_match"].get("mode"), str)
+                        if isinstance(row.get("source_match"), dict) and isinstance(
+                            row["source_match"].get("mode"), str
                         ):
                             source_match_modes_seen.add(row["source_match"]["mode"])
                         if isinstance(row.get("checklist"), str):
