@@ -203,6 +203,13 @@ pub fn parse(reply: &str) -> Result<Expansion> {
 /// question alone.
 pub const EXPAND_PARSE_RETRIES: usize = 1;
 
+/// True when the expansion reply looks like a JSON object attempt (so it was probably cut off
+/// mid-JSON and a retry has a chance to complete it). A plain-prose refusal is not retried: the
+/// same prompt will produce the same refusal and the call would be wasted.
+fn looks_like_json_attempt(reply: &str) -> bool {
+    reply.contains('{') || reply.contains("```")
+}
+
 pub async fn expand(inf: &InferenceHandle, query: &str) -> Result<Expansion> {
     let messages = build_messages(query);
     let mut last_err: Option<StrataError> = None;
@@ -211,11 +218,14 @@ pub async fn expand(inf: &InferenceHandle, query: &str) -> Result<Expansion> {
         match parse(&reply) {
             Ok(expansion) => return Ok(expansion),
             Err(err) => {
-                if attempt < EXPAND_PARSE_RETRIES {
+                if attempt < EXPAND_PARSE_RETRIES && looks_like_json_attempt(&reply) {
                     tracing::warn!(
                         error = %err,
                         "expansion reply could not be parsed; retrying once"
                     );
+                } else {
+                    last_err = Some(err);
+                    break;
                 }
                 last_err = Some(err);
             }
@@ -419,13 +429,29 @@ mod tests {
 
     #[tokio::test]
     async fn expand_returns_the_parse_error_after_the_retry() {
+        // A reply that looks like a truncated JSON object is retried once; when the retry also
+        // fails to parse, the error is returned.
         let chat = std::sync::Arc::new(ScriptedChat {
-            replies: std::sync::Mutex::new(vec!["not json".to_string()]),
+            replies: std::sync::Mutex::new(vec![r#"{"hyde_passage":"cut off"#.to_string()]),
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let inf = InferenceHandle::fake().with_chat(chat.clone());
         let err = expand(&inf, "why?").await.unwrap_err();
         assert!(matches!(err, StrataError::GenerationUnavailable(_)));
         assert_eq!(chat.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn plain_prose_refusal_is_not_retried() {
+        // A non-JSON refusal (e.g. "I cannot help with that.") is not retried: the same prompt
+        // would return the same refusal.
+        let chat = std::sync::Arc::new(ScriptedChat {
+            replies: std::sync::Mutex::new(vec!["I cannot help with that.".to_string()]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
+        let err = expand(&inf, "why?").await.unwrap_err();
+        assert!(matches!(err, StrataError::GenerationUnavailable(_)));
+        assert_eq!(chat.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
