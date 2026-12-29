@@ -260,10 +260,45 @@ VERIFY_SUPPLEMENT_PROMPT = (
     "If the draft already states every relevant fact, reply with exactly: NONE"
 )
 
+# Aggregation checklist pass (STRATA_ASK_VERIFY=aggregate): walks the numbered sources one at
+# a time and lists only the items the draft answer does not state; for a counting or
+# superlative question it applies the question's stated condition to the enumerated items
+# and emits a final 'Aggregate: ' correction line when the draft's count or winner differs.
+# The draft is never rewritten. Mirrors VERIFY_AGGREGATE_PROMPT in src/ask.rs.
+VERIFY_AGGREGATE_PROMPT = (
+    "You are given numbered sources, a question that asks for several items spread across the "
+    "sources (a list, a count, a comparison, or everything that matches a condition), and a "
+    "draft answer. Your job is only to make the draft answer complete, source by source. Work "
+    "through the numbered sources in order: for each numbered source [n], find every specific "
+    "item in that source that answers any part of the question — a name, value, number, date, "
+    "condition, exception, step or fact — and check whether the draft answer already states "
+    "it. Then output only the items the draft answer does not state, one per line, each "
+    "starting with '- ' and ending with its [n] citation. Rules: - Check every numbered "
+    "source, in order, including sources that look off-topic; never skip a source. - List "
+    "only items the draft does not state; never repeat or paraphrase the draft. - Never "
+    "contradict, correct or replace anything the draft states, except through the final "
+    "'Aggregate: ' line below. - When the question asks how many or which item has the most, "
+    "apply the exact condition the question states (the period, team, product, region or "
+    "event it names): enumerate only the items that satisfy it, with their [n] citations, "
+    "leaving out near-misses such as accidental, planned-but-not-executed or out-of-period "
+    "cases, then count the listed items; if the draft's count or winner differs from that "
+    "enumeration, end the reply with a line starting 'Aggregate: ' that gives the corrected "
+    "count or winner with its [n] citations. - Include every item of a list the draft covers "
+    "only partly, and any step, condition or exception the draft leaves out. - When the "
+    "question asks for an exact value, rate, number, threshold, name or identifier and the "
+    "numbered sources do not state that exact value for the thing the question names, do not "
+    "substitute a related figure: say on a line starting 'Unavailable: ' what is missing. - "
+    "Output only the missing items, one per line, each starting with '- ' and ending with its "
+    "[n] citation, and, when needed, the final 'Aggregate: ' or 'Unavailable: ' line. No "
+    "preamble, no heading, no checklist of covered items, no commentary, no reasoning. If the "
+    "draft already states every relevant item from every source, reply with exactly: NONE"
+)
+
 VERIFY_PROMPTS: dict[str, str] = {
     "strict": VERIFY_SYSTEM_PROMPT,
     "additive": VERIFY_ADDITIVE_PROMPT,
     "supplement": VERIFY_SUPPLEMENT_PROMPT,
+    "aggregate": VERIFY_AGGREGATE_PROMPT,
 }
 
 PROMPTS: dict[str, str] = {

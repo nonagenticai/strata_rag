@@ -29,6 +29,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -250,6 +251,97 @@ def merge_supplement(draft: str, reply: str) -> str:
     return draft.rstrip() + "\n\nAdditional details from the sources:\n" + body.strip()
 
 
+def merge_aggregate(draft: str, reply: str) -> str:
+    """Append an aggregation-checklist reply to the draft answer (mirrors ``merge_aggregate``
+    in ``src/ask.rs``).
+
+    The draft is kept verbatim: the checklist pass can only add lines. Bullet lines are appended
+    under the supplement heading, and any ``Aggregate:`` (corrected count or winner) or
+    ``Unavailable:`` line the reply carries is appended as its own paragraph. A ``NONE`` or empty
+    reply leaves the draft unchanged; a prose-only reply with neither bullets nor those lines is
+    appended whole.
+    """
+    text = reply.strip()
+    if not text:
+        return draft
+    first = text.splitlines()[0].strip().strip("*_`. ").upper()
+    if first == "NONE":
+        return draft
+    bullets = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()[:2] in ("- ", "* ", "• ") or line.strip()[:1] in ("-", "•")
+    ]
+    special = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().lower().startswith(("aggregate:", "unavailable:"))
+    ]
+    out = draft.rstrip()
+    if bullets:
+        out += "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
+    for line in special:
+        out += "\n\n" + line
+    if not bullets and not special:
+        out += "\n\n" + text
+    return out
+
+
+def is_aggregation_question(question: str) -> bool:
+    """Mirror of ``is_aggregation_question`` in ``src/ask.rs``: gates the aggregate pass.
+
+    True when the question asks for several items spread across the sources: a count or
+    superlative over all sources ("how many", "which ... the most"), an explicit enumeration
+    ("list every", "across all", "all"/"every"/"each"), a complete procedure ("complete SOP",
+    "end-to-end process", "procedure", "steps"), "which <plural noun>", or a multi-part question
+    (two or more interrogatives).
+    """
+    lower = question.lower()
+    words = re.findall(r"\w+", lower)
+
+    def has_pair(a: str, b: str) -> bool:
+        return any(words[i] == a and words[i + 1] == b for i in range(len(words) - 1))
+
+    if any(
+        has_pair(a, b)
+        for a, b in (
+            ("how", "many"),
+            ("how", "much"),
+            ("the", "most"),
+            ("the", "fewest"),
+            ("the", "least"),
+            ("highest", "number"),
+            ("largest", "number"),
+            ("greatest", "number"),
+            ("list", "all"),
+            ("list", "every"),
+            ("list", "the"),
+            ("name", "all"),
+            ("name", "every"),
+            ("across", "all"),
+        )
+    ):
+        return True
+    if any(w in words for w in ("all", "every", "each", "everything", "enumerate")):
+        return True
+    if "end-to-end" in lower or any(
+        w in words for w in ("complete", "procedure", "process", "steps", "sop", "workflow")
+    ):
+        return True
+    if any(
+        words[i] == "which"
+        and len(words[i + 1]) > 3
+        and words[i + 1].endswith("s")
+        and not words[i + 1].endswith("ss")
+        and words[i + 1] not in ("status", "process", "access", "address", "analysis", "basis")
+        for i in range(len(words) - 1)
+    ):
+        return True
+    return (
+        sum(1 for w in words if w in ("what", "which", "how", "why", "when", "who", "where")) >= 2
+    )
+
+
 def parse_backoff(raw: str) -> tuple[float, ...]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     try:
@@ -333,8 +425,9 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         default=None,
         help="second chat pass over the draft with the same sources: 'strict' reviews and "
         "corrects the answer, 'additive' rewrites the answer adding facts the draft omits, "
-        "'supplement' returns only the missing facts and the caller appends them to the draft "
-        "(prompts.VERIFY_PROMPTS)",
+        "'supplement' returns only the missing facts and the caller appends them to the draft, "
+        "'aggregate' is the source-by-source checklist pass on aggregation questions only "
+        "(is_aggregation_question; mirrors STRATA_ASK_VERIFY=aggregate) (prompts.VERIFY_PROMPTS)",
     )
     ap.add_argument("--verify-prompt-file", type=Path, default=None)
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
@@ -459,7 +552,12 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 latency_ms = res.latency_ms
                 attempts = res.attempts
                 finish = res.finish_reason
-                if verify_prompt is not None:
+                aggregate_question = is_aggregation_question(q.question)
+                if args.verify == "aggregate":
+                    meta["aggregate_question"] = aggregate_question
+                if verify_prompt is not None and not (
+                    args.verify == "aggregate" and not aggregate_question
+                ):
                     # The review pass reads the same numbered sources and the draft, and returns
                     # the corrected final answer. A failed review keeps the draft.
                     verify_messages = [
@@ -484,6 +582,8 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         )
                         if args.verify == "supplement":
                             raw_final = merge_supplement(draft_body, vres.text)
+                        elif args.verify == "aggregate":
+                            raw_final = merge_aggregate(draft_body, vres.text)
                         else:
                             raw_final = vres.text
                         latency_ms += vres.latency_ms

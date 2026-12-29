@@ -79,15 +79,54 @@ def _extract_ask_rs_const(name: str) -> str | None:
 
 
 def test_verify_prompts_match_the_server_source() -> None:
-    """The server's additive and supplement verify prompts equal the replay variants."""
+    """The server's additive, supplement and aggregate verify prompts equal the replay variants."""
     additive = _extract_ask_rs_const("VERIFY_ADDITIVE_PROMPT")
     supplement = _extract_ask_rs_const("VERIFY_SUPPLEMENT_PROMPT")
-    if additive is None or supplement is None:
+    aggregate = _extract_ask_rs_const("VERIFY_AGGREGATE_PROMPT")
+    if additive is None or supplement is None or aggregate is None:
         pytest.skip("src/ask.rs not available in this checkout")
     assert additive == prompts.VERIFY_ADDITIVE_PROMPT
     assert supplement == prompts.VERIFY_SUPPLEMENT_PROMPT
+    assert aggregate == prompts.VERIFY_AGGREGATE_PROMPT
     assert additive == prompts.VERIFY_PROMPTS["additive"]
     assert supplement == prompts.VERIFY_PROMPTS["supplement"]
+    assert aggregate == prompts.VERIFY_PROMPTS["aggregate"]
+
+
+def test_merge_aggregate_matches_the_server_contract() -> None:
+    merge_aggregate = replay_answer.merge_aggregate
+
+    draft = "The Platform team has 15 items [1]."
+    assert merge_aggregate(draft, "NONE") == draft
+    assert merge_aggregate(draft, "") == draft
+    merged = merge_aggregate(
+        draft, "- One more item [4].\nAggregate: 16 items for Platform [1][4]."
+    )
+    assert merged.startswith(draft)
+    assert "Additional items from the sources:\n- One more item [4]." in merged
+    assert merged.endswith("Aggregate: 16 items for Platform [1][4].")
+    only = merge_aggregate(draft, "Aggregate: 16 items [1].")
+    assert only == draft + "\n\nAggregate: 16 items [1]."
+    prose = merge_aggregate(draft, "The sources also state the 50 MiB cap [2].")
+    assert prose == draft + "\n\nThe sources also state the 50 MiB cap [2]."
+
+
+def test_is_aggregation_question_matches_the_server_cues() -> None:
+    is_aggregation_question = replay_answer.is_aggregation_question
+
+    assert is_aggregation_question(
+        "Across all incident postmortems, which Redwood team was assigned the most "
+        "follow-up action items?"
+    )
+    assert is_aggregation_question(
+        "How many weekly status updates for Project Orion marked the project as 'At Risk'?"
+    )
+    assert is_aggregation_question(
+        "For the Proxima Bank 429 spike, what caused the throttling and what temporary "
+        "policy exception did we apply?"
+    )
+    assert not is_aggregation_question("What is the default stream_idle_timeout_ms?")
+    assert not is_aggregation_question("Which region hosts the billing ledger?")
 
 
 def test_v11_prompt_lacks_the_v13_clauses_and_v16_has_them() -> None:
