@@ -1228,54 +1228,6 @@ pub async fn title_lexical_search(
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ids(n: usize) -> Vec<Uuid> {
-        (0..n).map(|_| Uuid::now_v7()).collect()
-    }
-
-    #[test]
-    fn exact_buckets_splits_by_the_threshold_and_rejects_an_oversized_leaf() {
-        let ids = ids(4);
-        let counts = vec![(ids[0], 1), (ids[1], 1), (ids[2], 1), (ids[3], 0)];
-        assert_eq!(
-            exact_buckets(&counts, 2),
-            Some(vec![vec![ids[0], ids[1]], vec![ids[2]]])
-        );
-        assert_eq!(
-            exact_buckets(&counts, 3),
-            Some(vec![vec![ids[0], ids[1], ids[2]]])
-        );
-        assert_eq!(exact_buckets(&counts, 0), None);
-        assert_eq!(
-            exact_buckets(&[(ids[0], 2)], 1),
-            None,
-            "a 2-chunk leaf is too large"
-        );
-        assert_eq!(exact_buckets(&[], 10), Some(vec![]));
-    }
-
-    #[test]
-    fn title_dense_scope_switches_to_global_past_the_leaf_threshold() {
-        assert_eq!(title_dense_scope(0), TitleDenseScope::Direct);
-        assert_eq!(
-            title_dense_scope(TITLE_DENSE_GLOBAL_MIN_LEAVES),
-            TitleDenseScope::Direct
-        );
-        assert_eq!(
-            title_dense_scope(TITLE_DENSE_GLOBAL_MIN_LEAVES + 1),
-            TitleDenseScope::Global
-        );
-        assert_eq!(title_dense_sql(1), TITLE_DENSE_DIRECT_SQL);
-        assert_eq!(
-            title_dense_sql(TITLE_DENSE_GLOBAL_MIN_LEAVES + 1),
-            TITLE_DENSE_GLOBAL_SQL
-        );
-    }
-}
-
 /// Outcome of [`ensure_vector_indexes`]: which HNSW indexes were created and which legacy
 /// IVFFlat chunk indexes were dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1359,4 +1311,52 @@ pub async fn ensure_vector_indexes(
         titles_hnsw_created,
         ivfflat_dropped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(n: usize) -> Vec<Uuid> {
+        (0..n).map(|_| Uuid::now_v7()).collect()
+    }
+
+    #[test]
+    fn exact_buckets_splits_by_the_threshold_and_rejects_an_oversized_leaf() {
+        let ids = ids(4);
+        let counts = vec![(ids[0], 1), (ids[1], 1), (ids[2], 1), (ids[3], 0)];
+        assert_eq!(
+            exact_buckets(&counts, 2),
+            Some(vec![vec![ids[0], ids[1]], vec![ids[2]]])
+        );
+        assert_eq!(
+            exact_buckets(&counts, 3),
+            Some(vec![vec![ids[0], ids[1], ids[2]]])
+        );
+        assert_eq!(exact_buckets(&counts, 0), None);
+        assert_eq!(
+            exact_buckets(&[(ids[0], 2)], 1),
+            None,
+            "a 2-chunk leaf is too large"
+        );
+        assert_eq!(exact_buckets(&[], 10), Some(vec![]));
+    }
+
+    #[test]
+    fn title_dense_scope_switches_to_global_past_the_leaf_threshold() {
+        assert_eq!(title_dense_scope(0), TitleDenseScope::Direct);
+        assert_eq!(
+            title_dense_scope(TITLE_DENSE_GLOBAL_MIN_LEAVES),
+            TitleDenseScope::Direct
+        );
+        assert_eq!(
+            title_dense_scope(TITLE_DENSE_GLOBAL_MIN_LEAVES + 1),
+            TitleDenseScope::Global
+        );
+        assert_eq!(title_dense_sql(1), TITLE_DENSE_DIRECT_SQL);
+        assert_eq!(
+            title_dense_sql(TITLE_DENSE_GLOBAL_MIN_LEAVES + 1),
+            TITLE_DENSE_GLOBAL_SQL
+        );
+    }
 }
