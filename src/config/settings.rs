@@ -94,8 +94,9 @@ pub struct Config {
     /// Tree `POST /api/eval` scores against (`STRATA_EVAL_TREE`); unset = `tree.json` next to the
     /// questions file, as `strata eval` resolves it.
     pub eval_tree: Option<PathBuf>,
-    /// Seconds a `/health` report is reused (`STRATA_HEALTH_CACHE_S`, default 10; 0 = probe on
-    /// every request). `/health` is unauthenticated and probes laya and the default providers.
+    /// Seconds a probe result is reused by `/health?probe=true` (`STRATA_HEALTH_CACHE_S`, default
+    /// 10; 0 = probe whenever due). A plain `/health` poll answers from the cached report and never
+    /// starts a probe. `/health` is unauthenticated and probes laya and the default providers.
     pub health_cache_s: u64,
     /// `hnsw.ef_search` for the dense searches (`STRATA_HNSW_EF_SEARCH`, default 100, 1..=1000):
     /// candidates per HNSW scan step; higher = better recall, slower scan.
@@ -162,7 +163,8 @@ pub struct Config {
     pub db_statement_timeout_ms: u64,
     /// Milliseconds a non-streaming HTTP request may take before the API answers 408
     /// (`STRATA_REQUEST_TIMEOUT_MS`, default 60000). `/api/ask`, `/api/ask/stream`, `/health`,
-    /// `/ready` and `/metrics` are deliberately exempt (generation and probes may run long).
+    /// `/ready`, `/live` and `/metrics` are deliberately exempt (generation and probes may run
+    /// long).
     pub request_timeout_ms: u64,
     /// `STRATA_PLATFORM_OWNER` (non-nil uuid): the tenant owning platform knowledge packs
     /// (`crate::platform`). Unset = platform knowledge off; every `/api/platform` route is 404.

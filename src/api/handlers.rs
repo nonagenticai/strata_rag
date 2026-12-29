@@ -1835,15 +1835,61 @@ pub async fn get_reembed(
     Ok(Json(engine.reembed_job(tenant, store, job).await?))
 }
 
+/// Query for `GET /health`.
+#[derive(Debug, Default, Deserialize)]
+pub struct HealthParams {
+    /// `true`: run a fresh probe when the cache TTL is due (real dependency reporting on demand).
+    #[serde(default)]
+    pub probe: bool,
+}
+
 /// Always 200; each component reports ok / down / unconfigured.
+///
+/// Without `probe=true` this answers from the cached report and starts no provider probe (the
+/// very first call on a fresh process runs one initial probe): a health poll from a kubelet or
+/// another service must not become recurring embed/rerank traffic, which would keep an idle
+/// provider runtime from parking. `probe=true` calls [`Engine::health`], which probes when
+/// `STRATA_HEALTH_CACHE_S` has elapsed.
 #[utoipa::path(
     get,
     path = "/health",
     tag = "meta",
+    params(("probe" = Option<bool>, Query, description = "true: run a fresh probe when the cache TTL is due; absent: answer from the cached report and start no probe")),
     responses((status = 200, description = "The listener and component report; each component says ok, down or unconfigured", body = serde_json::Value))
 )]
-pub async fn health(State(engine): State<AppState>) -> Json<HealthReport> {
-    Json(engine.health().await)
+pub async fn health(
+    State(engine): State<AppState>,
+    params: std::result::Result<Query<HealthParams>, QueryRejection>,
+) -> Result<Json<HealthReport>> {
+    let params = query_params(params)?;
+    let report = if params.probe {
+        engine.health().await
+    } else {
+        engine.health_cached().await
+    };
+    Ok(Json(report))
+}
+
+/// `GET /live` body: always `{"live":true}`.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct LiveReport {
+    pub live: bool,
+}
+
+/// `GET /live`: the liveness and startup probe. Always 200 `{"live":true}`: no database query and
+/// no provider probe, so a kubelet probe can never become recurring embed/rerank traffic (which
+/// would keep an idle provider runtime, e.g. the MLX text host on mini2, from parking). The
+/// listener binds only after the engine has connected and migrated the database, so a 200 here
+/// also means startup finished. `/health` stays the on-demand component report and `/ready` the
+/// database readiness check.
+#[utoipa::path(
+    get,
+    path = "/live",
+    tag = "meta",
+    responses((status = 200, description = "live=true; the listener is up (no dependency probe)", body = LiveReport))
+)]
+pub async fn live() -> Json<LiveReport> {
+    Json(LiveReport { live: true })
 }
 
 /// How long `/ready` waits for its bare `SELECT 1` before calling the database down. A pod that
@@ -1863,9 +1909,9 @@ pub struct ReadyReport {
 /// [`READY_DB_TIMEOUT`], 503 otherwise.
 ///
 /// Deliberately **not** `Engine::health`: that probes the providers with real embed/rerank calls
-/// every `STRATA_HEALTH_CACHE_S`, and a probe firing every 10 s must not become recurring provider
-/// traffic (and a cold cache would also make the probe slow). `/health` stays the listener and
-/// component report; this answers only "can this pod reach its database right now".
+/// when a probe is due, and a probe firing every 10 s must not become recurring provider traffic
+/// (and a cold cache would also make the probe slow). `/health` stays the component report; this
+/// answers only "can this pod reach its database right now".
 #[utoipa::path(
     get,
     path = "/ready",

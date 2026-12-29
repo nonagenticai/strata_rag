@@ -6,7 +6,7 @@
 //! server serves is a route the document describes, and a route registered without an annotation
 //! does not compile.
 //!
-//! `GET /api/openapi.json` is public, exactly like `/metrics` and `/ready`.
+//! `GET /api/openapi.json` is public, exactly like `/metrics`, `/ready` and `/live`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +20,7 @@ use utoipa::openapi::{Components, OpenApi};
 
 use super::handlers::AppState;
 
-/// The `{"error":{"code","message"}}` body every non-2xx answer uses (except `/ready`).
+/// The `{"error":{"code","message"}}` body every non-2xx answer uses (except `/ready` and `/live`).
 #[derive(ToSchema)]
 pub struct ApiError {
     pub error: ErrorDetail,
@@ -39,8 +39,8 @@ pub(crate) fn finalize(mut openapi: OpenApi) -> OpenApi {
     openapi.info.title = "strata-rag API".to_string();
     openapi.info.description = Some(
         "Multi-layer routed RAG over Postgres + pgvector. Every route except `/health`, `/ready`, \
-         `/metrics` and `/api/openapi.json` requires a bearer token when `STRATA_API_TOKENS` is \
-         set. Errors use `{\"error\":{\"code\",\"message\"}}`."
+         `/live`, `/metrics` and `/api/openapi.json` requires a bearer token when \
+         `STRATA_API_TOKENS` is set. Errors use `{\"error\":{\"code\",\"message\"}}`."
             .to_string(),
     );
     openapi.info.version = env!("CARGO_PKG_VERSION").to_string();

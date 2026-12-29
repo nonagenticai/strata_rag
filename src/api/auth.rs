@@ -1,5 +1,5 @@
 //! Bearer service-token check (`STRATA_API_TOKENS`) and tenant resolution in front of every route
-//! except `/health` and `/metrics`.
+//! except `/health`, `/ready`, `/live`, `/metrics` and `/api/openapi.json`.
 //!
 //! Tokens are compared as SHA-256 digests with `subtle`'s constant-time equality, against every
 //! configured token without an early exit, so neither the matching token nor any token's length
@@ -39,9 +39,10 @@ use crate::tenant::{Tenant, resolve_tenant};
 
 /// The only paths served without a token (and without a tenant): the probes, the Prometheus
 /// scrape and the machine-readable API document. Matched exactly.
-pub const PUBLIC_PATHS: [&str; 4] = [
+pub const PUBLIC_PATHS: [&str; 5] = [
     "/health",
     "/ready",
+    "/live",
     crate::metrics::METRICS_PATH,
     "/api/openapi.json",
 ];
@@ -382,9 +383,9 @@ mod tests {
         assert!(err.to_string().contains("licence token"), "{err}");
     }
 
-    /// `/health`, `/metrics`, `/ready` and `/api/openapi.json` are the only open paths, matched
-    /// exactly: a prefix match (`starts_with("/health")`) or a trailing-slash variant would open
-    /// every route that happens to share the prefix.
+    /// `/health`, `/ready`, `/live`, `/metrics` and `/api/openapi.json` are the only open paths,
+    /// matched exactly: a prefix match (`starts_with("/health")`) or a trailing-slash variant
+    /// would open every route that happens to share the prefix.
     #[tokio::test]
     async fn only_the_exact_public_paths_are_open() {
         use axum::Router;
@@ -408,6 +409,7 @@ mod tests {
         assert_eq!(status("/health?verbose=1").await, StatusCode::OK);
         assert_eq!(status("/metrics").await, StatusCode::OK);
         assert_eq!(status("/ready").await, StatusCode::OK);
+        assert_eq!(status("/live").await, StatusCode::OK);
         assert_eq!(status("/api/openapi.json").await, StatusCode::OK);
         for gated in [
             "/healthz",
@@ -418,6 +420,10 @@ mod tests {
             "/Health",
             "//health",
             "/api/health",
+            "/live/",
+            "/livex",
+            "//live",
+            "/api/live",
             "/metrics/",
             "/metricsx",
             "/api/metrics",

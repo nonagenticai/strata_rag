@@ -285,6 +285,8 @@ async fn tokens_gate_every_route_but_health() {
     let (app, _db) = app_with_token().await;
     let (s, _) = send(&app, req("GET", "/health", None, None)).await;
     assert_eq!(s, StatusCode::OK, "/health stays open");
+    let (s, _) = send(&app, req("GET", "/live", None, None)).await;
+    assert_eq!(s, StatusCode::OK, "/live stays open");
 
     let (s, v, h) = send_full(&app, req("GET", "/api/stores", None, None)).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
