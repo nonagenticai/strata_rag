@@ -741,6 +741,51 @@ fn with_laya(engine: &mut strata_rag::engine::Engine, url: &str) {
     ));
 }
 
+/// A plain `/health` poll answers from the cached report and never starts a provider probe once
+/// one exists (a 10-20 s health poll must not keep an idle provider runtime awake); `?probe=true`
+/// still refreshes a due report, so real dependency checking stays available without polling.
+#[tokio::test]
+async fn health_polls_use_the_cached_report_without_reprobeing_providers() {
+    use std::sync::atomic::Ordering;
+
+    let (laya, hits) = counting_laya(std::time::Duration::ZERO).await;
+    let (mut engine, _db) = common::test_engine().await;
+    engine.cfg.health_cache_s = 0;
+    with_laya(&mut engine, &laya);
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
+
+    let (s, v) = send(&app, bare_req("GET", "/health")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["laya"], "ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "first call probes once");
+
+    tokio::time::sleep(
+        strata_rag::engine::HEALTH_MIN_REPROBE + std::time::Duration::from_millis(50),
+    )
+    .await;
+    for _ in 0..3 {
+        let (s, v) = send(&app, bare_req("GET", "/health")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["laya"], "ok");
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a /health poll must not start a provider probe"
+    );
+
+    let (s, _) = send(&app, bare_req("GET", "/health?probe=true")).await;
+    assert_eq!(s, StatusCode::OK);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while hits.load(Ordering::SeqCst) < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "?probe=true never probed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// `STRATA_HEALTH_CACHE_S=0` turns the TTL cache off, but probes stay at least
 /// `HEALTH_MIN_REPROBE` apart: back-to-back calls share one probe, a later call probes again.
 #[tokio::test]
