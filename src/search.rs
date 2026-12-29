@@ -337,6 +337,23 @@ pub struct ScreenOpts {
     /// chunk per document either way, so the cost is unchanged; the representative chunk remains
     /// the fallback when the fetch fails or returns nothing.
     pub screen_dense_chunk: bool,
+    /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
+    /// order immediately beyond the CE screen window (`docs`) and pre-screened with a short
+    /// passage (title + the first `screen_deep_chars` characters of the document's screen
+    /// chunk). The top `screen_deep_keep` of them join the shortlist beside the CE screen's top
+    /// documents, so the final cross-encoder scores them on the full passage. Measured on the
+    /// v11 zero-recall EnterpriseRAG-Bench rows: 15 of the 23 misses have their gold document
+    /// outside the 1500-document CE screen order (original-dense document rank 1214-14836),
+    /// because the screen window reaches only the head of the min-rank order. A short-passage
+    /// stage-1 pass over the next band is cheaper per document than the full-chunk screen, so it
+    /// widens the window without raising the full-chunk screen cost.
+    pub screen_deep_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DEEP_KEEP` (default 0 = `shortlist_docs`): how many of the
+    /// deep-band documents (the top by short-passage score) enter the shortlist.
+    pub screen_deep_keep: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DEEP_CHARS` (default 0 = [`LLM_RERANK_SCREEN_DEEP_CHARS`]):
+    /// longest body text of one deep-band short passage (the title is added on top).
+    pub screen_deep_chars: usize,
 }
 
 impl ScreenOpts {
@@ -363,8 +380,15 @@ impl ScreenOpts {
         llm_orig_dense_docs: 0,
         ce_nearest_chunks: 0,
         screen_dense_chunk: false,
+        screen_deep_docs: 0,
+        screen_deep_keep: 0,
+        screen_deep_chars: 0,
     };
 }
+
+/// Default longest body text of one deep-band short-passage screen document
+/// (`ScreenOpts::screen_deep_chars`).
+pub const LLM_RERANK_SCREEN_DEEP_CHARS: usize = 200;
 
 /// How deep into each retrieval list the min-rank candidate ordering looks up chunk documents
 /// (`STRATA_CANDIDATE_MIN_RANK`). 3,500 covers the gold document's best list rank on 47 of the 54
@@ -1246,8 +1270,13 @@ pub async fn search_groups_ef_with_pool(
             // and its picks join the shortlist beside the CE screen's top documents. Measured
             // on the v11 zero-recall EnterpriseRAG-Bench rows the two screens recover
             // complementary rows (CE screen 8/18, LLM screen 7-8/14 on the common rows, the
-            // union 12/14), so a deployment that wants both sets both knobs.
-            let order_limit = screen.docs.max(screen.llm_docs);
+            // union 12/14), so a deployment that wants both sets both knobs. The deep-band
+            // short-passage screen (`STRATA_LLM_RERANK_SCREEN_DEEP_DOCS`) reads the order right
+            // after the CE screen window, so the order must reach that far.
+            let order_limit = screen
+                .docs
+                .max(screen.llm_docs)
+                .max(screen.docs.saturating_add(screen.screen_deep_docs));
             let candidate_docs = llm_screen_doc_order(
                 &candidates,
                 &selector_lists,
@@ -1397,7 +1426,80 @@ pub async fn search_groups_ef_with_pool(
                 } else {
                     Vec::new()
                 };
-                if llm_picks.is_empty() {
+                // `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS`: a short-passage stage-1 screen over the
+                // documents just beyond the CE screen window. The band is scored with a short
+                // passage (title + the first `screen_deep_chars` characters of the document's
+                // screen chunk), which is cheaper per document than the full-chunk screen, and
+                // its top `screen_deep_keep` documents join the shortlist beside the CE
+                // screen's top documents, the LLM picks and the rank-major head. The final
+                // cross-encoder then scores them on the full passage.
+                let deep_picks: Vec<Uuid> = {
+                    let band = deep_band_docs(&candidate_docs, ce_docs, screen.screen_deep_docs);
+                    if band.is_empty() {
+                        Vec::new()
+                    } else {
+                        let deep_chars = if screen.screen_deep_chars == 0 {
+                            LLM_RERANK_SCREEN_DEEP_CHARS
+                        } else {
+                            screen.screen_deep_chars
+                        };
+                        let mut d_ids: Vec<Uuid> = Vec::with_capacity(band.len());
+                        let mut d_passages: Vec<String> = Vec::with_capacity(band.len());
+                        for doc_id in band {
+                            let Some(chunks) = by_doc.get(doc_id) else {
+                                continue;
+                            };
+                            let best = chunks[0];
+                            let title = selector_title(best.chunk.title.as_deref(), title_chars);
+                            let body = screen_deep_body(&best.chunk.text, deep_chars);
+                            d_passages.push(rerank_passage(
+                                (!title.is_empty()).then_some(title.as_str()),
+                                &body,
+                            ));
+                            d_ids.push(*doc_id);
+                        }
+                        match rerank_screen(inf, q_text, &d_passages).await {
+                            Ok(scores) if scores.len() == d_ids.len() => {
+                                let mut ranked: Vec<(Uuid, f32)> =
+                                    d_ids.iter().copied().zip(scores).collect();
+                                ranked.sort_by(|a, b| {
+                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                });
+                                let keep = if screen.screen_deep_keep == 0 {
+                                    screen.shortlist_docs
+                                } else {
+                                    screen.screen_deep_keep
+                                };
+                                let picks: Vec<Uuid> =
+                                    ranked.into_iter().take(keep).map(|(id, _)| id).collect();
+                                tracing::debug!(
+                                    target: "strata::selector",
+                                    question = %q_text,
+                                    band = d_ids.len(),
+                                    picks = picks.len(),
+                                    "cross-encoder deep screen"
+                                );
+                                picks
+                            }
+                            Ok(scores) => {
+                                tracing::warn!(
+                                    got = scores.len(),
+                                    want = d_ids.len(),
+                                    "cross-encoder deep screen returned a mismatched score count; skipping the deep band"
+                                );
+                                Vec::new()
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "cross-encoder deep screen failed; skipping the deep band"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    }
+                };
+                if llm_picks.is_empty() && deep_picks.is_empty() {
                     screened_shortlist(
                         &screened_order,
                         &head,
@@ -1406,15 +1508,16 @@ pub async fn search_groups_ef_with_pool(
                         LLM_RERANK_DOCS,
                     )
                 } else {
-                    let mut order: Vec<Uuid> =
-                        Vec::with_capacity(screen.shortlist_docs + head.len() + llm_picks.len());
+                    let mut order: Vec<Uuid> = Vec::with_capacity(
+                        screen.shortlist_docs + head.len() + llm_picks.len() + deep_picks.len(),
+                    );
                     let mut seen: HashSet<Uuid> = HashSet::new();
                     for doc_id in screened_order.iter().take(screen.shortlist_docs) {
                         if seen.insert(*doc_id) {
                             order.push(*doc_id);
                         }
                     }
-                    for doc_id in llm_picks.iter().chain(head.iter()) {
+                    for doc_id in llm_picks.iter().chain(deep_picks.iter()).chain(head.iter()) {
                         if seen.insert(*doc_id) {
                             order.push(*doc_id);
                         }
@@ -2676,6 +2779,24 @@ fn screen_passage_body<'a>(nearest: Option<&'a str>, rep: &'a str) -> &'a str {
     }
 }
 
+/// The documents of the deep-band short-passage screen: the screen-order documents right after
+/// the CE screen window (`ce_docs`), at most `deep_docs` of them. Empty when the deep screen is
+/// off or the order ends at the window.
+fn deep_band_docs(order: &[Uuid], ce_docs: usize, deep_docs: usize) -> &[Uuid] {
+    if deep_docs == 0 || ce_docs >= order.len() {
+        return &[];
+    }
+    let end = ce_docs.saturating_add(deep_docs).min(order.len());
+    &order[ce_docs..end]
+}
+
+/// The body of one deep-band short-passage screen document: the whitespace-collapsed text
+/// truncated to `chars` characters.
+fn screen_deep_body(text: &str, chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(chars).collect()
+}
+
 /// The documents one refinement pass re-scores: the first `docs` by retrieval order (per-list
 /// quota and fused order before the chunk-score sort) union the top `docs` by current best-chunk
 /// rerank score, de-duplicated and capped at `2 * docs`. Retrieval order keeps a document whose
@@ -3854,6 +3975,26 @@ mod tests {
         assert_eq!(screen_passage_body(Some("nearest"), "rep"), "nearest");
         assert_eq!(screen_passage_body(Some("   "), "rep"), "rep");
         assert_eq!(screen_passage_body(None, "rep"), "rep");
+    }
+
+    #[test]
+    fn deep_band_docs_takes_the_order_after_the_screen_window() {
+        let order: Vec<Uuid> = (1u128..=10).map(id).collect();
+        assert_eq!(deep_band_docs(&order, 4, 3), &order[4..7]);
+        // The band is capped by the end of the order.
+        assert_eq!(deep_band_docs(&order, 8, 5), &order[8..10]);
+        // Off, or a window that already reaches the end, gives an empty band.
+        assert!(deep_band_docs(&order, 4, 0).is_empty());
+        assert!(deep_band_docs(&order, 10, 3).is_empty());
+        assert!(deep_band_docs(&order, 12, 3).is_empty());
+        assert!(deep_band_docs(&[], 0, 3).is_empty());
+    }
+
+    #[test]
+    fn screen_deep_body_collapses_whitespace_and_truncates() {
+        assert_eq!(screen_deep_body("a  b\n c", 200), "a b c");
+        assert_eq!(screen_deep_body("abcdef", 3), "abc");
+        assert_eq!(screen_deep_body("", 3), "");
     }
 
     #[test]

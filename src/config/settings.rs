@@ -284,6 +284,17 @@ pub struct Config {
     /// representative chunk (`crate::search::ScreenOpts::screen_dense_chunk`). One chunk per
     /// document either way, so the screen cost is unchanged.
     pub llm_rerank_screen_dense_chunk: bool,
+    /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
+    /// order right after the CE screen window and pre-screened with a short passage
+    /// (`crate::search::ScreenOpts::screen_deep_docs`).
+    pub llm_rerank_screen_deep_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DEEP_KEEP` (default 0 = `shortlist_docs`): how many of the
+    /// deep-band documents enter the shortlist
+    /// (`crate::search::ScreenOpts::screen_deep_keep`).
+    pub llm_rerank_screen_deep_keep: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DEEP_CHARS` (default 200, 40..=1000): longest body text of one
+    /// deep-band short passage (`crate::search::ScreenOpts::screen_deep_chars`).
+    pub llm_rerank_screen_deep_chars: usize,
     /// `STRATA_RERANK_BATCH_CONCURRENCY` (default 8, 1..=64): concurrent rerank provider calls
     /// one search may have in flight (each of at most `search::RERANK_BATCH_SIZE` passages). A
     /// local rerank service serialises concurrent calls and answers 503 under heavy concurrency
@@ -598,6 +609,9 @@ impl Config {
                 "STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK",
                 "false",
             )?,
+            llm_rerank_screen_deep_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "0")?,
+            llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
+            llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
         };
         cfg.validate()?;
@@ -761,6 +775,25 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_LLM_RERANK_SCREEN_CONCURRENCY must be within [1, 8], got {}",
                 self.llm_rerank_screen_concurrency
+            )));
+        }
+        if self.llm_rerank_screen_deep_docs > crate::search::SCREEN_MAX_DOCS * 4 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_DEEP_DOCS must be within [0, {}], got {}",
+                crate::search::SCREEN_MAX_DOCS * 4,
+                self.llm_rerank_screen_deep_docs
+            )));
+        }
+        if self.llm_rerank_screen_deep_keep > 400 {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP must be within [0, 400], got {}",
+                self.llm_rerank_screen_deep_keep
+            )));
+        }
+        if !(40..=1000).contains(&self.llm_rerank_screen_deep_chars) {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS must be within [40, 1000], got {}",
+                self.llm_rerank_screen_deep_chars
             )));
         }
         if self.leaf_max_tokens < 1 {
