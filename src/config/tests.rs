@@ -758,12 +758,116 @@ fn ask_verify_defaults_off_and_parses() {
 }
 
 #[test]
+fn ask_checklist_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Off);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", "off")])).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Off);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", "quotes")])).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Quotes);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", "repair")])).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Repair);
+    for bad in ["maybe", "true", "1"] {
+        assert!(
+            Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn ask_agg_retrieval_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Off);
+    assert_eq!(cfg.ask_agg_max_documents, 60);
+    assert_eq!(cfg.ask_agg_step_top_k, 5);
+    assert_eq!(cfg.ask_agg_score_delta, 0.05);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_AGG_RETRIEVAL", "off")])).unwrap();
+    assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Off);
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_ASK_AGG_RETRIEVAL", "topics"),
+        ("STRATA_ASK_AGG_MAX_DOCUMENTS", "80"),
+        ("STRATA_ASK_AGG_STEP_TOP_K", "8"),
+        ("STRATA_ASK_AGG_SCORE_DELTA", "0.1"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Topics);
+    assert_eq!(cfg.ask_agg_max_documents, 80);
+    assert_eq!(cfg.ask_agg_step_top_k, 8);
+    assert_eq!(cfg.ask_agg_score_delta, 0.1);
+    for bad in [
+        map(&[("STRATA_ASK_AGG_RETRIEVAL", "maybe")]),
+        map(&[("STRATA_ASK_AGG_RETRIEVAL", "true")]),
+        map(&[("STRATA_ASK_AGG_MAX_DOCUMENTS", "49")]),
+        map(&[("STRATA_ASK_AGG_MAX_DOCUMENTS", "101")]),
+        map(&[("STRATA_ASK_AGG_STEP_TOP_K", "0")]),
+        map(&[("STRATA_ASK_AGG_STEP_TOP_K", "11")]),
+        map(&[("STRATA_ASK_AGG_SCORE_DELTA", "1.5")]),
+        map(&[("STRATA_ASK_AGG_SCORE_DELTA", "-0.1")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn short_answer_extract_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert!(!cfg.short_answer_extract);
     let cfg = Config::from_map(&map(&[("STRATA_SHORT_ANSWER_EXTRACT", "true")])).unwrap();
     assert!(cfg.short_answer_extract);
     assert!(Config::from_map(&map(&[("STRATA_SHORT_ANSWER_EXTRACT", "maybe")])).is_err());
+}
+
+#[test]
+fn ask_expansion_fair_and_continue_truncated_default_off_and_parse() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.ask_expansion_fair);
+    assert!(!cfg.ask_continue_truncated);
+    assert_eq!(cfg.ask_document_context_max_chars, 160_000);
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_ASK_EXPANSION_FAIR", "true"),
+        ("STRATA_ASK_CONTINUE_TRUNCATED", "true"),
+    ]))
+    .unwrap();
+    assert!(cfg.ask_expansion_fair);
+    assert!(cfg.ask_continue_truncated);
+    for bad in [
+        map(&[("STRATA_ASK_EXPANSION_FAIR", "maybe")]),
+        map(&[("STRATA_ASK_CONTINUE_TRUNCATED", "maybe")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn ask_source_match_and_max_documents_default_off_and_parse() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Off);
+    assert_eq!(cfg.ask_source_match_docs, 20);
+    assert_eq!(cfg.ask_max_documents, 0);
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_ASK_SOURCE_MATCH", "rank"),
+        ("STRATA_ASK_SOURCE_MATCH_DOCS", "12"),
+        ("STRATA_ASK_MAX_DOCUMENTS", "10"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Rank);
+    assert_eq!(cfg.ask_source_match_docs, 12);
+    assert_eq!(cfg.ask_max_documents, 10);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_SOURCE_MATCH", "select")])).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Select);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_SOURCE_MATCH", "off")])).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Off);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_SOURCE_MATCH", "false")])).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Off);
+    for bad in [
+        map(&[("STRATA_ASK_SOURCE_MATCH", "maybe")]),
+        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "0")]),
+        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "201")]),
+        map(&[("STRATA_ASK_MAX_DOCUMENTS", "51")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -794,6 +898,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_head_docs, 30);
     assert_eq!(cfg.llm_rerank_screen_chars, 240);
     assert_eq!(cfg.llm_rerank_full_chars, 0);
+    let cfg = Config::from_map(&map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "1500")])).unwrap();
+    assert_eq!(cfg.llm_rerank_shortlist_docs, 1500);
     let cfg = Config::from_map(&map(&[("STRATA_LLM_RERANK_FULL_CHARS", "1500")])).unwrap();
     assert_eq!(cfg.llm_rerank_full_chars, 1500);
     let cfg = Config::from_map(&HashMap::new()).unwrap();
@@ -834,6 +940,12 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_screen_deep_docs, 0);
     assert_eq!(cfg.llm_rerank_screen_deep_keep, 0);
     assert_eq!(cfg.llm_rerank_screen_deep_chars, 200);
+    assert!(!cfg.llm_rerank_screen_direct);
+    assert!(!cfg.candidate_min_rank_weighted);
+    assert_eq!(cfg.ivfflat_probes, 0);
+    assert_eq!(cfg.graph_max_bridge_docs, 8);
+    assert_eq!(cfg.llm_rerank_ce_max_chunks, 0);
+    assert!(!cfg.llm_rerank_doc_prefix);
     let cfg = Config::from_map(&map(&[
         ("STRATA_LLM_RERANK_BATCH_DOCS", "200"),
         ("STRATA_LLM_RERANK_SCREEN_PICK", "30"),
@@ -845,6 +957,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         ("STRATA_LLM_RERANK_SKIP_FINAL", "true"),
         ("STRATA_LLM_RERANK_FINAL_HEAD_DOCS", "400"),
         ("STRATA_CANDIDATE_MIN_RANK", "true"),
+        ("STRATA_CANDIDATE_MIN_RANK_WEIGHTED", "true"),
+        ("STRATA_LLM_RERANK_SCREEN_DIRECT", "true"),
         ("STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "3"),
         ("STRATA_LLM_RERANK_FINAL_CE", "true"),
         ("STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "400"),
@@ -854,6 +968,10 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         ("STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "3000"),
         ("STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "40"),
         ("STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "240"),
+        ("STRATA_IVFFLAT_PROBES", "128"),
+        ("STRATA_GRAPH_MAX_BRIDGE_DOCS", "12"),
+        ("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "2"),
+        ("STRATA_LLM_RERANK_DOC_PREFIX", "true"),
     ]))
     .unwrap();
     assert_eq!(cfg.llm_rerank_batch_docs, 200);
@@ -866,6 +984,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert!(cfg.llm_rerank_skip_final);
     assert_eq!(cfg.llm_rerank_final_head_docs, 400);
     assert!(cfg.candidate_min_rank);
+    assert!(cfg.candidate_min_rank_weighted);
+    assert!(cfg.llm_rerank_screen_direct);
     assert_eq!(cfg.llm_rerank_screen_concurrency, 3);
     assert!(cfg.llm_rerank_final_ce);
     assert_eq!(cfg.llm_rerank_orig_dense_docs, 400);
@@ -875,6 +995,10 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_screen_deep_docs, 3000);
     assert_eq!(cfg.llm_rerank_screen_deep_keep, 40);
     assert_eq!(cfg.llm_rerank_screen_deep_chars, 240);
+    assert_eq!(cfg.ivfflat_probes, 128);
+    assert_eq!(cfg.graph_max_bridge_docs, 12);
+    assert_eq!(cfg.llm_rerank_ce_max_chunks, 2);
+    assert!(cfg.llm_rerank_doc_prefix);
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.rerank_batch_concurrency, 8);
     let cfg = Config::from_map(&map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "2")])).unwrap();
@@ -884,7 +1008,7 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         map(&[("STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "4001")]),
         map(&[("STRATA_LLM_RERANK_CE_NEAREST_CHUNKS", "9")]),
         map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "0")]),
-        map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "401")]),
+        map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "4001")]),
         map(&[("STRATA_LLM_RERANK_HEAD_DOCS", "401")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "39")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "1001")]),
@@ -907,6 +1031,57 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         map(&[("STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "401")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "39")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "1001")]),
+        map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "5")]),
+        map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "-1")]),
+        map(&[("STRATA_LLM_RERANK_DOC_PREFIX", "maybe")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "0")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "33")]),
+        map(&[("STRATA_IVFFLAT_PROBES", "32769")]),
+        map(&[("STRATA_IVFFLAT_PROBES", "-1")]),
+        map(&[("STRATA_IVFFLAT_PROBES", "many")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn ivfflat_probes_defaults_off_and_validates_pgvector_bounds() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.ivfflat_probes, 0, "off by default");
+    let c = Config::from_map(&map(&[("STRATA_IVFFLAT_PROBES", "128")])).unwrap();
+    assert_eq!(c.ivfflat_probes, 128);
+    let c = Config::from_map(&map(&[("STRATA_IVFFLAT_PROBES", "32768")])).unwrap();
+    assert_eq!(c.ivfflat_probes, crate::db::search::MAX_IVFFLAT_PROBES);
+    for bad in ["32769", "-1", "many"] {
+        assert!(
+            Config::from_map(&map(&[("STRATA_IVFFLAT_PROBES", bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn ce_max_chunks_and_graph_bridge_cap_defaults_and_validation() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.llm_rerank_ce_max_chunks, 0);
+    assert!(!c.llm_rerank_doc_prefix);
+    assert_eq!(c.graph_max_bridge_docs, 8);
+    assert_eq!(
+        Config::from_map(&map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "4")]))
+            .unwrap()
+            .llm_rerank_ce_max_chunks,
+        crate::search::CE_MAX_CHUNKS_MAX
+    );
+    assert_eq!(
+        Config::from_map(&map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "32")]))
+            .unwrap()
+            .graph_max_bridge_docs,
+        crate::search::GRAPH_MAX_BRIDGE_DOCS
+    );
+    for bad in [
+        map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "5")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "0")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "33")]),
     ] {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
     }

@@ -11,8 +11,9 @@ use crate::inference::InferenceHandle;
 
 /// Longest a query waits for its expansion (the chat call, slot wait included): past it the query
 /// runs with the question alone, as when the chat provider fails. Sized for the worst case of the
-/// slow local model: `EXPAND_MAX_TOKENS` (600) at about 7.5 tok/s is about 80 s, plus 2x headroom
-/// for an even slower model. Wait time is not a concern; cutting a generation short is.
+/// slow local model: `EXPAND_MAX_TOKENS` (1,400) bounds the reply; the budget leaves room for a
+/// slow model and for the one unparseable-reply retry. Wait time is not a concern; cutting a
+/// generation short is.
 pub const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// RRF weight of the original query's dense list among the variants. KAG measured that at 1.0 the
@@ -197,23 +198,60 @@ pub fn parse(reply: &str) -> Result<Expansion> {
     })
 }
 
+/// Retries after an unparseable expansion reply (one retry on the same prompt; plan §3.3). A
+/// truncated or malformed JSON reply used to drop the whole expansion and search with the
+/// question alone.
+pub const EXPAND_PARSE_RETRIES: usize = 1;
+
+/// True when the expansion reply looks like a JSON object attempt (so it was probably cut off
+/// mid-JSON and a retry has a chance to complete it). A plain-prose refusal is not retried: the
+/// same prompt will produce the same refusal and the call would be wasted.
+fn looks_like_json_attempt(reply: &str) -> bool {
+    reply.contains('{') || reply.contains("```")
+}
+
 pub async fn expand(inf: &InferenceHandle, query: &str) -> Result<Expansion> {
-    let reply = inf.chat(&build_messages(query), EXPAND_MAX_TOKENS).await?;
-    parse(&reply)
+    let messages = build_messages(query);
+    let mut last_err: Option<StrataError> = None;
+    for attempt in 0..=EXPAND_PARSE_RETRIES {
+        let reply = inf.chat(&messages, EXPAND_MAX_TOKENS).await?;
+        match parse(&reply) {
+            Ok(expansion) => return Ok(expansion),
+            Err(err) => {
+                if attempt < EXPAND_PARSE_RETRIES && looks_like_json_attempt(&reply) {
+                    tracing::warn!(
+                        error = %err,
+                        "expansion reply could not be parsed; retrying once"
+                    );
+                } else {
+                    last_err = Some(err);
+                    break;
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        StrataError::GenerationUnavailable("expansion: no attempt ran".to_string())
+    }))
 }
 
 /// Per-list RRF weights for `n_dense` dense lists (list 0 = original query): the original gets
 /// `ORIGINAL_QUERY_WEIGHT` only when variants exist, so a non-expanded query is byte-identical.
-/// The first variant (the HyDE passage, when expansion ran) gets `HYDE_QUERY_WEIGHT`: measured on
-/// the 94 zero-recall ERB rows it was the best variant on 88 of 94 (its exact gold similarity beat
-/// the original question's top-163 threshold on 35 of 45 rows), and at weight 1 its dense list's
-/// candidate quota was too shallow to carry its head into the pool.
+/// The first variant (the HyDE passage, when expansion ran and at least one further variant
+/// exists, `n_dense > 2`) gets `HYDE_QUERY_WEIGHT`: measured on the 94 zero-recall ERB rows it
+/// was the best variant on 88 of 94 (its exact gold similarity beat the original question's
+/// top-163 threshold on 35 of 45 rows), and at weight 1 its dense list's candidate quota was too
+/// shallow to carry its head into the pool.
 pub fn dense_weights(n_dense: usize) -> Vec<f32> {
     let mut w = vec![1.0; n_dense];
     if n_dense > 1 {
         w[0] = ORIGINAL_QUERY_WEIGHT;
         for weight in w.iter_mut().skip(1) {
             *weight = VARIANT_QUERY_WEIGHT;
+        }
+        if n_dense > 2 {
+            w[1] = HYDE_QUERY_WEIGHT;
         }
     }
     w
@@ -313,7 +351,7 @@ mod tests {
             dense_weights(5),
             [
                 ORIGINAL_QUERY_WEIGHT,
-                VARIANT_QUERY_WEIGHT,
+                HYDE_QUERY_WEIGHT,
                 VARIANT_QUERY_WEIGHT,
                 VARIANT_QUERY_WEIGHT,
                 VARIANT_QUERY_WEIGHT
@@ -323,6 +361,97 @@ mod tests {
             dense_weights(2),
             [ORIGINAL_QUERY_WEIGHT, VARIANT_QUERY_WEIGHT]
         );
+        assert_eq!(
+            dense_weights(3),
+            [
+                ORIGINAL_QUERY_WEIGHT,
+                HYDE_QUERY_WEIGHT,
+                VARIANT_QUERY_WEIGHT
+            ]
+        );
         assert!(dense_weights(0).is_empty());
+    }
+
+    struct ScriptedChat {
+        replies: std::sync::Mutex<Vec<String>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::inference::Chat for ScriptedChat {
+        fn complete<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reply = {
+                let replies = self.replies.lock().unwrap();
+                replies
+                    .get(n)
+                    .or_else(|| replies.last())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            Box::pin(async move { Ok(reply) })
+        }
+
+        fn complete_stream<'a>(
+            &'a self,
+            messages: &'a [ChatMessage],
+            max_tokens: u32,
+            routed: Option<&'a crate::clients::chat::RouterIdentity>,
+            _on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            self.complete(messages, max_tokens, routed)
+        }
+
+        fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn expand_retries_once_on_an_unparseable_reply() {
+        let chat = std::sync::Arc::new(ScriptedChat {
+            replies: std::sync::Mutex::new(vec![
+                r#"{"hyde_passage":"cut off"#.to_string(),
+                r#"{"hyde_passages":["first passage"],"rewrites":["rewrite one"]}"#.to_string(),
+            ]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
+        let e = expand(&inf, "why?").await.unwrap();
+        assert_eq!(e.hyde_passage, "first passage");
+        assert_eq!(e.rewrites, ["rewrite one"]);
+        assert_eq!(chat.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn expand_returns_the_parse_error_after_the_retry() {
+        // A reply that looks like a truncated JSON object is retried once; when the retry also
+        // fails to parse, the error is returned.
+        let chat = std::sync::Arc::new(ScriptedChat {
+            replies: std::sync::Mutex::new(vec![r#"{"hyde_passage":"cut off"#.to_string()]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
+        let err = expand(&inf, "why?").await.unwrap_err();
+        assert!(matches!(err, StrataError::GenerationUnavailable(_)));
+        assert_eq!(chat.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn plain_prose_refusal_is_not_retried() {
+        // A non-JSON refusal (e.g. "I cannot help with that.") is not retried: the same prompt
+        // would return the same refusal.
+        let chat = std::sync::Arc::new(ScriptedChat {
+            replies: std::sync::Mutex::new(vec!["I cannot help with that.".to_string()]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
+        let err = expand(&inf, "why?").await.unwrap_err();
+        assert!(matches!(err, StrataError::GenerationUnavailable(_)));
+        assert_eq!(chat.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

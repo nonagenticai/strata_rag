@@ -75,7 +75,9 @@ def _extract_ask_rs_const(name: str) -> str | None:
     m = re.search(rf'const {name}: &str = "(.*?)";\n', src, re.S)
     if not m:
         return None
-    return re.sub(r"\\\n\s*", "", m.group(1))
+    joined = re.sub(r"\\\n\s*", "", m.group(1))
+    # Decode the Rust string escapes (e.g. \" in the JSON contract of SOURCE_MATCH_PROMPT).
+    return json.loads(f'"{joined}"')
 
 
 def test_verify_prompts_match_the_server_source() -> None:
@@ -93,19 +95,43 @@ def test_verify_prompts_match_the_server_source() -> None:
     assert aggregate == prompts.VERIFY_PROMPTS["aggregate"]
 
 
+def test_verify_max_tokens_mirrors_the_server_budget() -> None:
+    """Mirror of src/ask.rs verify_max_tokens: clamp(4096, MAX_ANSWER_TOKENS=8192)."""
+    assert replay_answer.MAX_ANSWER_TOKENS == 8192
+    assert replay_answer.VERIFY_MIN_TOKENS == 4096
+    assert replay_answer.verify_max_tokens(512) == 4096
+    assert replay_answer.verify_max_tokens(2048) == 4096
+    assert replay_answer.verify_max_tokens(4096) == 4096
+    assert replay_answer.verify_max_tokens(7000) == 7000
+    assert replay_answer.verify_max_tokens(8192) == 8192
+    assert replay_answer.verify_max_tokens(12000) == 8192
+
+
+def test_source_match_prompt_matches_the_server_source() -> None:
+    """The server's source-match prompt equals the replay variant (strict JSON contract)."""
+    literal = _extract_ask_rs_const("SOURCE_MATCH_PROMPT")
+    if literal is None:
+        pytest.skip("src/ask.rs not available in this checkout")
+    assert literal == prompts.SOURCE_MATCH_PROMPT
+    assert '{"match":[k,...],"reason":"..."}' in literal
+    assert "strict JSON only" in literal
+
+
 def test_merge_aggregate_matches_the_server_contract() -> None:
     merge_aggregate = replay_answer.merge_aggregate
 
     draft = "The Platform team has 15 items [1]."
     assert merge_aggregate(draft, "NONE") == draft
     assert merge_aggregate(draft, "") == draft
-    # An Aggregate: correction replaces the draft (the old figure is not kept beside it).
+    # An Aggregate: correction replaces the draft (the old figure is not kept beside it); the
+    # `Aggregate:` protocol label is stripped from the user-visible replacement.
     merged = merge_aggregate(
         draft, "- One more item [4].\nAggregate: 16 items for Platform [1][4]."
     )
-    assert merged == "Aggregate: 16 items for Platform [1][4].\n\n- One more item [4]."
+    assert merged == "16 items for Platform [1][4].\n\n- One more item [4]."
     assert "15 items" not in merged
-    assert merge_aggregate(draft, "Aggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    assert "Aggregate:" not in merged
+    assert merge_aggregate(draft, "Aggregate: 16 items [1].") == "16 items [1]."
     # An Unavailable: note is prepended; the draft follows.
     unavail = merge_aggregate(draft, "Unavailable: the sources do not state the rate.")
     assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
@@ -125,10 +151,11 @@ def test_merge_aggregate_parses_markdown_and_none_followed_by_special_lines() ->
         "- **Aggregate:** 16 items for Platform [1][4].",
     ):
         merged = merge_aggregate(draft, reply)
-        assert merged == "Aggregate: 16 items for Platform [1][4].", reply
+        assert merged == "16 items for Platform [1][4].", reply
+        assert "Aggregate:" not in merged, reply
     unavail = merge_aggregate(draft, "**Unavailable:** the sources do not state the rate.")
     assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
-    assert merge_aggregate(draft, "NONE\nAggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    assert merge_aggregate(draft, "NONE\nAggregate: 16 items [1].") == "16 items [1]."
     assert replay_answer.reply_has_aggregate_correction("NONE\n**Aggregate:** 16 items [1].")
     assert not replay_answer.reply_has_aggregate_correction("NONE\n- an item [1].")
 
@@ -223,13 +250,107 @@ def test_source_block_empty_says_no_sources() -> None:
     assert snapshot.source_block([], context_max_chars=100) == "Sources:\n\n(no sources found)\n\n"
 
 
-def test_included_chunks_keeps_ranked_then_fills_in_ord_order() -> None:
-    chunks = tuple(Chunk(i, "x" * 10) for i in range(4))
-    doc = _doc(chunks=chunks, ranked_ords=(2,))
-    # Budget fits the ranked chunk (10) plus 2 more (30 total) but not all 4 (40).
-    kept = snapshot.included_chunks(doc, 30)
-    assert [c.ord for c in kept] == [0, 1, 2]
-    # The ranked chunk always survives, even when it is last.
+def test_source_label_and_block_append_match_lines_only_when_given() -> None:
+    doc = _doc()
+    assert snapshot.source_label(doc, None, None) == (
+        "root / group-slack / leaf-1 · slack · Thread title"
+    )
+    assert snapshot.source_label(doc, None, None, "2/3 question terms") == (
+        "root / group-slack / leaf-1 · slack · Thread title · 2/3 question terms"
+    )
+    block = snapshot.source_block(
+        [doc], context_max_chars=10_000, match_lines={"dsid_aaa": "2/3 question terms"}
+    )
+    assert block.startswith(
+        "Sources:\n\n[1] (root / group-slack / leaf-1 · slack · Thread title · "
+        "2/3 question terms)\n"
+    )
+
+
+def test_source_match_helpers_mirror_the_server() -> None:
+    terms = replay_answer.question_terms(
+        'What is the "Retention Policy" for Project Orion in 2026-02-14?'
+    )
+    assert terms.terms == ("retention policy", "project", "orion", "2026-02-14")
+    assert "retention policy" in terms.phrases
+    assert "project orion" in terms.phrases
+    assert (
+        replay_answer.source_match_line(
+            terms, "Retention Policy for Project Orion", "Effective 2026-02-14."
+        )
+        == '4/4 question terms; title phrases: "retention policy", "project orion"'
+    )
+    assert (
+        replay_answer.source_match_line(terms, "Retention Policy", "Effective 2026-03-01.")
+        == '1/4 question terms; title phrases: "retention policy"'
+    )
+    five = replay_answer.question_terms("What is 5?")
+    assert five.terms == ("5",)
+    assert replay_answer.source_match_line(five, None, "The limit is 50.") == ("0/1 question terms")
+    assert replay_answer.source_match_line(five, None, "The limit is 5.") == ("1/1 question terms")
+    # Candidates and match lines.
+    docs = [
+        _doc("dsid_a", source="slack", title="Thread A"),
+        _doc("dsid_b", source="gmail", title="Thread B"),
+    ]
+    cands = replay_answer.source_match_candidates(docs, 20)
+    assert cands[0][0] == 1 and cands[0][1] == "dsid_a"
+    assert cands[0][2].startswith("[1] slack · Thread A · first chunk")
+    lines = replay_answer.match_lines_for_documents(
+        replay_answer.question_terms("What is Thread?"), docs, 20
+    )
+    assert set(lines) == {"dsid_a", "dsid_b"}
+    # Parser: JSON object, fenced JSON, bare list; rejects prose/out-of-range/dupes.
+    parse = replay_answer.parse_source_match
+    assert parse('{"match":[2,4],"reason":"same"}', 5) == [2, 4]
+    assert parse('```json\n{"match":[1],"reason":"ok"}\n```', 3) == [1]
+    assert parse("[1, 3]", 3) == [1, 3]
+    assert parse('{"match":[]}', 3) == []
+    for bad in (
+        "",
+        "Sources 2 and 3 match.",
+        '{"match":[0]}',
+        '{"match":[4]}',
+        '{"match":[2,2]}',
+        '{"match":["2"]}',
+        '{"match":[1]} because it matches',
+        "not json",
+    ):
+        assert parse(bad, 3) is None, bad
+    # Reorder / cap.
+    docs3 = [_doc("a"), _doc("b"), _doc("c")]
+    assert [d.dsid for d in replay_answer.reorder_documents(docs3, [2])] == ["b", "a", "c"]
+    assert [d.dsid for d in replay_answer.reorder_documents(docs3, [3, 1])] == [
+        "a",
+        "c",
+        "b",
+    ]
+    assert [d.dsid for d in replay_answer.reorder_documents(docs3, [])] == ["a", "b", "c"]
+    assert [d.dsid for d in replay_answer.cap_documents(docs3, 0)] == ["a", "b", "c"]
+    assert [d.dsid for d in replay_answer.cap_documents(docs3, 2)] == ["a", "b"]
+    assert [d.dsid for d in replay_answer.cap_documents(docs3, 5)] == ["a", "b", "c"]
+    assert [
+        d.dsid for d in replay_answer.cap_documents_for_question(docs3, "How many incidents?", 1)
+    ] == ["a", "b", "c"]
+    assert [
+        d.dsid for d in replay_answer.cap_documents_for_question(docs3, "What is the limit?", 1)
+    ] == ["a"]
+
+
+def test_included_chunks_uses_one_global_budget_across_documents() -> None:
+    # Both documents share the single global budget, as in the server's expand_document_evidence.
+    chunks_a = tuple(Chunk(i, chr(ord("a") + i) * 10) for i in range(4))
+    chunks_b = tuple(Chunk(i, chr(ord("e") + i) * 10) for i in range(4))
+    doc_a = _doc("dsid_a", chunks=chunks_a, ranked_ords=(0,))
+    doc_b = _doc("dsid_b", chunks=chunks_b, ranked_ords=(0,))
+    # Ranked chunks: 10 + 10 = 20; budget 50 leaves room for 3 more in rank order.
+    # Rank 1 takes all its unranked chunks (30 chars); rank 2 gets none.
+    included = snapshot.included_chunks_for_documents([doc_a, doc_b], context_max_chars=50)
+    assert [[c.ord for c in chunks] for chunks in included] == [[0, 1, 2, 3], [0]]
+    # The per-document budget trap would have included all four chunks of both documents.
+    assert sum(len(chunks) for chunks in included) == 5
+    # The ranked chunk always survives, even when it is last and the budget is tight.
+    doc = _doc(chunks=tuple(Chunk(i, "x" * 10) for i in range(4)), ranked_ords=(2,))
     kept = snapshot.included_chunks(doc, 10)
     assert [c.ord for c in kept] == [2]
 
@@ -401,6 +522,18 @@ def test_merge_supplement_keeps_the_draft_and_appends_only_bullets() -> None:
     assert "Here is what I found" not in merged
     prose = replay_answer.merge_supplement(draft, "The timeout is 30 s [2].")
     assert prose.endswith("The timeout is 30 s [2].")
+    # A NONE first line does not discard bullets that follow it (mirrors merge_aggregate).
+    none_bullets = replay_answer.merge_supplement(draft, "NONE\n- The total limit is 50 MiB [2].")
+    assert none_bullets.startswith(draft)
+    assert "Additional details from the sources:" in none_bullets
+    assert "- The total limit is 50 MiB [2]." in none_bullets
+    assert "NONE" not in none_bullets
+    # NONE followed by prose keeps the prose.
+    none_prose = replay_answer.merge_supplement(draft, "NONE\nThe timeout is 30 s [2].")
+    assert none_prose.endswith("The timeout is 30 s [2].")
+    assert "NONE" not in none_prose
+    # NONE-only replies leave the draft unchanged.
+    assert replay_answer.merge_supplement(draft, "NONE\nNONE") == draft
 
 
 def test_merge_supplement_drops_ticked_bullets() -> None:
@@ -421,7 +554,7 @@ def test_merge_aggregate_drops_ticked_bullets() -> None:
     mixed = replay_answer.merge_aggregate(
         draft, "- covered item ✓\n- One more item [4].\nAggregate: 16 items [1][4]."
     )
-    assert mixed == "Aggregate: 16 items [1][4].\n\n- One more item [4]."
+    assert mixed == "16 items [1][4].\n\n- One more item [4]."
     assert "✓" not in mixed
     assert replay_answer.merge_aggregate(draft, "- covered item ✓\n- another ✔") == draft
     kept = replay_answer.merge_aggregate(draft, "- covered item ✓\n- Real item [4].")
@@ -485,6 +618,151 @@ def test_replay_with_supplement_verify_keeps_draft_and_appends(tmp_path: Path) -
     meta = json.loads((out / "meta.json").read_text())
     assert meta["verify"] is True
     assert meta["verify_mode"] == "supplement"
+
+
+def test_replay_verify_floored_budget_rejects_truncation_and_keeps_finish(
+    tmp_path: Path,
+) -> None:
+    """A verify call uses max(4096, --max-tokens) <= 8192; a truncated verify keeps the draft;
+    the recorded finish_reason is the synthesis reply's, with the verify one stored separately."""
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    bodies: list[dict[str, object]] = []
+    draft = "The limit is 10 MiB [1]."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if len(bodies) == 1:
+            # Synthesis reply is truncated at the small --max-tokens (512).
+            return httpx.Response(200, json=_chat_response(draft, "length"))
+        return httpx.Response(
+            200, json=_chat_response("- The total limit is 50 MiB [2].", "length")
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "supplement",
+                "--max-tokens",
+                "512",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(bodies) == 2
+    assert bodies[0]["max_tokens"] == 512, "synthesis uses --max-tokens"
+    assert bodies[1]["max_tokens"] == 4096, "verify floors at 4096"
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"] == draft, "a truncated verify reply is not applied"
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["finish_reason"] == "length", "the synthesis finish_reason is preserved"
+    assert replay["verify_finish_reason"] == "length"
+    assert replay["verify_truncated"] is True
+
+
+def test_replay_verify_does_not_clobber_the_answer_finish_reason(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json=_chat_response("The limit is 10 MiB [1].", "length"))
+        return httpx.Response(200, json=_chat_response("- The total limit is 50 MiB [2].", "stop"))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "supplement",
+                "--max-tokens",
+                "9000",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["finish_reason"] == "length", (
+        "the verify reply's finish_reason is not recorded here"
+    )
+    assert replay["verify_finish_reason"] == "stop"
+    assert replay.get("verify_truncated") is None
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert "50 MiB" in answer["answer"], "a non-truncated verify reply is applied"
+
+    # An oversized --max-tokens is capped at MAX_ANSWER_TOKENS for the verify call.
+    bodies: list[int] = []
+
+    def capped(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body["max_tokens"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    out2 = tmp_path / "out2"
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=capped)
+        assert (
+            replay_answer.main(
+                [
+                    "--questions",
+                    str(questions),
+                    "--snapshot",
+                    str(snap_path),
+                    "--prompt",
+                    "v11",
+                    "--verify",
+                    "supplement",
+                    "--max-tokens",
+                    "9000",
+                    "--chat-url",
+                    CHAT_URL,
+                    "--token",
+                    "test-token",
+                    "--out",
+                    str(out2),
+                    "--concurrency",
+                    "1",
+                ]
+            )
+            == 0
+        )
+    assert bodies == [9000, 8192], bodies
 
 
 def test_replay_with_additive_verify_replaces_the_draft(tmp_path: Path) -> None:
@@ -668,7 +946,7 @@ def test_replay_with_aggregate_verify_correction_keeps_draft_citations(tmp_path:
     answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
     # The correction replaces the draft and the draft's dropped [2] is re-attached
     # (mirrors src/ask.rs refine_aggregate_answer_with_timeout).
-    assert answer["answer"] == "Aggregate: 16 items for Platform [1].\n\nAlso cited: [2]"
+    assert answer["answer"] == "16 items for Platform [1].\n\nAlso cited: [2]"
     assert answer["document_ids"] == ["dsid_a", "dsid_b"]
     replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
     assert replay["verify_mode"] == "aggregate"
@@ -835,6 +1113,331 @@ def test_replay_records_an_error_row_and_resume_skips_completed(tmp_path: Path) 
     assert answers["qst_0001"]["answer"] == "Answer [1]."
 
 
+def _three_doc_snapshot(tmp_path: Path) -> Path:
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(
+        snap_path,
+        [
+            SnapshotRow(
+                "qst_0001",
+                (
+                    _doc("dsid_a", title="Title A"),
+                    _doc("dsid_b", title="Title B"),
+                    _doc("dsid_c", title="Title C"),
+                ),
+            )
+        ],
+    )
+    return snap_path
+
+
+def _aggregation_question_file(tmp_path: Path) -> Path:
+    path = tmp_path / "questions.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "question_id": "qst_0001",
+                "question_type": "completeness",
+                "source_types": ["slack"],
+                "question": "How many reports mention Project Orion?",
+                "expected_doc_ids": ["dsid_a"],
+                "gold_answer": "gold",
+                "answer_facts": ["fact"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_replay_max_docs_caps_single_fact_documents(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    prompts_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts_seen.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--max-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(prompts_seen) == 1
+    assert "Title A" in prompts_seen[0] and "Title B" in prompts_seen[0]
+    assert "Title C" not in prompts_seen[0]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 2
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["max_docs"] == 2
+
+
+def test_replay_max_docs_is_exempt_for_aggregation_questions(tmp_path: Path) -> None:
+    questions = _aggregation_question_file(tmp_path)
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    prompts_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts_seen.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--max-docs",
+                "1",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(prompts_seen) == 1
+    assert "Title A" in prompts_seen[0]
+    assert "Title B" in prompts_seen[0]
+    assert "Title C" in prompts_seen[0]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 3
+
+
+def test_replay_source_match_rank_reorders_and_appends_match_lines(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        system = body["messages"][0]["content"]
+        user = body["messages"][1]["content"]
+        calls.append((system, user))
+        if system == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(200, json=_chat_response('{"match":[2],"reason":"same entity"}'))
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "rank",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[0][0] == prompts.SOURCE_MATCH_PROMPT
+    assert "Question: Question qst_0001?" in calls[0][1]
+    assert "[1] slack · Title A · first chunk" in calls[0][1]
+    assert "[2] slack · Title B · first chunk" in calls[0][1]
+    synth = calls[1][1]
+    assert synth.index("Title B") < synth.index("Title A") < synth.index("Title C")
+    assert re.search(r"\[1\] \([^\n]*Title B[^\n]*0/1 question terms", synth)
+    assert re.search(r"\[2\] \([^\n]*Title A[^\n]*0/1 question terms", synth)
+    assert "0/1 question terms" in synth
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    # Renumbered in prompt order: [1] is doc B after the rank reorder.
+    assert answers[0]["document_ids"] == ["dsid_b"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["source_match_mode"] == "rank"
+    assert replay["source_match_matched"] == [2]
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["source_match_mode"] == "rank"
+
+
+def test_replay_source_match_truncated_reply_is_rejected(tmp_path: Path) -> None:
+    """Mirrors match_sources_with_timeout in src/ask.rs: finish_reason=length discards the reply."""
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    synth_prompt: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(
+                200,
+                json=_chat_response('{"match":[2],"reason":"same entity"}', "length"),
+            )
+        synth_prompt.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "rank",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(synth_prompt) == 1
+    # Original order kept: Title A is still before Title B.
+    assert synth_prompt[0].index("Title A") < synth_prompt[0].index("Title B")
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["source_match_matched"] == []
+    assert replay["source_match_error"] == "truncated reply"
+
+
+def test_replay_source_match_select_caps_and_invalid_reply_falls_back(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+
+    # select + max-docs 2 with a valid match: doc C is moved first, then doc A; doc B drops.
+    out = tmp_path / "out_select"
+    synth_prompts: list[str] = []
+    sm_calls = 0
+
+    def select_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sm_calls
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            sm_calls += 1
+            return httpx.Response(200, json=_chat_response('{"match":[3],"reason":"same"}'))
+        synth_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=select_handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "select",
+                "--max-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert sm_calls == 1
+    assert "Title C" in synth_prompts[0] and "Title A" in synth_prompts[0]
+    assert "Title B" not in synth_prompts[0]
+    assert synth_prompts[0].index("Title C") < synth_prompts[0].index("Title A")
+    answers = [json.loads(x) for x in (out / "answers.jsonl").read_text().splitlines()]
+    assert answers[0]["document_ids"] == ["dsid_c"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 2
+    assert replay["source_match_matched"] == [3]
+
+    # Invalid reply: fail-soft to the plain cap in original order (docs A, B).
+    out2 = tmp_path / "out_bad"
+    synth_prompts.clear()
+
+    def bad_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(200, json=_chat_response("I think source 2 matches."))
+        synth_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=bad_handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--source-match",
+                "select",
+                "--max-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out2),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert "Title A" in synth_prompts[0] and "Title B" in synth_prompts[0]
+    assert "Title C" not in synth_prompts[0]
+    replay2 = json.loads((out2 / "replay.jsonl").read_text().splitlines()[0])
+    assert replay2["source_match_matched"] == []
+    assert "source_match_error" in replay2
+
+
 def test_replay_rejects_missing_snapshot_row_and_bad_arguments(tmp_path: Path) -> None:
     questions = _questions(tmp_path, ["qst_0001"])
     snap_path = tmp_path / "snapshot.jsonl"
@@ -858,3 +1461,606 @@ def test_replay_rejects_missing_snapshot_row_and_bad_arguments(tmp_path: Path) -
         replay_answer.parse_args(["--out", "o", "--concurrency", "0"])
     with pytest.raises(SystemExit):
         replay_answer.parse_args(["--out", "o", "--retries", "-1"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--max-docs", "-1"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--source-match-docs", "0"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--context-max-chars", "-1"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--top-docs", "-1"])
+
+
+def test_replay_parse_args_budget_and_fair_defaults_match_the_server() -> None:
+    args = replay_answer.parse_args(["--out", "o"])
+    assert args.context_max_chars == 160_000
+    assert args.expansion_fair is False
+    assert args.top_docs == 0
+    args = replay_answer.parse_args(
+        ["--out", "o", "--context-max-chars", "5000", "--expansion-fair", "--top-docs", "50"]
+    )
+    assert args.context_max_chars == 5000
+    assert args.expansion_fair is True
+    assert args.top_docs == 50
+
+
+def test_replay_records_budget_mode_and_prompt_truncation(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        chunks=(Chunk(0, "a" * 10), Chunk(1, "b" * 10), Chunk(2, "c" * 10), Chunk(3, "d" * 10)),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+
+    def run(out: Path, *extra: str) -> tuple[dict[str, object], dict[str, object], str]:
+        prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            prompts.append(body["messages"][1]["content"])
+            return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+        with respx.mock(assert_all_called=False) as mock:
+            mock.post(ASK_URL).mock(side_effect=handler)
+            rc = replay_answer.main(
+                [
+                    "--questions",
+                    str(questions),
+                    "--snapshot",
+                    str(snap_path),
+                    "--chat-url",
+                    CHAT_URL,
+                    "--token",
+                    "t",
+                    "--out",
+                    str(out),
+                    "--concurrency",
+                    "1",
+                    *extra,
+                ]
+            )
+        assert rc == 0
+        replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+        meta = json.loads((out / "meta.json").read_text())
+        return replay, meta, prompts[0]
+
+    # Tight cap: ranked 10 + one unranked 10 = 20 of the 40 available chars.
+    replay, meta, prompt = run(tmp_path / "tight", "--context-max-chars", "20")
+    assert replay["context_max_chars"] == 20
+    assert replay["expansion_fair"] is False
+    assert replay["source_chars"] == 20
+    assert replay["source_chars_available"] == 40
+    assert replay["prompt_truncated"] is True
+    assert replay["prompt_over_budget"] is False
+    assert "aaaaaaaaaa" in prompt and "bbbbbbbbbb" in prompt
+    assert "cccccccccc" not in prompt and "dddddddddd" not in prompt
+    assert "partial" not in prompt
+    assert meta["context_max_chars"] == 20
+    assert meta["expansion_fair"] is False
+    assert meta["n_prompt_truncated"] == 1
+    assert meta["n_prompt_over_budget"] == 0
+    assert meta["max_source_chars"] == 20
+    assert meta["max_replayed_prompt_chars"] == replay["prompt_chars"]
+
+    # Roomy cap: every chunk fits, so there is nothing to truncate.
+    replay, meta, prompt = run(tmp_path / "roomy", "--context-max-chars", "1000")
+    assert replay["source_chars"] == 40
+    assert replay["source_chars_available"] == 40
+    assert replay["prompt_truncated"] is False
+    assert "dddddddddd" in prompt
+    assert meta["n_prompt_truncated"] == 0
+
+    # Fair mode on: same tight cap, plus the partial marker in the label.
+    replay, meta, prompt = run(tmp_path / "fair", "--context-max-chars", "20", "--expansion-fair")
+    assert replay["expansion_fair"] is True
+    assert meta["expansion_fair"] is True
+    assert replay["source_chars"] == 20
+    assert replay["prompt_truncated"] is True
+    assert "partial (2 of 4 passages; not the whole document)" in prompt
+    assert "cccccccccc" not in prompt
+
+
+def test_replay_top_docs_limits_snapshot_rows(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    prompts_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts_seen.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--top-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "t",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert "Title A" in prompts_seen[0] and "Title B" in prompts_seen[0]
+    assert "Title C" not in prompts_seen[0]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 2
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["top_docs"] == 2
+    assert meta["snapshot"]["top_docs"] == 2
+
+
+def test_replay_expands_before_source_match_reorder_and_cap(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc_a = _doc(
+        "dsid_a",
+        title="Title A",
+        chunks=(Chunk(0, "a" * 10), Chunk(1, "b" * 10), Chunk(2, "c" * 10), Chunk(3, "d" * 10)),
+        ranked_ords=(0,),
+    )
+    doc_b = _doc(
+        "dsid_b",
+        title="Title B",
+        chunks=(Chunk(0, "e" * 10), Chunk(1, "f" * 10), Chunk(2, "g" * 10), Chunk(3, "h" * 10)),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc_a, doc_b))])
+    out = tmp_path / "out"
+    synth_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(200, json=_chat_response('{"match":[2],"reason":"same"}'))
+        synth_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--context-max-chars",
+                "50",
+                "--source-match",
+                "rank",
+                "--max-docs",
+                "1",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "t",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    prompt = synth_prompts[0]
+    assert "Title B" in prompt and "Title A" not in prompt
+    # Expansion ran on the full retrieval order before source-match moved doc B first and the
+    # cap dropped doc A: doc B keeps only its ranked chunk (doc A took the extra budget).
+    assert "eeeeeeeeee" in prompt
+    assert "ffffffffff" not in prompt
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 1
+    assert replay["source_chars"] == 10
+    assert replay["source_chars_available"] == 40
+    assert replay["prompt_truncated"] is True
+
+
+# --- deterministic evidence checklist (STRATA_ASK_CHECKLIST) ---------------------------------
+
+
+def _single_question(tmp_path: Path, question: str, qid: str = "qst_0001") -> Path:
+    path = tmp_path / "questions.jsonl"
+    row = {
+        "question_id": qid,
+        "question_type": "basic",
+        "source_types": ["slack"],
+        "question": question,
+        "expected_doc_ids": ["dsid_a"],
+        "gold_answer": "gold",
+        "answer_facts": ["fact"],
+    }
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    return path
+
+
+def test_checklist_prompt_matches_the_server_source() -> None:
+    """The server's checklist repair prompt equals the replay literal (no silent drift)."""
+    checklist = _extract_ask_rs_const("VERIFY_CHECKLIST_PROMPT")
+    if checklist is None:
+        pytest.skip("src/ask.rs not available in this checkout")
+    assert checklist == prompts.VERIFY_CHECKLIST_PROMPT
+    assert checklist == prompts.VERIFY_PROMPTS["checklist"]
+
+
+def test_checklist_question_subparts_and_sentences_match_the_server() -> None:
+    assert replay_answer.question_subparts(
+        "What are the timeout, the retry limit and the backoff policy?"
+    ) == ["What are the timeout", "the retry limit", "the backoff policy"]
+    assert replay_answer.question_subparts(
+        "For the Proxima Bank 429 spike, what caused the throttling and what temporary "
+        "policy exception did we apply, and how do we verify it?"
+    ) == [
+        "For the Proxima Bank 429 spike",
+        "what caused the throttling",
+        "what temporary policy exception did we apply",
+        "how do we verify it",
+    ]
+    assert replay_answer.question_subparts("What is the capital of France?") == [
+        "What is the capital of France"
+    ]
+    # Abbreviations and initials do not end a sentence; newlines and `;` do; 40-400 chars kept.
+    sentences = replay_answer.split_sentences(
+        "Configure the timeout in the client, e.g. 30 seconds for the default profile. "
+        "The service also retries twice before returning an error to the caller."
+    )
+    assert len(sentences) == 2, sentences
+    assert "e.g. 30 seconds" in sentences[0]
+    sentences = replay_answer.split_sentences(
+        "The document was signed by Dr. Jane Smith on behalf of the Platform team. "
+        "It takes effect on the first day of the next quarter.\n"
+        "This one is far too short."
+    )
+    assert len(sentences) == 2, sentences
+    assert sentences[0].endswith("Platform team.")
+    assert sentences[1].startswith("It takes effect")
+
+
+def test_checklist_salient_tokens_normalise_units_and_values() -> None:
+    salient = replay_answer.salient_tokens
+    assert salient("The latency is 2.80s.") == ["2.8", "s"]
+    assert salient("The latency is 2.8 seconds.") == ["2.8", "s"]
+    assert salient("The window is 4\u20136 weeks.") == ["4-6"]
+    assert salient("It runs on h200\u201380.") == ["h200-80"]
+    assert salient("It runs on h200-80.") == ["h200-80"]
+    assert salient("The error rate is 0.5%.") == ["0.5", "percent"]
+    assert salient("The error rate is 0.5 percent.") == ["0.5", "percent"]
+    assert salient("The timeout is 500ms.") == ["500", "ms"]
+    assert salient("The timeout is 500 milliseconds.") == ["500", "ms"]
+    assert salient("The budget is $1,200 per month.") == ["usd", "1200"]
+    assert salient("The budget is 1200 USD per month.") == ["1200", "usd"]
+    assert salient("The limit is 10 MiB.") == ["10", "mib"]
+
+
+def test_checklist_coverage_render_and_source_restriction() -> None:
+    sources = [
+        replay_answer.ChecklistSource(
+            1,
+            "Plan A",
+            "The retention window is 30 days for all workspace backups and the archive "
+            "is purged after 45 days in the primary region.",
+        ),
+        replay_answer.ChecklistSource(
+            2,
+            "Plan B",
+            "The retention window is 90 days for all workspace backups and the archive "
+            "is purged after 180 days in the primary region.",
+        ),
+    ]
+    # Single-fact: only the cited source's uncovered sentence is appended.
+    out, fired = replay_answer.apply_checklist_quotes(
+        "What is the retention window?", "The retention window is 30 days [1].", sources
+    )
+    assert fired
+    assert "45 days" in out and "90 days" not in out and "180 days" not in out
+    assert "[1]" in out and "[2]" not in out
+    # Idempotent: the appended answer now covers every salient token.
+    again, fired_again = replay_answer.apply_checklist_quotes(
+        "What is the retention window?", out, sources
+    )
+    assert not fired_again and again == out
+    # Normalised coverage: 2.80s vs 2.8 seconds etc. cover the sentence.
+    ev = [
+        replay_answer.Evidence(1, "The request timeout is 2.80s for every production workspace."),
+    ]
+    assert replay_answer.uncovered_evidence("The request timeout is 2.8 seconds [1].", ev) == []
+    assert len(replay_answer.uncovered_evidence("Nothing relevant here.", ev)) == 1
+    # Aggregation questions use every source.
+    agg, fired = replay_answer.apply_checklist_quotes(
+        "What is the retention window for all plans?",
+        "The retention window is 30 days [1].",
+        sources,
+    )
+    assert fired and "90 days" in agg and "[2]" in agg
+    # Render: header + `- sentence [n]`, deduped, ticked lines skipped.
+    evidence = [
+        replay_answer.Evidence(1, "A fact with 45 days."),
+        replay_answer.Evidence(1, "A fact with 45 days."),
+        replay_answer.Evidence(2, "A ticked checklist line ✓"),
+    ]
+    assert replay_answer.render_checklist(evidence) == (
+        "Additional details from the sources:\n- A fact with 45 days. [1]"
+    )
+
+
+def test_checklist_evidence_caps_and_dedupes() -> None:
+    many = [
+        replay_answer.ChecklistSource(
+            n,
+            "Guide",
+            f"The service quota is {n}0 requests per minute for the production cluster.",
+        )
+        for n in range(1, 31)
+    ]
+    ev = replay_answer.evidence_sentences(many, ["What is the service quota?"])
+    assert len(ev) == 24
+    assert ev[0].number == 1 and ev[23].number == 24
+    # One source, one subpart: at most 3 sentences.
+    text = (
+        "The scheduler timeout is 45 seconds for the queue. "
+        "The scheduler timeout also applies to the 30-second background sweep. "
+        "The scheduler timeout for the batch path is 90 seconds by default. "
+        "The scheduler timeout for the interactive path is 15 seconds by default. "
+        "The scheduler timeout for the streaming path is 120 seconds by default."
+    )
+    ev = replay_answer.evidence_sentences(
+        [replay_answer.ChecklistSource(1, "Guide", text)],
+        ["What is the scheduler timeout?"],
+    )
+    assert len(ev) == 3, ev
+    assert ev[0].sentence.endswith("for the queue.")
+    assert ev[1].sentence.endswith("background sweep.")
+
+
+def test_replay_with_checklist_quotes_appends_without_a_second_chat_call(
+    tmp_path: Path,
+) -> None:
+    questions = _single_question(tmp_path, "What is the retention window?")
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Plan A",
+        chunks=(
+            Chunk(
+                0,
+                "The retention window is 30 days for all workspace backups and the archive "
+                "is purged after 45 days in the primary region.",
+            ),
+        ),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    out = tmp_path / "out"
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json=_chat_response("The retention window is 30 days [1].\nShort answer: 30 days"),
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "checklist-quotes",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 1, "quotes mode makes no extra chat call"
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert "The retention window is 30 days [1]." in answer["answer"]
+    assert "Additional details from the sources:" in answer["answer"]
+    assert "45 days" in answer["answer"]
+    assert answer["document_ids"] == ["dsid_a"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify_mode"] == "checklist-quotes"
+    assert replay["checklist"] is True
+    assert replay["checklist_fired"] is True
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["checklist"] is True
+
+
+def test_replay_with_checklist_repair_sends_only_uncovered_sentences(
+    tmp_path: Path,
+) -> None:
+    question = "What is the request timeout and the backoff policy?"
+    questions = _single_question(tmp_path, question)
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Guide",
+        chunks=(
+            Chunk(
+                0,
+                "The request timeout is 45 seconds for every production workspace. "
+                "The backoff policy starts at 250 ms and doubles after each failure in the "
+                "retry loop.",
+            ),
+        ),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    out = tmp_path / "out"
+    system_calls: list[str] = []
+    user_calls: list[str] = []
+    token_budgets: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        token_budgets.append(body["max_tokens"])
+        system_calls.append(body["messages"][0]["content"])
+        user_calls.append(body["messages"][1]["content"])
+        if len(system_calls) == 1:
+            return httpx.Response(
+                200,
+                json=_chat_response(
+                    "The request timeout is 45 seconds [1].\nShort answer: 45 seconds"
+                ),
+            )
+        return httpx.Response(
+            200,
+            json=_chat_response(
+                "- The backoff policy starts at 250 ms and doubles after each failure [1]."
+            ),
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "checklist",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(system_calls) == 2
+    assert token_budgets[0] == 2048, "synthesis uses the default --max-tokens"
+    assert token_budgets[1] == 4096, "checklist repair floors at 4096 tokens"
+    assert system_calls[1] == prompts.VERIFY_CHECKLIST_PROMPT
+    assert user_calls[1].startswith(
+        f"Question: {question}\n\nDraft answer:\nThe request timeout is 45 seconds [1]."
+        "\n\nUncovered source sentences (numbered by source):\n"
+    ), user_calls[1]
+    assert (
+        "- The backoff policy starts at 250 ms and doubles after each failure in the retry "
+        "loop. [1]\n" in user_calls[1]
+    )
+    assert "request timeout is 45 seconds for every production workspace" not in user_calls[1]
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"].startswith("The request timeout is 45 seconds [1].")
+    assert "Additional details from the sources:" in answer["answer"]
+    assert "250 ms" in answer["answer"]
+    assert answer["document_ids"] == ["dsid_a"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify_mode"] == "checklist"
+    assert replay["checklist"] is True
+    assert replay["checklist_fired"] is True
+    assert replay["short_answer"] == "45 seconds"
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["checklist"] is True
+
+
+@pytest.mark.parametrize(
+    ("reply", "finish", "status"),
+    [
+        ("NONE", "stop", 200),
+        (
+            "- The backoff policy starts at 250 ms and doubles after each failure [1].",
+            "length",
+            200,
+        ),
+        ("bad", "stop", 422),
+    ],
+)
+def test_replay_checklist_repair_is_fail_soft(
+    tmp_path: Path, reply: str, finish: str, status: int
+) -> None:
+    question = "What is the request timeout and the backoff policy?"
+    questions = _single_question(tmp_path, question)
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Guide",
+        chunks=(
+            Chunk(
+                0,
+                "The request timeout is 45 seconds for every production workspace. "
+                "The backoff policy starts at 250 ms and doubles after each failure in the "
+                "retry loop.",
+            ),
+        ),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    out = tmp_path / "out"
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200, json=_chat_response("The request timeout is 45 seconds [1].")
+            )
+        if status >= 400:
+            return httpx.Response(status, json={"error": {"code": "bad"}})
+        return httpx.Response(200, json=_chat_response(reply, finish))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "checklist",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert answer["answer"] == "The request timeout is 45 seconds [1]."
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["checklist_fired"] is False
+    if status >= 400:
+        assert "checklist_error" in replay
+    if finish == "length":
+        assert replay.get("checklist_truncated") is True
+        assert replay["checklist_finish_reason"] == "length"
+    if status < 400:
+        assert replay["checklist_finish_reason"] == finish
+    assert replay["finish_reason"] == "stop", "the synthesis finish_reason is preserved"

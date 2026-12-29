@@ -875,6 +875,43 @@ async def answer_one(
                 if not args.retrieval_only and isinstance(resp.get("strategy"), str)
                 else None
             ),
+            # The answer contract and verify pass the server reports it ran
+            # (`AskResponse.answer_mode`, `AskResponse.verify`), and the synthesis reply's
+            # finish_reason ("length" = truncated); None from a server that predates the fields.
+            "answer_mode": (
+                resp.get("answer_mode")
+                if not args.retrieval_only and isinstance(resp.get("answer_mode"), str)
+                else None
+            ),
+            "verify": (
+                resp.get("verify")
+                if not args.retrieval_only and isinstance(resp.get("verify"), str)
+                else None
+            ),
+            # The deterministic evidence-checklist stage (`AskResponse.checklist` /
+            # `checklist_fired`); None from a server that predates the fields or when off.
+            "checklist": (
+                resp.get("checklist")
+                if not args.retrieval_only and isinstance(resp.get("checklist"), str)
+                else None
+            ),
+            "checklist_fired": (
+                resp.get("checklist_fired")
+                if not args.retrieval_only and isinstance(resp.get("checklist_fired"), bool)
+                else None
+            ),
+            "finish_reason": (
+                resp.get("finish_reason")
+                if not args.retrieval_only and isinstance(resp.get("finish_reason"), str)
+                else None
+            ),
+            # Source-match mode and matched source numbers (`AskResponse.source_match`); None
+            # when the server flag is off or the server predates the field.
+            "source_match": (
+                resp.get("source_match")
+                if not args.retrieval_only and isinstance(resp.get("source_match"), dict)
+                else None
+            ),
             "answer_chars": len(answer) if not args.retrieval_only else None,
             "n_citations": len(citations),
             "n_results": len(results),
@@ -1015,6 +1052,9 @@ async def run_async(
         # The strategy the request named (None = the server's configured default). The effective
         # strategy is read from every AskResponse.strategy and recorded below.
         "strategy_requested": args.strategy,
+        # The answer contract the request named (None = the server's default); the effective
+        # values are read from every AskResponse and recorded below.
+        "answer_mode_requested": getattr(args, "answer_mode", None),
         "instructions": args.instructions,
         "retrieval_only": args.retrieval_only,
         "concurrency": args.concurrency,
@@ -1165,6 +1205,10 @@ async def run_async(
             sem = asyncio.Semaphore(args.concurrency)
             n_errors = 0
             strategies_seen: set[str] = set()
+            answer_modes_seen: set[str] = set()
+            verify_seen: set[str] = set()
+            source_match_modes_seen: set[str] = set()
+            checklist_seen: set[str] = set()
 
             async def one(q: Question) -> tuple[dict[str, Any], dict[str, Any]]:
                 async with sem:
@@ -1187,6 +1231,16 @@ async def run_async(
                         n_errors += 1
                     if isinstance(row.get("strategy"), str):
                         strategies_seen.add(row["strategy"])
+                    if isinstance(row.get("answer_mode"), str):
+                        answer_modes_seen.add(row["answer_mode"])
+                    if isinstance(row.get("verify"), str):
+                        verify_seen.add(row["verify"])
+                    if isinstance(row.get("source_match"), dict) and isinstance(
+                        row["source_match"].get("mode"), str
+                    ):
+                        source_match_modes_seen.add(row["source_match"]["mode"])
+                    if isinstance(row.get("checklist"), str):
+                        checklist_seen.add(row["checklist"])
                 rf.flush()
                 af.flush()
                 done_count = len(resume_ok)
@@ -1198,6 +1252,16 @@ async def run_async(
                         n_errors += "error" in row
                         if isinstance(row.get("strategy"), str):
                             strategies_seen.add(row["strategy"])
+                        if isinstance(row.get("answer_mode"), str):
+                            answer_modes_seen.add(row["answer_mode"])
+                        if isinstance(row.get("verify"), str):
+                            verify_seen.add(row["verify"])
+                        if isinstance(row.get("source_match"), dict) and isinstance(
+                            row["source_match"].get("mode"), str
+                        ):
+                            source_match_modes_seen.add(row["source_match"]["mode"])
+                        if isinstance(row.get("checklist"), str):
+                            checklist_seen.add(row["checklist"])
                         rf.write(json.dumps(row, ensure_ascii=False) + "\n")
                         af.write(json.dumps(ans, ensure_ascii=False) + "\n")
                         rf.flush()
@@ -1224,6 +1288,14 @@ async def run_async(
                 meta["strategy"] = args.strategy
             else:
                 meta["strategy"] = "unreported"
+            if answer_modes_seen:
+                meta["answer_modes_seen"] = sorted(answer_modes_seen)
+            if verify_seen:
+                meta["verify_seen"] = sorted(verify_seen)
+            if source_match_modes_seen:
+                meta["source_match_modes_seen"] = sorted(source_match_modes_seen)
+            if checklist_seen:
+                meta["checklist_seen"] = sorted(checklist_seen)
 
             if not args.no_score:
                 summary = score.score_run(

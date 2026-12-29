@@ -724,6 +724,7 @@ impl Engine {
         let mut q_vecs: Vec<Vec<Vec<f32>>> =
             embedded.into_iter().map(|(v, _, _)| vec![v]).collect();
         let mut lexical_queries: Vec<String> = Vec::new();
+        let mut research_queries: Vec<String> = Vec::new();
         let expansion = match expansion {
             None => None,
             Some((Ok(e), ms)) => {
@@ -988,9 +989,10 @@ impl Engine {
 
         // Corpus-vocabulary research: a cheap first pass (the original vector per model, no
         // expansion lists) supplies titles/excerpts; one chat call turns them into extra queries
-        // in the corpus's own wording, embedded into every model group and prepended to the
-        // lexical queries so the title/pair/phrase lists use them first. Any failure degrades to
-        // the single-pass search.
+        // in the corpus's own wording, embedded into every model group. The search's auxiliary
+        // title/phrase/pair lists allocate their limited query slots round-robin between the
+        // expansion rewrites and these research queries (`search::auxiliary_lexical_queries`).
+        // Any failure degrades to the single-pass search.
         let mut research_ms: u64 = 0;
         if req.research && !leaves.is_empty() {
             let t_research = Instant::now();
@@ -1028,6 +1030,7 @@ impl Engine {
                 self.cfg.lexical_stem,
                 precedence.as_ref(),
                 &[],
+                &[],
                 false,
                 crate::search::ScreenOpts::OFF,
                 None,
@@ -1038,6 +1041,7 @@ impl Engine {
                     chunks_per_doc: 1,
                 },
                 0.0,
+                self.cfg.ivfflat_probes,
             )
             .await;
             match phase0 {
@@ -1073,9 +1077,12 @@ impl Engine {
                                     for (group_vecs, more) in q_vecs.iter_mut().zip(vecs) {
                                         group_vecs.extend(more);
                                     }
-                                    let mut all_queries = queries;
-                                    all_queries.extend(lexical_queries);
-                                    lexical_queries = all_queries;
+                                    // Research queries are kept separate from the expansion
+                                    // rewrites: the auxiliary title/phrase/pair lists allocate
+                                    // their limited query slots round-robin between the two
+                                    // sources (`search::auxiliary_lexical_queries`) instead of a
+                                    // prepended research list starving the rewrites.
+                                    research_queries = queries;
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "research queries embed failed; skipping them")
@@ -1148,6 +1155,7 @@ impl Engine {
                 self.cfg.lexical_stem,
                 precedence.as_ref(),
                 &lexical_queries,
+                &research_queries,
                 req.llm_rerank,
                 // The cross-encoder screen of the candidate documents runs only for requests that
                 // asked for the listwise LLM selector (`llm_rerank`); `STRATA_LLM_RERANK_SCREEN_DOCS`
@@ -1183,9 +1191,13 @@ impl Engine {
                     ce_nearest_chunks: self.cfg.llm_rerank_ce_nearest_chunks,
                     screen_dense_chunk: self.cfg.llm_rerank_screen_dense_chunk,
                     ce_rich_floor: self.cfg.llm_rerank_ce_rich_floor,
+                    ce_max_chunks: self.cfg.llm_rerank_ce_max_chunks,
+                    doc_prefix: self.cfg.llm_rerank_doc_prefix,
                     screen_deep_docs: self.cfg.llm_rerank_screen_deep_docs,
                     screen_deep_keep: self.cfg.llm_rerank_screen_deep_keep,
                     screen_deep_chars: self.cfg.llm_rerank_screen_deep_chars,
+                    screen_direct: self.cfg.llm_rerank_screen_direct,
+                    min_rank_weighted: self.cfg.candidate_min_rank_weighted,
                 },
                 // The HyDE passage's terms anchor the evidence snippets alongside the question's
                 // terms (the answer sentence often uses the hypothetical answer's vocabulary).
@@ -1197,6 +1209,7 @@ impl Engine {
                     chunks_per_doc: self.cfg.doc_rerank_chunks,
                 },
                 req.min_rerank_score.unwrap_or(self.cfg.min_rerank_score),
+                self.cfg.ivfflat_probes,
             )
             .await?
         };
@@ -1266,6 +1279,8 @@ impl Engine {
                 &filter,
                 results.clone(),
                 req.top_k,
+                self.cfg.graph_max_bridge_docs,
+                self.cfg.llm_rerank_doc_prefix,
             )
             .await
             {

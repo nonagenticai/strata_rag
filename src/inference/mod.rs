@@ -72,6 +72,43 @@ pub trait Chat: Send + Sync {
         on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> BoxFut<'a, Result<String>>;
 
+    /// [`Self::complete`], returning the provider's `finish_reason` too. Providers that do not
+    /// override this report `None` (the text-only default).
+    fn complete_outcome<'a>(
+        &'a self,
+        messages: &'a [crate::clients::chat::ChatMessage],
+        max_tokens: u32,
+        routed: Option<&'a crate::clients::chat::RouterIdentity>,
+    ) -> BoxFut<'a, Result<crate::clients::chat::ChatReply>> {
+        Box::pin(async move {
+            let text = self.complete(messages, max_tokens, routed).await?;
+            Ok(crate::clients::chat::ChatReply {
+                text,
+                finish_reason: None,
+            })
+        })
+    }
+
+    /// [`Self::complete_stream`], returning the stream's final `finish_reason` too. Providers
+    /// that do not override this report `None`.
+    fn complete_stream_outcome<'a>(
+        &'a self,
+        messages: &'a [crate::clients::chat::ChatMessage],
+        max_tokens: u32,
+        routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> BoxFut<'a, Result<crate::clients::chat::ChatReply>> {
+        Box::pin(async move {
+            let text = self
+                .complete_stream(messages, max_tokens, routed, on_delta)
+                .await?;
+            Ok(crate::clients::chat::ChatReply {
+                text,
+                finish_reason: None,
+            })
+        })
+    }
+
     /// A cheap liveness check for `/health` (no generation).
     fn health(&self) -> BoxFut<'_, Result<()>>;
 }
@@ -564,6 +601,15 @@ impl InferenceHandle {
         messages: &[crate::clients::chat::ChatMessage],
         max_tokens: u32,
     ) -> Result<String> {
+        Ok(self.chat_outcome(messages, max_tokens).await?.text)
+    }
+
+    /// [`Self::chat`], returning the provider's `finish_reason` too (`"length"` = truncated).
+    pub async fn chat_outcome(
+        &self,
+        messages: &[crate::clients::chat::ChatMessage],
+        max_tokens: u32,
+    ) -> Result<crate::clients::chat::ChatReply> {
         let lane = self.chat_lane()?;
         let _slot = match tokio::time::timeout(CHAT_SLOT_WAIT, lane.slots.acquire()).await {
             Ok(slot) => {
@@ -594,7 +640,7 @@ impl InferenceHandle {
         let t = Instant::now();
         let reply = lane
             .provider
-            .complete(messages, max_tokens, routed.as_ref())
+            .complete_outcome(messages, max_tokens, routed.as_ref())
             .await
             .map_err(|e| match e {
                 StrataError::Upstream { message, .. } => {
@@ -615,7 +661,7 @@ impl InferenceHandle {
                 Usage {
                     call: CallKind::Chat,
                     input: metering.tokens(messages.iter().map(|msg| msg.content.as_str())),
-                    output: metering.tokens([reply.as_str()]),
+                    output: metering.tokens([reply.text.as_str()]),
                     unit: QuantityUnit::Tokens,
                     latency_ms: elapsed_ms(t),
                     extra: meter_extra(&[("max_tokens", json!(max_tokens))], true),
@@ -634,6 +680,19 @@ impl InferenceHandle {
         max_tokens: u32,
         on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> Result<String> {
+        Ok(self
+            .chat_stream_outcome(messages, max_tokens, on_delta)
+            .await?
+            .text)
+    }
+
+    /// [`Self::chat_stream`], returning the stream's final `finish_reason` too.
+    pub async fn chat_stream_outcome(
+        &self,
+        messages: &[crate::clients::chat::ChatMessage],
+        max_tokens: u32,
+        on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> Result<crate::clients::chat::ChatReply> {
         let lane = self.chat_lane()?;
         let _slot = match tokio::time::timeout(CHAT_SLOT_WAIT, lane.slots.acquire()).await {
             Ok(slot) => {
@@ -662,7 +721,7 @@ impl InferenceHandle {
         let t = Instant::now();
         let result = lane
             .provider
-            .complete_stream(messages, max_tokens, routed.as_ref(), on_delta)
+            .complete_stream_outcome(messages, max_tokens, routed.as_ref(), on_delta)
             .await;
         crate::metrics::record_provider("generate", t.elapsed(), result.is_ok());
         let reply = result.map_err(|e| match e {
@@ -681,7 +740,7 @@ impl InferenceHandle {
                 Usage {
                     call: CallKind::Chat,
                     input: metering.tokens(messages.iter().map(|msg| msg.content.as_str())),
-                    output: metering.tokens([reply.as_str()]),
+                    output: metering.tokens([reply.text.as_str()]),
                     unit: QuantityUnit::Tokens,
                     latency_ms: elapsed_ms(t),
                     extra: meter_extra(&[("max_tokens", json!(max_tokens))], true),

@@ -400,6 +400,7 @@ async fn a_small_leaf_set_takes_the_exact_path_and_returns_the_true_top_k() {
                 &filter,
                 DEFAULT_EF_SEARCH,
                 DensePath::Exact,
+                0,
             )
             .await
             .unwrap();
@@ -421,6 +422,7 @@ async fn a_small_leaf_set_takes_the_exact_path_and_returns_the_true_top_k() {
             &ChunkFilter::default(),
             DEFAULT_EF_SEARCH,
             DensePath::Exact,
+            0,
         )
         .await
         .unwrap();

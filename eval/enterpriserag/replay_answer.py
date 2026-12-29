@@ -42,18 +42,29 @@ from typing import Any
 import httpx
 
 from constants import QUESTIONS_FILE
-from prompts import PROMPTS, VERIFY_PROMPTS, resolve_prompt
+from prompts import (
+    PROMPTS,
+    SOURCE_MATCH_PROMPT,
+    VERIFY_CHECKLIST_PROMPT,
+    VERIFY_PROMPTS,
+    resolve_prompt,
+)
 from questions import Question, load_questions
 from snapshot import (
     DEFAULT_CONTEXT_MAX_CHARS,
+    DEFAULT_EXPANSION_FAIR,
+    Chunk,
     Doc,
     PgCorpus,
     PgCorpusError,
     SnapshotRow,
     extract_citations,
     gold_snapshot_rows,
+    included_chunks_for_documents,
+    limit_snapshot_rows,
     load_snapshot,
     render_messages,
+    source_budget_stats,
     split_short_answer,
 )
 
@@ -145,6 +156,18 @@ class ChatResult:
     finish_reason: str | None
     attempts: int
     latency_ms: float
+
+
+# Mirrors ``verify_max_tokens`` in ``src/ask.rs``: a verify / checklist-repair call's output budget
+# is the draft's budget floored at 4096 tokens and capped at ``MAX_ANSWER_TOKENS`` (8192), so a
+# small synthesis ``--max-tokens`` never truncates the verify reply.
+VERIFY_MIN_TOKENS = 4096
+MAX_ANSWER_TOKENS = 8192
+
+
+def verify_max_tokens(draft_max_tokens: int) -> int:
+    """The verify / checklist token budget (mirror of ``verify_max_tokens`` in src/ask.rs)."""
+    return min(max(draft_max_tokens, VERIFY_MIN_TOKENS), MAX_ANSWER_TOKENS)
 
 
 async def chat_complete(
@@ -239,25 +262,25 @@ def _is_ticked_bullet(line: str) -> bool:
 def merge_supplement(draft: str, reply: str) -> str:
     """Append a supplement-pass reply (only missing facts) to the draft answer.
 
-    The draft is kept verbatim: the supplement can only add lines. A reply of ``NONE`` (or one
-    with no bullet lines and no text) leaves the draft unchanged. When the reply carries bullet
-    lines (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble
-    or reasoning the model emitted is dropped; a prose-only reply is appended whole. Ticked
+    The draft is kept verbatim: the supplement can only add lines. A reply of ``NONE`` only (or
+    one with no bullet lines and no text) leaves the draft unchanged; a ``NONE`` first line does
+    not discard bullets or prose that follow it (``NONE\\n- fact [1]`` appends the fact, mirroring
+    ``merge_aggregate``), and ``NONE`` lines are skipped. When the reply carries bullet lines
+    (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble or
+    reasoning the model emitted is dropped; a prose-only reply is appended whole. Ticked
     checklist bullets (``… ✓`` / ``… ✔``) are dropped, and when the reply had bullet lines but
     every one was ticked nothing is appended. Mirrors ``merge_supplement`` in ``src/ask.rs``.
     """
     text = reply.strip()
     if not text:
         return draft
-    first = text.splitlines()[0].strip().strip("*_`. ").upper()
-    if first == "NONE":
-        return draft
     bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line)]
     bullets = [line for line in bullet_lines if not _is_ticked_bullet(line)]
     if bullet_lines and not bullets:
         # A bulleted checklist whose every line was ticked: no fact to append.
         return draft
-    body = "\n".join(bullets) if bullets else text
+    prose = [line.strip() for line in text.splitlines() if line.strip() and not _is_none_line(line)]
+    body = "\n".join(bullets) if bullets else "\n".join(prose)
     if not body.strip():
         return draft
     return draft.rstrip() + "\n\nAdditional details from the sources:\n" + body.strip()
@@ -271,7 +294,8 @@ def _classify_aggregate_line(line: str) -> tuple[str, str]:
     label is accepted (``**Aggregate:** 16 items``, ``### Aggregate: 16``, ``- **Aggregate:**``,
     ``**Unavailable:** ...``): heading marks, a bullet marker and ``*`` / backtick emphasis are
     stripped from a special line's text (``_`` is kept: identifiers such as
-    ``overall_timeout_ms``).
+    ``overall_timeout_ms``). The ``Aggregate:`` label itself is stripped from the correction's
+    text so the user-visible answer does not keep the reply's protocol label.
     """
     trimmed = line.strip()
     if not trimmed:
@@ -284,7 +308,11 @@ def _classify_aggregate_line(line: str) -> tuple[str, str]:
     cleaned = "".join(c for c in s if c not in "*`").strip()
     lower = cleaned.lower()
     if lower.startswith("aggregate:"):
-        return ("aggregate", cleaned)
+        rest = cleaned[len("aggregate:") :].strip()
+        if not rest:
+            # A bare `Aggregate:` label with no correction text is not a replacement answer.
+            return ("other", trimmed)
+        return ("aggregate", rest)
     if lower.startswith("unavailable:"):
         return ("unavailable", cleaned)
     if _is_bullet_line(trimmed):
@@ -308,7 +336,8 @@ def merge_aggregate(draft: str, reply: str) -> str:
 
     - An ``Aggregate:`` correction means the draft's count or winner is wrong: the reply is the
       corrected answer (corrected sentence first, then the enumerated items) and **replaces**
-      the draft, so the draft's old figure is not kept beside the corrected one.
+      the draft, so the draft's old figure is not kept beside the corrected one. The
+      ``Aggregate:`` protocol label is stripped from the corrected sentence.
     - An ``Unavailable:`` note is **prepended** so the answer leads with the caveat that the
       sources do not state the exact asked value; the draft follows.
     - Missing-item bullets are appended under "Additional items from the sources:"; ticked
@@ -472,6 +501,1241 @@ def is_aggregation_question(question: str) -> bool:
     return question_clause_count(question) >= 2
 
 
+# --- Source-match commitment + single-fact document cap (mirrors src/ask.rs) ----------------
+
+SOURCE_MATCH_EXCERPT_CHARS = 160
+SOURCE_MATCH_MAX_TOKENS = 120
+
+_QUESTION_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "after",
+        "all",
+        "also",
+        "am",
+        "an",
+        "and",
+        "answer",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "before",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "describe",
+        "did",
+        "do",
+        "does",
+        "done",
+        "during",
+        "each",
+        "every",
+        "explain",
+        "find",
+        "for",
+        "from",
+        "give",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "here",
+        "him",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "less",
+        "list",
+        "may",
+        "me",
+        "might",
+        "more",
+        "most",
+        "must",
+        "my",
+        "name",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "over",
+        "per",
+        "please",
+        "question",
+        "questions",
+        "shall",
+        "she",
+        "show",
+        "so",
+        "some",
+        "tell",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "under",
+        "us",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "would",
+        "yes",
+        "you",
+        "your",
+    }
+)
+
+
+@dataclass(frozen=True)
+class QuestionTerms:
+    """Rare question terms (numbers/dates, identifiers, capitalised tokens, quoted strings) and
+    literal phrases; mirrors ``QuestionTerms`` / ``question_terms`` in ``src/ask.rs``."""
+
+    terms: tuple[str, ...]
+    phrases: tuple[str, ...]
+
+
+def _is_question_token_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_-./:+"
+
+
+def _trim_question_token(raw: str) -> str:
+    return raw.strip(".-:/+")
+
+
+def _collapse_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _normalize_space_lower(text: str) -> str:
+    return _collapse_whitespace(text).lower()
+
+
+def _split_quoted_strings(question: str) -> tuple[list[str], str]:
+    chars = list(question)
+    quoted: list[str] = []
+    masked: list[str] = []
+    i = 0
+    while i < len(chars):
+        c = chars[i]
+        starts_quote = c in ('"', "`") or (
+            c == "'"
+            and (i == 0 or not chars[i - 1].isalnum())
+            and i + 1 < len(chars)
+            and not chars[i + 1].isspace()
+            and chars[i + 1] != "'"
+        )
+        if starts_quote:
+            close = next((j for j in range(i + 1, len(chars)) if chars[j] == c), None)
+            if close is not None:
+                content = "".join(chars[i + 1 : close])
+                cleaned = _collapse_whitespace(content.strip()).lower()
+                if cleaned:
+                    quoted.append(cleaned)
+                masked.extend(" " for _ in range(i, close + 1))
+                i = close + 1
+                continue
+        masked.append(c)
+        i += 1
+    return quoted, "".join(masked)
+
+
+def _tokenize_question(text: str) -> list[str]:
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in text:
+        if _is_question_token_char(ch):
+            current.append(ch)
+        elif current:
+            trimmed = _trim_question_token("".join(current))
+            if trimmed:
+                tokens.append(trimmed)
+            current = []
+    if current:
+        trimmed = _trim_question_token("".join(current))
+        if trimmed:
+            tokens.append(trimmed)
+    return tokens
+
+
+def question_terms(question: str) -> QuestionTerms:
+    """Mirror of ``question_terms`` in ``src/ask.rs``: extract the question's rare terms and
+    literal phrases (pure, deterministic)."""
+    quoted, masked = _split_quoted_strings(question)
+    terms: list[str] = []
+    phrases: list[str] = []
+
+    def push_unique(values: list[str], value: str) -> None:
+        if value and value not in values:
+            values.append(value)
+
+    for q in quoted:
+        push_unique(terms, q)
+        if len(phrases) < 64:
+            push_unique(phrases, q)
+    words: list[tuple[str, bool]] = []
+    for token in _tokenize_question(masked):
+        lower = token.lower()
+        has_digit = any(ch in "0123456789" for ch in token)
+        has_identifier_char = any(ch in "_/.:" for ch in token)
+        capitalised = bool(token) and token[0].isupper()
+        if (
+            has_digit
+            or has_identifier_char
+            or (capitalised and len(token) >= 2 and lower not in _QUESTION_STOPWORDS)
+        ):
+            push_unique(terms, lower)
+        alphabetic = bool(token) and all(ch.isalnum() for ch in token)
+        is_content = alphabetic and len(lower) >= 2 and lower not in _QUESTION_STOPWORDS
+        words.append((lower, is_content))
+    collected: list[str] = []
+    for n in (3, 2):
+        for start in range(len(words) - n + 1):
+            window = words[start : start + n]
+            if all(content for _, content in window):
+                phrase = " ".join(word for word, _ in window)
+                if phrase not in collected:
+                    collected.append(phrase)
+    for phrase in collected:
+        if len(phrases) >= 64:
+            break
+        push_unique(phrases, phrase)
+    return QuestionTerms(tuple(terms), tuple(phrases))
+
+
+def contains_rare_term(haystack: str, term: str) -> bool:
+    """Mirror of ``contains_rare_term`` in ``src/ask.rs`` (word-boundary aware)."""
+    if not term:
+        return False
+
+    def is_boundary_char(ch: str) -> bool:
+        return ch.isalnum() or ch == "_"
+
+    first_bound = is_boundary_char(term[0])
+    last_bound = is_boundary_char(term[-1])
+    start = 0
+    while True:
+        idx = haystack.find(term, start)
+        if idx < 0:
+            return False
+        end = idx + len(term)
+        before_ok = not first_bound or idx == 0 or not is_boundary_char(haystack[idx - 1])
+        after_ok = not last_bound or end == len(haystack) or not is_boundary_char(haystack[end])
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
+def source_match_line(terms: QuestionTerms, title: str | None, text: str) -> str:
+    """Mirror of ``source_match_line`` in ``src/ask.rs``: ``N/M question terms`` plus the literal
+    question phrases found in the title; empty when the question has no terms/phrases."""
+    parts: list[str] = []
+    if terms.terms:
+        hay = _normalize_space_lower(f"{title or ''}\n{text}")
+        matched = sum(1 for term in terms.terms if contains_rare_term(hay, term))
+        parts.append(f"{matched}/{len(terms.terms)} question terms")
+    if title is not None:
+        hay = _normalize_space_lower(title)
+        found: list[str] = []
+        for phrase in terms.phrases:
+            if any(other != phrase and phrase in other for other in found):
+                continue
+            if contains_rare_term(hay, phrase) and phrase not in found:
+                found.append(phrase)
+        cleaned = [p for p in found if not any(other != p and p in other for other in found)]
+        if cleaned:
+            quoted = ", ".join(f'"{p}"' for p in cleaned[:3])
+            parts.append(f"title phrases: {quoted}")
+    return "; ".join(parts)
+
+
+def _strip_json_fence(text: str) -> str | None:
+    trimmed = text.strip()
+    if not trimmed.startswith("```"):
+        return trimmed
+    lines = trimmed.splitlines()
+    if len(lines) < 2:
+        return None
+    open_tag = lines[0].lstrip()[3:]
+    if open_tag.strip() and open_tag.strip().lower() != "json":
+        return None
+    if lines[-1].strip() != "```":
+        return None
+    inner = "\n".join(lines[1:-1])
+    if not inner.strip() or "```" in inner:
+        return None
+    return inner
+
+
+def parse_source_match(reply: str, n_docs: int) -> list[int] | None:
+    """Mirror of ``parse_source_match`` in ``src/ask.rs``: accept a JSON object with ``match``, a
+    fenced JSON object, or a bare JSON list; reject prose, non-integers, out-of-range numbers and
+    duplicates."""
+    trimmed = reply.strip()
+    if not trimmed:
+        return None
+    body = _strip_json_fence(trimmed)
+    if body is None:
+        return None
+    try:
+        value = json.loads(body.strip())
+    except (ValueError, TypeError):
+        return None
+    if isinstance(value, dict):
+        raw = value.get("match")
+        if not isinstance(raw, list):
+            return None
+        numbers = raw
+    elif isinstance(value, list):
+        numbers = value
+    else:
+        return None
+    out: list[int] = []
+    seen: set[int] = set()
+    for n in numbers:
+        if isinstance(n, bool) or not isinstance(n, int):
+            return None
+        if n == 0 or n > n_docs or n in seen:
+            return None
+        seen.add(n)
+        out.append(n)
+    return out
+
+
+def reorder_documents(documents: Sequence[Doc], matched: Sequence[int]) -> list[Doc]:
+    """Move the 1-based ``matched`` documents to the front, stable, keeping every document and
+    the relative order of the matched and unmatched groups; empty/invalid is a no-op. Mirrors
+    ``reorder_documents`` in ``src/ask.rs``."""
+    docs = list(documents)
+    order: list[str] = []
+    by_dsid: dict[str, list[Doc]] = {}
+    for doc in docs:
+        if doc.dsid not in by_dsid:
+            order.append(doc.dsid)
+            by_dsid[doc.dsid] = []
+        by_dsid[doc.dsid].append(doc)
+    matched_set = {k for k in matched if 1 <= k <= len(order)}
+    if not matched_set:
+        return docs
+    reordered = [d for i, d in enumerate(order, 1) if i in matched_set] + [
+        d for i, d in enumerate(order, 1) if i not in matched_set
+    ]
+    out: list[Doc] = []
+    for dsid in reordered:
+        out.extend(by_dsid[dsid])
+    return out
+
+
+def cap_documents(documents: Sequence[Doc], max_docs: int) -> list[Doc]:
+    """Keep the first ``max_docs`` distinct documents in order; ``max_docs <= 0`` is off and
+    ``n_docs <= max_docs`` is unchanged. Mirrors ``cap_documents`` in ``src/ask.rs``."""
+    if max_docs <= 0:
+        return list(documents)
+    kept: list[str] = []
+    for doc in documents:
+        if doc.dsid not in kept:
+            if len(kept) >= max_docs:
+                break
+            kept.append(doc.dsid)
+    if len(kept) == len({doc.dsid for doc in documents}):
+        return list(documents)
+    return [doc for doc in documents if doc.dsid in kept]
+
+
+def cap_documents_for_question(documents: Sequence[Doc], question: str, max_docs: int) -> list[Doc]:
+    """``cap_documents`` gated to single-fact questions (aggregation questions are exempt);
+    mirrors ``cap_documents_for_question`` in ``src/ask.rs``."""
+    if max_docs <= 0 or is_aggregation_question(question):
+        return list(documents)
+    return cap_documents(documents, max_docs)
+
+
+def _source_excerpt(text: str, limit: int = SOURCE_MATCH_EXCERPT_CHARS) -> str:
+    return _collapse_whitespace(text)[:limit]
+
+
+def _best_chunk(doc: Doc) -> Chunk | None:
+    by_ord = {c.ord: c for c in doc.chunks}
+    for ranked in doc.ranked_ords:
+        if ranked in by_ord:
+            return by_ord[ranked]
+    ordered = sorted(doc.chunks, key=lambda c: c.ord)
+    return ordered[0] if ordered else None
+
+
+def source_match_candidates(documents: Sequence[Doc], max_docs: int) -> list[tuple[int, str, str]]:
+    """The compact top-``max_docs`` source list for the source-match call: ``(k, dsid, line)``
+    with ``line`` ``[k] source · title · first 160 chars of best chunk`` (mirrors
+    ``source_match_candidates`` in ``src/ask.rs``)."""
+    out: list[tuple[int, str, str]] = []
+    for n, doc in enumerate(documents[:max_docs], 1):
+        parts: list[str] = []
+        source = doc.source.strip()
+        if source:
+            parts.append(source)
+        title = (doc.title or "").strip()
+        if title:
+            parts.append(title)
+        chunk = _best_chunk(doc)
+        if chunk is not None:
+            excerpt = _source_excerpt(chunk.text)
+            if excerpt:
+                parts.append(excerpt)
+        line = (f"[{n}] " + " · ".join(parts)).rstrip()
+        out.append((n, doc.dsid, line))
+    return out
+
+
+def match_lines_for_documents(
+    terms: QuestionTerms,
+    documents: Sequence[Doc],
+    max_docs: int,
+    *,
+    included: Sequence[Sequence[Chunk]] | None = None,
+) -> dict[str, str]:
+    """Deterministic match lines for the top-``max_docs`` documents keyed by dsid (mirrors
+    ``match_lines_for_results`` in ``src/ask.rs``).
+
+    The server computes these on the expanded results, so ``included`` (aligned with
+    ``documents``) restricts the scanned text to the chunks the context budget kept; absent,
+    every chunk of the document is scanned.
+    """
+    lines: dict[str, str] = {}
+    if included is not None and len(included) != len(documents):
+        raise ValueError("included chunks must align with documents")
+    for i, doc in enumerate(documents[:max_docs]):
+        chunks = included[i] if included is not None else doc.chunks
+        text = "\n".join(c.text for c in sorted(chunks, key=lambda c: c.ord))
+        line = source_match_line(terms, doc.title, text)
+        if line:
+            lines[doc.dsid] = line
+    return lines
+
+
+def source_match_chat_messages(
+    question: str, candidates: Sequence[tuple[int, str, str]]
+) -> list[dict[str, str]]:
+    """The source-match chat messages (mirrors ``source_match_user_message`` in ``src/ask.rs``)."""
+    if candidates:
+        lines = "".join(f"{line}\n" for _, _, line in candidates)
+    else:
+        lines = "(no sources found)\n"
+    return [
+        {"role": "system", "content": SOURCE_MATCH_PROMPT},
+        {"role": "user", "content": f"Question: {question}\n\nSources:\n{lines}"},
+    ]
+
+
+# ---------------------------------------------------------------------------------------------
+# Deterministic evidence checklist (src/ask_checklist.rs; STRATA_ASK_CHECKLIST)
+# ---------------------------------------------------------------------------------------------
+
+CHECKLIST_HEADER = "Additional details from the sources:"
+_EVIDENCE_PER_SOURCE_SUBPART = 3
+_EVIDENCE_MAX = 24
+_SENTENCE_MIN_CHARS = 40
+_SENTENCE_MAX_CHARS = 400
+
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "above",
+        "after",
+        "again",
+        "against",
+        "al",
+        "all",
+        "almost",
+        "along",
+        "already",
+        "also",
+        "although",
+        "always",
+        "am",
+        "among",
+        "an",
+        "and",
+        "another",
+        "any",
+        "anyone",
+        "anything",
+        "are",
+        "around",
+        "as",
+        "at",
+        "be",
+        "because",
+        "been",
+        "before",
+        "being",
+        "below",
+        "between",
+        "both",
+        "but",
+        "by",
+        "can",
+        "cannot",
+        "could",
+        "did",
+        "do",
+        "does",
+        "doing",
+        "done",
+        "down",
+        "during",
+        "each",
+        "either",
+        "else",
+        "enough",
+        "etc",
+        "even",
+        "ever",
+        "every",
+        "everything",
+        "few",
+        "for",
+        "from",
+        "further",
+        "had",
+        "has",
+        "have",
+        "having",
+        "he",
+        "her",
+        "here",
+        "hers",
+        "herself",
+        "him",
+        "himself",
+        "his",
+        "how",
+        "however",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "itself",
+        "just",
+        "least",
+        "less",
+        "many",
+        "may",
+        "me",
+        "might",
+        "more",
+        "most",
+        "much",
+        "must",
+        "my",
+        "myself",
+        "near",
+        "neither",
+        "no",
+        "nor",
+        "not",
+        "now",
+        "of",
+        "off",
+        "on",
+        "once",
+        "only",
+        "or",
+        "other",
+        "others",
+        "our",
+        "ours",
+        "ourselves",
+        "out",
+        "over",
+        "own",
+        "per",
+        "perhaps",
+        "quite",
+        "rather",
+        "really",
+        "same",
+        "she",
+        "should",
+        "since",
+        "so",
+        "some",
+        "someone",
+        "something",
+        "sometimes",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "themselves",
+        "then",
+        "there",
+        "therefore",
+        "these",
+        "they",
+        "this",
+        "those",
+        "though",
+        "through",
+        "thus",
+        "to",
+        "too",
+        "under",
+        "unless",
+        "until",
+        "up",
+        "upon",
+        "us",
+        "very",
+        "via",
+        "vs",
+        "was",
+        "we",
+        "were",
+        "what",
+        "whatever",
+        "when",
+        "where",
+        "whether",
+        "which",
+        "while",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "within",
+        "without",
+        "would",
+        "yet",
+        "you",
+        "your",
+        "yours",
+        "yourself",
+        "yourselves",
+    }
+)
+
+_UNIT_SUFFIXES = (
+    "milliseconds",
+    "millisecond",
+    "msecs",
+    "msec",
+    "seconds",
+    "second",
+    "secs",
+    "sec",
+    "ms",
+    "s",
+)
+_UNIT_WORDS = {
+    "s": "s",
+    "sec": "s",
+    "secs": "s",
+    "second": "s",
+    "seconds": "s",
+    "ms": "ms",
+    "msec": "ms",
+    "msecs": "ms",
+    "millisecond": "ms",
+    "milliseconds": "ms",
+}
+
+
+@dataclass(frozen=True)
+class ChecklistSource:
+    number: int
+    title: str | None
+    text: str
+
+
+@dataclass(frozen=True)
+class Evidence:
+    number: int
+    sentence: str
+
+
+def _normalize_dashes(text: str) -> str:
+    return text.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+
+
+def _strip_possessives(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if (
+            c in ("'", "\u2019")
+            and i + 1 < n
+            and text[i + 1] in ("s", "S")
+            and i > 0
+            and text[i - 1].isalnum()
+            and (i + 2 >= n or not text[i + 2].isalnum())
+        ):
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _is_ascii_digit(c: str) -> bool:
+    return "0" <= c <= "9"
+
+
+def _strip_thousands(text: str) -> str:
+    out: list[str] = []
+    n = len(text)
+    for i, c in enumerate(text):
+        if (
+            c == ","
+            and 0 < i < n - 1
+            and _is_ascii_digit(text[i - 1])
+            and _is_ascii_digit(text[i + 1])
+        ):
+            continue
+        out.append(c)
+    return "".join(out)
+
+
+def _is_token_char(c: str) -> bool:
+    return c.isalnum() or c in "_.-$%"
+
+
+def _raw_token_spans(text: str) -> list[tuple[int, int, str]]:
+    out: list[tuple[int, int, str]] = []
+
+    def push_trimmed(start: int, end: int) -> None:
+        raw = text[start:end]
+        s = 0
+        e = len(raw)
+        while s < e and raw[s] in ".-":
+            s += 1
+        while e > s and raw[e - 1] in ".-":
+            e -= 1
+        if s < e:
+            out.append((start + s, start + e, raw[s:e]))
+
+    start: int | None = None
+    for i, c in enumerate(text):
+        if _is_token_char(c):
+            if start is None:
+                start = i
+        elif start is not None:
+            push_trimmed(start, i)
+            start = None
+    if start is not None:
+        push_trimmed(start, len(text))
+    return out
+
+
+def _normalize_decimal(token: str) -> str:
+    if (
+        token.count(".") == 1
+        and all(c == "." or (c.isascii() and c.isdigit()) for c in token)
+        and "." in token
+    ):
+        int_part, frac = token.split(".")
+        if int_part and frac:
+            frac = frac.rstrip("0")
+            return int_part if not frac else f"{int_part}.{frac}"
+    return token
+
+
+def _split_number_unit(token: str) -> tuple[str, str] | None:
+    for suffix in _UNIT_SUFFIXES:
+        if token.endswith(suffix):
+            prefix = token[: -len(suffix)]
+            if (
+                not prefix
+                or not any(c.isascii() and c.isdigit() for c in prefix)
+                or not all(c == "." or (c.isascii() and c.isdigit()) for c in prefix)
+                or prefix.count(".") > 1
+                or prefix.startswith(".")
+                or prefix.endswith(".")
+            ):
+                continue
+            unit = "ms" if suffix.startswith("m") else "s"
+            return prefix, unit
+    return None
+
+
+def _canonicalize_token(raw: str) -> list[str]:
+    core = raw.lower()
+    percent = False
+    while core.endswith("%"):
+        percent = True
+        core = core[:-1]
+    dollar = False
+    while core.startswith("$"):
+        dollar = True
+        core = core[1:]
+    if not core:
+        return []
+    split = _split_number_unit(core)
+    if split is not None:
+        num, unit = split
+        out = ["usd"] if dollar else []
+        out.append(_normalize_decimal(num))
+        out.append("percent" if percent else unit)
+        return out
+    out = ["usd"] if dollar else []
+    unit_word = _UNIT_WORDS.get(core)
+    out.append(unit_word if unit_word is not None else _normalize_decimal(core))
+    if percent:
+        out.append("percent")
+    return out
+
+
+def canonical_tokens(text: str) -> list[str]:
+    """Canonical tokens of ``text`` (mirrors ``canonical_tokens`` in src/ask_checklist.rs)."""
+    cleaned = _strip_thousands(_strip_possessives(_normalize_dashes(text)).lower())
+    out: list[str] = []
+    for _start, _end, raw in _raw_token_spans(cleaned):
+        out.extend(_canonicalize_token(raw))
+    return out
+
+
+def _quoted_ranges(text: str) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in ("`", '"', "'"):
+            prev_alnum = i > 0 and text[i - 1].isalnum()
+            if c == "'" and prev_alnum:
+                i += 1
+                continue
+            j = i + 1
+            found: int | None = None
+            while j < n:
+                if text[j] == c:
+                    next_alnum = j + 1 < n and text[j + 1].isalnum()
+                    if c == "'" and next_alnum:
+                        j += 1
+                        continue
+                    found = j
+                    break
+                j += 1
+            if found is not None:
+                if found > i + 1:
+                    out.append((i + 1, found))
+                i = found + 1
+                continue
+        i += 1
+    return out
+
+
+def salient_tokens(text: str) -> list[str]:
+    """Salient (rare, exact) canonical tokens of ``text`` (mirrors ``salient_tokens``)."""
+    cleaned = _strip_possessives(_strip_thousands(_normalize_dashes(text)))
+    quotes = _quoted_ranges(cleaned)
+    entries: list[dict[str, object]] = []
+    for start, end, raw in _raw_token_spans(cleaned):
+        pieces = _canonicalize_token(raw)
+        if not pieces:
+            continue
+        has_digit = any(c.isascii() and c.isdigit() for c in raw)
+        quoted = any(start < qe and end > qs for qs, qe in quotes)
+        letters = [c for c in raw if c.isalpha()]
+        starts_upper = bool(letters) and letters[0].isupper()
+        is_first = not entries
+        primary = pieces[0]
+        proper = starts_upper and not is_first and len(raw) > 1 and primary not in _STOPWORDS
+        unit_only = all(p in ("s", "ms", "percent", "usd") for p in pieces)
+        mark = has_digit or ("_" in raw) or quoted or proper
+        entries.append(
+            {"pieces": pieces, "has_digit": has_digit, "unit_only": unit_only, "mark": mark}
+        )
+    flags = [bool(e["mark"]) for e in entries]
+    for i, entry in enumerate(entries):
+        if entry["unit_only"] and (
+            (i > 0 and bool(entries[i - 1]["has_digit"]))
+            or (i + 1 < len(entries) and bool(entries[i + 1]["has_digit"]))
+        ):
+            flags[i] = True
+    seen: set[str] = set()
+    out: list[str] = []
+    for entry, rare in zip(entries, flags, strict=True):
+        if not rare:
+            continue
+        for piece in entry["pieces"]:  # type: ignore[union-attr]
+            if piece not in seen:
+                seen.add(piece)
+                out.append(piece)
+    return out
+
+
+def _has_content_term(text: str) -> bool:
+    return any(
+        token not in _STOPWORDS
+        and not (len(token) == 1 and not (token.isascii() and token.isdigit()))
+        for token in canonical_tokens(text)
+    )
+
+
+_SUBPART_SEPARATORS = (", and ", " and ", ". ", ", ", "?", ";", "! ")
+
+
+def question_subparts(question: str) -> list[str]:
+    """Split ``question`` into its subparts (mirrors ``question_subparts`` in src/ask.rs)."""
+    trimmed = question.strip()
+    if not trimmed:
+        return []
+
+    def push_subpart(raw: str) -> None:
+        cleaned = raw.strip().strip(",;?!.:").strip()
+        if not cleaned or not _has_content_term(cleaned):
+            return
+        if any(p.lower() == cleaned.lower() for p in parts):
+            return
+        parts.append(cleaned)
+
+    parts: list[str] = []
+    start = 0
+    i = 0
+    n = len(trimmed)
+    while i < n:
+        matched: str | None = None
+        for sep in _SUBPART_SEPARATORS:
+            if trimmed[i : i + len(sep)].lower() == sep:
+                matched = sep
+                break
+        if matched is not None:
+            push_subpart(trimmed[start:i])
+            i += len(matched)
+            start = i
+        else:
+            i += 1
+    push_subpart(trimmed[start:])
+    return parts if parts else [trimmed]
+
+
+_ABBREVIATIONS = frozenset(
+    {
+        "e.g",
+        "i.e",
+        "etc",
+        "vs",
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "prof",
+        "sr",
+        "jr",
+        "st",
+        "inc",
+        "ltd",
+        "co",
+        "corp",
+        "no",
+        "fig",
+        "approx",
+        "dept",
+        "est",
+        "al",
+        "u.s",
+        "u.k",
+        "u.n",
+        "a.m",
+        "p.m",
+    }
+)
+
+
+def _is_abbreviation_dot(text: str, dot_pos: int) -> bool:
+    start = dot_pos
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "."):
+        start -= 1
+    word = text[start:dot_pos]
+    if "." in word:
+        return True
+    if word.lower() in _ABBREVIATIONS:
+        return True
+    return len(word) == 1 and word.isupper()
+
+
+def _is_checklist_noise(sentence: str) -> bool:
+    s = sentence.strip()
+    if s.endswith(("✓", "✔")):
+        return True
+    s = s.lstrip("-*• ")
+    return s.startswith(("[ ]", "[x]", "[X]", "☐", "☑"))
+
+
+def _push_sentence(text: str, start: int, end: int, out: list[str]) -> None:
+    trimmed = text[start:end].strip().lstrip("-*•#> \t\n\r\v\f").strip()
+    count = len(trimmed)
+    if _SENTENCE_MIN_CHARS <= count <= _SENTENCE_MAX_CHARS:
+        out.append(trimmed)
+
+
+def split_sentences(text: str) -> list[str]:
+    """Sentence candidates of ``text`` (mirrors ``split_sentences`` in src/ask_checklist.rs)."""
+    out: list[str] = []
+    start = 0
+    n = len(text)
+    for i, ch in enumerate(text):
+        nxt = text[i + 1] if i + 1 < n else None
+        boundary: tuple[int, int] | None = None
+        if ch in ("\n", "\r", ";"):
+            boundary = (i, i + 1)
+        elif ch in ("!", "?"):
+            if nxt is None or nxt.isspace():
+                boundary = (i + 1, i + 1)
+        elif ch == "." and (nxt is None or nxt.isspace()) and not _is_abbreviation_dot(text, i):
+            boundary = (i + 1, i + 1)
+        if boundary is not None:
+            _push_sentence(text, start, boundary[0], out)
+            start = boundary[1]
+    _push_sentence(text, start, n, out)
+    return out
+
+
+def _content_terms(text: str) -> list[tuple[str, int, bool]]:
+    rare = set(salient_tokens(text))
+    seen: set[str] = set()
+    out: list[tuple[str, int, bool]] = []
+    for token in canonical_tokens(text):
+        if token in _STOPWORDS or (len(token) == 1 and not (token.isascii() and token.isdigit())):
+            continue
+        if token in seen:
+            continue
+        seen.add(token)
+        is_rare = token in rare
+        out.append((token, 3 if is_rare else 1, is_rare))
+    return out
+
+
+def evidence_sentences(
+    sources: Sequence[ChecklistSource], subparts: Sequence[str]
+) -> list[Evidence]:
+    """Covering source sentences per (source, subpart) (mirrors ``evidence_sentences``)."""
+    out: list[Evidence] = []
+    seen: set[tuple[int, str]] = set()
+    subpart_terms = [_content_terms(s) for s in subparts]
+    for source in sources:
+        if len(out) >= _EVIDENCE_MAX:
+            break
+        title_tokens = set(canonical_tokens(source.title)) if source.title else set()
+        sentences = split_sentences(source.text)
+        sentence_tokens = [set(canonical_tokens(s)) for s in sentences]
+        chosen: set[int] = set()
+        for terms in subpart_terms:
+            if len(out) >= _EVIDENCE_MAX:
+                break
+            if not terms:
+                continue
+            scored: list[tuple[int, int]] = []
+            for idx, tokens in enumerate(sentence_tokens):
+                if _is_checklist_noise(sentences[idx]):
+                    continue
+                matched_content = 0
+                matched_rare = 0
+                score = 0
+                for token, weight, is_rare in terms:
+                    if token in tokens:
+                        matched_content += 1
+                        if is_rare:
+                            matched_rare += 1
+                        score += weight * 2 if token in title_tokens else weight
+                if not (matched_content >= 2 or (matched_rare >= 1 and matched_content >= 1)):
+                    continue
+                scored.append((score, idx))
+            scored.sort(key=lambda pair: (-pair[0], pair[1]))
+            taken = 0
+            for _score, idx in scored:
+                if taken >= _EVIDENCE_PER_SOURCE_SUBPART or len(out) >= _EVIDENCE_MAX:
+                    break
+                if idx in chosen:
+                    continue
+                sentence = sentences[idx].strip()
+                if (source.number, sentence) in seen:
+                    continue
+                seen.add((source.number, sentence))
+                chosen.add(idx)
+                out.append(Evidence(source.number, sentence))
+                taken += 1
+    return out
+
+
+def uncovered_evidence(draft: str, evidence: Sequence[Evidence]) -> list[Evidence]:
+    """Evidence sentences the draft does not cover (mirrors ``uncovered_evidence``)."""
+    draft_tokens = set(canonical_tokens(draft))
+    out: list[Evidence] = []
+    seen: set[str] = set()
+    for ev in evidence:
+        sentence = ev.sentence.strip()
+        if not sentence or _is_checklist_noise(sentence):
+            continue
+        if sentence in draft:
+            continue
+        salient = salient_tokens(sentence)
+        if not salient:
+            continue
+        if all(token in draft_tokens for token in salient):
+            continue
+        if sentence in seen:
+            continue
+        seen.add(sentence)
+        out.append(Evidence(ev.number, sentence))
+    return out
+
+
+def render_checklist(evidence: Sequence[Evidence]) -> str:
+    """Render the checklist section (mirrors ``render_checklist`` in src/ask_checklist.rs)."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for ev in evidence:
+        sentence = ev.sentence.strip()
+        if not sentence or _is_checklist_noise(sentence):
+            continue
+        key = sentence.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"- {sentence} [{ev.number}]")
+    if not lines:
+        return ""
+    return CHECKLIST_HEADER + "\n" + "\n".join(lines)
+
+
+def _cited_numbers(text: str) -> set[int]:
+    out: set[int] = set()
+    rest = text
+    while True:
+        open_ = rest.find("[")
+        if open_ < 0:
+            break
+        after = rest[open_ + 1 :]
+        close = after.find("]")
+        if close < 0:
+            break
+        inner = after[:close]
+        parts = [p.strip() for p in inner.split(",")]
+        if all(p and p.isascii() and p.isdigit() for p in parts):
+            for p in parts:
+                out.add(int(p))
+            rest = after[close + 1 :]
+        else:
+            rest = after
+    return out
+
+
+def checklist_sources(
+    documents: Sequence[Doc],
+    *,
+    context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    fair: bool = DEFAULT_EXPANSION_FAIR,
+    included: Sequence[Sequence[Chunk]] | None = None,
+) -> list[ChecklistSource]:
+    """The numbered sources for the checklist stage from snapshot documents.
+
+    Mirrors ``checklist_sources`` in src/ask.rs: the chunks the global document-context budget
+    kept (same allocation as the prompt renderer), in ``ord`` order, joined by newlines.
+    """
+    if included is None:
+        included = included_chunks_for_documents(
+            documents, context_max_chars=context_max_chars, fair=fair
+        )
+    elif len(included) != len(documents):
+        raise ValueError("included chunks must align with documents")
+    out: list[ChecklistSource] = []
+    for n, (doc, chunks) in enumerate(zip(documents, included, strict=True), 1):
+        text = "\n".join(c.text.strip() for c in chunks)
+        out.append(ChecklistSource(number=n, title=doc.title, text=text))
+    return out
+
+
+def checklist_uncovered(
+    question: str, draft_body: str, sources: Sequence[ChecklistSource]
+) -> list[Evidence]:
+    """Uncovered evidence for a draft (single-fact: cited sources only; aggregation: all)."""
+    if is_aggregation_question(question):
+        filtered = list(sources)
+    else:
+        allowed = _cited_numbers(draft_body)
+        filtered = [s for s in sources if s.number in allowed]
+    if not filtered:
+        return []
+    subparts = question_subparts(question)
+    evidence = evidence_sentences(filtered, subparts)
+    return uncovered_evidence(draft_body, evidence)
+
+
+def apply_checklist_quotes(
+    question: str, raw_answer: str, sources: Sequence[ChecklistSource]
+) -> tuple[str, bool]:
+    """``STRATA_ASK_CHECKLIST=quotes`` (mirrors ``apply_checklist_quotes`` in src/ask.rs)."""
+    body, span = split_short_answer(raw_answer)
+    if not body.strip():
+        return raw_answer, False
+    uncovered = checklist_uncovered(question, body, sources)
+    if not uncovered:
+        return raw_answer, False
+    rendered = render_checklist(uncovered)
+    if not rendered:
+        return raw_answer, False
+    merged = body.rstrip() + "\n\n" + rendered
+    out = f"{merged}\nShort answer: {span}" if span is not None else merged
+    return out, True
+
+
+def checklist_user_message(question: str, draft_body: str, uncovered: Sequence[Evidence]) -> str:
+    """The repair call's user message (mirrors ``checklist_user_message`` in src/ask.rs)."""
+    out = (
+        f"Question: {question}\n\nDraft answer:\n{draft_body}\n\n"
+        "Uncovered source sentences (numbered by source):\n"
+    )
+    for ev in uncovered:
+        out += f"- {ev.sentence.strip()} [{ev.number}]\n"
+    return out
+
+
 def parse_backoff(raw: str) -> tuple[float, ...]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     try:
@@ -511,6 +1775,7 @@ def build_snapshot(
     """The per-question prompt documents: a snapshot file, or the gold documents (oracle)."""
     if args.gold_only and args.snapshot is not None:
         raise ReplayError("--gold-only and --snapshot are mutually exclusive")
+    info: dict[str, Any]
     if args.gold_only:
         corpus = PgCorpus(
             host=args.pg_host,
@@ -523,16 +1788,22 @@ def build_snapshot(
         if missing:
             log(f"WARNING: {len(missing)} gold dsid(s) not found in the bench corpus")
         info = {"mode": "gold-only", "gold_dsids_missing": missing}
-        return {r.question_id: r for r in rows}, info
-    if args.snapshot is None:
-        raise ReplayError("pass --snapshot FILE or --gold-only")
-    snap = load_snapshot(args.snapshot)
-    missing_q = [q.question_id for q in questions if q.question_id not in snap]
-    if missing_q:
-        raise ReplayError(
-            f"{len(missing_q)} question(s) missing from the snapshot: {', '.join(missing_q[:5])}"
-        )
-    info = {"mode": "snapshot", "snapshot": str(args.snapshot)}
+        snap = {r.question_id: r for r in rows}
+    else:
+        if args.snapshot is None:
+            raise ReplayError("pass --snapshot FILE or --gold-only")
+        snap = load_snapshot(args.snapshot)
+        missing_q = [q.question_id for q in questions if q.question_id not in snap]
+        if missing_q:
+            raise ReplayError(
+                f"{len(missing_q)} question(s) missing from the snapshot: "
+                f"{', '.join(missing_q[:5])}"
+            )
+        info = {"mode": "snapshot", "snapshot": str(args.snapshot)}
+    top_docs = getattr(args, "top_docs", 0)
+    if top_docs > 0:
+        snap = limit_snapshot_rows(snap, top_docs)
+        info["top_docs"] = top_docs
     return snap, info
 
 
@@ -551,15 +1822,41 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--system-prompt-file", type=Path, default=None)
     ap.add_argument(
         "--verify",
-        choices=sorted(VERIFY_PROMPTS),
+        choices=sorted(set(VERIFY_PROMPTS) | {"checklist-quotes"}),
         default=None,
         help="second chat pass over the draft with the same sources: 'strict' reviews and "
         "corrects the answer, 'additive' rewrites the answer adding facts the draft omits, "
         "'supplement' returns only the missing facts and the caller appends them to the draft, "
         "'aggregate' is the source-by-source checklist pass on aggregation questions only "
-        "(is_aggregation_question; mirrors STRATA_ASK_VERIFY=aggregate) (prompts.VERIFY_PROMPTS)",
+        "(is_aggregation_question; mirrors STRATA_ASK_VERIFY=aggregate), 'checklist' is the "
+        "deterministic evidence-checklist repair call over only the uncovered source sentences "
+        "(mirrors STRATA_ASK_CHECKLIST=repair), and 'checklist-quotes' appends the uncovered "
+        "sentences verbatim with no chat call (mirrors STRATA_ASK_CHECKLIST=quotes) "
+        "(prompts.VERIFY_PROMPTS plus checklist-quotes)",
     )
     ap.add_argument("--verify-prompt-file", type=Path, default=None)
+    ap.add_argument(
+        "--max-docs",
+        type=int,
+        default=0,
+        help="cap single-fact (non-aggregation) questions to the first this-many snapshot "
+        "documents (mirrors STRATA_ASK_MAX_DOCUMENTS; 0 = off, aggregation questions exempt)",
+    )
+    ap.add_argument(
+        "--source-match",
+        choices=["off", "rank", "select"],
+        default="off",
+        help="mirror STRATA_ASK_SOURCE_MATCH: 'rank' appends the deterministic match line and "
+        "moves matched sources to the front via one chat call; 'select' also drops documents "
+        "beyond --max-docs on single-fact questions",
+    )
+    ap.add_argument(
+        "--source-match-docs",
+        type=int,
+        default=20,
+        help="top-N documents considered by the source-match line/call (mirrors "
+        "STRATA_ASK_SOURCE_MATCH_DOCS, default 20)",
+    )
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--max-tokens", type=int, default=2048)
@@ -576,7 +1873,30 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--retries", type=int, default=3)
     ap.add_argument("--retry-backoff", default=",".join(str(int(s)) for s in DEFAULT_RETRY_BACKOFF))
-    ap.add_argument("--context-max-chars", type=int, default=DEFAULT_CONTEXT_MAX_CHARS)
+    ap.add_argument(
+        "--context-max-chars",
+        type=int,
+        default=DEFAULT_CONTEXT_MAX_CHARS,
+        help="mirror STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS: the single global character budget "
+        "for all documents' prompt chunks (ranked plus expanded; default 160000, the server "
+        "default)",
+    )
+    ap.add_argument(
+        "--expansion-fair",
+        action="store_true",
+        default=DEFAULT_EXPANSION_FAIR,
+        help="mirror STRATA_ASK_EXPANSION_FAIR: fair-share document expansion before rank-1 "
+        "surplus, partial passage labels and chunk-overlap stripping (default off, the server "
+        "default)",
+    )
+    ap.add_argument(
+        "--top-docs",
+        type=int,
+        default=0,
+        help="limit each snapshot row to its first this-many documents in retrieval rank order "
+        "(0 = off; cannot pad a snapshot that holds fewer documents, e.g. a cited-docs-only "
+        "snapshot)",
+    )
     ap.add_argument("--timeout-s", type=float, default=600.0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
@@ -593,6 +1913,14 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         ap.error("--retries must be >= 0")
     if args.max_tokens < 1:
         ap.error("--max-tokens must be >= 1")
+    if args.max_docs < 0:
+        ap.error("--max-docs must be >= 0")
+    if args.source_match_docs < 1:
+        ap.error("--source-match-docs must be >= 1")
+    if args.context_max_chars < 0:
+        ap.error("--context-max-chars must be >= 0")
+    if args.top_docs < 0:
+        ap.error("--top-docs must be >= 0")
     return args
 
 
@@ -602,9 +1930,10 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     if not questions:
         raise ReplayError("no questions selected")
     system_prompt = resolve_prompt(args.prompt, args.system_prompt_file)
+    checklist_mode = args.verify if args.verify in ("checklist", "checklist-quotes") else None
     verify_prompt = (
         resolve_prompt("v11", args.verify_prompt_file) if args.verify_prompt_file else None
-    ) or (VERIFY_PROMPTS[args.verify] if args.verify else None)
+    ) or (VERIFY_PROMPTS.get(args.verify) if args.verify else None)
     # The verify mode recorded in meta.json: off / additive / supplement / aggregate, or
     # "custom" for a --verify-prompt-file without --verify.
     # A --verify-prompt-file overrides the named variant's prompt, so the mode is "custom".
@@ -612,6 +1941,8 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "custom" if args.verify_prompt_file is not None else (args.verify if args.verify else "off")
     )
     backoff = parse_backoff(args.retry_backoff)
+    # Verify passes and checklist repair share the server's floored/capped budget.
+    verify_budget = verify_max_tokens(args.max_tokens)
     snap, snap_info = build_snapshot(args, questions)
 
     token = args.token or load_token(args.token_file, args.token_key)
@@ -652,19 +1983,99 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             async with sem:
                 row = snap.get(q.question_id)
                 documents = list(row.documents) if row else []
+                # The server's document-evidence expansion (one global budget, fair-share when
+                # STRATA_ASK_EXPANSION_FAIR) runs on the full retrieval results before
+                # source-match reordering and the document cap: allocate first and carry each
+                # document's included chunks with it.
+                included_by_dsid = {
+                    doc.dsid: chunks
+                    for doc, chunks in zip(
+                        documents,
+                        included_chunks_for_documents(
+                            documents,
+                            context_max_chars=args.context_max_chars,
+                            fair=args.expansion_fair,
+                        ),
+                        strict=True,
+                    )
+                }
+                aggregate_question = is_aggregation_question(q.question)
+                meta: dict[str, Any] = {
+                    "question_id": q.question_id,
+                    "question_type": q.question_type,
+                    "prompt": args.prompt,
+                }
+                match_lines: dict[str, str] = {}
+                if args.source_match != "off":
+                    terms = question_terms(q.question)
+                    match_lines = match_lines_for_documents(
+                        terms,
+                        documents,
+                        args.source_match_docs,
+                        included=[included_by_dsid[d.dsid] for d in documents],
+                    )
+                    candidates = source_match_candidates(documents, args.source_match_docs)
+                    matched: list[int] = []
+                    if candidates:
+                        try:
+                            sm_res = await chat_complete(
+                                http,
+                                url,
+                                headers,
+                                model=args.model,
+                                messages=source_match_chat_messages(q.question, candidates),
+                                max_tokens=SOURCE_MATCH_MAX_TOKENS,
+                                temperature=args.temperature,
+                                enable_reasoning=args.enable_reasoning,
+                                retries=args.retries,
+                                backoff=backoff,
+                            )
+                            if sm_res.finish_reason == "length":
+                                # Mirrors match_sources_with_timeout in src/ask.rs: a truncated
+                                # reply is rejected and the original source order is kept.
+                                meta["source_match_error"] = "truncated reply"
+                            else:
+                                parsed = parse_source_match(sm_res.text, len(candidates))
+                                if parsed is None:
+                                    meta["source_match_error"] = "invalid JSON reply"
+                                else:
+                                    matched = parsed
+                            meta["source_match_latency_ms"] = round(sm_res.latency_ms, 1)
+                            meta["source_match_attempts"] = sm_res.attempts
+                        except Exception as e:
+                            meta["source_match_error"] = f"{type(e).__name__}: {e}"[:300]
+                    if matched:
+                        documents = reorder_documents(documents, matched)
+                    meta["source_match_mode"] = args.source_match
+                    meta["source_match_matched"] = matched
+                documents = cap_documents_for_question(documents, q.question, args.max_docs)
+                included = [included_by_dsid[doc.dsid] for doc in documents]
                 messages = render_messages(
                     system_prompt,
                     q.question,
                     documents,
                     context_max_chars=args.context_max_chars,
+                    fair=args.expansion_fair,
+                    match_lines=match_lines or None,
+                    included=included,
                 )
-                meta: dict[str, Any] = {
-                    "question_id": q.question_id,
-                    "question_type": q.question_type,
-                    "prompt": args.prompt,
-                    "n_documents": len(documents),
-                    "prompt_chars": sum(len(m["content"]) for m in messages),
-                }
+                budget = source_budget_stats(
+                    documents,
+                    context_max_chars=args.context_max_chars,
+                    fair=args.expansion_fair,
+                    included=included,
+                )
+                meta["n_documents"] = len(documents)
+                meta["prompt_chars"] = sum(len(m["content"]) for m in messages)
+                # The budget/mode used and whether the global cap truncated the prompt sources
+                # (or the always-kept ranked chunks alone exceed the budget).
+                meta["context_max_chars"] = args.context_max_chars
+                meta["expansion_fair"] = args.expansion_fair
+                meta["source_chars"] = budget.source_chars
+                meta["source_chars_available"] = budget.source_chars_available
+                meta["prompt_truncated"] = budget.prompt_truncated
+                meta["prompt_over_budget"] = budget.prompt_over_budget
+                checklist_fired = False
                 answer_row = {"question_id": q.question_id, "answer": "", "document_ids": []}
                 try:
                     res = await chat_complete(
@@ -688,11 +2099,12 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 latency_ms = res.latency_ms
                 attempts = res.attempts
                 finish = res.finish_reason
-                aggregate_question = is_aggregation_question(q.question)
                 if args.verify == "aggregate":
                     meta["aggregate_question"] = aggregate_question
-                if verify_prompt is not None and not (
-                    args.verify == "aggregate" and not aggregate_question
+                if (
+                    verify_prompt is not None
+                    and checklist_mode is None
+                    and not (args.verify == "aggregate" and not aggregate_question)
                 ):
                     # The review pass reads the same numbered sources and the draft, and returns
                     # the corrected final answer. A failed review keeps the draft.
@@ -716,13 +2128,24 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             headers,
                             model=args.model,
                             messages=verify_messages,
-                            max_tokens=args.max_tokens,
+                            max_tokens=verify_budget,
                             temperature=args.temperature,
                             enable_reasoning=args.enable_reasoning,
                             retries=args.retries,
                             backoff=backoff,
                         )
-                        if args.verify == "supplement":
+                        latency_ms += vres.latency_ms
+                        attempts += vres.attempts
+                        meta["verify_latency_ms"] = round(vres.latency_ms, 1)
+                        meta["verify_chars"] = len(vres.text)
+                        # The answer's own finish_reason is the synthesis reply's; the verify
+                        # reply's is recorded separately.
+                        meta["verify_finish_reason"] = vres.finish_reason
+                        if vres.finish_reason == "length":
+                            # Mirrors verify_chat in src/ask.rs: a truncated verify reply is
+                            # corrupt and is never applied; keep the draft.
+                            meta["verify_truncated"] = True
+                        elif args.verify == "supplement":
                             raw_final = merge_supplement(draft_body, vres.text)
                         elif args.verify == "aggregate":
                             raw_final = merge_aggregate(draft_body, vres.text)
@@ -735,13 +2158,68 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             # additive / strict rewrite the draft: keep the draft's [n] citations
                             # the rewrite dropped (mirrors src/ask.rs refine_additive_answer).
                             raw_final = preserve_draft_citations(draft_body, vres.text)
-                        latency_ms += vres.latency_ms
-                        attempts += vres.attempts
-                        finish = vres.finish_reason
-                        meta["verify_latency_ms"] = round(vres.latency_ms, 1)
-                        meta["verify_chars"] = len(vres.text)
                     except Exception as e:
                         meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
+                if checklist_mode is not None:
+                    # Mirrors STRATA_ASK_CHECKLIST (src/ask.rs + src/ask_checklist.rs) run after
+                    # the verify stage: quotes appends uncovered source sentences verbatim with
+                    # no chat call; checklist (repair) sends only those sentences to one bounded
+                    # chat call and merges the bullets append-only (merge_supplement).
+                    cl_sources = checklist_sources(
+                        documents,
+                        context_max_chars=args.context_max_chars,
+                        fair=args.expansion_fair,
+                        included=included,
+                    )
+                    answer_body, answer_span = split_short_answer(raw_final)
+                    if checklist_mode == "checklist-quotes":
+                        raw_final, checklist_fired = apply_checklist_quotes(
+                            q.question, raw_final, cl_sources
+                        )
+                    else:
+                        cl_uncovered = checklist_uncovered(q.question, answer_body, cl_sources)
+                        if cl_uncovered:
+                            cl_messages = [
+                                {"role": "system", "content": VERIFY_CHECKLIST_PROMPT},
+                                {
+                                    "role": "user",
+                                    "content": checklist_user_message(
+                                        q.question, answer_body, cl_uncovered
+                                    ),
+                                },
+                            ]
+                            try:
+                                cres = await chat_complete(
+                                    http,
+                                    url,
+                                    headers,
+                                    model=args.model,
+                                    messages=cl_messages,
+                                    max_tokens=verify_budget,
+                                    temperature=args.temperature,
+                                    enable_reasoning=args.enable_reasoning,
+                                    retries=args.retries,
+                                    backoff=backoff,
+                                )
+                                meta["checklist_latency_ms"] = round(cres.latency_ms, 1)
+                                meta["checklist_chars"] = len(cres.text)
+                                meta["checklist_finish_reason"] = cres.finish_reason
+                                if cres.finish_reason == "length":
+                                    meta["checklist_truncated"] = True
+                                elif cres.text.strip():
+                                    merged = merge_supplement(answer_body, cres.text)
+                                    if merged != answer_body:
+                                        raw_final = (
+                                            f"{merged}\nShort answer: {answer_span}"
+                                            if answer_span is not None
+                                            else merged
+                                        )
+                                        checklist_fired = True
+                                        latency_ms += cres.latency_ms
+                                        attempts += cres.attempts
+                            except Exception as e:
+                                meta["checklist_error"] = f"{type(e).__name__}: {e}"[:300]
+                    meta["checklist_fired"] = checklist_fired
                 body, span, doc_ids = postprocess_answer(raw_final, documents)
                 answer_row["answer"] = body
                 answer_row["document_ids"] = doc_ids
@@ -757,6 +2235,8 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         "attempts": attempts,
                         "verify": verify_prompt is not None,
                         "verify_mode": verify_mode,
+                        "checklist": checklist_mode is not None,
+                        "checklist_fired": checklist_fired,
                     }
                 )
                 return {"answer": answer_row, "replay": meta}
@@ -792,6 +2272,13 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             af.write(json.dumps(out["answer"], ensure_ascii=False) + "\n")
             rf.write(json.dumps(out["replay"], ensure_ascii=False) + "\n")
 
+    replay_rows = [out["replay"] for out in ordered]
+    source_chars_values = [
+        r["source_chars"] for r in replay_rows if isinstance(r.get("source_chars"), int)
+    ]
+    prompt_chars_values = [
+        r["prompt_chars"] for r in replay_rows if isinstance(r.get("prompt_chars"), int)
+    ]
     meta = {
         "started_at": started_at,
         "finished_at": datetime.now(UTC).isoformat(),
@@ -809,7 +2296,17 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "enable_reasoning": args.enable_reasoning,
         "verify": verify_prompt is not None,
         "verify_mode": verify_mode,
+        "checklist": checklist_mode is not None,
         "context_max_chars": args.context_max_chars,
+        "expansion_fair": getattr(args, "expansion_fair", DEFAULT_EXPANSION_FAIR),
+        "top_docs": getattr(args, "top_docs", 0),
+        "max_docs": args.max_docs,
+        "source_match_mode": args.source_match,
+        "source_match_docs": args.source_match_docs,
+        "n_prompt_truncated": sum(1 for r in replay_rows if r.get("prompt_truncated") is True),
+        "n_prompt_over_budget": sum(1 for r in replay_rows if r.get("prompt_over_budget") is True),
+        "max_source_chars": max(source_chars_values, default=0),
+        "max_replayed_prompt_chars": max(prompt_chars_values, default=0),
         "concurrency": args.concurrency,
         "retries": args.retries,
         "tenant": args.tenant,

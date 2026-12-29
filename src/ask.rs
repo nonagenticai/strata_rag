@@ -174,6 +174,15 @@ impl AnswerMode {
             ))),
         }
     }
+
+    /// The contract's name as reported on [`AskResponse::answer_mode`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Synthesis => "synthesis",
+            Self::Span => "span",
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -248,6 +257,37 @@ pub struct AskResponse {
     /// The strategy this ask actually ran: `"single"`, `"scaffold"` or `"multi_hop"` —
     /// resolved from the request, else the server's `STRATA_ASK_STRATEGY` default.
     pub strategy: String,
+    /// The answer contract the answer was generated with: `"legacy"`, `"synthesis"` or `"span"`
+    /// (see [`AnswerMode`]).
+    pub answer_mode: String,
+    /// The verification pass that actually ran after generation: `"off"`, `"additive"`,
+    /// `"supplement"` or `"aggregate"`. `"off"` when none ran (including an `aggregate` server
+    /// default on a question that is not an aggregation question, and the streaming path).
+    pub verify: String,
+    /// The source-match pass that ran when `STRATA_ASK_SOURCE_MATCH` is not `off`: its mode
+    /// (`"rank"` or `"select"`) and the matched source numbers; absent when source matching is
+    /// off (the response is unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_match: Option<SourceMatchInfo>,
+    /// The deterministic evidence-checklist stage (`STRATA_ASK_CHECKLIST`) that ran after the
+    /// answer: `"quotes"` or `"repair"`. Absent when the flag is `off`, on the streaming path,
+    /// and for non-synthesis answer modes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checklist: Option<String>,
+    /// Whether the checklist stage actually changed the answer (uncovered evidence was appended
+    /// or repaired). Absent together with [`Self::checklist`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checklist_fired: Option<bool>,
+    /// The aggregation-coverage retrieval pass (`STRATA_ASK_AGG_RETRIEVAL=topics`): the number
+    /// of focused sub-query retrieval steps issued and how many distinct documents they added to
+    /// the final sources. Absent when the flag is `off`, when the question is not an aggregation
+    /// question (`is_aggregation_question`) or when the question did not split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agg_retrieval: Option<AggRetrievalInfo>,
+    /// The provider's `finish_reason` for the synthesis reply (`"length"` = truncated at the
+    /// token budget, `"stop"` = complete); absent when the provider reports none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
     pub timings_ms: AskTimings,
     /// The query's stages plus `chat`, the generation (see `QueryResponse::providers`).
     pub providers: StageProviders,
@@ -282,6 +322,34 @@ pub struct PreparedAsk {
     pub(crate) expand_documents: bool,
     /// Which answer contract the prompt was built for.
     pub(crate) answer_mode: AnswerMode,
+    /// Each retrieved document's total chunk count in the store, from the document-evidence
+    /// expansion; empty when expansion did not run or failed. Used (only with
+    /// `STRATA_ASK_EXPANSION_FAIR`) to mark a document the prompt shows only partly.
+    pub(crate) chunk_totals: HashMap<Uuid, usize>,
+    /// Deterministic source-match line per top-N document id (only when
+    /// `STRATA_ASK_SOURCE_MATCH` is not `off`); empty otherwise.
+    pub(crate) match_lines: HashMap<Uuid, String>,
+    /// The source-match outcome for `AskResponse::source_match` (`None` when off).
+    pub(crate) source_match: Option<SourceMatchInfo>,
+    /// The aggregation-coverage retrieval outcome (`None` when the flag is off or the pass did
+    /// not run).
+    pub(crate) agg_retrieval: Option<AggRetrievalInfo>,
+}
+
+impl PreparedAsk {
+    /// The `Sources:` block for this ask's sources: fair-mode partial markers and overlap
+    /// stripping when `fair` is on, deterministic source-match lines when source matching is on,
+    /// byte-identical to [`source_block`] when both are off.
+    fn sources_block(&self, fair: bool) -> String {
+        source_block_full(
+            &self.resp.results,
+            PromptSourceOpts {
+                chunk_totals: (!self.chunk_totals.is_empty()).then_some(&self.chunk_totals),
+                fair,
+                match_lines: (!self.match_lines.is_empty()).then_some(&self.match_lines),
+            },
+        )
+    }
 }
 
 /// The retrieved chunks grouped by document: first-appearance order, each group in `ord` order.
@@ -351,7 +419,9 @@ fn merge_step_results(
         }
         if !documents.contains(&r.document_id) {
             if documents.len() >= max_documents {
-                break;
+                // Skip the further document's rows, but keep scanning: later rows may be extra
+                // chunks of documents already merged (they still fit the cap).
+                continue;
             }
             documents.push(r.document_id);
         }
@@ -434,6 +504,1000 @@ fn apply_rerank_scores(mut results: Vec<QueryResult>, scores: &[f32]) -> Vec<Que
     results
 }
 
+// --- Source-match commitment (STRATA_ASK_SOURCE_MATCH) and the single-fact document cap
+// (STRATA_ASK_MAX_DOCUMENTS) ---
+
+pub const SOURCE_MATCH_DEFAULT_DOCS: usize = 20;
+pub const SOURCE_MATCH_MAX_DOCS: usize = 200;
+pub const ASK_MAX_DOCUMENTS_MAX: usize = 50;
+
+/// `STRATA_ASK_SOURCE_MATCH` (default `off`): the answer-stage source-match commitment.
+///
+/// - `off` keeps the prompt, the chat calls and the response byte-identical (no match line, no
+///   extra chat call, no document reordering or capping from this flag).
+/// - `rank` adds a deterministic match line to the label of each of the top
+///   `STRATA_ASK_SOURCE_MATCH_DOCS` sources (`source_match_line`), then makes one bounded chat
+///   call (`SOURCE_MATCH_PROMPT`, max_tokens 120, timeout 60 s) asking which sources match the
+///   question. Matched sources move to the front of the prompt (stable; every source remains and
+///   is renumbered `[1..]` in prompt order, so citations stay valid). Fail-soft: an error,
+///   timeout or invalid JSON keeps the original order.
+/// - `select` ranks matched sources first like `rank`, and then keeps only the first
+///   `STRATA_ASK_MAX_DOCUMENTS` documents (the matched sources first, then the remaining sources
+///   in their existing order), dropping the rest from `results`, `documents` and the prompt. It
+///   applies only to non-aggregation questions (`!is_aggregation_question`); aggregation
+///   questions keep every source. When the model names no match it falls back to the plain cap
+///   (`cap_documents`). Risk: `select` can drop the gold document when retrieval ranked it below
+///   the cap or the model picked a wrong/near-duplicate source, so it is gated to single-fact
+///   questions and the cap defaults to `0` (off) in `STRATA_ASK_MAX_DOCUMENTS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskSourceMatch {
+    #[default]
+    Off,
+    Rank,
+    Select,
+}
+
+impl AskSourceMatch {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") | Some("false") => Ok(Self::Off),
+            Some("rank") => Ok(Self::Rank),
+            Some("select") => Ok(Self::Select),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "STRATA_ASK_SOURCE_MATCH must be off, rank or select; got {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Rank => "rank",
+            Self::Select => "select",
+        }
+    }
+}
+
+/// The source-match chat contract: input is the question and a compact numbered list of the top
+/// `STRATA_ASK_SOURCE_MATCH_DOCS` sources (`[k] source · title · first 160 chars of its best
+/// chunk`); output is strict JSON `{"match":[k,...],"reason":"..."}` (empty `match` when no
+/// source matches). Mirrors `SOURCE_MATCH_PROMPT` in `eval/enterpriserag/prompts.py`.
+const SOURCE_MATCH_PROMPT: &str = "You are given a question and a numbered list of candidate sources. Each source line has the form [k] source · title · excerpt. Identify which source numbers describe the same entity, period, product and figures the question names, and pick none if no source matches. Output strict JSON only, in exactly this form: {\"match\":[k,...],\"reason\":\"...\"} where match lists the matching source numbers from the list (an empty list when none match) and reason is one short sentence. Do not output any other text.";
+
+const SOURCE_MATCH_MAX_TOKENS: u32 = 120;
+const SOURCE_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const SOURCE_MATCH_EXCERPT_CHARS: usize = 160;
+
+/// The rare terms and literal phrases extracted from a question for the deterministic
+/// source-match line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionTerms {
+    /// Rare question terms (lowercased, first-appearance order): numbers/dates, identifiers,
+    /// capitalised tokens and quoted spans.
+    pub terms: Vec<String>,
+    /// Literal content-word phrases (2–3 contiguous words) and quoted spans, lowercased; used
+    /// to test whether the question's wording appears in a source title.
+    pub phrases: Vec<String>,
+}
+
+fn question_stopwords() -> &'static [&'static str] {
+    &[
+        "a",
+        "about",
+        "after",
+        "all",
+        "also",
+        "am",
+        "an",
+        "and",
+        "answer",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "before",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "describe",
+        "did",
+        "do",
+        "does",
+        "done",
+        "during",
+        "each",
+        "every",
+        "explain",
+        "find",
+        "for",
+        "from",
+        "give",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "here",
+        "him",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "less",
+        "list",
+        "may",
+        "me",
+        "might",
+        "more",
+        "most",
+        "must",
+        "my",
+        "name",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "over",
+        "per",
+        "please",
+        "question",
+        "questions",
+        "shall",
+        "she",
+        "show",
+        "so",
+        "some",
+        "tell",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "under",
+        "us",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "would",
+        "yes",
+        "you",
+        "your",
+    ]
+}
+
+fn is_question_stopword(word: &str) -> bool {
+    question_stopwords().contains(&word)
+}
+
+fn is_question_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+')
+}
+
+/// Split the question's quoted spans (`"…"`, `'…'`, `` `…` ``) out of the text. Returns the
+/// quoted contents (trimmed, lowercased, whitespace collapsed, first-appearance order) and the
+/// question with every quoted span replaced by spaces.
+fn split_quoted_spans(question: &str) -> (Vec<String>, String) {
+    let chars: Vec<char> = question.chars().collect();
+    let mut quoted = Vec::new();
+    let mut masked = String::with_capacity(question.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let starts_quote = c == '"'
+            || c == '`'
+            || (c == '\''
+                && (i == 0 || !chars[i - 1].is_alphanumeric())
+                && i + 1 < chars.len()
+                && !chars[i + 1].is_whitespace()
+                && chars[i + 1] != '\'');
+        if starts_quote && let Some(rel) = chars[i + 1..].iter().position(|&q| q == c) {
+            let end = i + 1 + rel;
+            let content: String = chars[i + 1..end].iter().collect();
+            let cleaned = collapse_whitespace(content.trim()).to_lowercase();
+            if !cleaned.is_empty() {
+                quoted.push(cleaned);
+            }
+            for _ in i..=end {
+                masked.push(' ');
+            }
+            i = end + 1;
+            continue;
+        }
+        masked.push(c);
+        i += 1;
+    }
+    (quoted, masked)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn normalize_space_lower(text: &str) -> String {
+    collapse_whitespace(text).to_lowercase()
+}
+
+fn tokenize_question_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for c in text.chars() {
+        if is_question_token_char(c) {
+            current.push(c);
+        } else if !current.is_empty() {
+            let trimmed = current.trim_matches(|c| matches!(c, '.' | '-' | ':' | '/' | '+'));
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_string());
+            }
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        let trimmed = current.trim_matches(|c| matches!(c, '.' | '-' | ':' | '/' | '+'));
+        if !trimmed.is_empty() {
+            tokens.push(trimmed.to_string());
+        }
+    }
+    tokens
+}
+
+/// Extract the question's rare terms (numbers, dates, identifiers, capitalised tokens and quoted
+/// spans) and literal phrases. Pure and deterministic.
+pub fn question_terms(question: &str) -> QuestionTerms {
+    let (quoted, masked) = split_quoted_spans(question);
+    let mut terms: Vec<String> = Vec::new();
+    let mut phrases: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, value: &str| {
+        if !value.is_empty() && !list.iter().any(|v| v == value) {
+            list.push(value.to_string());
+        }
+    };
+    for q in &quoted {
+        push_unique(&mut terms, q);
+        if phrases.len() < 64 {
+            push_unique(&mut phrases, q);
+        }
+    }
+    let tokens = tokenize_question_tokens(&masked);
+    let mut words: Vec<(String, bool)> = Vec::new();
+    for token in &tokens {
+        let lower = token.to_lowercase();
+        let has_digit = token.chars().any(|c| c.is_ascii_digit());
+        let has_identifier_char = token.contains('_')
+            || token.contains('/')
+            || token.contains('.')
+            || token.contains(':');
+        let capitalised = token.chars().next().is_some_and(|c| c.is_uppercase());
+        if has_digit
+            || has_identifier_char
+            || (capitalised && token.chars().count() >= 2 && !is_question_stopword(&lower))
+        {
+            push_unique(&mut terms, &lower);
+        }
+        let alphabetic = !token.is_empty() && token.chars().all(|c| c.is_alphanumeric());
+        let is_content = alphabetic && lower.chars().count() >= 2 && !is_question_stopword(&lower);
+        words.push((lower, is_content));
+    }
+    let mut collected: Vec<String> = Vec::new();
+    for n in [3usize, 2usize] {
+        if words.len() < n {
+            continue;
+        }
+        for window in words.windows(n) {
+            if window.iter().all(|(_, content)| *content) {
+                let phrase = window
+                    .iter()
+                    .map(|(w, _)| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !collected.contains(&phrase) {
+                    collected.push(phrase);
+                }
+            }
+        }
+    }
+    for phrase in collected {
+        if phrases.len() >= 64 {
+            break;
+        }
+        push_unique(&mut phrases, &phrase);
+    }
+    QuestionTerms { terms, phrases }
+}
+
+/// True when `term` occurs in the lowercased `haystack`, honouring a word boundary at an
+/// alphanumeric/underscore end of the term (so `5` does not match `50`).
+fn contains_rare_term(haystack: &str, term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    let is_boundary_char = |c: char| c.is_alphanumeric() || c == '_';
+    let first_bound = term.chars().next().is_some_and(is_boundary_char);
+    let last_bound = term.chars().last().is_some_and(is_boundary_char);
+    for (idx, _) in haystack.match_indices(term) {
+        let before_ok = !first_bound
+            || haystack[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_boundary_char(c));
+        let end = idx + term.len();
+        let after_ok = !last_bound
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_boundary_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// The deterministic match line for one source: how many of the question's rare terms appear in
+/// the title or text (`3/5 question terms`) and which literal question phrases appear in the
+/// title (`title phrases: "…"`). Returns an empty string when the question has no terms/phrases.
+/// Pure and deterministic; never asserts an ordering claim.
+pub fn source_match_line(terms: &QuestionTerms, title: Option<&str>, text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !terms.terms.is_empty() {
+        let hay = normalize_space_lower(&format!("{}\n{}", title.unwrap_or(""), text));
+        let matched = terms
+            .terms
+            .iter()
+            .filter(|term| contains_rare_term(&hay, term))
+            .count();
+        parts.push(format!("{matched}/{} question terms", terms.terms.len()));
+    }
+    if let Some(title) = title {
+        let hay = normalize_space_lower(title);
+        let mut found: Vec<String> = Vec::new();
+        for phrase in &terms.phrases {
+            if found
+                .iter()
+                .any(|f| f != phrase && f.contains(phrase.as_str()))
+            {
+                continue;
+            }
+            if contains_rare_term(&hay, phrase) && !found.iter().any(|f| f == phrase) {
+                found.push(phrase.clone());
+            }
+        }
+        let cleaned: Vec<String> = found
+            .iter()
+            .filter(|p| {
+                !found
+                    .iter()
+                    .any(|other| other != *p && other.contains(p.as_str()))
+            })
+            .cloned()
+            .collect();
+        if !cleaned.is_empty() {
+            let quoted: Vec<String> = cleaned.iter().take(3).map(|p| format!("\"{p}\"")).collect();
+            parts.push(format!("title phrases: {}", quoted.join(", ")));
+        }
+    }
+    parts.join("; ")
+}
+
+/// Deterministic match lines for the top `top_n` documents of `results` (selector/CE order),
+/// keyed by document id. Documents beyond the top `top_n` get no line.
+fn match_lines_for_results(
+    terms: &QuestionTerms,
+    results: &[QueryResult],
+    top_n: usize,
+) -> HashMap<Uuid, String> {
+    let mut out = HashMap::new();
+    for idx in group_documents(results).iter().take(top_n) {
+        let first = &results[idx[0]];
+        let mut text = String::new();
+        for &i in idx {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&results[i].text);
+        }
+        let line = source_match_line(terms, first.title.as_deref(), &text);
+        if !line.is_empty() {
+            out.insert(first.document_id, line);
+        }
+    }
+    out
+}
+
+/// One candidate line sent to the source-match chat call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceMatchCandidate {
+    number: usize,
+    text: String,
+}
+
+impl SourceMatchCandidate {
+    fn line(&self) -> String {
+        format!("[{}] {}", self.number, self.text)
+    }
+}
+
+fn source_excerpt(text: &str) -> String {
+    collapse_whitespace(text)
+        .chars()
+        .take(SOURCE_MATCH_EXCERPT_CHARS)
+        .collect()
+}
+
+/// The compact top-`top_n` source list for the source-match chat call: `[k] source · title ·
+/// first 160 chars of its best (best-ranked) chunk`, keyed by the original selector/CE document
+/// order.
+fn source_match_candidates(results: &[QueryResult], top_n: usize) -> Vec<SourceMatchCandidate> {
+    let mut out = Vec::new();
+    for (n, idx) in group_documents(results).iter().take(top_n).enumerate() {
+        let first = &results[idx[0]];
+        // The document's first appearance in the ranked results is its best chunk.
+        let best = idx
+            .iter()
+            .copied()
+            .min()
+            .map(|i| &results[i])
+            .unwrap_or(first);
+        let mut parts: Vec<String> = Vec::new();
+        let source = first.source.trim();
+        if !source.is_empty() {
+            parts.push(source.to_string());
+        }
+        if let Some(title) = first
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            parts.push(title.to_string());
+        }
+        let excerpt = source_excerpt(&best.text);
+        if !excerpt.is_empty() {
+            parts.push(excerpt);
+        }
+        out.push(SourceMatchCandidate {
+            number: n + 1,
+            text: parts.join(" · "),
+        });
+    }
+    out
+}
+
+fn source_match_user_message(question: &str, candidates: &[SourceMatchCandidate]) -> String {
+    let mut out = format!("Question: {question}\n\nSources:\n");
+    if candidates.is_empty() {
+        out.push_str("(no sources found)\n");
+    }
+    for c in candidates {
+        out.push_str(&c.line());
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_json_fence(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("```") {
+        return Some(trimmed.to_string());
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let open = lines[0].trim_start().strip_prefix("```")?;
+    if !open.trim().is_empty() && !open.trim().eq_ignore_ascii_case("json") {
+        return None;
+    }
+    if lines[lines.len() - 1].trim() != "```" {
+        return None;
+    }
+    let inner = lines[1..lines.len() - 1].join("\n");
+    if inner.trim().is_empty() || inner.contains("```") {
+        return None;
+    }
+    Some(inner)
+}
+
+fn json_number_to_index(value: &serde_json::Value) -> Option<usize> {
+    let n = value.as_u64()?;
+    usize::try_from(n).ok()
+}
+
+/// Parse a source-match reply into 1-based source numbers `1..=n_docs`. Accepts a JSON object
+/// `{"match":[k,...],"reason":"..."}`, the same JSON inside one markdown code fence, or a bare
+/// JSON list `[k,...]`. Rejects prose or extra text around the JSON, non-integer values,
+/// out-of-range numbers (`0` or `> n_docs`) and duplicate numbers; returns `None` on any
+/// rejection. Pure.
+pub fn parse_source_match(reply: &str, n_docs: usize) -> Option<Vec<usize>> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = strip_json_fence(trimmed)?;
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let numbers: Vec<usize> = match &value {
+        serde_json::Value::Object(map) => map
+            .get("match")?
+            .as_array()?
+            .iter()
+            .map(json_number_to_index)
+            .collect::<Option<Vec<_>>>()?,
+        serde_json::Value::Array(list) => list
+            .iter()
+            .map(json_number_to_index)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let mut seen: HashSet<usize> = HashSet::new();
+    for &n in &numbers {
+        if n == 0 || n > n_docs || !seen.insert(n) {
+            return None;
+        }
+    }
+    Some(numbers)
+}
+
+/// Moves the documents named by `matched` (1-based document numbers in the input's
+/// first-appearance order, as returned by the source-match model) to the front of the result
+/// list. Keeps every chunk of a document together, preserves the relative order of the matched
+/// documents, the unmatched documents and each document's chunks, and keeps every result. An
+/// empty or wholly out-of-range match list is a no-op (the input order is returned unchanged).
+pub fn reorder_documents(results: &[QueryResult], matched: &[usize]) -> Vec<QueryResult> {
+    let mut doc_ids: Vec<Uuid> = Vec::new();
+    let mut indices_by_doc: HashMap<Uuid, Vec<usize>> = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        if !indices_by_doc.contains_key(&r.document_id) {
+            doc_ids.push(r.document_id);
+        }
+        indices_by_doc.entry(r.document_id).or_default().push(i);
+    }
+    let matched_set: HashSet<usize> = matched
+        .iter()
+        .copied()
+        .filter(|&k| k >= 1 && k <= doc_ids.len())
+        .collect();
+    if matched_set.is_empty() {
+        return results.to_vec();
+    }
+    let mut order: Vec<Uuid> = Vec::with_capacity(doc_ids.len());
+    for (n, id) in doc_ids.iter().enumerate() {
+        if matched_set.contains(&(n + 1)) {
+            order.push(*id);
+        }
+    }
+    for (n, id) in doc_ids.iter().enumerate() {
+        if !matched_set.contains(&(n + 1)) {
+            order.push(*id);
+        }
+    }
+    let mut out = Vec::with_capacity(results.len());
+    for id in order {
+        for &i in &indices_by_doc[&id] {
+            out.push(results[i].clone());
+        }
+    }
+    out
+}
+
+/// Keep the chunks of the first `max_docs` distinct documents (first-appearance document order),
+/// dropping every result of later documents. Keeps the original order of the kept results,
+/// never splits a document's chunks, and returns the input order unchanged when `max_docs` is
+/// `0` (off) or the results already carry at most `max_docs` distinct documents.
+pub fn cap_documents(results: &[QueryResult], max_docs: usize) -> Vec<QueryResult> {
+    if max_docs == 0 {
+        return results.to_vec();
+    }
+    let mut kept: Vec<Uuid> = Vec::new();
+    for r in results {
+        if !kept.contains(&r.document_id) {
+            if kept.len() >= max_docs {
+                break;
+            }
+            kept.push(r.document_id);
+        }
+    }
+    if kept.len()
+        == results
+            .iter()
+            .map(|r| r.document_id)
+            .collect::<HashSet<_>>()
+            .len()
+    {
+        return results.to_vec();
+    }
+    results
+        .iter()
+        .filter(|r| kept.contains(&r.document_id))
+        .cloned()
+        .collect()
+}
+
+/// [`cap_documents`] gated to single-fact questions: aggregation questions
+/// (`is_aggregation_question`) are exempt and keep every document, and `max_docs == 0` is off.
+fn cap_documents_for_question(
+    results: &[QueryResult],
+    question: &str,
+    max_docs: usize,
+) -> Vec<QueryResult> {
+    if max_docs == 0 || is_aggregation_question(question) {
+        return results.to_vec();
+    }
+    cap_documents(results, max_docs)
+}
+
+// --- Aggregation-coverage retrieval (`STRATA_ASK_AGG_RETRIEVAL`) ---
+
+/// Distinct document ids of `results`, in first-appearance order.
+fn distinct_document_ids(results: &[QueryResult]) -> Vec<Uuid> {
+    let mut docs: Vec<Uuid> = Vec::new();
+    for r in results {
+        if !docs.contains(&r.document_id) {
+            docs.push(r.document_id);
+        }
+    }
+    docs
+}
+
+/// Alphanumeric word count of a sub-query fragment: a fragment with fewer than two words
+/// ("Python", "cost") is too weak to be a focused retrieval query on its own.
+fn subquery_word_count(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .count()
+}
+
+/// Deterministic focused sub-queries for an aggregation question, derived from
+/// [`crate::ask_checklist::question_subparts`]: at most `max` fragments (itself capped at
+/// [`AGG_MAX_SUBQUERIES`]), duplicates and trivial single-word fragments dropped. When the
+/// question does not split, or the split leaves fewer than two useful fragments, the trimmed
+/// question is returned as the single sub-query.
+pub fn aggregation_subqueries(question: &str, max: usize) -> Vec<String> {
+    let trimmed = question.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let limit = max.min(AGG_MAX_SUBQUERIES);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let parts = crate::ask_checklist::question_subparts(trimmed);
+    if parts.len() <= 1 {
+        return vec![trimmed.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() || subquery_word_count(part) < 2 {
+            continue;
+        }
+        if out.iter().any(|q| q.eq_ignore_ascii_case(part)) {
+            continue;
+        }
+        out.push(part.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    if out.len() < 2 && limit >= 2 {
+        return vec![trimmed.to_string()];
+    }
+    out
+}
+
+/// The focused step queries the aggregation-coverage pass issues for `question` under `mode`:
+/// empty when the flag is `off`, the question is not an aggregation question, or
+/// [`aggregation_subqueries`] fell back to the whole question (the base retrieval already ran
+/// it, so a step query would only repeat it).
+fn aggregation_step_subqueries(question: &str, mode: AskAggRetrieval) -> Vec<String> {
+    if mode == AskAggRetrieval::Off || !is_aggregation_question(question) {
+        return Vec::new();
+    }
+    let whole = question.trim();
+    aggregation_subqueries(question, AGG_MAX_SUBQUERIES)
+        .into_iter()
+        .filter(|q| !q.eq_ignore_ascii_case(whole))
+        .collect()
+}
+
+/// Coverage-based document selection for the answer sources: keep the chunks of the top-`k`
+/// distinct documents (first-appearance prompt order), then also keep any further document whose
+/// best rerank score is within `delta` of the k-th document's score, up to `cap` distinct
+/// documents in all (`0` = no cap). Never splits a document's chunks and preserves the input
+/// order of kept results. A `k` of `0` selects nothing; a missing score on the k-th document
+/// keeps the top-k only, and a further document with no score never qualifies.
+pub fn coverage_selection(
+    results: &[QueryResult],
+    k: usize,
+    delta: f32,
+    cap: usize,
+) -> Vec<QueryResult> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut docs: Vec<(Uuid, Option<f32>)> = Vec::new();
+    for r in results {
+        match docs.iter_mut().find(|(id, _)| *id == r.document_id) {
+            Some((_, score)) => {
+                if let Some(s) = r.scores.rerank {
+                    *score = Some((*score).map_or(s, |cur| cur.max(s)));
+                }
+            }
+            None => docs.push((r.document_id, r.scores.rerank)),
+        }
+    }
+    let limit = if cap == 0 { usize::MAX } else { cap };
+    let top = k.min(docs.len()).min(limit);
+    if top == 0 {
+        return Vec::new();
+    }
+    let threshold = docs.get(top - 1).and_then(|(_, s)| *s);
+    let mut kept: Vec<Uuid> = docs[..top].iter().map(|(id, _)| *id).collect();
+    if let Some(t) = threshold {
+        for (id, score) in &docs[top..] {
+            if kept.len() >= limit {
+                break;
+            }
+            if let Some(s) = *score
+                && t - s <= delta
+            {
+                kept.push(*id);
+            }
+        }
+    }
+    if kept.len() == docs.len() {
+        return results.to_vec();
+    }
+    results
+        .iter()
+        .filter(|r| kept.contains(&r.document_id))
+        .cloned()
+        .collect()
+}
+
+/// Tuning for one aggregation-coverage retrieval pass.
+#[derive(Debug, Clone, Copy)]
+struct AggRetrievalOpts {
+    /// Distinct-document ceiling for the merge and the coverage selection.
+    max_documents: usize,
+    /// Rerank-score band below the k-th document's score that still joins the prompt.
+    score_delta: f32,
+    /// CE rerank batch concurrency (`Config::rerank_batch_concurrency`).
+    concurrency: usize,
+}
+
+/// One aggregation-coverage retrieval pass over `base`: for each sub-query in `subqueries`
+/// (at most [`AGG_MAX_SUBQUERIES`]), `query_step` fetches its focused step results. A step
+/// query error, timeout or empty result is ignored (fail-soft). Step results are merged into
+/// `base` with [`merge_step_results`] (deduped by chunk, capped at `opts.max_documents` distinct
+/// documents); when any chunk was added, the merged evidence is reranked against the original
+/// question ([`rerank_merged`], one bounded CE call over the merged set — skipped when the
+/// deployment has no rerank provider or any platform source is present) and the step scores
+/// promoted ([`promote_step_scores`]), exactly as the multi-hop path does. Finally
+/// [`coverage_selection`] keeps the top-k documents (k = the distinct-document count of the base
+/// retrieval) plus every document within `opts.score_delta` of the k-th score, up to
+/// `opts.max_documents`.
+async fn aggregate_retrieve_with<F, Fut>(
+    inf: &InferenceHandle,
+    question: &str,
+    base: Vec<QueryResult>,
+    subqueries: &[String],
+    opts: AggRetrievalOpts,
+    mut query_step: F,
+) -> (Vec<QueryResult>, AggRetrievalInfo)
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<QueryResult>>>,
+{
+    let base_docs = distinct_document_ids(&base);
+    let k = base_docs.len();
+    let original_len = base.len();
+    let mut merged = base;
+    let mut step_best: HashMap<Uuid, f32> = HashMap::new();
+    let mut subqueries_run = 0usize;
+    for sub_q in subqueries.iter().take(AGG_MAX_SUBQUERIES) {
+        subqueries_run += 1;
+        match query_step(sub_q).await {
+            Ok(hits) if !hits.is_empty() => {
+                for hit in &hits {
+                    if let Some(score) = hit.scores.rerank {
+                        let entry = step_best.entry(hit.chunk_id).or_insert(score);
+                        if score > *entry {
+                            *entry = score;
+                        }
+                    }
+                }
+                let (next, _added) = merge_step_results(merged, &hits, opts.max_documents);
+                merged = next;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                subquery = %sub_q,
+                "aggregation step query failed; continuing with the sources so far"
+            ),
+        }
+    }
+    if merged.len() != original_len {
+        merged = rerank_merged(inf, question, merged, opts.concurrency).await;
+        merged = promote_step_scores(merged, &step_best);
+    }
+    let selected = coverage_selection(&merged, k, opts.score_delta, opts.max_documents);
+    let docs_added = distinct_document_ids(&selected)
+        .iter()
+        .filter(|d| !base_docs.contains(d))
+        .count();
+    (
+        selected,
+        AggRetrievalInfo {
+            subqueries: subqueries_run,
+            docs_added,
+        },
+    )
+}
+
+/// Source-match outcome reported on [`AskResponse::source_match`] when
+/// `STRATA_ASK_SOURCE_MATCH` is not `off`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SourceMatchInfo {
+    /// `"rank"` or `"select"`.
+    pub mode: String,
+    /// 1-based source numbers (in the compact top-N list sent to the model, i.e. the original
+    /// selector/CE document order) that the model matched; empty when it matched none or the
+    /// call failed.
+    pub matched: Vec<usize>,
+}
+
+async fn match_sources_with_timeout(
+    inf: &InferenceHandle,
+    question: &str,
+    candidates: &[SourceMatchCandidate],
+    timeout: std::time::Duration,
+) -> Option<Vec<usize>> {
+    if candidates.is_empty() {
+        return Some(Vec::new());
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: SOURCE_MATCH_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: source_match_user_message(question, candidates),
+        },
+    ];
+    let reply = match tokio::time::timeout(
+        timeout,
+        inf.chat_outcome(&messages, SOURCE_MATCH_MAX_TOKENS),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => {
+            if reply.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    "source-match reply was truncated; keeping the original source order"
+                );
+                return None;
+            }
+            reply.text
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                "source-match call failed; keeping the original source order"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("source-match call timed out; keeping the original source order");
+            return None;
+        }
+    };
+    let parsed = parse_source_match(&reply, candidates.len());
+    if parsed.is_none() {
+        tracing::warn!("source-match reply was not valid JSON; keeping the original source order");
+    }
+    parsed
+}
+
+/// Apply the source-match pass (`mode`) and the single-fact document cap (`max_documents`) to
+/// the retrieved `results`: returns the (possibly reordered/capped) results, the deterministic
+/// match line per top-N document id, and the response outcome (`None` when `mode` is `Off`).
+/// Fail-soft: a failed, timed-out or invalid source-match reply keeps the original order.
+async fn apply_source_match_and_limit_with_timeout(
+    inf: &InferenceHandle,
+    question: &str,
+    results: Vec<QueryResult>,
+    mode: AskSourceMatch,
+    source_match_docs: usize,
+    max_documents: usize,
+    timeout: std::time::Duration,
+) -> (
+    Vec<QueryResult>,
+    HashMap<Uuid, String>,
+    Option<SourceMatchInfo>,
+) {
+    let mut results = results;
+    let mut match_lines = HashMap::new();
+    let mut info = None;
+    if mode != AskSourceMatch::Off {
+        let terms = question_terms(question);
+        match_lines = match_lines_for_results(&terms, &results, source_match_docs);
+        let candidates = source_match_candidates(&results, source_match_docs);
+        let matched = match_sources_with_timeout(inf, question, &candidates, timeout).await;
+        let matched_numbers = matched.clone().unwrap_or_default();
+        if let Some(indices) = matched.as_deref()
+            && !indices.is_empty()
+        {
+            results = reorder_documents(&results, indices);
+        }
+        info = Some(SourceMatchInfo {
+            mode: mode.as_str().to_string(),
+            matched: matched_numbers,
+        });
+    }
+    results = cap_documents_for_question(&results, question, max_documents);
+    (results, match_lines, info)
+}
+
+async fn apply_source_match_and_limit(
+    inf: &InferenceHandle,
+    question: &str,
+    results: Vec<QueryResult>,
+    mode: AskSourceMatch,
+    source_match_docs: usize,
+    max_documents: usize,
+) -> (
+    Vec<QueryResult>,
+    HashMap<Uuid, String>,
+    Option<SourceMatchInfo>,
+) {
+    apply_source_match_and_limit_with_timeout(
+        inf,
+        question,
+        results,
+        mode,
+        source_match_docs,
+        max_documents,
+        SOURCE_MATCH_TIMEOUT,
+    )
+    .await
+}
+
 /// The bracketed label of one source: its store path, then the document title and pages when known
 /// (`library / physics · Survey · p. 2–3`), so the answer can name where a statement comes from.
 /// With `layered` (platform sources present) prefixed by its layer (spec platform-knowledge §6.4):
@@ -497,6 +1561,50 @@ fn system_prompt(instructions: Option<&str>, layered: bool) -> String {
 /// The `Sources:` block of the user message: one `[n] (label)` block per document — its chunks
 /// in document order, blank-line separated — each followed by a blank line.
 fn source_block(results: &[QueryResult]) -> String {
+    source_block_ex(results, None, false)
+}
+
+/// The byte length of the longest suffix of `previous` that is an exact prefix of `next`, when
+/// that overlap is at least 20 characters long (chunk overlap from the chunker repeats the
+/// boundary text verbatim); `0` when there is no such overlap. The returned length is a valid
+/// char boundary in `next`.
+fn overlap_suffix_prefix_len(previous: &str, next: &str) -> usize {
+    const MIN_OVERLAP_CHARS: usize = 20;
+    let max_overlap = previous.chars().count().min(next.chars().count());
+    if max_overlap < MIN_OVERLAP_CHARS {
+        return 0;
+    }
+    let mut boundaries: Vec<usize> = next.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(next.len());
+    for chars in (MIN_OVERLAP_CHARS..=max_overlap).rev() {
+        let end = boundaries[chars];
+        if previous.ends_with(&next[..end]) {
+            return end;
+        }
+    }
+    0
+}
+
+/// Options for [`source_block_full`]: the fair-expansion flags and the deterministic
+/// source-match lines (keyed by document id).
+struct PromptSourceOpts<'a> {
+    chunk_totals: Option<&'a HashMap<Uuid, usize>>,
+    fair: bool,
+    match_lines: Option<&'a HashMap<Uuid, String>>,
+}
+
+/// [`source_block`] with the fair-expansion prompt behaviour (`STRATA_ASK_EXPANSION_FAIR`) and
+/// optional deterministic source-match lines (`STRATA_ASK_SOURCE_MATCH`):
+/// - when `fair` is on, a document that shows fewer chunks than `chunk_totals` says the store
+///   has gets a ` · partial (k of m passages; not the whole document)` label suffix (the
+///   `Sources:` line is the only place the warning lives; the system prompt stays unchanged),
+///   and consecutive chunks of one document are stitched without repeating an exact
+///   suffix/prefix overlap of at least 20 characters ([`overlap_suffix_prefix_len`]);
+/// - when `match_lines` is given, a document with a line gets ` · <line>` appended to its label
+///   after the existing parts.
+///
+/// When both are off the output is byte-identical to the historical block.
+fn source_block_full(results: &[QueryResult], opts: PromptSourceOpts<'_>) -> String {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
     let mut user = String::from("Sources:\n\n");
     if results.is_empty() {
@@ -504,20 +1612,62 @@ fn source_block(results: &[QueryResult]) -> String {
     }
     for (n, idx) in group_documents(results).iter().enumerate() {
         let first = &results[idx[0]];
-        user.push_str(&format!(
-            "[{}] ({})\n",
-            n + 1,
-            source_label(first, merged_pages(results, idx), layered)
-        ));
+        let mut label = source_label(first, merged_pages(results, idx), layered);
+        if let Some(lines) = opts.match_lines
+            && let Some(line) = lines.get(&first.document_id)
+            && !line.is_empty()
+        {
+            label.push_str(" · ");
+            label.push_str(line);
+        }
+        if opts.fair
+            && let Some(total) = opts
+                .chunk_totals
+                .and_then(|counts| counts.get(&first.document_id))
+            && *total > idx.len()
+        {
+            label.push_str(&format!(
+                " · partial ({} of {} passages; not the whole document)",
+                idx.len(),
+                total
+            ));
+        }
+        user.push_str(&format!("[{}] ({})\n", n + 1, label));
+        let mut previous: Option<&str> = None;
         for (k, &i) in idx.iter().enumerate() {
             if k > 0 {
                 user.push_str("\n\n");
             }
-            user.push_str(results[i].text.trim_end());
+            let text = results[i].text.trim_end();
+            if opts.fair
+                && let Some(prior) = previous
+            {
+                let overlap = overlap_suffix_prefix_len(prior, text);
+                user.push_str(&text[overlap..]);
+            } else {
+                user.push_str(text);
+            }
+            previous = Some(text);
         }
         user.push_str("\n\n");
     }
     user
+}
+
+/// [`source_block_full`] with only the fair-expansion options (no source-match lines).
+fn source_block_ex(
+    results: &[QueryResult],
+    chunk_totals: Option<&HashMap<Uuid, usize>>,
+    fair: bool,
+) -> String {
+    source_block_full(
+        results,
+        PromptSourceOpts {
+            chunk_totals,
+            fair,
+            match_lines: None,
+        },
+    )
 }
 
 /// The user message: the source block, then the optional scaffold reasoning notes, then the
@@ -550,8 +1700,45 @@ pub fn build_prompt_mode(
     results: &[QueryResult],
     instructions: Option<&str>,
 ) -> Vec<ChatMessage> {
+    build_prompt_mode_ex(mode, query, results, instructions, None, false)
+}
+
+/// [`build_prompt_mode`] with the fair-expansion source block ([`source_block_ex`]).
+fn build_prompt_mode_ex(
+    mode: AnswerMode,
+    query: &str,
+    results: &[QueryResult],
+    instructions: Option<&str>,
+    chunk_totals: Option<&HashMap<Uuid, usize>>,
+    fair: bool,
+) -> Vec<ChatMessage> {
+    build_prompt_mode_full(mode, query, results, instructions, chunk_totals, fair, None)
+}
+
+/// [`build_prompt_mode_ex`] plus the deterministic source-match lines ([`source_block_full`]).
+fn build_prompt_mode_full(
+    mode: AnswerMode,
+    query: &str,
+    results: &[QueryResult],
+    instructions: Option<&str>,
+    chunk_totals: Option<&HashMap<Uuid, usize>>,
+    fair: bool,
+    match_lines: Option<&HashMap<Uuid, String>>,
+) -> Vec<ChatMessage> {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
-    let user = assemble_user(&source_block(results), None, query);
+    let block = match match_lines {
+        Some(lines) => source_block_full(
+            results,
+            PromptSourceOpts {
+                chunk_totals,
+                fair,
+                match_lines: Some(lines),
+            },
+        ),
+        None if fair => source_block_ex(results, chunk_totals, true),
+        None => source_block(results),
+    };
+    let user = assemble_user(&block, None, query);
     vec![
         ChatMessage {
             role: "system".to_string(),
@@ -716,6 +1903,118 @@ impl AskVerify {
             Self::Aggregate => "aggregate",
         }
     }
+}
+
+/// `STRATA_ASK_CHECKLIST=repair`: one bounded chat call over the question, the draft answer
+/// and only the uncovered source sentences the deterministic checklist found
+/// (`refine_checklist_answer`, `crate::ask_checklist`). The reply is a bullet list of missing
+/// details merged append-only with `merge_supplement`; fail-soft keeps the draft. The text
+/// mirrors `VERIFY_CHECKLIST_PROMPT` in `eval/enterpriserag/prompts.py`.
+const VERIFY_CHECKLIST_PROMPT: &str = "You are given a question, a draft answer and a short list of uncovered source sentences, each with its [n] source number. These sentences are details from the sources that the draft answer does not state. Your job is only to add the details those sentences state that answer any part of the question and are missing from the draft, as bullet lines. Rules: - Use only the listed sentences; do not add facts from anywhere else. - List only details the draft does not already state; never repeat or paraphrase the draft. - Never contradict, correct, replace or question anything the draft states. - Keep each detail short and state its exact value, name, identifier, number, date, unit or condition. - Output only the missing details, one per line, each starting with '- ' and ending with its [n] citation. No preamble, no heading, no check marks, no commentary, no reasoning. If none of the listed sentences adds a detail the draft is missing, reply with exactly: NONE";
+
+/// Wall-clock bound on the checklist repair call; a timeout keeps the draft answer.
+const CHECKLIST_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// `STRATA_ASK_CHECKLIST` (default `off`): the deterministic evidence-checklist stage run after
+/// a synthesis answer and after any `STRATA_ASK_VERIFY` pass. `off` keeps the answer
+/// byte-identical. `quotes` appends the uncovered source sentences verbatim under
+/// `Additional details from the sources:` with their `[n]` citations (zero extra chat calls,
+/// `crate::ask_checklist::apply_checklist_quotes`); `repair` sends only the uncovered sentences
+/// with the question and draft to one bounded chat call whose missing-fact bullets are appended
+/// via `merge_supplement` (`refine_checklist_answer`), fail-soft. Single-fact questions restrict
+/// the evidence to the source numbers the draft already cites (so a near-duplicate's conflicting
+/// value is never appended); aggregation questions (`is_aggregation_question`) use every
+/// source.
+///
+/// Scope: the stage runs in [`Engine::ask`] (the non-streaming `POST /api/ask` path) only, like
+/// [`AskVerify`]; the streaming path (`Engine::ask_prepared`) does not run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskChecklist {
+    #[default]
+    Off,
+    Quotes,
+    Repair,
+}
+
+impl AskChecklist {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") | Some("false") => Ok(Self::Off),
+            Some("quotes") => Ok(Self::Quotes),
+            Some("repair") => Ok(Self::Repair),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "STRATA_ASK_CHECKLIST must be off, quotes or repair; got {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Quotes => "quotes",
+            Self::Repair => "repair",
+        }
+    }
+}
+
+/// Most focused sub-queries one aggregation-coverage retrieval pass issues.
+pub const AGG_MAX_SUBQUERIES: usize = 4;
+/// Default distinct-document ceiling for the merged aggregation evidence (`STRATA_ASK_AGG_MAX_DOCUMENTS`).
+pub const AGG_DEFAULT_MAX_DOCUMENTS: usize = 60;
+/// Accepted range of `STRATA_ASK_AGG_MAX_DOCUMENTS`.
+pub const AGG_MAX_DOCUMENTS_MIN: usize = 50;
+pub const AGG_MAX_DOCUMENTS_MAX: usize = 100;
+/// Default hits requested per aggregation sub-query (`STRATA_ASK_AGG_STEP_TOP_K`).
+pub const AGG_DEFAULT_STEP_TOP_K: usize = 5;
+/// Accepted upper bound of `STRATA_ASK_AGG_STEP_TOP_K`.
+pub const AGG_STEP_TOP_K_MAX: usize = 10;
+/// Default rerank-score band below the k-th document's score within which further documents
+/// join the prompt (`STRATA_ASK_AGG_SCORE_DELTA`).
+pub const AGG_DEFAULT_SCORE_DELTA: f32 = 0.05;
+
+/// `STRATA_ASK_AGG_RETRIEVAL` (default `off`): the aggregation-coverage retrieval pass. `off`
+/// keeps retrieval, prompt and response byte-identical. `topics` applies, on aggregation
+/// questions only (`is_aggregation_question`) with a base retrieval, up to
+/// [`AGG_MAX_SUBQUERIES`] focused sub-query retrieval steps (`aggregation_subqueries`, mirrored
+/// on the multi-hop step `Engine::query` request), merges their documents into the ask's
+/// sources (`merge_step_results`, reranked against the original question and score-promoted like
+/// the multi-hop path), and selects documents by score coverage (`coverage_selection`). Runs in
+/// `Engine::prepare_ask`, so it applies to both the non-streaming `POST /api/ask` and the
+/// streaming `POST /api/ask/stream` paths (before generation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskAggRetrieval {
+    #[default]
+    Off,
+    Topics,
+}
+
+impl AskAggRetrieval {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") | Some("false") => Ok(Self::Off),
+            Some("topics") => Ok(Self::Topics),
+            Some(other) => Err(StrataError::InvalidInput(format!(
+                "STRATA_ASK_AGG_RETRIEVAL must be off or topics; got {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Topics => "topics",
+        }
+    }
+}
+
+/// Diagnostics of the aggregation-coverage retrieval pass, reported on
+/// [`AskResponse::agg_retrieval`] when it ran.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AggRetrievalInfo {
+    /// Focused sub-query retrieval steps issued (at most [`AGG_MAX_SUBQUERIES`]).
+    pub subqueries: usize,
+    /// Distinct documents in the final sources that the base retrieval did not return.
+    pub docs_added: usize,
 }
 
 /// The number of interrogative-led question clauses in `question`: the text is split on `?`,
@@ -1107,21 +2406,13 @@ fn is_ticked_bullet(line: &str) -> bool {
 /// bullet lines of the reply (so any preamble, checklist or reasoning the model emitted is
 /// dropped); a prose-only reply is appended whole. Ticked checklist bullets (`… ✓` / `… ✔`) are
 /// dropped, and when the reply had bullet lines but every one was ticked nothing is appended.
-/// An empty or `NONE` reply returns the draft unchanged. Mirrors `merge_supplement` in
+/// An empty or `NONE`-only reply returns the draft unchanged; a `NONE` first line does not
+/// discard bullets or prose that follow it (`NONE\n- fact [1]` appends the fact, mirroring
+/// `merge_aggregate`), and `NONE` lines are skipped. Mirrors `merge_supplement` in
 /// `eval/enterpriserag/replay_answer.py`.
 pub fn merge_supplement(draft: &str, reply: &str) -> String {
     let text = reply.trim();
     if text.is_empty() {
-        return draft.to_string();
-    }
-    let first = text
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '.' | ' '))
-        .to_ascii_uppercase();
-    if first == "NONE" {
         return draft.to_string();
     }
     let bullet_lines: Vec<&str> = text
@@ -1138,8 +2429,13 @@ pub fn merge_supplement(draft: &str, reply: &str) -> String {
     if !bullet_lines.is_empty() && bullets.is_empty() {
         return draft.to_string();
     }
+    let prose: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !is_none_line(line))
+        .collect();
     let body = if bullets.is_empty() {
-        text.to_string()
+        prose.join("\n")
     } else {
         bullets.join("\n")
     };
@@ -1155,7 +2451,8 @@ pub fn merge_supplement(draft: &str, reply: &str) -> String {
 
 /// One line of an aggregation-checklist reply, classified after markdown normalisation.
 enum AggregateLine {
-    /// `Aggregate: …` — a corrected count or winner (the draft's is wrong).
+    /// `Aggregate: …` — a corrected count or winner (the draft's is wrong); the text is the
+    /// corrected sentence with the `Aggregate:` label stripped.
     Aggregate(String),
     /// `Unavailable: …` — the sources do not state the exact value the question asks for.
     Unavailable(String),
@@ -1168,7 +2465,8 @@ enum AggregateLine {
 /// Classify one reply line. Markdown around the label is accepted (`**Aggregate:** 16 items`,
 /// `### Aggregate: 16 items`, `- **Aggregate:** 16 items`, `**Unavailable:** …`): heading marks,
 /// a bullet marker and `*` / backtick emphasis are stripped from a special line's text. `_` is
-/// kept (identifiers such as `overall_timeout_ms`).
+/// kept (identifiers such as `overall_timeout_ms`). The `Aggregate:` label itself is stripped
+/// from the correction's text so the user-visible answer does not keep the reply's protocol label.
 fn classify_aggregate_line(line: &str) -> AggregateLine {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -1185,7 +2483,15 @@ fn classify_aggregate_line(line: &str) -> AggregateLine {
     let cleaned = cleaned.trim();
     let lower = cleaned.to_lowercase();
     if lower.starts_with("aggregate:") {
-        return AggregateLine::Aggregate(cleaned.to_string());
+        let rest = cleaned
+            .get("aggregate:".len()..)
+            .map(str::trim)
+            .unwrap_or("");
+        // A bare `Aggregate:` label with no correction text is not a replacement answer.
+        if rest.is_empty() {
+            return AggregateLine::Other;
+        }
+        return AggregateLine::Aggregate(rest.to_string());
     }
     if lower.starts_with("unavailable:") {
         return AggregateLine::Unavailable(cleaned.to_string());
@@ -1218,7 +2524,8 @@ fn is_none_line(line: &str) -> bool {
 /// line ([`classify_aggregate_line`], markdown-tolerant):
 /// - An `Aggregate: …` correction means the draft's count or winner is wrong. The reply is the
 ///   corrected answer (corrected sentence first, then the enumerated items), so it **replaces**
-///   the draft: the draft's old figure is not kept beside the corrected one.
+///   the draft: the draft's old figure is not kept beside the corrected one. The `Aggregate:`
+///   protocol label is stripped from the corrected sentence.
 /// - An `Unavailable: …` note is **prepended** to the draft, so the answer leads with the caveat
 ///   that the sources do not state the exact asked value; the draft's body follows.
 /// - Missing-item bullets are appended under "Additional items from the sources:" with the draft
@@ -1352,9 +2659,16 @@ fn preserve_draft_citations(draft: &str, reply: &str) -> String {
     format!("{reply}\n\nAlso cited: {}", markers.join(" "))
 }
 
+/// Output budget of an answer-stage verify call: the draft's own budget, floored at 4096 tokens
+/// so a verify reply is not cut off at a small synthesis cap, capped at [`MAX_ANSWER_TOKENS`].
+fn verify_max_tokens(draft_max_tokens: u32) -> u32 {
+    draft_max_tokens.clamp(4096, MAX_ANSWER_TOKENS)
+}
+
 /// One verification chat call over the numbered sources and the draft body, bounded by
-/// `timeout`. `None` means the call failed, timed out or returned a blank reply (fail-soft:
-/// the caller keeps the draft).
+/// `timeout`. `None` means the call failed, timed out, returned a blank reply, or was truncated
+/// (`finish_reason == "length"` — a truncated verify reply is corrupt and is never applied;
+/// fail-soft: the caller keeps the draft).
 #[allow(clippy::too_many_arguments)]
 async fn verify_chat(
     inf: &InferenceHandle,
@@ -1376,9 +2690,15 @@ async fn verify_chat(
             content: format!("{sources}Question: {question}\n\nDraft answer:\n{body}\n"),
         },
     ];
-    match tokio::time::timeout(timeout, inf.chat(&messages, max_tokens)).await {
+    match tokio::time::timeout(timeout, inf.chat_outcome(&messages, max_tokens)).await {
         Ok(Ok(reply)) => {
-            let text = reply.trim().to_string();
+            if reply.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    "{label} reply was truncated (finish_reason=length); keeping the draft answer"
+                );
+                return None;
+            }
+            let text = reply.text.trim().to_string();
             (!text.is_empty()).then_some(text)
         }
         Ok(Err(err)) => {
@@ -1574,6 +2894,129 @@ pub(crate) async fn refine_additive_answer_with_timeout(
     }
 }
 
+/// The numbered sources for the checklist stage (`STRATA_ASK_CHECKLIST`): one
+/// [`crate::ask_checklist::ChecklistSource`] per document in prompt order (the `[n]` numbering
+/// `source_block` uses), with the document's included chunk texts joined by newlines.
+pub fn checklist_sources(results: &[QueryResult]) -> Vec<crate::ask_checklist::ChecklistSource> {
+    group_documents(results)
+        .iter()
+        .enumerate()
+        .map(|(n, idx)| {
+            let first = &results[idx[0]];
+            crate::ask_checklist::ChecklistSource {
+                number: n + 1,
+                title: first.title.clone(),
+                text: idx
+                    .iter()
+                    .map(|&i| results[i].text.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }
+        })
+        .collect()
+}
+
+/// One bounded chat call for the checklist repair pass (`STRATA_ASK_CHECKLIST=repair`): the
+/// system prompt is [`VERIFY_CHECKLIST_PROMPT`] and the user message is the question, the draft
+/// body and only the uncovered sentences ([`crate::ask_checklist::checklist_user_message`]).
+/// `None` on error, timeout, blank reply or a truncated reply (`finish_reason == "length"`).
+async fn checklist_chat(
+    inf: &InferenceHandle,
+    question: &str,
+    body: &str,
+    uncovered: &[crate::ask_checklist::Evidence],
+    max_tokens: u32,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: VERIFY_CHECKLIST_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: crate::ask_checklist::checklist_user_message(question, body, uncovered),
+        },
+    ];
+    match tokio::time::timeout(timeout, inf.chat_outcome(&messages, max_tokens)).await {
+        Ok(Ok(reply)) => {
+            if reply.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    "checklist repair reply was truncated (finish_reason=length); keeping the draft answer"
+                );
+                return None;
+            }
+            let text = reply.text.trim().to_string();
+            (!text.is_empty()).then_some(text)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "checklist repair failed; keeping the draft answer");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("checklist repair timed out; keeping the draft answer");
+            None
+        }
+    }
+}
+
+/// Checklist repair (`STRATA_ASK_CHECKLIST=repair`): deterministically find the uncovered source
+/// sentences for the question and the draft (`crate::ask_checklist::checklist_uncovered`), send
+/// only those sentences with the question and draft to one bounded chat call, and append the
+/// reply's missing-detail bullets with `merge_supplement` (the draft's `Short answer:` span is
+/// re-attached). Returns `(answer, fired)`; no uncovered evidence makes no chat call, and a
+/// failed, timed-out, blank, truncated (`finish_reason == "length"`) or `NONE` reply keeps
+/// `raw_answer` unchanged with `fired == false`.
+pub async fn refine_checklist_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    max_tokens: u32,
+) -> (String, bool) {
+    refine_checklist_answer_with_timeout(
+        inf,
+        question,
+        raw_answer,
+        sources,
+        max_tokens,
+        CHECKLIST_VERIFY_TIMEOUT,
+    )
+    .await
+}
+
+/// [`refine_checklist_answer`] with an explicit wall-clock bound (tests use a short one).
+pub(crate) async fn refine_checklist_answer_with_timeout(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    max_tokens: u32,
+    timeout: std::time::Duration,
+) -> (String, bool) {
+    let (body, span) = split_short_answer(raw_answer);
+    if body.trim().is_empty() {
+        return (raw_answer.to_string(), false);
+    }
+    let uncovered = crate::ask_checklist::checklist_uncovered(question, &body, sources);
+    if uncovered.is_empty() {
+        return (raw_answer.to_string(), false);
+    }
+    let Some(reply) = checklist_chat(inf, question, &body, &uncovered, max_tokens, timeout).await
+    else {
+        return (raw_answer.to_string(), false);
+    };
+    let merged = merge_supplement(&body, &reply);
+    if merged == body {
+        return (raw_answer.to_string(), false);
+    }
+    let out = match span {
+        Some(span) => format!("{merged}\nShort answer: {span}"),
+        None => merged,
+    };
+    (out, true)
+}
+
 /// `[n]` / `[n, m]` markers → the chunk ids of the `n`th document, 1-based, out-of-range ignored,
 /// deduped, first-mention order.
 pub fn extract_citations(answer: &str, documents: &[AskDocument]) -> Vec<Uuid> {
@@ -1762,22 +3205,197 @@ fn stable_prefix_len(text: &str) -> usize {
     cut
 }
 
+/// The result of document-evidence expansion: the expanded results plus, per document, the total
+/// number of chunks the document has in the store (for the fair-mode partial marker).
+struct ExpandedEvidence {
+    results: Vec<QueryResult>,
+    chunk_totals: HashMap<Uuid, usize>,
+}
+
+/// Minimum per-document character share of the fair-share expansion (`STRATA_ASK_EXPANSION_FAIR`):
+/// a document's fair share is `max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)` added
+/// characters, where `remaining` is the budget left after the ranked chunks (roughly one short
+/// chunk). When the equal share is at least this floor, the pass-1 shares fit the remaining
+/// budget, so every document gets its share before any document takes the surplus. When
+/// `remaining < n_docs * EXPANSION_FAIR_MIN_CHARS` the floor is dropped and the share is the
+/// equal share `remaining / n_docs`, so an early document cannot spend a later document's share.
+const EXPANSION_FAIR_MIN_CHARS: usize = 1_000;
+
+/// Choose the extra (unranked) chunks to add for `document_ids` (rank order), within `cap` total
+/// prompt-source characters (`ranked_chars` already counts the ranked chunks). Returns the chunks
+/// to add and every document's total chunk count in the store.
+///
+/// With `fair` off this is the historical rank-ordered pass: each document's unranked chunks are
+/// taken in `ord` order while the running total fits `cap`; the first chunk that does not fit
+/// ends that document's expansion.
+///
+/// With `fair` on, two passes: (1) every document in `document_ids` may add chunks up to its
+/// share — `max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)` characters, or just the equal
+/// share `remaining / n_docs` when `remaining < n_docs * EXPANSION_FAIR_MIN_CHARS` so the floor
+/// cannot exceed the budget (`remaining` is the budget left after the ranked chunks) — documents
+/// in rank order, chunks in `ord` order, stopping that document at the first chunk that does not
+/// fit its share; (2) the remaining global budget is distributed over the documents in rank
+/// order for their remaining chunks. The global `cap` is never exceeded.
+fn allocate_extra_chunks(
+    document_ids: &[Uuid],
+    ranked_chars: usize,
+    ranked: &HashSet<(Uuid, i32)>,
+    fetched: Vec<crate::db::search::ChunkText>,
+    cap: usize,
+    fair: bool,
+) -> (Vec<crate::db::search::ChunkText>, HashMap<Uuid, usize>) {
+    // fetch_document_chunks orders by document_id, ord; group and sort by (ord, chunk_id), count
+    // each document's total chunks, and keep the unranked candidates (contiguous by ord, skipping
+    // ords the ranked rows already carry) in `ord` order.
+    let mut by_document: HashMap<Uuid, Vec<crate::db::search::ChunkText>> = HashMap::new();
+    for c in fetched {
+        by_document.entry(c.document_id).or_default().push(c);
+    }
+    let mut totals: HashMap<Uuid, usize> = HashMap::new();
+    let mut candidates: HashMap<Uuid, Vec<crate::db::search::ChunkText>> = HashMap::new();
+    for (doc, mut chunks) in by_document {
+        chunks.sort_by_key(|c| (c.ord, c.chunk_id));
+        totals.insert(doc, chunks.len());
+        let mut seen_ord: HashSet<i32> = HashSet::new();
+        for &(ranked_doc, ord) in ranked.iter() {
+            if ranked_doc == doc {
+                seen_ord.insert(ord);
+            }
+        }
+        let list: Vec<_> = chunks
+            .into_iter()
+            .filter(|c| seen_ord.insert(c.ord))
+            .collect();
+        candidates.insert(doc, list);
+    }
+    let mut chars = ranked_chars;
+    let mut added: Vec<crate::db::search::ChunkText> = Vec::new();
+    let mut cursors: HashMap<Uuid, usize> = HashMap::new();
+    if !fair {
+        for doc in document_ids {
+            let mut idx = 0usize;
+            if let Some(list) = candidates.get(doc) {
+                while idx < list.len() {
+                    let len = list[idx].text.chars().count();
+                    if chars.saturating_add(len) > cap {
+                        break;
+                    }
+                    chars = chars.saturating_add(len);
+                    added.push(list[idx].clone());
+                    idx += 1;
+                }
+            }
+            cursors.insert(*doc, idx);
+        }
+        return (added, totals);
+    }
+    // Pass 1: fair share per document, in rank order. The share is an equal slice of the budget
+    // left after the ranked chunks (`cap - ranked_chars`), so the shares fit the remaining budget
+    // and cannot starve the late-ranked documents.
+    let n_docs = document_ids.len().max(1);
+    let remaining = cap.saturating_sub(ranked_chars);
+    let equal_share = remaining / n_docs;
+    // Below `n_docs * floor` the floor would hand an early document more than the equal share
+    // and starve the later ones; use the equal share there.
+    let share = if remaining < n_docs.saturating_mul(EXPANSION_FAIR_MIN_CHARS) {
+        equal_share
+    } else {
+        equal_share.max(EXPANSION_FAIR_MIN_CHARS)
+    };
+    for doc in document_ids {
+        let mut idx = 0usize;
+        if let Some(list) = candidates.get(doc) {
+            let mut spent = 0usize;
+            while idx < list.len() {
+                let len = list[idx].text.chars().count();
+                if spent.saturating_add(len) > share {
+                    break;
+                }
+                if chars.saturating_add(len) > cap {
+                    break;
+                }
+                spent = spent.saturating_add(len);
+                chars = chars.saturating_add(len);
+                added.push(list[idx].clone());
+                idx += 1;
+            }
+        }
+        cursors.insert(*doc, idx);
+    }
+    // Pass 2: the remaining global budget, in rank order, for each document's remaining chunks.
+    for doc in document_ids {
+        let start = cursors.get(doc).copied().unwrap_or(0);
+        if let Some(list) = candidates.get(doc) {
+            let mut idx = start;
+            while idx < list.len() {
+                let len = list[idx].text.chars().count();
+                if chars.saturating_add(len) > cap {
+                    break;
+                }
+                chars = chars.saturating_add(len);
+                added.push(list[idx].clone());
+                idx += 1;
+            }
+        }
+    }
+    (added, totals)
+}
+
+/// Generate the answer reply, returning its `finish_reason` too. When `continue_truncated` is
+/// set, the synthesis reply ended with `finish_reason: "length"` and the request's budget was
+/// below [`MAX_ANSWER_TOKENS`], retry once at [`MAX_ANSWER_TOKENS`] and keep the reply that did
+/// not hit `length` (or the longer text when both did). Fail-soft: a failed retry keeps the first
+/// reply.
+async fn generate_answer(
+    inf: &InferenceHandle,
+    messages: &[ChatMessage],
+    max_tokens: u32,
+    continue_truncated: bool,
+) -> Result<crate::clients::chat::ChatReply> {
+    let first = inf.chat_outcome(messages, max_tokens).await?;
+    if continue_truncated
+        && first.finish_reason.as_deref() == Some("length")
+        && max_tokens < MAX_ANSWER_TOKENS
+    {
+        match inf.chat_outcome(messages, MAX_ANSWER_TOKENS).await {
+            Ok(retry) => {
+                let retry_truncated = retry.finish_reason.as_deref() == Some("length");
+                if !retry_truncated || retry.text.chars().count() > first.text.chars().count() {
+                    return Ok(retry);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "truncated-answer continuation failed; keeping the first reply"
+                );
+            }
+        }
+    }
+    Ok(first)
+}
+
 impl Engine {
     /// Adds every not-yet-included chunk of each document present in `results` (owner-scoped,
     /// bounded by `ask_document_context_max_chars`), copying the document's store path, layer,
     /// source labels and metadata from its ranked chunk. Existing ranked rows stay first and
     /// unchanged; added rows carry empty scores. Documents with no ranked chunk are not added.
+    ///
+    /// With `STRATA_ASK_EXPANSION_FAIR` on, [`allocate_extra_chunks`] gives every document a fair
+    /// share of the budget before any document takes the surplus; off keeps the historical
+    /// rank-ordered allocation. The per-document total chunk count is returned for the partial
+    /// label in the prompt.
     async fn expand_document_evidence(
         &self,
         tenant: Tenant,
-        mut results: Vec<QueryResult>,
-    ) -> Result<Vec<QueryResult>> {
+        results: &[QueryResult],
+    ) -> Result<ExpandedEvidence> {
         let mut templates: HashMap<Uuid, QueryResult> = HashMap::new();
         let mut document_ids: Vec<Uuid> = Vec::new();
         let mut seen_documents: HashSet<Uuid> = HashSet::new();
         let mut have: HashSet<(Uuid, i32)> = HashSet::new();
         let mut chars: usize = 0;
-        for r in &results {
+        for r in results {
             chars = chars.saturating_add(r.text.chars().count());
             have.insert((r.document_id, r.ord));
             if seen_documents.insert(r.document_id) {
@@ -1791,55 +3409,65 @@ impl Engine {
         };
         let fetched =
             crate::db::search::fetch_document_chunks(&self.pool, owners, &document_ids).await?;
-        // fetch_document_chunks orders by document_id, ord; regroup in result rank order so the
-        // budget is spent on the highest-ranked documents first, and keep each document's added
-        // chunks a contiguous prefix (a chunk that does not fit ends that document's expansion
-        // rather than letting a later, smaller chunk leave a gap).
-        let mut by_document: HashMap<Uuid, Vec<crate::db::search::ChunkText>> = HashMap::new();
-        for c in fetched {
-            by_document.entry(c.document_id).or_default().push(c);
-        }
-        for document_id in &document_ids {
-            let Some(mut chunks) = by_document.remove(document_id) else {
+        let (added, chunk_totals) = allocate_extra_chunks(
+            &document_ids,
+            chars,
+            &have,
+            fetched,
+            self.cfg.ask_document_context_max_chars,
+            self.cfg.ask_expansion_fair,
+        );
+        let mut results = results.to_vec();
+        for c in added {
+            let Some(t) = templates.get(&c.document_id) else {
                 continue;
             };
-            chunks.sort_by_key(|c| (c.ord, c.chunk_id));
-            for c in chunks {
-                if !have.insert((c.document_id, c.ord)) {
-                    continue;
-                }
-                let Some(t) = templates.get(&c.document_id) else {
-                    continue;
-                };
-                let len = c.text.chars().count();
-                if chars.saturating_add(len) > self.cfg.ask_document_context_max_chars {
-                    break;
-                }
-                chars = chars.saturating_add(len);
-                results.push(QueryResult {
-                    chunk_id: c.chunk_id,
-                    document_id: c.document_id,
-                    store_path: t.store_path.clone(),
-                    layer: t.layer,
-                    pack: t.pack.clone(),
-                    ord: c.ord,
-                    text: c.text,
-                    page_start: c.page_start,
-                    page_end: c.page_end,
-                    source: c.source,
-                    title: c.title,
-                    scores: Scores {
-                        dense: None,
-                        lexical: None,
-                        rerank: None,
-                    },
-                    source_id: c.source_id,
-                    source_run: c.source_run,
-                    metadata: c.metadata,
-                });
+            results.push(QueryResult {
+                chunk_id: c.chunk_id,
+                document_id: c.document_id,
+                store_path: t.store_path.clone(),
+                layer: t.layer,
+                pack: t.pack.clone(),
+                ord: c.ord,
+                text: c.text,
+                page_start: c.page_start,
+                page_end: c.page_end,
+                source: c.source,
+                title: c.title,
+                scores: Scores {
+                    dense: None,
+                    lexical: None,
+                    rerank: None,
+                },
+                source_id: c.source_id,
+                source_run: c.source_run,
+                metadata: c.metadata,
+            });
+        }
+        Ok(ExpandedEvidence {
+            results,
+            chunk_totals,
+        })
+    }
+
+    /// [`Self::expand_document_evidence`] fail-soft (F9): a transient expansion error logs a
+    /// warning and keeps the ranked sources unchanged, instead of failing the whole ask. Returns
+    /// the results to use and the per-document chunk totals (empty when expansion failed).
+    async fn expand_documents_or_keep(
+        &self,
+        tenant: Tenant,
+        results: &[QueryResult],
+    ) -> (Vec<QueryResult>, HashMap<Uuid, usize>) {
+        match self.expand_document_evidence(tenant, results).await {
+            Ok(expanded) => (expanded.results, expanded.chunk_totals),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "document evidence expansion failed; keeping the ranked sources"
+                );
+                (results.to_vec(), HashMap::new())
             }
         }
-        Ok(results)
     }
 
     /// Validation and retrieval for one ask, before generation: the split `/api/ask/stream`
@@ -1872,16 +3500,98 @@ impl Engine {
         };
         let answer_mode = AnswerMode::parse(req.answer_mode.as_deref())?;
         let mut resp = self.query(tenant, &req.query).await?;
+        let mut chunk_totals: HashMap<Uuid, usize> = HashMap::new();
         if self.cfg.ask_expand_documents && !resp.results.is_empty() {
-            resp.results = self.expand_document_evidence(tenant, resp.results).await?;
+            // Fail-soft (F9): a transient expansion error keeps the ranked sources rather than
+            // failing the whole ask (mirrors the multi-hop degradation in `plan_ask`).
+            let (results, totals) = self.expand_documents_or_keep(tenant, &resp.results).await;
+            resp.results = results;
+            chunk_totals = totals;
         }
-        let documents = documents(&resp.results);
         let question = req.query.query.trim().to_string();
-        let messages = build_prompt_mode(
+        // Aggregation-coverage retrieval (`STRATA_ASK_AGG_RETRIEVAL=topics`): on an aggregation
+        // question with a base retrieval, issue up to `AGG_MAX_SUBQUERIES` focused sub-query
+        // steps (mirroring the multi-hop step request), merge their documents into the sources
+        // and select by score coverage. Fail-soft per sub-query; runs before source-match and
+        // before documents/messages are built, so prompt, documents and citations agree. Also
+        // reaches the streaming path, since `POST /api/ask/stream` calls `prepare_ask`.
+        let mut agg_retrieval: Option<AggRetrievalInfo> = None;
+        if self.cfg.ask_agg_retrieval != AskAggRetrieval::Off && !resp.results.is_empty() {
+            let step_subqueries =
+                aggregation_step_subqueries(&question, self.cfg.ask_agg_retrieval);
+            if !step_subqueries.is_empty() {
+                let query_base = req.query.clone();
+                let step_top_k = self.cfg.ask_agg_step_top_k;
+                let base_results = resp.results.clone();
+                let opts = AggRetrievalOpts {
+                    max_documents: self.cfg.ask_agg_max_documents,
+                    score_delta: self.cfg.ask_agg_score_delta,
+                    concurrency: self.cfg.rerank_batch_concurrency,
+                };
+                let (selected, info) = aggregate_retrieve_with(
+                    &inf,
+                    &question,
+                    resp.results.clone(),
+                    &step_subqueries,
+                    opts,
+                    |sub_q| {
+                        let mut sub = query_base.clone();
+                        sub.query = sub_q.to_string();
+                        sub.top_k = step_top_k;
+                        sub.expand = false;
+                        sub.llm_rerank = true;
+                        sub.rerank_candidates = Some(MULTI_HOP_STEP_RERANK_CANDIDATES);
+                        sub.candidate_pool = Some(MULTI_HOP_STEP_CANDIDATE_POOL);
+                        let engine = self;
+                        async move { engine.query(tenant, &sub).await.map(|r| r.results) }
+                    },
+                )
+                .await;
+                let changed = selected.len() != base_results.len()
+                    || selected
+                        .iter()
+                        .zip(&base_results)
+                        .any(|(a, b)| a.chunk_id != b.chunk_id);
+                let mut selected = selected;
+                if changed && self.cfg.ask_expand_documents && !selected.is_empty() {
+                    match self.expand_document_evidence(tenant, &selected).await {
+                        Ok(expanded) => {
+                            selected = expanded.results;
+                            chunk_totals = expanded.chunk_totals;
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "aggregation evidence expansion failed; keeping the merged sources"
+                        ),
+                    }
+                }
+                resp.results = selected;
+                agg_retrieval = Some(info);
+            }
+        }
+        // Source match (`STRATA_ASK_SOURCE_MATCH`) and the single-fact document cap
+        // (`STRATA_ASK_MAX_DOCUMENTS`) run after retrieval/expansion and before the documents,
+        // prompt and citations are built, so all three agree. Reuses the ask's chat handle; a
+        // failed source-match call is fail-soft and keeps the original order.
+        let (results, match_lines, source_match) = apply_source_match_and_limit(
+            &inf,
+            &question,
+            resp.results,
+            self.cfg.ask_source_match,
+            self.cfg.ask_source_match_docs,
+            self.cfg.ask_max_documents,
+        )
+        .await;
+        resp.results = results;
+        let documents = documents(&resp.results);
+        let messages = build_prompt_mode_full(
             answer_mode,
             &question,
             &resp.results,
             req.instructions.as_deref(),
+            (!chunk_totals.is_empty()).then_some(&chunk_totals),
+            self.cfg.ask_expansion_fair,
+            (!match_lines.is_empty()).then_some(&match_lines),
         );
         Ok(PreparedAsk {
             inf,
@@ -1896,6 +3606,10 @@ impl Engine {
             query: req.query.clone(),
             expand_documents: self.cfg.ask_expand_documents,
             answer_mode,
+            chunk_totals,
+            match_lines,
+            source_match,
+            agg_retrieval,
         })
     }
 
@@ -1996,15 +3710,31 @@ impl Engine {
                         .await;
                         merged = promote_step_scores(merged, &step_best);
                         if prepared.expand_documents {
-                            match self.expand_document_evidence(tenant, merged.clone()).await {
-                                Ok(expanded) => merged = expanded,
+                            match self.expand_document_evidence(tenant, &merged).await {
+                                Ok(expanded) => {
+                                    merged = expanded.results;
+                                    prepared.chunk_totals = expanded.chunk_totals;
+                                }
                                 Err(e) => tracing::warn!(
                                     error = %e,
                                     "document evidence expansion failed; keeping the merged sources"
                                 ),
                             }
                         }
-                        prepared.resp.results = merged;
+                        // Re-apply source match and the single-fact cap to the rebuilt evidence
+                        // so the prompt, documents and citations stay consistent.
+                        let (limited, match_lines, source_match) = apply_source_match_and_limit(
+                            &prepared.inf,
+                            &prepared.question,
+                            merged,
+                            self.cfg.ask_source_match,
+                            self.cfg.ask_source_match_docs,
+                            self.cfg.ask_max_documents,
+                        )
+                        .await;
+                        prepared.resp.results = limited;
+                        prepared.match_lines = match_lines;
+                        prepared.source_match = source_match;
                         prepared.documents = documents(&prepared.resp.results);
                         let layered = prepared
                             .resp
@@ -2021,11 +3751,8 @@ impl Engine {
                         );
                     }
                 }
-                let user = assemble_user(
-                    &source_block(&prepared.resp.results),
-                    Some(&scaffold::notes(&plan)),
-                    &prepared.question,
-                );
+                let block = prepared.sources_block(self.cfg.ask_expansion_fair);
+                let user = assemble_user(&block, Some(&scaffold::notes(&plan)), &prepared.question);
                 prepared.messages =
                     vec![prepared.messages[0].clone(), ChatMessage::new("user", user)];
                 prepared.scaffold = Some(scaffold::ScaffoldInfo {
@@ -2054,65 +3781,128 @@ impl Engine {
             .plan_ask(tenant, self.prepare_ask(tenant, req).await?)
             .await;
         let t = Instant::now();
-        let answer = prepared
-            .inf
-            .chat(&prepared.messages, prepared.max_tokens)
-            .await?;
-        let answer = match prepared.answer_mode {
+        let continue_truncated =
+            self.cfg.ask_continue_truncated && prepared.answer_mode == AnswerMode::Synthesis;
+        let reply = generate_answer(
+            &prepared.inf,
+            &prepared.messages,
+            prepared.max_tokens,
+            continue_truncated,
+        )
+        .await?;
+        let synthesis_finish_reason = reply.finish_reason;
+        let answer = reply.text;
+        let verify_budget = verify_max_tokens(prepared.max_tokens);
+        let (answer, verify) = match prepared.answer_mode {
             AnswerMode::Span => {
-                let sources = source_block(&prepared.resp.results);
-                refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await,
+                    "off",
+                )
             }
             AnswerMode::Synthesis if self.cfg.ask_verify == AskVerify::Additive => {
-                let sources = source_block(&prepared.resp.results);
-                refine_additive_answer(
-                    &prepared.inf,
-                    &prepared.question,
-                    &answer,
-                    &sources,
-                    prepared.max_tokens,
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_additive_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await,
+                    "additive",
                 )
-                .await
             }
             AnswerMode::Synthesis if self.cfg.ask_verify == AskVerify::Supplement => {
-                let sources = source_block(&prepared.resp.results);
-                refine_supplement_answer(
-                    &prepared.inf,
-                    &prepared.question,
-                    &answer,
-                    &sources,
-                    prepared.max_tokens,
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_supplement_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await,
+                    "supplement",
                 )
-                .await
             }
             AnswerMode::Synthesis
                 if self.cfg.ask_verify == AskVerify::Aggregate
                     && is_aggregation_question(&prepared.question) =>
             {
-                let sources = source_block(&prepared.resp.results);
-                refine_aggregate_answer(
-                    &prepared.inf,
-                    &prepared.question,
-                    &answer,
-                    &sources,
-                    prepared.max_tokens,
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_aggregate_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await,
+                    "aggregate",
                 )
-                .await
             }
-            AnswerMode::Synthesis => answer,
+            AnswerMode::Synthesis => (answer, "off"),
             AnswerMode::Legacy if self.cfg.short_answer_extract => {
-                let sources = source_block(&prepared.resp.results);
-                refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await,
+                    "off",
+                )
             }
-            AnswerMode::Legacy => answer,
+            AnswerMode::Legacy => (answer, "off"),
         };
-        Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
+        // `STRATA_ASK_CHECKLIST` runs after the verify stage (so it catches the verify pass's
+        // misses) on synthesis answers only; like `AskVerify`, it runs on the non-streaming
+        // path only (see `AskChecklist`).
+        let (answer, checklist) = if prepared.answer_mode == AnswerMode::Synthesis
+            && self.cfg.ask_checklist != AskChecklist::Off
+        {
+            let sources = checklist_sources(&prepared.resp.results);
+            match self.cfg.ask_checklist {
+                AskChecklist::Quotes => {
+                    let (out, fired) = crate::ask_checklist::apply_checklist_quotes(
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                    );
+                    (out, Some((AskChecklist::Quotes.as_str(), fired)))
+                }
+                AskChecklist::Repair => {
+                    let (out, fired) = refine_checklist_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await;
+                    (out, Some((AskChecklist::Repair.as_str(), fired)))
+                }
+                AskChecklist::Off => (answer, None),
+            }
+        } else {
+            (answer, None)
+        };
+        Ok(Self::finish_ask(
+            prepared,
+            answer,
+            elapsed_ms(t),
+            synthesis_finish_reason,
+            verify,
+            checklist,
+        ))
     }
 
     /// [`Self::ask`] from an already-prepared ask, streamed: `on_delta` receives each content
     /// delta as it arrives; the returned answer, citations and timings are the same `ask` returns.
     ///
     /// The answer-stage verification passes (`STRATA_ASK_VERIFY`: additive, supplement, aggregate)
+    /// and the deterministic evidence-checklist stage (`STRATA_ASK_CHECKLIST`: quotes, repair)
     /// run in [`Self::ask`] (the non-streaming `POST /api/ask` path) only, not here. The streaming
     /// path forwards each generated delta to the client as it arrives, so a post-generation verify
     /// call would rewrite or append text after the client had already received the draft deltas
@@ -2124,19 +3914,35 @@ impl Engine {
         on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> Result<AskResponse> {
         let t = Instant::now();
-        let answer = prepared
+        let reply = prepared
             .inf
-            .chat_stream(&prepared.messages, prepared.max_tokens, on_delta)
+            .chat_stream_outcome(&prepared.messages, prepared.max_tokens, on_delta)
             .await?;
-        Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
+        let finish_reason = reply.finish_reason;
+        Ok(Self::finish_ask(
+            prepared,
+            reply.text,
+            elapsed_ms(t),
+            finish_reason,
+            "off",
+            None,
+        ))
     }
 
-    fn finish_ask(prepared: PreparedAsk, answer: String, generate: u64) -> AskResponse {
-        // The trailing `Short answer:` line is split off first so the body is the prose answer.
+    fn finish_ask(
+        prepared: PreparedAsk,
+        answer: String,
+        generate: u64,
+        finish_reason: Option<String>,
+        verify: &str,
+        checklist: Option<(&str, bool)>,
+    ) -> AskResponse {
+        // Markers are parsed BEFORE `split_short_answer` removes the trailing `Short answer:`
+        // line (a citation written only in that line still counts) and BEFORE `with_source_urls`
+        // rewrites them: an answer whose citations have already become URLs would cite nothing.
+        let citations = extract_citations(&answer, &prepared.documents);
+        // The trailing `Short answer:` line is split off so the body is the prose answer.
         let (answer_body, short_answer) = split_short_answer(&answer);
-        // Markers are parsed BEFORE they are rewritten: an answer whose citations have already
-        // become URLs would cite nothing.
-        let citations = extract_citations(&answer_body, &prepared.documents);
         let answer = with_source_urls(&answer_body, &prepared.documents);
         let mut providers = prepared.resp.providers;
         providers.chat = prepared.inf.chat_provider().map(StageProvider::from);
@@ -2149,6 +3955,13 @@ impl Engine {
             results: prepared.resp.results,
             routing: prepared.resp.routing,
             strategy: prepared.strategy.as_str().to_string(),
+            answer_mode: prepared.answer_mode.as_str().to_string(),
+            verify: verify.to_string(),
+            source_match: prepared.source_match,
+            checklist: checklist.map(|(mode, _)| mode.to_string()),
+            checklist_fired: checklist.map(|(_, fired)| fired),
+            agg_retrieval: prepared.agg_retrieval,
+            finish_reason,
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
                 generate,
@@ -2726,6 +4539,21 @@ mod tests {
         let (merged, added) = merge_step_results(vec![seed], &extra, 2);
         assert_eq!(merged.len(), 2, "the seed plus exactly one new document");
         assert_eq!(added, 1);
+
+        // At the document cap, a new document's rows are skipped without breaking: a later
+        // extra chunk of a document already in the base is still merged.
+        let doc_a = Uuid::now_v7();
+        let doc_b = Uuid::now_v7();
+        let base = vec![chunk_of(doc_a, "base", 0, &["x"])];
+        let extra = vec![
+            chunk_of(doc_b, "new document", 0, &["x"]),
+            chunk_of(doc_a, "extra chunk of base doc", 1, &["x"]),
+        ];
+        let (merged, added) = merge_step_results(base, &extra, 1);
+        assert_eq!(added, 0, "no new document enters at the cap");
+        assert_eq!(merged.len(), 2, "the base document's extra chunk is kept");
+        assert_eq!(merged[1].text, "extra chunk of base doc");
+        assert!(merged.iter().all(|r| r.document_id != doc_b));
     }
 
     #[test]
@@ -2927,13 +4755,15 @@ mod tests {
         // the corrected sentence leads, then the enumerated items.
         let reply = "Checked every source:\n- One more item for Platform [4].\n- Another item [7].\nAggregate: 16 items for Platform [1][4][7].";
         let merged = merge_aggregate(draft, reply);
-        assert!(merged.starts_with("Aggregate: 16 items for Platform [1][4][7]."));
+        // The `Aggregate:` protocol label is stripped from the user-visible replacement.
+        assert!(merged.starts_with("16 items for Platform [1][4][7]."));
         assert!(merged.contains("- One more item for Platform [4]."));
+        assert!(!merged.contains("Aggregate:"));
         assert!(!merged.contains("15 items"), "the old figure must be gone");
         assert!(!merged.contains("Checked every source"));
         assert_eq!(
             merge_aggregate(draft, "Aggregate: 16 items for Platform [1]."),
-            "Aggregate: 16 items for Platform [1]."
+            "16 items for Platform [1]."
         );
         // An Unavailable: note is prepended so the caveat leads the answer; the draft follows.
         let unavail = merge_aggregate(draft, "Unavailable: the sources do not state the rate.");
@@ -2963,9 +4793,10 @@ mod tests {
         ] {
             let merged = merge_aggregate(draft, reply);
             assert!(
-                merged.starts_with("Aggregate: 16 items for Platform [1][4]."),
+                merged.starts_with("16 items for Platform [1][4]."),
                 "reply {reply:?} → {merged:?}"
             );
+            assert!(!merged.contains("Aggregate:"));
             assert!(!merged.contains("15 items"), "reply {reply:?} → {merged:?}");
             assert!(!merged.contains('*'), "markdown stripped: {merged:?}");
         }
@@ -2977,7 +4808,7 @@ mod tests {
         );
         // NONE followed by an Aggregate line is a correction, not a plain NONE.
         let none_agg = merge_aggregate(draft, "NONE\nAggregate: 16 items for Platform [1].");
-        assert_eq!(none_agg, "Aggregate: 16 items for Platform [1].");
+        assert_eq!(none_agg, "16 items for Platform [1].");
         assert!(reply_has_aggregate_correction(
             "NONE\n**Aggregate:** 16 items [1]."
         ));
@@ -3063,6 +4894,18 @@ mod tests {
         assert!(!merged.contains("Here is what I found"));
         let prose = merge_supplement(draft, "The timeout is 30 s [2].");
         assert!(prose.ends_with("The timeout is 30 s [2]."));
+        // A NONE first line does not discard bullets that follow it (mirrors merge_aggregate).
+        let none_then_bullets = merge_supplement(draft, "NONE\n- The total limit is 50 MiB [2].");
+        assert!(none_then_bullets.starts_with(draft));
+        assert!(none_then_bullets.contains("Additional details from the sources:"));
+        assert!(none_then_bullets.contains("- The total limit is 50 MiB [2]."));
+        assert!(!none_then_bullets.contains("NONE"));
+        // NONE followed by prose keeps the prose.
+        let none_then_prose = merge_supplement(draft, "NONE\nThe timeout is 30 s [2].");
+        assert!(none_then_prose.ends_with("The timeout is 30 s [2]."));
+        assert!(!none_then_prose.contains("NONE"));
+        // NONE-only replies (even several) still leave the draft unchanged.
+        assert_eq!(merge_supplement(draft, "NONE\nNONE"), draft);
     }
 
     #[test]
@@ -3086,7 +4929,7 @@ mod tests {
             draft,
             "- covered item ✓\n- One more item [4].\nAggregate: 16 items [1][4].",
         );
-        assert_eq!(mixed, "Aggregate: 16 items [1][4].\n\n- One more item [4].");
+        assert_eq!(mixed, "16 items [1][4].\n\n- One more item [4].");
         assert!(!mixed.contains('✓'));
         // Ticked bullets only (no correction) → the draft unchanged.
         assert_eq!(
@@ -3123,10 +4966,12 @@ mod tests {
         assert!(new_src.ends_with("\n\nAlso cited: [2]"));
     }
 
-    /// A chat provider for the verify-pass tests: returns a fixed reply, an error, or hangs.
+    /// A chat provider for the verify-pass tests: returns a fixed reply, an error, or hangs,
+    /// with a configurable `finish_reason`.
     struct FakeChat {
         reply: std::result::Result<String, String>,
         hang: bool,
+        finish: Option<String>,
     }
 
     impl crate::inference::Chat for FakeChat {
@@ -3149,6 +4994,30 @@ mod tests {
             })
         }
 
+        fn complete_outcome<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<crate::clients::chat::ChatReply>> {
+            let reply = self.reply.clone();
+            let hang = self.hang;
+            let finish = self.finish.clone();
+            Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                let text = reply.map_err(|message| StrataError::Upstream {
+                    service: "chat",
+                    message,
+                })?;
+                Ok(crate::clients::chat::ChatReply {
+                    text,
+                    finish_reason: finish,
+                })
+            })
+        }
+
         fn complete_stream<'a>(
             &'a self,
             messages: &'a [ChatMessage],
@@ -3164,11 +5033,93 @@ mod tests {
         }
     }
 
-    fn fake_chat(reply: std::result::Result<&str, &str>, hang: bool) -> InferenceHandle {
+    fn fake_chat_with_finish(
+        reply: std::result::Result<&str, &str>,
+        hang: bool,
+        finish: Option<&str>,
+    ) -> InferenceHandle {
         InferenceHandle::fake().with_chat(std::sync::Arc::new(FakeChat {
             reply: reply.map(|s| s.to_string()).map_err(|s| s.to_string()),
             hang,
+            finish: finish.map(str::to_string),
         }))
+    }
+
+    fn fake_chat(reply: std::result::Result<&str, &str>, hang: bool) -> InferenceHandle {
+        fake_chat_with_finish(reply, hang, None)
+    }
+
+    /// A chat provider returning a scripted sequence of `(text, finish_reason)` replies and
+    /// recording the `max_tokens` of every call (for the truncation/continuation tests).
+    struct ScriptedChat {
+        replies: std::sync::Mutex<std::collections::VecDeque<(String, Option<String>)>>,
+        seen_max_tokens: std::sync::Mutex<Vec<u32>>,
+        seen_messages: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl crate::inference::Chat for ScriptedChat {
+        fn complete<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            Box::pin(async move { Err(StrataError::Model("complete is not scripted".to_string())) })
+        }
+
+        fn complete_outcome<'a>(
+            &'a self,
+            messages: &'a [ChatMessage],
+            max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<crate::clients::chat::ChatReply>> {
+            self.seen_max_tokens.lock().unwrap().push(max_tokens);
+            self.seen_messages.lock().unwrap().push(messages.to_vec());
+            let reply = self.replies.lock().unwrap().pop_front();
+            Box::pin(async move {
+                let (text, finish_reason) =
+                    reply.ok_or_else(|| StrataError::Model("script exhausted".to_string()))?;
+                Ok(crate::clients::chat::ChatReply {
+                    text,
+                    finish_reason,
+                })
+            })
+        }
+
+        fn complete_stream<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+            _on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            Box::pin(async move {
+                Err(StrataError::Model(
+                    "complete_stream is not scripted".to_string(),
+                ))
+            })
+        }
+
+        fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn scripted_chat(
+        replies: &[(&str, Option<&str>)],
+    ) -> (InferenceHandle, std::sync::Arc<ScriptedChat>) {
+        let chat = std::sync::Arc::new(ScriptedChat {
+            replies: std::sync::Mutex::new(
+                replies
+                    .iter()
+                    .map(|reply| (reply.0.to_string(), reply.1.map(str::to_string)))
+                    .collect(),
+            ),
+            seen_max_tokens: std::sync::Mutex::new(Vec::new()),
+            seen_messages: std::sync::Mutex::new(Vec::new()),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
+        (inf, chat)
     }
 
     const SHORT: std::time::Duration = std::time::Duration::from_millis(50);
@@ -3264,8 +5215,9 @@ mod tests {
         );
         let draft = "The Platform team has 15 items [1].\nShort answer: Platform";
         let out = refine_aggregate_answer(&inf, "which team?", draft, "[1] doc", 512).await;
-        // The correction replaces the draft and the draft's stale Short answer span is dropped.
-        assert!(out.starts_with("Aggregate: 16 items for Platform [1][4]."));
+        // The correction replaces the draft, its `Aggregate:` label is stripped, and the draft's
+        // stale Short answer span is dropped.
+        assert!(out.starts_with("16 items for Platform [1][4]."));
         assert!(out.contains("- One more item [4]."));
         assert!(!out.contains("15 items"));
         assert!(!out.contains("Short answer:"));
@@ -3285,10 +5237,7 @@ mod tests {
         let draft_two = "The Platform team has 15 items [1] and 16 follow-ups [2].";
         let partial = fake_chat(Ok("Aggregate: 16 items for Platform [1]."), false);
         let corrected = refine_aggregate_answer(&partial, "q", draft_two, "[1] doc", 512).await;
-        assert_eq!(
-            corrected,
-            "Aggregate: 16 items for Platform [1].\n\nAlso cited: [2]"
-        );
+        assert_eq!(corrected, "16 items for Platform [1].\n\nAlso cited: [2]");
         let doc = |n: usize| AskDocument {
             number: n,
             document_id: Uuid::now_v7(),
@@ -3330,5 +5279,1608 @@ mod tests {
                 "missing {needle:?}"
             );
         }
+    }
+
+    // --- F2: fair-share document expansion ---
+
+    #[test]
+    fn overlap_suffix_prefix_len_finds_the_longest_shared_boundary() {
+        let shared = "four five six xeven eight"; // 25 chars
+        let prev = format!("one two three {shared}");
+        let next = format!("{shared} nine ten");
+        let k = overlap_suffix_prefix_len(&prev, &next);
+        assert_eq!(&next[..k], shared);
+        assert_eq!(&next[k..], " nine ten");
+        // Short overlaps (< 20 chars) are ignored.
+        assert_eq!(
+            overlap_suffix_prefix_len("ends with ABCDEFGHIJ", "ABCDEFGHIJ next"),
+            0
+        );
+        // No overlap at all.
+        assert_eq!(overlap_suffix_prefix_len("aaaa", "bbbb"), 0);
+        // The next chunk repeats the whole previous chunk.
+        let full = "x".repeat(25);
+        assert_eq!(overlap_suffix_prefix_len(&full, &full), full.len());
+        // Unicode text: the returned length is a char boundary of `next`.
+        let uni = "héllo wörld — èté automne hiver printemps";
+        let prev = format!("prefix {uni}");
+        let next = format!("{uni} suffix");
+        let k = overlap_suffix_prefix_len(&prev, &next);
+        assert_eq!(&next[..k], uni);
+    }
+
+    #[test]
+    fn source_block_fair_mode_marks_partial_documents_and_strips_overlap() {
+        let doc = Uuid::now_v7();
+        let shared = "shared boundary phrase here ok"; // 29 chars
+        let first = format!("alpha first passage {shared}");
+        let second = format!("{shared} and the tail of the second passage");
+        let a = chunk_of(doc, &first, 0, &["library"]);
+        let b = chunk_of(doc, &second, 1, &["library"]);
+        let rs = vec![a, b];
+        let totals: HashMap<Uuid, usize> = [(doc, 3)].into_iter().collect();
+        // Off: byte-identical to the historical block, no marker, overlap repeated.
+        let off = source_block_ex(&rs, Some(&totals), false);
+        assert_eq!(off, source_block(&rs));
+        assert!(!off.contains("partial"));
+        assert_eq!(off.matches(shared).count(), 2);
+        // On: partial marker and the shared boundary text appears once.
+        let fair = source_block_ex(&rs, Some(&totals), true);
+        assert!(
+            fair.contains("library · src · partial (2 of 3 passages; not the whole document)"),
+            "{fair}"
+        );
+        assert_eq!(fair.matches(shared).count(), 1);
+        assert!(fair.contains("and the tail of the second passage"));
+        // A complete document (included == total) gets no marker.
+        let complete: HashMap<Uuid, usize> = [(doc, 2)].into_iter().collect();
+        assert!(!source_block_ex(&rs, Some(&complete), true).contains("partial"));
+    }
+
+    fn chunk_text(doc: Uuid, ord: i32, text: &str) -> crate::db::search::ChunkText {
+        crate::db::search::ChunkText {
+            chunk_id: Uuid::now_v7(),
+            document_id: doc,
+            store_id: Uuid::now_v7(),
+            owner: Uuid::now_v7(),
+            ord,
+            text: text.to_string(),
+            page_start: None,
+            page_end: None,
+            source: "src".to_string(),
+            title: None,
+            source_id: None,
+            source_run: None,
+            metadata: serde_json::Map::new(),
+            topic_keys: Vec::new(),
+        }
+    }
+
+    /// 3 documents: ranked ord 0 (100 chars) and 9 unranked chunks of 1,000 chars each.
+    fn fair_fixture() -> (
+        Vec<Uuid>,
+        HashSet<(Uuid, i32)>,
+        Vec<crate::db::search::ChunkText>,
+    ) {
+        let docs: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let mut ranked = HashSet::new();
+        let mut fetched = Vec::new();
+        for &doc in &docs {
+            ranked.insert((doc, 0));
+            for ord in 0..10 {
+                let len = if ord == 0 { 100 } else { 1_000 };
+                fetched.push(chunk_text(doc, ord, &"x".repeat(len)));
+            }
+        }
+        (docs, ranked, fetched)
+    }
+
+    #[test]
+    fn allocate_extra_chunks_fair_share_precedes_the_rank_one_surplus() {
+        let (docs, ranked, fetched) = fair_fixture();
+        // cap 10,300 = 300 ranked chars + 10,000 expansion budget: share = 3,333 per document,
+        // so pass 1 adds 3 chunks to every document (9,000) and pass 2 gives the 1,000 left to
+        // rank 1.
+        let (added, totals) = allocate_extra_chunks(&docs, 300, &ranked, fetched, 10_300, true);
+        for &doc in &docs {
+            assert_eq!(totals[&doc], 10);
+        }
+        let count = |doc: Uuid| added.iter().filter(|c| c.document_id == doc).count();
+        assert_eq!(count(docs[0]), 4);
+        assert_eq!(count(docs[1]), 3);
+        assert_eq!(count(docs[2]), 3);
+        let total_chars: usize = 300 + added.iter().map(|c| c.text.chars().count()).sum::<usize>();
+        assert!(total_chars <= 10_300, "global cap respected: {total_chars}");
+        // The surplus chunk is added in pass 2, after every document got its share.
+        let last = added.last().unwrap();
+        assert_eq!(last.document_id, docs[0]);
+        assert_eq!(last.ord, 4);
+    }
+
+    #[test]
+    fn allocate_extra_chunks_without_fair_fills_rank_one_first() {
+        let (docs, ranked, fetched) = fair_fixture();
+        let (added, totals) = allocate_extra_chunks(&docs, 300, &ranked, fetched, 10_300, false);
+        for &doc in &docs {
+            assert_eq!(totals[&doc], 10);
+        }
+        let count = |doc: Uuid| added.iter().filter(|c| c.document_id == doc).count();
+        // Historical rank-ordered allocation: rank 1 takes its 9 chunks, rank 2 only one, rank 3
+        // none.
+        assert_eq!(count(docs[0]), 9);
+        assert_eq!(count(docs[1]), 1);
+        assert_eq!(count(docs[2]), 0);
+        let total_chars: usize = 300 + added.iter().map(|c| c.text.chars().count()).sum::<usize>();
+        assert_eq!(total_chars, 10_300);
+    }
+
+    #[test]
+    fn allocate_extra_chunks_fair_small_budget_shares_before_rank_one() {
+        // 3 documents, 400-char extra chunks, remaining budget 1,600 < 3 * 1,000 floor.
+        // Without dropping the floor the share would be 1,000: rank 1 and rank 2 would take
+        // two chunks each (1,600) and rank 3 would get none. With the equal share (533) each
+        // document takes one chunk first, then rank 1 takes the surplus chunk.
+        let docs: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let mut ranked = HashSet::new();
+        let mut fetched = Vec::new();
+        for &doc in &docs {
+            ranked.insert((doc, 0));
+            for ord in 0..5 {
+                fetched.push(chunk_text(doc, ord, &"x".repeat(400)));
+            }
+        }
+        let (added, totals) = allocate_extra_chunks(&docs, 1_200, &ranked, fetched, 2_800, true);
+        for &doc in &docs {
+            assert_eq!(totals[&doc], 5);
+        }
+        let count = |doc: Uuid| added.iter().filter(|c| c.document_id == doc).count();
+        assert_eq!(count(docs[0]), 2, "rank 1 gets the surplus chunk");
+        assert_eq!(count(docs[1]), 1);
+        assert_eq!(count(docs[2]), 1, "the last document is not starved");
+        let added_chars: usize = added.iter().map(|c| c.text.chars().count()).sum();
+        assert_eq!(added_chars, 1_600);
+    }
+
+    #[test]
+    fn fair_expansion_prompt_is_byte_identical_when_off() {
+        let rs = vec![result("quantum photons", &["library", "physics"])];
+        let mut totals = HashMap::new();
+        totals.insert(rs[0].document_id, 7);
+        let plain = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
+        let off =
+            build_prompt_mode_ex(AnswerMode::Synthesis, "q?", &rs, None, Some(&totals), false);
+        assert_eq!(plain[0].role, off[0].role);
+        assert_eq!(plain[0].content, off[0].content);
+        assert_eq!(plain[1].role, off[1].role);
+        assert_eq!(plain[1].content, off[1].content);
+        let fair =
+            build_prompt_mode_ex(AnswerMode::Synthesis, "q?", &rs, None, Some(&totals), true);
+        assert!(
+            fair[1]
+                .content
+                .contains("partial (1 of 7 passages; not the whole document)")
+        );
+        assert_eq!(
+            fair[0].content, plain[0].content,
+            "the system prompt is unchanged in fair mode"
+        );
+    }
+
+    // --- F4: finish_reason / truncation / verify budget ---
+
+    #[tokio::test]
+    async fn verify_passes_reject_a_truncated_reply_and_keep_the_draft() {
+        let draft = "The limit is 10 MiB [1].";
+        let trunc = fake_chat_with_finish(
+            Ok("- The total limit is 50 MiB [2]."),
+            false,
+            Some("length"),
+        );
+        assert_eq!(
+            refine_supplement_answer(&trunc, "q", draft, "[1] doc", 512).await,
+            draft
+        );
+        let trunc = fake_chat_with_finish(
+            Ok("The limit is 10 MiB [1], the cap 50 MiB [2]."),
+            false,
+            Some("length"),
+        );
+        assert_eq!(
+            refine_additive_answer(&trunc, "q", draft, "[1] doc [2] doc", 512).await,
+            draft
+        );
+        let trunc = fake_chat_with_finish(
+            Ok("Aggregate: 16 items for Platform [1]."),
+            false,
+            Some("length"),
+        );
+        assert_eq!(
+            refine_aggregate_answer(&trunc, "which team?", draft, "[1] doc", 512).await,
+            draft
+        );
+        // A stop finish_reason applies the reply as before.
+        let stop =
+            fake_chat_with_finish(Ok("- The total limit is 50 MiB [2]."), false, Some("stop"));
+        assert!(
+            refine_supplement_answer(&stop, "q", draft, "[1] doc", 512)
+                .await
+                .contains("The total limit is 50 MiB [2].")
+        );
+    }
+
+    #[test]
+    fn verify_max_tokens_floors_at_4096_and_caps_at_max_answer_tokens() {
+        assert_eq!(verify_max_tokens(512), 4096);
+        assert_eq!(verify_max_tokens(2048), 4096);
+        assert_eq!(verify_max_tokens(4096), 4096);
+        assert_eq!(verify_max_tokens(7000), 7000);
+        assert_eq!(verify_max_tokens(MAX_ANSWER_TOKENS), MAX_ANSWER_TOKENS);
+    }
+
+    fn chat_messages() -> Vec<ChatMessage> {
+        vec![ChatMessage::new("user", "q")]
+    }
+
+    #[tokio::test]
+    async fn generate_answer_continues_a_truncated_reply_when_enabled() {
+        let messages = chat_messages();
+        let (inf, chat) = scripted_chat(&[
+            ("cut off mid", Some("length")),
+            ("the complete longer answer", Some("stop")),
+        ]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "the complete longer answer");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            *chat.seen_max_tokens.lock().unwrap(),
+            vec![2048, MAX_ANSWER_TOKENS]
+        );
+        // Disabled: no retry, the first (truncated) reply stands.
+        let (inf, chat) = scripted_chat(&[("cut off mid", Some("length"))]);
+        let out = generate_answer(&inf, &messages, 2048, false).await.unwrap();
+        assert_eq!(out.text, "cut off mid");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![2048]);
+        // Both truncated: the longer text is kept.
+        let (inf, _) = scripted_chat(&[
+            ("short", Some("length")),
+            ("a longer second reply", Some("length")),
+        ]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "a longer second reply");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        // Both truncated and the retry is shorter: the first reply stands.
+        let (inf, _) = scripted_chat(&[
+            ("a longer first reply", Some("length")),
+            ("short", Some("length")),
+        ]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "a longer first reply");
+        // Already at MAX_ANSWER_TOKENS: no retry.
+        let (inf, chat) = scripted_chat(&[("cut off", Some("length"))]);
+        let out = generate_answer(&inf, &messages, MAX_ANSWER_TOKENS, true)
+            .await
+            .unwrap();
+        assert_eq!(out.text, "cut off");
+        assert_eq!(
+            *chat.seen_max_tokens.lock().unwrap(),
+            vec![MAX_ANSWER_TOKENS]
+        );
+        // A failed retry keeps the first reply (fail-soft).
+        let (inf, _) = scripted_chat(&[("first reply", Some("length"))]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "first reply");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+    }
+
+    fn prepared_for_finish(answer_mode: AnswerMode, documents: Vec<AskDocument>) -> PreparedAsk {
+        PreparedAsk {
+            inf: InferenceHandle::fake(),
+            messages: Vec::new(),
+            max_tokens: 100,
+            documents,
+            resp: QueryResponse {
+                results: Vec::new(),
+                routing: RoutingInfo {
+                    mode_used: None,
+                    leaves: Vec::new(),
+                    laya_consulted: false,
+                    laya_fallback: None,
+                    summary_hits: Vec::new(),
+                    bridge: Vec::new(),
+                },
+                timings_ms: Timings::default(),
+                providers: StageProviders::default(),
+                timings_by_model: Vec::new(),
+                expansion: None,
+            },
+            strategy: scaffold::Strategy::Single,
+            scaffold: None,
+            question: "q".to_string(),
+            instructions: None,
+            query: QueryRequest::new("q"),
+            expand_documents: false,
+            answer_mode,
+            chunk_totals: HashMap::new(),
+            match_lines: HashMap::new(),
+            source_match: None,
+            agg_retrieval: None,
+        }
+    }
+
+    #[test]
+    fn finish_ask_reports_finish_reason_answer_mode_verify_and_short_answer_citations() {
+        let doc = |n: usize, chunk: Uuid| AskDocument {
+            number: n,
+            document_id: Uuid::now_v7(),
+            store_path: Vec::new(),
+            layer: Layer::Tenant,
+            pack: None,
+            source: String::new(),
+            title: Some(format!("doc {n}")),
+            page_start: None,
+            page_end: None,
+            chunk_ids: vec![chunk],
+        };
+        let (c1, c2) = (Uuid::now_v7(), Uuid::now_v7());
+        let prepared = prepared_for_finish(AnswerMode::Synthesis, vec![doc(1, c1), doc(2, c2)]);
+        let resp = Engine::finish_ask(
+            prepared,
+            "The answer is five [1].\nShort answer: five [2]".to_string(),
+            12,
+            Some("length".to_string()),
+            "supplement",
+            None,
+        );
+        assert_eq!(resp.finish_reason.as_deref(), Some("length"));
+        assert_eq!(resp.answer_mode, "synthesis");
+        assert_eq!(resp.verify, "supplement");
+        assert_eq!(resp.short_answer.as_deref(), Some("five"));
+        // The citation written only in the `Short answer:` line is counted too.
+        assert_eq!(resp.citations, vec![c1, c2]);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["finish_reason"], "length");
+        assert_eq!(json["answer_mode"], "synthesis");
+        assert_eq!(json["verify"], "supplement");
+        assert!(json.get("source_match").is_none(), "{json}");
+        // Source-match info is serialized additively when present.
+        let mut prepared = prepared_for_finish(AnswerMode::Synthesis, Vec::new());
+        prepared.source_match = Some(SourceMatchInfo {
+            mode: "rank".to_string(),
+            matched: vec![2, 5],
+        });
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off", None);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["source_match"]["mode"], "rank");
+        assert_eq!(json["source_match"]["matched"], serde_json::json!([2, 5]));
+        // No finish_reason: the field is omitted from the response JSON.
+        let prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off", None);
+        assert_eq!(resp.answer_mode, "legacy");
+        let json = serde_json::to_value(&resp).unwrap();
+        assert!(json.get("finish_reason").is_none(), "{json}");
+        // Off / not-run: the checklist fields are absent (additive, byte-identical JSON).
+        assert!(json.get("checklist").is_none(), "{json}");
+        assert!(json.get("checklist_fired").is_none(), "{json}");
+        // Checklist ran: mode and fired are reported additively.
+        let prepared = prepared_for_finish(AnswerMode::Synthesis, Vec::new());
+        let resp = Engine::finish_ask(
+            prepared,
+            "answer".to_string(),
+            1,
+            None,
+            "off",
+            Some(("quotes", true)),
+        );
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["checklist"], "quotes");
+        assert_eq!(json["checklist_fired"], true);
+    }
+
+    // --- F9: fail-soft document expansion ---
+
+    #[tokio::test]
+    async fn expansion_failure_keeps_the_ranked_sources() {
+        let cfg = crate::config::Config::from_map(&std::collections::HashMap::new()).unwrap();
+        // A lazy pool to an unreachable port: acquiring a connection fails in expansion.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://strata_rag:strata_rag@127.0.0.1:1/strata_rag")
+            .expect("lazy pool");
+        let engine = Engine::new(
+            pool,
+            InferenceHandle::fake(),
+            std::sync::Arc::new(crate::text::WhitespaceCounter),
+            cfg,
+        );
+        let tenant = Tenant::parse("0195f48b-d000-7000-8000-000000000001").unwrap();
+        let rs = vec![result("ranked chunk text", &["library"])];
+        let (kept, totals) = engine.expand_documents_or_keep(tenant, &rs).await;
+        assert_eq!(kept.len(), 1, "ranked sources kept on expansion failure");
+        assert_eq!(kept[0].chunk_id, rs[0].chunk_id);
+        assert_eq!(kept[0].text, "ranked chunk text");
+        assert!(totals.is_empty());
+    }
+
+    // --- M1: source-match commitment + M3: single-fact document cap ---
+
+    fn layout(results: &[QueryResult]) -> Vec<(Uuid, Uuid, i32, String)> {
+        results
+            .iter()
+            .map(|r| (r.document_id, r.chunk_id, r.ord, r.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn ask_source_match_parses_the_modes() {
+        assert_eq!(AskSourceMatch::parse(None).unwrap(), AskSourceMatch::Off);
+        assert_eq!(
+            AskSourceMatch::parse(Some("off")).unwrap(),
+            AskSourceMatch::Off
+        );
+        assert_eq!(
+            AskSourceMatch::parse(Some("false")).unwrap(),
+            AskSourceMatch::Off
+        );
+        assert_eq!(
+            AskSourceMatch::parse(Some("rank")).unwrap(),
+            AskSourceMatch::Rank
+        );
+        assert_eq!(
+            AskSourceMatch::parse(Some("select")).unwrap(),
+            AskSourceMatch::Select
+        );
+        assert!(AskSourceMatch::parse(Some("maybe")).is_err());
+        assert_eq!(AskSourceMatch::Off.as_str(), "off");
+        assert_eq!(AskSourceMatch::Rank.as_str(), "rank");
+        assert_eq!(AskSourceMatch::Select.as_str(), "select");
+    }
+
+    #[test]
+    fn source_match_prompt_states_the_json_contract() {
+        for needle in [
+            "strict JSON only",
+            "\"match\"",
+            "\"reason\"",
+            "source numbers",
+            "empty list when none match",
+        ] {
+            assert!(SOURCE_MATCH_PROMPT.contains(needle), "missing {needle:?}");
+        }
+        assert!(!SOURCE_MATCH_PROMPT.contains("relevance order"));
+    }
+
+    #[test]
+    fn parse_source_match_accepts_json_fences_bare_lists_and_rejects_bad_replies() {
+        assert_eq!(
+            parse_source_match("{\"match\":[2,4],\"reason\":\"same entity\"}", 5),
+            Some(vec![2, 4])
+        );
+        assert_eq!(
+            parse_source_match("```json\n{\"match\":[1],\"reason\":\"ok\"}\n```", 3),
+            Some(vec![1])
+        );
+        assert_eq!(
+            parse_source_match("```\n{\"match\":[3]}\n```", 3),
+            Some(vec![3])
+        );
+        assert_eq!(parse_source_match("[1, 3]", 3), Some(vec![1, 3]));
+        assert_eq!(parse_source_match("{\"match\":[]}", 3), Some(vec![]));
+        for bad in [
+            "",
+            "   ",
+            "Sources 2 and 3 match.",
+            "The match is [1] because it names the same entity.",
+            "{\"match\":[1]} because it matches",
+            "{\"match\":[0]}",
+            "{\"match\":[4]}",
+            "{\"match\":[2,2]}",
+            "{\"match\":[\"2\"]}",
+            "{\"match\":\"2\"}",
+            "{\"reason\":\"no match key\"}",
+            "{\"match\":[1, 2.5]}",
+            "{\"match\":[-1]}",
+            "not json at all",
+            "```json\n{\"match\":[1]}\n",
+            "```json\n{\"match\":[1]}\n``` trailing prose",
+        ] {
+            assert_eq!(parse_source_match(bad, 3), None, "reply: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn question_terms_extract_rare_terms_and_title_phrases() {
+        let terms =
+            question_terms("What is the \"Retention Policy\" for Project Orion in 2026-02-14?");
+        assert_eq!(
+            terms.terms,
+            vec!["retention policy", "project", "orion", "2026-02-14"]
+        );
+        assert!(terms.phrases.contains(&"retention policy".to_string()));
+        assert!(terms.phrases.contains(&"project orion".to_string()));
+        // Stopwords ("what", "is", "the") are not rare terms or content phrases.
+        assert!(!terms.terms.contains(&"what".to_string()));
+        // A number matches on a word boundary: 5 does not match 50.
+        let number = question_terms("What is the limit for project 5?");
+        assert_eq!(number.terms, vec!["5"]);
+        let line = source_match_line(
+            &terms,
+            Some("Retention Policy for Project Orion"),
+            "Effective 2026-02-14.",
+        );
+        assert_eq!(
+            line,
+            "4/4 question terms; title phrases: \"retention policy\", \"project orion\""
+        );
+        let line = source_match_line(&terms, Some("Retention Policy"), "Effective 2026-03-01.");
+        assert_eq!(
+            line,
+            "1/4 question terms; title phrases: \"retention policy\""
+        );
+        assert_eq!(
+            source_match_line(&question_terms("What is 5?"), None, "The limit is 50."),
+            "0/1 question terms"
+        );
+        assert_eq!(
+            source_match_line(&question_terms("What is 5?"), None, "The limit is 5."),
+            "1/1 question terms"
+        );
+        // No rare terms and no phrases: no line.
+        assert_eq!(question_terms("What is this?").terms.len(), 0);
+        assert_eq!(
+            source_match_line(&question_terms("What is this?"), None, "anything"),
+            ""
+        );
+    }
+
+    #[test]
+    fn source_match_candidates_list_top_docs_with_bounded_excerpts() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let mut first = chunk_of(a, "best ranked chunk text", 1, &["leaf"]);
+        first.title = Some("Thread A".to_string());
+        first.source = "slack".to_string();
+        let mut second = chunk_of(a, "other chunk", 0, &["leaf"]);
+        second.title = Some("Thread A".to_string());
+        second.source = "slack".to_string();
+        let mut other = result("other doc", &["leaf"]);
+        other.document_id = b;
+        other.title = Some("Title B".to_string());
+        let rs = vec![first, other, second];
+        let candidates = source_match_candidates(&rs, 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].number, 1);
+        assert_eq!(
+            candidates[0].line(),
+            "[1] slack · Thread A · best ranked chunk text"
+        );
+        let long = "word ".repeat(80);
+        let mut big = result(&long, &["leaf"]);
+        big.title = None;
+        let excerpt = source_match_candidates(&[big], 20);
+        let line = excerpt[0].line();
+        let body = line.strip_prefix("[1] src · ").unwrap_or(&line);
+        assert_eq!(body.chars().count(), SOURCE_MATCH_EXCERPT_CHARS);
+        // The compact user message carries the question then the numbered list.
+        let msg = source_match_user_message("What is X?", &candidates);
+        assert!(msg.starts_with("Question: What is X?\n\nSources:\n[1] slack · Thread A"));
+        assert_eq!(
+            source_match_user_message("q?", &[]),
+            "Question: q?\n\nSources:\n(no sources found)\n"
+        );
+    }
+
+    #[test]
+    fn reorder_documents_is_stable_groups_chunks_and_is_a_noop_when_empty() {
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let d3 = Uuid::now_v7();
+        let c1a = chunk_of(d1, "d1 a", 0, &["l"]);
+        let c2 = chunk_of(d2, "d2", 0, &["l"]);
+        let c1b = chunk_of(d1, "d1 b", 1, &["l"]);
+        let c3 = chunk_of(d3, "d3", 0, &["l"]);
+        let rs = vec![c1a.clone(), c2.clone(), c1b.clone(), c3.clone()];
+        // Empty / invalid match: exact input order (no-op).
+        assert_eq!(layout(&reorder_documents(&rs, &[])), layout(&rs));
+        assert_eq!(layout(&reorder_documents(&rs, &[99])), layout(&rs));
+        // Matched doc 2 moves first; all chunks remain, doc 1's chunks stay together in order.
+        let reordered = reorder_documents(&rs, &[2]);
+        assert_eq!(
+            layout(&reordered),
+            layout(&[c2.clone(), c1a.clone(), c1b.clone(), c3.clone()])
+        );
+        assert_eq!(reordered.len(), rs.len());
+        // Matched document order is stable (original order, not the model's list order).
+        let reordered = reorder_documents(&rs, &[3, 1]);
+        assert_eq!(
+            layout(&reordered),
+            layout(&[c1a.clone(), c1b.clone(), c3.clone(), c2.clone()])
+        );
+    }
+
+    #[test]
+    fn cap_documents_keeps_order_whole_docs_and_aggregation_is_exempt() {
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let d3 = Uuid::now_v7();
+        let rs = vec![
+            chunk_of(d1, "d1 a", 0, &["l"]),
+            chunk_of(d2, "d2 a", 0, &["l"]),
+            chunk_of(d1, "d1 b", 1, &["l"]),
+            chunk_of(d3, "d3 a", 0, &["l"]),
+            chunk_of(d2, "d2 b", 1, &["l"]),
+        ];
+        // Off (0), under the cap, and at the cap: byte-identical order.
+        assert_eq!(layout(&cap_documents(&rs, 0)), layout(&rs));
+        assert_eq!(layout(&cap_documents(&rs, 3)), layout(&rs));
+        assert_eq!(layout(&cap_documents(&rs, 10)), layout(&rs));
+        // Cap 2 keeps every chunk of the first two documents in original order.
+        let capped = cap_documents(&rs, 2);
+        assert_eq!(capped.len(), 4);
+        assert_eq!(
+            layout(&capped),
+            layout(&[rs[0].clone(), rs[1].clone(), rs[2].clone(), rs[4].clone()])
+        );
+        assert!(capped.iter().all(|r| r.document_id != d3));
+        // Cap 1 keeps only doc 1's chunks (never splits a document).
+        let capped = cap_documents(&rs, 1);
+        assert_eq!(layout(&capped), layout(&[rs[0].clone(), rs[2].clone()]));
+        // Aggregation questions are exempt; single-fact questions are capped.
+        let agg = "How many incidents mention Project Orion?";
+        let single = "What is the default stream_idle_timeout_ms?";
+        assert!(is_aggregation_question(agg));
+        assert!(!is_aggregation_question(single));
+        assert_eq!(
+            layout(&cap_documents_for_question(&rs, agg, 2)),
+            layout(&rs)
+        );
+        assert_eq!(
+            layout(&cap_documents_for_question(&rs, single, 2)),
+            layout(&cap_documents(&rs, 2))
+        );
+        assert_eq!(
+            layout(&cap_documents_for_question(&rs, single, 0)),
+            layout(&rs)
+        );
+    }
+
+    #[test]
+    fn source_match_and_cap_are_byte_identical_when_off() {
+        let mut r = result("Photons are light.", &["library", "physics"]);
+        r.title = Some("Survey".to_string());
+        r.page_start = Some(2);
+        r.page_end = Some(3);
+        let rs = vec![r.clone()];
+        let msgs = build_prompt_mode(AnswerMode::Synthesis, "What is a photon?", &rs, None);
+        assert_eq!(
+            msgs[1].content,
+            "Sources:\n\n[1] (library / physics · src · Survey · p. 2–3)\nPhotons are light.\n\nQuestion: What is a photon?"
+        );
+        assert!(!msgs[1].content.contains("question terms"));
+        let empty: HashMap<Uuid, String> = HashMap::new();
+        let full = build_prompt_mode_full(
+            AnswerMode::Synthesis,
+            "What is a photon?",
+            &rs,
+            None,
+            None,
+            false,
+            Some(&empty),
+        );
+        assert_eq!(full[1].content, msgs[1].content);
+        assert_eq!(
+            build_prompt_mode_ex(
+                AnswerMode::Synthesis,
+                "What is a photon?",
+                &rs,
+                None,
+                None,
+                false
+            )[1]
+            .content,
+            msgs[1].content
+        );
+        let mut match_lines = HashMap::new();
+        match_lines.insert(r.document_id, "2/3 question terms".to_string());
+        let on = build_prompt_mode_full(
+            AnswerMode::Synthesis,
+            "What is a photon?",
+            &rs,
+            None,
+            None,
+            false,
+            Some(&match_lines),
+        );
+        assert!(
+            on[1]
+                .content
+                .contains("[1] (library / physics · src · Survey · p. 2–3 · 2/3 question terms)\n")
+        );
+        // The deterministic line is appended after the existing label parts and makes no
+        // ordering claim.
+        assert!(!on[1].content.contains("relevance order"));
+        // M3 off / under cap leaves the prompt byte-identical too.
+        assert_eq!(layout(&cap_documents(&rs, 0)), layout(&rs));
+        assert_eq!(layout(&cap_documents(&rs, 5)), layout(&rs));
+    }
+
+    #[tokio::test]
+    async fn source_match_call_is_fail_soft_and_parses() {
+        let rs = vec![
+            result("alpha chunk", &["leaf"]),
+            result("beta chunk", &["leaf"]),
+        ];
+        let candidates = source_match_candidates(&rs, 20);
+        let (inf, chat) = scripted_chat(&[("{\"match\":[2],\"reason\":\"same\"}", None)]);
+        assert_eq!(
+            match_sources_with_timeout(&inf, "q?", &candidates, SHORT).await,
+            Some(vec![2])
+        );
+        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![120]);
+        // Invalid / prose reply keeps the original order.
+        let bad = fake_chat(Ok("Source 2 is the match."), false);
+        assert_eq!(
+            match_sources_with_timeout(&bad, "q?", &candidates, SHORT).await,
+            None
+        );
+        // Error and timeout are fail-soft.
+        let err = fake_chat(Err("provider down"), false);
+        assert_eq!(
+            match_sources_with_timeout(&err, "q?", &candidates, SHORT).await,
+            None
+        );
+        let hang = fake_chat(Ok("{\"match\":[1]}"), true);
+        assert_eq!(
+            match_sources_with_timeout(&hang, "q?", &candidates, SHORT).await,
+            None
+        );
+        // A truncated reply is not applied.
+        let trunc = fake_chat_with_finish(Ok("{\"match\":[1]}"), false, Some("length"));
+        assert_eq!(
+            match_sources_with_timeout(&trunc, "q?", &candidates, SHORT).await,
+            None
+        );
+        // No documents: no chat call.
+        let (inf, chat) = scripted_chat(&[]);
+        assert_eq!(
+            match_sources_with_timeout(&inf, "q?", &[], SHORT).await,
+            Some(vec![])
+        );
+        assert!(chat.seen_max_tokens.lock().unwrap().is_empty());
+    }
+
+    async fn source_match_results_fixture() -> (Vec<QueryResult>, [Uuid; 4]) {
+        let d = [
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        ];
+        let rs = vec![
+            chunk_of(d[0], "doc one Project Orion", 0, &["leaf"]),
+            chunk_of(d[1], "doc two Project Orion", 0, &["leaf"]),
+            chunk_of(d[2], "doc three", 0, &["leaf"]),
+            chunk_of(d[3], "doc four", 0, &["leaf"]),
+        ];
+        (rs, d)
+    }
+
+    fn doc_order(results: &[QueryResult]) -> Vec<Uuid> {
+        let mut docs: Vec<Uuid> = Vec::new();
+        for r in results {
+            if !docs.contains(&r.document_id) {
+                docs.push(r.document_id);
+            }
+        }
+        docs
+    }
+
+    #[tokio::test]
+    async fn source_match_rank_and_select_reorder_and_cap_with_aggregation_exemption() {
+        let single = "What is the limit for Project Orion in 2026-02-14?";
+        let aggregation = "How many incidents mention Project Orion?";
+        let matched_reply = "{\"match\":[2],\"reason\":\"names Project Orion\"}";
+        // rank: matched doc 2 moves first, all 4 docs remain, match lines on every top doc.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[(matched_reply, None)]);
+        let (out, lines, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Rank,
+            20,
+            0,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[1], d[0], d[2], d[3]]);
+        assert_eq!(lines.len(), 4);
+        assert!(lines.values().any(|l| l.contains("question terms")));
+        let info = info.expect("source match info");
+        assert_eq!(info.mode, "rank");
+        assert_eq!(info.matched, vec![2]);
+
+        // select (default cap 2): matched doc 2 first, then doc 1; docs 3 and 4 dropped.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[(matched_reply, None)]);
+        let (out, _, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Select,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[1], d[0]]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(info.unwrap().mode, "select");
+
+        // select on an aggregation question keeps every source (only ordering changes).
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[(matched_reply, None)]);
+        let (out, _, _) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            aggregation,
+            rs,
+            AskSourceMatch::Select,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[1], d[0], d[2], d[3]]);
+        assert_eq!(out.len(), 4);
+
+        // No matches: no reorder, plain cap in selector order.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[("{\"match\":[],\"reason\":\"none\"}", None)]);
+        let (out, _, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Select,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[0], d[1]]);
+        assert!(info.unwrap().matched.is_empty());
+
+        // Invalid reply: fail-soft to plain cap in original order.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[("I think source 2 matches.", None)]);
+        let (out, _, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Rank,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[0], d[1]]);
+        assert!(info.unwrap().matched.is_empty());
+    }
+
+    #[tokio::test]
+    async fn source_match_off_makes_no_chat_call_and_applies_only_the_cap() {
+        let single = "What is the limit for Project Orion in 2026-02-14?";
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, chat) = scripted_chat(&[]);
+        let (out, lines, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs.clone(),
+            AskSourceMatch::Off,
+            20,
+            0,
+            SHORT,
+        )
+        .await;
+        assert_eq!(layout(&out), layout(&rs));
+        assert!(lines.is_empty());
+        assert!(info.is_none());
+        assert!(
+            chat.seen_max_tokens.lock().unwrap().is_empty(),
+            "no source-match chat call when off"
+        );
+        // M3 alone caps single-fact questions in selector order.
+        let (inf, chat) = scripted_chat(&[]);
+        let (out, lines, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Off,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[0], d[1]]);
+        assert!(lines.is_empty());
+        assert!(info.is_none());
+        assert!(chat.seen_max_tokens.lock().unwrap().is_empty());
+    }
+
+    // --- M2: deterministic evidence checklist (`STRATA_ASK_CHECKLIST`) ---
+
+    #[test]
+    fn ask_checklist_parses_the_modes() {
+        assert_eq!(AskChecklist::parse(None).unwrap(), AskChecklist::Off);
+        assert_eq!(AskChecklist::parse(Some("off")).unwrap(), AskChecklist::Off);
+        assert_eq!(
+            AskChecklist::parse(Some("false")).unwrap(),
+            AskChecklist::Off
+        );
+        assert_eq!(
+            AskChecklist::parse(Some("quotes")).unwrap(),
+            AskChecklist::Quotes
+        );
+        assert_eq!(
+            AskChecklist::parse(Some("repair")).unwrap(),
+            AskChecklist::Repair
+        );
+        assert!(AskChecklist::parse(Some("maybe")).is_err());
+        assert!(AskChecklist::parse(Some("true")).is_err());
+        assert_eq!(AskChecklist::Off.as_str(), "off");
+        assert_eq!(AskChecklist::Quotes.as_str(), "quotes");
+        assert_eq!(AskChecklist::Repair.as_str(), "repair");
+    }
+
+    #[test]
+    fn checklist_prompt_states_the_repair_contract() {
+        for needle in [
+            "Use only the listed sentences",
+            "List only details the draft does not already state",
+            "Never contradict, correct, replace or question anything the draft states",
+            "each starting with '- '",
+            "reply with exactly: NONE",
+        ] {
+            assert!(
+                VERIFY_CHECKLIST_PROMPT.contains(needle),
+                "missing {needle:?}"
+            );
+        }
+    }
+
+    fn checklist_source(
+        number: usize,
+        title: &str,
+        text: &str,
+    ) -> crate::ask_checklist::ChecklistSource {
+        crate::ask_checklist::ChecklistSource {
+            number,
+            title: Some(title.to_string()),
+            text: text.to_string(),
+        }
+    }
+
+    const CHECKLIST_QUESTION: &str = "What is the request timeout and the backoff policy?";
+    const CHECKLIST_SOURCE_TEXT: &str = "The request timeout is 45 seconds for every production workspace. \
+The backoff policy starts at 250 ms and doubles after each failure in the retry loop.";
+    const CHECKLIST_DRAFT: &str =
+        "The request timeout is 45 seconds [1].\nShort answer: 45 seconds";
+
+    #[tokio::test]
+    async fn refine_checklist_answer_sends_only_uncovered_sentences_and_appends() {
+        let sources = vec![checklist_source(1, "Guide", CHECKLIST_SOURCE_TEXT)];
+        let (inf, chat) = scripted_chat(&[(
+            "- The backoff policy starts at 250 ms and doubles after each failure [1].",
+            None,
+        )]);
+        let (out, fired) =
+            refine_checklist_answer(&inf, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512).await;
+        assert!(fired, "{out}");
+        assert!(out.starts_with("The request timeout is 45 seconds [1]."));
+        assert!(out.contains(
+            "Additional details from the sources:\n- The backoff policy starts at 250 ms and doubles after each failure [1]."
+        ));
+        assert!(out.ends_with("Short answer: 45 seconds"));
+        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![512]);
+        // The repair user message carries the question, the draft body and ONLY the uncovered
+        // sentence (source 1's covered timeout sentence is absent).
+        let messages = chat.seen_messages.lock().unwrap().clone();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0][0].role, "system");
+        assert_eq!(messages[0][0].content, VERIFY_CHECKLIST_PROMPT);
+        assert_eq!(messages[0][1].role, "user");
+        let user = &messages[0][1].content;
+        assert!(user.starts_with(&format!("Question: {CHECKLIST_QUESTION}\n\nDraft answer:\nThe request timeout is 45 seconds [1].\n\nUncovered source sentences (numbered by source):\n")), "{user}");
+        assert!(
+            user.contains("- The backoff policy starts at 250 ms and doubles after each failure in the retry loop. [1]\n"),
+            "{user}"
+        );
+        assert!(
+            !user.contains("request timeout is 45 seconds for every production workspace"),
+            "{user}"
+        );
+
+        // A NONE reply keeps the draft verbatim and is not "fired".
+        let (inf, _) = scripted_chat(&[("NONE", None)]);
+        let (out, fired) =
+            refine_checklist_answer(&inf, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512).await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+
+        // A draft that covers every salient token makes no chat call at all.
+        let (inf, chat) = scripted_chat(&[]);
+        let full = "The request timeout is 45 seconds [1]. The backoff policy starts at 250 ms and doubles after each failure [1].";
+        let (out, fired) =
+            refine_checklist_answer(&inf, CHECKLIST_QUESTION, full, &sources, 512).await;
+        assert!(!fired);
+        assert_eq!(out, full);
+        assert!(chat.seen_max_tokens.lock().unwrap().is_empty());
+        assert!(chat.seen_messages.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refine_checklist_answer_keeps_the_draft_on_error_timeout_and_truncation() {
+        let sources = vec![checklist_source(1, "Guide", CHECKLIST_SOURCE_TEXT)];
+        let err = fake_chat(Err("retryable: status 503"), false);
+        let (out, fired) =
+            refine_checklist_answer(&err, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512).await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+        let hang = fake_chat(Ok("- never seen [1]"), true);
+        let (out, fired) = refine_checklist_answer_with_timeout(
+            &hang,
+            CHECKLIST_QUESTION,
+            CHECKLIST_DRAFT,
+            &sources,
+            512,
+            SHORT,
+        )
+        .await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+        // A truncated reply (finish_reason == "length") is corrupt and rejected.
+        let truncated = fake_chat_with_finish(
+            Ok("- The backoff policy starts at 250 ms [1]."),
+            false,
+            Some("length"),
+        );
+        let (out, fired) = refine_checklist_answer(
+            &truncated,
+            CHECKLIST_QUESTION,
+            CHECKLIST_DRAFT,
+            &sources,
+            512,
+        )
+        .await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+        // A blank reply keeps the draft.
+        let blank = fake_chat(Ok("   "), false);
+        let (out, fired) =
+            refine_checklist_answer(&blank, CHECKLIST_QUESTION, CHECKLIST_DRAFT, &sources, 512)
+                .await;
+        assert!(!fired);
+        assert_eq!(out, CHECKLIST_DRAFT);
+    }
+
+    #[test]
+    fn checklist_sources_number_documents_in_prompt_order() {
+        let doc = Uuid::now_v7();
+        let rs = vec![
+            chunk_of(doc, "first passage", 0, &["library"]),
+            result("other document passage", &["library"]),
+            chunk_of(doc, "second passage", 1, &["library"]),
+        ];
+        let sources = checklist_sources(&rs);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].number, 1);
+        assert_eq!(sources[0].text, "first passage\nsecond passage");
+        assert_eq!(sources[1].number, 2);
+        assert_eq!(sources[1].text, "other document passage");
+    }
+
+    #[test]
+    fn checklist_off_leaves_the_built_prompt_byte_identical() {
+        // The checklist flag never touches the synthesis prompt or the source block: building
+        // the prompt with the default config equals the literal historical user message.
+        let cfg = crate::config::Config::from_map(&std::collections::HashMap::new()).unwrap();
+        assert_eq!(cfg.ask_checklist, AskChecklist::Off);
+        let rs = vec![result("a fact", &["x"])];
+        let msgs = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
+        assert_eq!(
+            msgs[1].content,
+            "Sources:\n\n[1] (x · src)\na fact\n\nQuestion: q?"
+        );
+    }
+
+    // --- R1: aggregation-coverage retrieval (`STRATA_ASK_AGG_RETRIEVAL`) ---
+
+    fn scored_result(doc: Uuid, chunk: Uuid, score: Option<f32>, text: &str) -> QueryResult {
+        let mut r = result(text, &["leaf"]);
+        r.document_id = doc;
+        r.chunk_id = chunk;
+        r.scores.rerank = score;
+        r
+    }
+
+    fn test_agg_opts(max_documents: usize) -> AggRetrievalOpts {
+        AggRetrievalOpts {
+            max_documents,
+            score_delta: AGG_DEFAULT_SCORE_DELTA,
+            concurrency: 4,
+        }
+    }
+
+    fn no_rerank_handle() -> InferenceHandle {
+        InferenceHandle::fake().with_fault(
+            "rerank",
+            crate::inference::LaneFault::Internal("rerank disabled for this test".to_string()),
+        )
+    }
+
+    #[test]
+    fn ask_agg_retrieval_parses_the_modes() {
+        assert_eq!(AskAggRetrieval::parse(None).unwrap(), AskAggRetrieval::Off);
+        assert_eq!(
+            AskAggRetrieval::parse(Some("off")).unwrap(),
+            AskAggRetrieval::Off
+        );
+        assert_eq!(
+            AskAggRetrieval::parse(Some("false")).unwrap(),
+            AskAggRetrieval::Off
+        );
+        assert_eq!(
+            AskAggRetrieval::parse(Some("topics")).unwrap(),
+            AskAggRetrieval::Topics
+        );
+        assert!(AskAggRetrieval::parse(Some("maybe")).is_err());
+        assert!(AskAggRetrieval::parse(Some("true")).is_err());
+        assert_eq!(AskAggRetrieval::Off.as_str(), "off");
+        assert_eq!(AskAggRetrieval::Topics.as_str(), "topics");
+    }
+
+    #[test]
+    fn aggregation_subqueries_splits_real_questions_and_falls_back() {
+        // Real EnterpriseRAG-Bench questions (eval/enterpriserag/data/questions.jsonl).
+        let q0025 = "In the enterprise tenant cutover go-live runbook, what latency threshold \
+triggers escalation based on the 95th percentile being too high, and how long does it need to \
+be sustained?";
+        let subs = aggregation_subqueries(q0025, 4);
+        assert_eq!(subs.len(), 3, "{subs:?}");
+        assert_eq!(subs[0], "In the enterprise tenant cutover go-live runbook");
+        assert!(
+            subs[1].starts_with("what latency threshold triggers escalation"),
+            "{subs:?}"
+        );
+        assert_eq!(subs[2], "how long does it need to be sustained");
+
+        let q0031 = "What is the operator procedure to put a private deployment tenant into \
+local-only telemetry mode and how can you verify the mode afterward?";
+        assert_eq!(
+            aggregation_subqueries(q0031, 4),
+            vec![
+                "What is the operator procedure to put a private deployment tenant into local-only telemetry mode",
+                "how can you verify the mode afterward",
+            ]
+        );
+
+        // Single-word fragments (Python, TypeScript, Go) are dropped as trivial.
+        let q0148 = "In the recent SDK update that added typed streaming errors and a \
+reconnecting iterator API across Python, TypeScript, and Go, what package versions were \
+released for each SDK?";
+        let subs = aggregation_subqueries(q0148, 4);
+        assert_eq!(subs.len(), 3, "{subs:?}");
+        assert!(
+            subs.iter().all(|s| s != "TypeScript" && s != "Go"),
+            "{subs:?}"
+        );
+
+        // At most `max` sub-queries, and never more than AGG_MAX_SUBQUERIES (4).
+        let q0436 = "Across Redwood's Go, Python, and TypeScript SDKs, which SDK has the \
+highest number of customer-reported auth-related bug reports, and what are the corresponding \
+support ticket IDs?";
+        let subs = aggregation_subqueries(q0436, 2);
+        assert_eq!(
+            subs,
+            vec!["Across Redwood's Go", "TypeScript SDKs"],
+            "{subs:?}"
+        );
+        let subs = aggregation_subqueries(q0436, 99);
+        assert_eq!(subs.len(), 4, "{subs:?}");
+        assert_eq!(subs[3], "what are the corresponding support ticket IDs");
+
+        // No split: fallback to the whole trimmed question (with its question mark).
+        let q0174 = "What are the required fields that each entry in the contract conformance \
+results ledger must include?";
+        assert_eq!(aggregation_subqueries(q0174, 4), vec![q0174.to_string()]);
+        assert_eq!(
+            aggregation_subqueries("What is the capital of France?", 4),
+            vec!["What is the capital of France?"]
+        );
+        assert!(aggregation_subqueries("   ", 4).is_empty());
+        assert!(aggregation_subqueries(q0025, 0).is_empty());
+    }
+
+    #[test]
+    fn aggregation_step_subqueries_gate_on_flag_aggregation_and_split() {
+        let agg = "What is the operator procedure to put a private deployment tenant into \
+local-only telemetry mode and how can you verify the mode afterward?";
+        let single = "What is the capital of France?";
+        assert!(aggregation_step_subqueries(agg, AskAggRetrieval::Off).is_empty());
+        assert!(aggregation_step_subqueries(single, AskAggRetrieval::Topics).is_empty());
+        let subs = aggregation_step_subqueries(agg, AskAggRetrieval::Topics);
+        assert_eq!(subs.len(), 2, "{subs:?}");
+        assert!(subs.iter().all(|s| !s.eq_ignore_ascii_case(agg)));
+        // An aggregation question that does not split falls back to the whole question, which
+        // the step pass skips (the base retrieval already ran it): no extra query.
+        let no_split = "What are the required fields that each entry in the contract conformance \
+results ledger must include?";
+        assert!(is_aggregation_question(no_split));
+        assert!(aggregation_step_subqueries(no_split, AskAggRetrieval::Topics).is_empty());
+    }
+
+    #[test]
+    fn coverage_selection_keeps_top_k_plus_delta_band_up_to_cap() {
+        let docs: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
+        let chunks: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
+        let scores = [0.90f32, 0.80, 0.72, 0.50, 0.30];
+        let rs: Vec<QueryResult> = (0..5)
+            .map(|i| scored_result(docs[i], chunks[i], Some(scores[i]), &format!("doc {i}")))
+            .collect();
+        // k = 2: docs 0 and 1 are the top-k; doc 2 (0.72) is within 0.1 of 0.80; 3, 4 are not.
+        let out = coverage_selection(&rs, 2, 0.1, 0);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1], docs[2]]);
+        // delta 0.05: 0.80 - 0.72 = 0.08 > 0.05 -> top-k only.
+        let out = coverage_selection(&rs, 2, 0.05, 0);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1]]);
+        // cap bounds the total distinct documents (top-k + band).
+        let band = vec![
+            scored_result(docs[0], chunks[0], Some(0.90), "doc 0"),
+            scored_result(docs[1], chunks[1], Some(0.80), "doc 1"),
+            scored_result(docs[2], chunks[2], Some(0.79), "doc 2"),
+            scored_result(docs[3], chunks[3], Some(0.78), "doc 3"),
+        ];
+        let out = coverage_selection(&band, 2, 0.05, 3);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1], docs[2]]);
+        // Ties at the k-th score qualify even with delta 0.
+        let tied = vec![
+            scored_result(docs[0], chunks[0], Some(0.8), "doc 0"),
+            scored_result(docs[1], chunks[1], Some(0.8), "doc 1"),
+            scored_result(docs[2], chunks[2], Some(0.8), "doc 2"),
+        ];
+        let out = coverage_selection(&tied, 1, 0.0, 0);
+        assert_eq!(doc_order(&out), vec![docs[0], docs[1], docs[2]]);
+        // k beyond the document count / no-op keeps every result in input order.
+        assert_eq!(layout(&coverage_selection(&rs, 10, 0.05, 60)), layout(&rs));
+        // All chunks of a kept document stay (best chunk score per document), input order holds.
+        let interleaved = vec![
+            scored_result(docs[0], chunks[0], Some(0.90), "a1"),
+            scored_result(docs[1], chunks[1], Some(0.88), "b1"),
+            scored_result(docs[0], Uuid::now_v7(), Some(0.70), "a2"),
+            scored_result(docs[2], chunks[2], Some(0.10), "c1"),
+        ];
+        let out = coverage_selection(&interleaved, 1, 0.05, 60);
+        let texts: Vec<&str> = out.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["a1", "b1", "a2"]);
+        // Missing scores: a missing k-th score keeps the top-k only; a further document with no
+        // score never qualifies.
+        let missing = vec![
+            scored_result(docs[0], chunks[0], Some(0.9), "d0"),
+            scored_result(docs[1], chunks[1], None, "d1"),
+            scored_result(docs[2], chunks[2], Some(0.9), "d2"),
+        ];
+        assert_eq!(
+            doc_order(&coverage_selection(&missing, 2, 0.1, 0)),
+            vec![docs[0], docs[1]]
+        );
+        let missing_extra = vec![
+            scored_result(docs[0], chunks[0], Some(0.9), "d0"),
+            scored_result(docs[1], chunks[1], None, "d1"),
+        ];
+        assert_eq!(
+            doc_order(&coverage_selection(&missing_extra, 1, 0.5, 0)),
+            vec![docs[0]]
+        );
+        // k = 0 selects nothing.
+        assert!(coverage_selection(&rs, 0, 0.05, 0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_merges_dedupes_and_selects_by_coverage() {
+        let inf = no_rerank_handle();
+        let base_doc = [Uuid::now_v7(), Uuid::now_v7()];
+        let base_chunk = [Uuid::now_v7(), Uuid::now_v7()];
+        let base = vec![
+            scored_result(base_doc[0], base_chunk[0], Some(0.90), "base zero"),
+            scored_result(base_doc[1], base_chunk[1], Some(0.80), "base one"),
+        ];
+        let new_near = Uuid::now_v7();
+        let new_near_chunk = Uuid::now_v7();
+        let new_far = Uuid::now_v7();
+        let new_far_chunk = Uuid::now_v7();
+        let dup_hit = scored_result(base_doc[0], base_chunk[0], Some(0.95), "base zero");
+        let mut seen_queries: Vec<String> = Vec::new();
+        let step_results = vec![
+            Ok(vec![
+                scored_result(new_near, new_near_chunk, Some(0.78), "near step doc"),
+                dup_hit,
+            ]),
+            Ok(vec![scored_result(
+                new_far,
+                new_far_chunk,
+                Some(0.10),
+                "far step doc",
+            )]),
+        ];
+        let mut iter = step_results.into_iter();
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "aggregation question",
+            base.clone(),
+            &["sub one".to_string(), "sub two".to_string()],
+            test_agg_opts(60),
+            |q| {
+                seen_queries.push(q.to_string());
+                let next = iter.next().unwrap_or_else(|| Ok(Vec::new()));
+                async move { next }
+            },
+        )
+        .await;
+        assert_eq!(seen_queries, vec!["sub one", "sub two"]);
+        // Deduped by chunk; doc far below the k-th score dropped; one new doc added.
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 2,
+                docs_added: 1
+            }
+        );
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(doc_order(&out), vec![base_doc[0], base_doc[1], new_near]);
+        assert!(out.iter().all(|r| r.chunk_id != new_far_chunk));
+        assert_eq!(
+            out.iter().filter(|r| r.chunk_id == base_chunk[0]).count(),
+            1
+        );
+        // The duplicate hit's higher step score was promoted onto the base chunk.
+        let promoted = out
+            .iter()
+            .find(|r| r.chunk_id == base_chunk[0])
+            .expect("base chunk");
+        assert_eq!(promoted.scores.rerank, Some(0.95));
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_is_fail_soft_and_caps_extra_queries() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let c0 = Uuid::now_v7();
+        let base = vec![scored_result(d0, c0, Some(0.90), "base")];
+        let d1 = Uuid::now_v7();
+        let c1 = Uuid::now_v7();
+        let mut calls: Vec<String> = Vec::new();
+        let mut responses = vec![
+            Err(StrataError::Model("step query failed".to_string())),
+            Ok(Vec::new()),
+            Ok(vec![scored_result(d1, c1, Some(0.88), "added")]),
+        ];
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &[
+                "one".into(),
+                "two".into(),
+                "three".into(),
+                "four".into(),
+                "five".into(),
+            ],
+            test_agg_opts(60),
+            |q| {
+                calls.push(q.to_string());
+                let next = if responses.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    responses.remove(0)
+                };
+                async move { next }
+            },
+        )
+        .await;
+        // At most AGG_MAX_SUBQUERIES (4) step queries, even for 5 sub-queries.
+        assert_eq!(calls, vec!["one", "two", "three", "four"]);
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 4,
+                docs_added: 1
+            }
+        );
+        assert_eq!(doc_order(&out), vec![d0, d1]);
+
+        // Every step query failing leaves the base results unchanged.
+        let mut fail = |_q: &str| async {
+            Err::<Vec<QueryResult>, StrataError>(StrataError::Model("down".to_string()))
+        };
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &["one".to_string(), "two".to_string()],
+            test_agg_opts(60),
+            &mut fail,
+        )
+        .await;
+        assert_eq!(layout(&out), layout(&base));
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 2,
+                docs_added: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_with_no_subqueries_keeps_the_base_without_step_calls() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let base = vec![scored_result(d0, Uuid::now_v7(), Some(0.9), "base")];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &[],
+            test_agg_opts(60),
+            |_q: &str| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok::<Vec<QueryResult>, StrataError>(Vec::new()) }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(layout(&out), layout(&base));
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 0,
+                docs_added: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregation_documents_prompt_and_citations_renumber_in_prompt_order() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let base_chunk = Uuid::now_v7();
+        let base = vec![scored_result(
+            d0,
+            base_chunk,
+            Some(0.90),
+            "Base document passage.",
+        )];
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let c1 = Uuid::now_v7();
+        let c2 = Uuid::now_v7();
+        let question = "What is the operator procedure to put a private deployment tenant into \
+local-only telemetry mode and how can you verify the mode afterward?";
+        let subs = aggregation_step_subqueries(question, AskAggRetrieval::Topics);
+        assert_eq!(subs.len(), 2);
+        let step_results = vec![
+            vec![
+                scored_result(d1, c1, Some(0.88), "First added document passage."),
+                scored_result(d2, c2, Some(0.87), "Second added document passage."),
+            ],
+            vec![],
+        ];
+        let mut iter = step_results.into_iter();
+        let (selected, info) = aggregate_retrieve_with(
+            &inf,
+            question,
+            base,
+            &subs,
+            test_agg_opts(AGG_DEFAULT_MAX_DOCUMENTS),
+            |_q| {
+                let next = iter.next().unwrap_or_default();
+                async move { Ok(next) }
+            },
+        )
+        .await;
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 2,
+                docs_added: 2
+            }
+        );
+        let docs = documents(&selected);
+        assert_eq!(docs.len(), 3);
+        assert_eq!(
+            docs.iter().map(|d| d.number).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(docs[1].document_id, d1);
+        assert_eq!(docs[2].document_id, d2);
+        let msgs = build_prompt_mode_full(
+            AnswerMode::Synthesis,
+            question,
+            &selected,
+            None,
+            None,
+            false,
+            None,
+        );
+        let user = &msgs[1].content;
+        assert!(
+            user.contains("[1] (leaf · src)\nBase document passage."),
+            "{user}"
+        );
+        assert!(
+            user.contains("[2] (leaf · src)\nFirst added document passage."),
+            "{user}"
+        );
+        assert!(
+            user.contains("[3] (leaf · src)\nSecond added document passage."),
+            "{user}"
+        );
+        // Citation markers resolve against the renumbered prompt-order documents.
+        let citations = extract_citations("Answered by [1] and [3].", &docs);
+        assert_eq!(citations, vec![base_chunk, c2]);
+    }
+
+    #[tokio::test]
+    async fn aggregate_retrieve_respects_the_max_documents_cap() {
+        let inf = no_rerank_handle();
+        let d0 = Uuid::now_v7();
+        let base = vec![scored_result(d0, Uuid::now_v7(), Some(0.90), "base")];
+        let d1 = Uuid::now_v7();
+        let d2 = Uuid::now_v7();
+        let mut iter = vec![vec![
+            scored_result(d1, Uuid::now_v7(), Some(0.89), "added one"),
+            scored_result(d2, Uuid::now_v7(), Some(0.88), "added two"),
+        ]]
+        .into_iter();
+        let (out, info) = aggregate_retrieve_with(
+            &inf,
+            "q",
+            base.clone(),
+            &["sub".to_string()],
+            test_agg_opts(2),
+            |_q| {
+                let next = iter.next().unwrap_or_default();
+                async move { Ok(next) }
+            },
+        )
+        .await;
+        // The merged set never holds more than 2 distinct documents: only the first added
+        // document joins; the second is dropped at the cap.
+        assert_eq!(doc_order(&out), vec![d0, d1]);
+        assert_eq!(
+            info,
+            AggRetrievalInfo {
+                subqueries: 1,
+                docs_added: 1
+            }
+        );
+    }
+
+    #[test]
+    fn finish_ask_reports_agg_retrieval_additively_when_present() {
+        let prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off", None);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert!(json.get("agg_retrieval").is_none(), "{json}");
+        let mut prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
+        prepared.agg_retrieval = Some(AggRetrievalInfo {
+            subqueries: 2,
+            docs_added: 3,
+        });
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off", None);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["agg_retrieval"]["subqueries"], 2);
+        assert_eq!(json["agg_retrieval"]["docs_added"], 3);
     }
 }

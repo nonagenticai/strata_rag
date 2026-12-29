@@ -673,6 +673,7 @@ pub async fn evaluate_with(
             engine.cfg.hnsw_ef_search,
             engine.cfg.exact_scan_max_chunks,
             engine.cfg.lexical_stem,
+            engine.cfg.ivfflat_probes,
         )
         .await?;
         let ranked: Vec<&str> = hits

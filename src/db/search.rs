@@ -193,6 +193,12 @@ pub const DEFAULT_EF_SEARCH: u32 = 100;
 pub const MIN_EF_SEARCH: u32 = 1;
 pub const MAX_EF_SEARCH: u32 = 1000;
 
+/// pgvector's bounds for `ivfflat.probes` (`STRATA_IVFFLAT_PROBES`; 0 = leave the planner default).
+/// Probes is the number of IVFFlat lists scanned per query (1..=32768 in pgvector); higher probes =
+/// better recall, slower scan.
+pub const MIN_IVFFLAT_PROBES: u32 = 1;
+pub const MAX_IVFFLAT_PROBES: u32 = 32768;
+
 /// `STRATA_EXACT_SCAN_MAX_CHUNKS` when unset: a leaf at most this large is exact-scanned; a leaf
 /// set whose every leaf fits is split into exact buckets even when the sum exceeds the threshold.
 /// The scale harness (`scripts/scale_harness/out/tables.md`) measured, at ~1M chunks dim 256,
@@ -321,18 +327,48 @@ pub async fn set_exact_scan(conn: &mut sqlx::PgConnection) -> Result<()> {
     Ok(())
 }
 
+/// The `SET LOCAL` statement [`set_hnsw_scan`] runs (`hnsw.iterative_scan` +
+/// `hnsw.ef_search`). Kept as a constant so the SQL text is unit-tested without a database.
+pub const SET_HNSW_SCAN_SQL: &str = "SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true), \
+     set_config('hnsw.ef_search', $1, true)";
+
+/// The `SET LOCAL` statement [`set_ivfflat_probes`] runs (`ivfflat.probes`).
+pub const SET_IVFFLAT_PROBES_SQL: &str = "SELECT set_config('ivfflat.probes', $1, true)";
+
 /// For the rest of the current transaction: HNSW scans continue past `hnsw.ef_search` while the
 /// filters reject rows (`iterative_scan = relaxed_order`), with `ef_search` candidates per step.
 /// `set_config(..., true)` is `SET LOCAL`, so the setting never leaks to the pooled connection's
-/// next user.
+/// next user. These are HNSW GUCs: the planner ignores them when the vector index it picks is an
+/// IVFFlat index — set `ivfflat.probes` with [`set_ivfflat_probes`] for an IVFFlat plan.
 pub async fn set_hnsw_scan(conn: &mut sqlx::PgConnection, ef_search: u32) -> Result<()> {
-    sqlx::query(
-        "SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true), \
-                set_config('hnsw.ef_search', $1, true)",
-    )
-    .bind(ef_search.clamp(MIN_EF_SEARCH, MAX_EF_SEARCH).to_string())
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query(SET_HNSW_SCAN_SQL)
+        .bind(ef_search.clamp(MIN_EF_SEARCH, MAX_EF_SEARCH).to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// For the rest of the current transaction: the number of IVFFlat lists scanned per query
+/// (`ivfflat.probes`, `STRATA_IVFFLAT_PROBES`). `SET LOCAL`, so it never leaks to the pooled
+/// connection's next user. An HNSW plan ignores `ivfflat.probes`; [`set_hnsw_scan`] sets the
+/// HNSW equivalents.
+pub async fn set_ivfflat_probes(conn: &mut sqlx::PgConnection, probes: u32) -> Result<()> {
+    sqlx::query(SET_IVFFLAT_PROBES_SQL)
+        .bind(
+            probes
+                .clamp(MIN_IVFFLAT_PROBES, MAX_IVFFLAT_PROBES)
+                .to_string(),
+        )
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Applies the configured `ivfflat.probes` inside the current transaction when set (0 = off).
+async fn apply_ivfflat_probes(conn: &mut sqlx::PgConnection, probes: u32) -> Result<()> {
+    if probes > 0 {
+        set_ivfflat_probes(conn, probes).await?;
+    }
     Ok(())
 }
 
@@ -368,6 +404,7 @@ pub async fn dense_search_ef(
         filter,
         ef_search,
         DensePath::Hnsw,
+        0,
     )
     .await
 }
@@ -385,6 +422,7 @@ pub async fn total_content_chunks(pool: &sqlx::PgPool) -> Result<i64> {
 /// chosen by the planner) overfetched by `overfetch_factor` and a 2x margin, then leaf/owner-scoped
 /// in the outer query. `overfetch_factor` = ceil(total chunks / leaf chunks). Owner/leaf scoping
 /// stays in SQL, so only authorized leaves' chunks are ever returned.
+#[allow(clippy::too_many_arguments)]
 pub async fn dense_global_search(
     pool: &sqlx::PgPool,
     owners: impl Into<Owners>,
@@ -393,6 +431,7 @@ pub async fn dense_global_search(
     limit: i64,
     ef_search: u32,
     overfetch_factor: i64,
+    ivfflat_probes: u32,
 ) -> Result<Vec<(Uuid, f32)>> {
     if leaves.is_empty() || limit <= 0 {
         return Ok(Vec::new());
@@ -406,6 +445,7 @@ pub async fn dense_global_search(
         .clamp(limit, 50_000);
     let mut tx = pool.begin().await?;
     set_hnsw_scan(&mut tx, ef_search).await?;
+    apply_ivfflat_probes(&mut tx, ivfflat_probes).await?;
     let rows: Vec<(Uuid, f64)> = sqlx::query_as::<_, (Uuid, f64)>(DENSE_GLOBAL_SQL)
         .bind(Vector::from(q.to_vec()))
         .bind(leaves)
@@ -431,6 +471,7 @@ pub async fn dense_search_path(
     filter: &ChunkFilter,
     ef_search: u32,
     path: DensePath,
+    ivfflat_probes: u32,
 ) -> Result<Vec<(Uuid, f32)>> {
     if leaves.is_empty() || limit <= 0 {
         return Ok(Vec::new());
@@ -438,7 +479,10 @@ pub async fn dense_search_path(
     let owners = owners.into().ids();
     let mut tx = pool.begin().await?;
     match path {
-        DensePath::Hnsw => set_hnsw_scan(&mut tx, ef_search).await?,
+        DensePath::Hnsw => {
+            set_hnsw_scan(&mut tx, ef_search).await?;
+            apply_ivfflat_probes(&mut tx, ivfflat_probes).await?;
+        }
         DensePath::Exact => set_exact_scan(&mut tx).await?,
     }
     let query = if filter.is_empty() {
@@ -565,19 +609,27 @@ pub async fn lexical_stem_search(
     Ok(rows)
 }
 
-/// Texts for the given chunk ids, in arbitrary order (callers re-order).
-/// Chunk ids of stores not `owners`' are skipped.
-/// Document ids of the given chunk ids, without their text. The min-rank candidate ordering uses
-/// it to group the retrieval lists' leading chunks by document before fetching any chunk text.
-pub async fn chunk_documents(pool: &sqlx::PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Uuid>> {
+/// Document ids of the given chunk ids, without their text, owner-scoped like every other helper
+/// in this module: chunk ids of stores not `owners`' are skipped. The min-rank candidate ordering
+/// uses it to group the retrieval lists' leading chunks by document before fetching any chunk
+/// text.
+const CHUNK_DOCUMENTS_SQL: &str = "SELECT c.id, c.document_id FROM chunks c \
+    JOIN stores s ON s.id = c.store_id \
+    WHERE c.id = ANY($1) AND s.tenant = ANY($2)";
+
+pub async fn chunk_documents(
+    pool: &sqlx::PgPool,
+    owners: impl Into<Owners>,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Uuid>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT id, document_id FROM chunks WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(CHUNK_DOCUMENTS_SQL)
+        .bind(ids)
+        .bind(owners.into().ids())
+        .fetch_all(pool)
+        .await?;
     Ok(rows.into_iter().collect())
 }
 
@@ -916,6 +968,7 @@ pub async fn title_dense_search(
         filter,
         DEFAULT_EF_SEARCH,
         1,
+        0,
     )
     .await
 }
@@ -933,6 +986,7 @@ pub async fn title_dense_search_ef(
     filter: &ChunkFilter,
     ef_search: u32,
     overfetch_factor: i64,
+    ivfflat_probes: u32,
 ) -> Result<Vec<(Uuid, f32)>> {
     if leaves.is_empty() || limit <= 0 {
         return Ok(Vec::new());
@@ -941,6 +995,7 @@ pub async fn title_dense_search_ef(
     let global = title_dense_scope(leaves.len()) == TitleDenseScope::Global;
     let mut tx = pool.begin().await?;
     set_hnsw_scan(&mut tx, ef_search).await?;
+    apply_ivfflat_probes(&mut tx, ivfflat_probes).await?;
     let rows: Vec<(Uuid, f64)> = if global {
         let inner = limit
             .saturating_mul(overfetch_factor.max(1))
@@ -1358,5 +1413,23 @@ mod tests {
             title_dense_sql(TITLE_DENSE_GLOBAL_MIN_LEAVES + 1),
             TITLE_DENSE_GLOBAL_SQL
         );
+    }
+
+    #[test]
+    fn dense_transaction_settings_sql_sets_hnsw_and_ivfflat_gucs() {
+        assert!(SET_HNSW_SCAN_SQL.contains("hnsw.iterative_scan"));
+        assert!(SET_HNSW_SCAN_SQL.contains("hnsw.ef_search"));
+        assert!(SET_HNSW_SCAN_SQL.contains("relaxed_order"));
+        assert!(SET_HNSW_SCAN_SQL.contains("true"), "SET LOCAL scope");
+        assert!(SET_IVFFLAT_PROBES_SQL.contains("ivfflat.probes"));
+        assert!(SET_IVFFLAT_PROBES_SQL.contains("$1"));
+        assert!(SET_IVFFLAT_PROBES_SQL.contains("true"), "SET LOCAL scope");
+    }
+
+    #[test]
+    fn chunk_documents_is_owner_scoped_in_sql() {
+        assert!(CHUNK_DOCUMENTS_SQL.contains("JOIN stores"));
+        assert!(CHUNK_DOCUMENTS_SQL.contains("s.tenant = ANY($2)"));
+        assert!(CHUNK_DOCUMENTS_SQL.contains("c.id = ANY($1)"));
     }
 }

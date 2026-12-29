@@ -46,6 +46,10 @@ pub struct Config {
     /// pool the fill pass fetches) one search may draw (default 50, 1..=`search::MAX_CANDIDATES`).
     /// A wide pool with `max_chunks_per_document: 1` is document-level retrieval: hundreds of
     /// distinct candidate documents are fused, then the best `rerank_candidates` are reranked.
+    /// Under `STRATA_CANDIDATE_MIN_RANK` with the LLM selector or document rerank
+    /// (`max_chunks_per_document > 0`) this budget counts DOCUMENTS, so each document's up-to-3
+    /// sibling chunks no longer divide the pool coverage; the per-list lookup depth is the pool
+    /// clamped to `search::MAX_CANDIDATES`.
     pub candidate_pool: usize,
     /// `STRATA_PROVIDERS_FILE`: the deployment's `providers.toml`.
     pub providers_file: PathBuf,
@@ -102,6 +106,14 @@ pub struct Config {
     /// default 5000, at most 1000000; 0 = always HNSW). A leaf over the threshold uses HNSW. See
     /// `db::search::exact_buckets`.
     pub exact_scan_max_chunks: u64,
+    /// `ivfflat.probes` set per dense-search transaction (`STRATA_IVFFLAT_PROBES`, default 0 =
+    /// leave the planner/DB default; 1..=32768): the number of IVFFlat lists scanned per ANN
+    /// query. Applied with `SET LOCAL` beside `hnsw.iterative_scan`/`hnsw.ef_search`; the HNSW
+    /// settings only take effect when the planner uses an HNSW index and are ignored by an
+    /// IVFFlat plan, so a store indexed with IVFFlat needs this knob for higher recall (measured
+    /// on the EnterpriseRAG-Bench store: raises dense top-12,000 gold-document reach from 45/54
+    /// at probes 64 to 47/54 at probes 128). 0 leaves the database-level setting untouched.
+    pub ivfflat_probes: u32,
     /// Fuse an English-stemmed lexical list as a third RRF list (`STRATA_LEXICAL_STEM`, default
     /// false): "cranes" then matches "crane". English-only; migration 0027 added the stored
     /// `chunks.tsv_english` column and its GIN index (a one-time full heap rewrite under ACCESS
@@ -170,12 +182,25 @@ pub struct Config {
     /// of each retrieved document (bounded by `ask_document_context_max_chars`) in the answer
     /// prompt, not only the matched chunks.
     pub ask_expand_documents: bool,
-    /// `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default 160000): total characters of expanded
-    /// document chunks an ask may add.
+    /// `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default 160000): total characters of prompt
+    /// source text an ask may carry when documents are expanded — the ranked chunks plus every
+    /// expanded chunk added to them (the ranked chunks are counted against this cap too).
     pub ask_document_context_max_chars: usize,
+    /// `STRATA_ASK_EXPANSION_FAIR` (default false): when true, document-evidence expansion
+    /// allocates a fair share of the character budget to every retrieved document before any
+    /// document takes the surplus (two passes), marks documents whose expansion was truncated in
+    /// the prompt (`partial (k of m passages; not the whole document)`), and stitches consecutive
+    /// chunks without repeating an exact suffix/prefix overlap (≥ 20 chars). Off keeps the
+    /// historical rank-ordered prompt byte-identical.
+    pub ask_expansion_fair: bool,
     /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
     /// query, as if the request set `graph: true`.
     pub graph_augment: bool,
+    /// `STRATA_GRAPH_MAX_BRIDGE_DOCS` (default 8, 1..=32): most bridge documents graph
+    /// augmentation merges per query. Kept small so a query's base results are never crowded out
+    /// by entity-linked bridge documents (a bridge only enters the top `top_k` when its
+    /// cross-encoder score beats the weakest base result).
+    pub graph_max_bridge_docs: usize,
     /// `STRATA_MIN_RERANK_SCORE` (default 0.0, within [0, 1]): when above 0, results whose
     /// cross-encoder rerank score is below this value are dropped for every query that does not
     /// set its own `min_rerank_score` (`top_k` stays a ceiling).
@@ -198,8 +223,52 @@ pub struct Config {
     /// `STRATA_ASK_VERIFY` (default off): the answer-stage verification pass after a synthesis
     /// answer is generated — `supplement` appends only the facts the draft is missing
     /// (`crate::ask::refine_supplement_answer`), `additive` replaces the draft with the rewritten
-    /// complete answer (`crate::ask::refine_additive_answer`).
+    /// complete answer (`crate::ask::refine_additive_answer`), `aggregate` runs the
+    /// source-by-source checklist on aggregation questions (`crate::ask::refine_aggregate_answer`).
     pub ask_verify: crate::ask::AskVerify,
+    /// `STRATA_ASK_CHECKLIST` (default `off`): the deterministic evidence-checklist stage run
+    /// after a synthesis answer and after any `STRATA_ASK_VERIFY` pass — `quotes` appends the
+    /// uncovered source sentences verbatim with their `[n]` citations (zero extra chat calls),
+    /// `repair` sends only the uncovered sentences to one bounded chat call whose bullets are
+    /// appended append-only (`crate::ask::refine_checklist_answer`). Off keeps the answer
+    /// byte-identical.
+    pub ask_checklist: crate::ask::AskChecklist,
+    /// `STRATA_ASK_AGG_RETRIEVAL` (default `off`): the aggregation-coverage retrieval pass —
+    /// `off` keeps retrieval, prompt and response byte-identical; `topics` runs up to 4 focused
+    /// sub-query retrieval steps for an aggregation question (`is_aggregation_question`), merges
+    /// their documents into the ask's sources and selects by score coverage
+    /// (`crate::ask::aggregate_retrieve_with`).
+    pub ask_agg_retrieval: crate::ask::AskAggRetrieval,
+    /// `STRATA_ASK_AGG_MAX_DOCUMENTS` (default 60, 50..=100): distinct-document ceiling of the
+    /// merged aggregation evidence and its coverage selection.
+    pub ask_agg_max_documents: usize,
+    /// `STRATA_ASK_AGG_STEP_TOP_K` (default 5, 1..=10): hits requested per aggregation sub-query
+    /// step.
+    pub ask_agg_step_top_k: usize,
+    /// `STRATA_ASK_AGG_SCORE_DELTA` (default 0.05, 0..=1): rerank-score band below the k-th
+    /// document's score within which further documents join the answer sources.
+    pub ask_agg_score_delta: f32,
+    /// `STRATA_ASK_CONTINUE_TRUNCATED` (default false): when a synthesis answer ends with
+    /// `finish_reason: "length"` and the request's `max_tokens` was below `MAX_ANSWER_TOKENS`,
+    /// retry the generation once at `MAX_ANSWER_TOKENS` and keep the reply that did not hit
+    /// `length` (or the longer text if both did). Fail-soft: a failed retry keeps the first reply.
+    pub ask_continue_truncated: bool,
+    /// `STRATA_ASK_SOURCE_MATCH` (default `off`): the answer-stage source-match commitment —
+    /// `off` is byte-identical; `rank` appends the deterministic match line to the top-N source
+    /// labels and makes one bounded chat call (`SOURCE_MATCH_PROMPT`) moving matched sources to
+    /// the front of the prompt (all sources remain, renumbered `[1..]` in prompt order);
+    /// `select` additionally drops documents beyond `ask_max_documents` on single-fact questions
+    /// (`!is_aggregation_question`) — risk: it can drop the gold document.
+    pub ask_source_match: crate::ask::AskSourceMatch,
+    /// `STRATA_ASK_SOURCE_MATCH_DOCS` (default 20, 1..=200): how many top sources by selector/CE
+    /// order get a deterministic match line and enter the source-match chat call.
+    pub ask_source_match_docs: usize,
+    /// `STRATA_ASK_MAX_DOCUMENTS` (default 0 = off, 0..=50): when above 0, a single-fact
+    /// question (`!is_aggregation_question`) keeps only the first this-many documents (in the
+    /// current selector/CE rank order — after source-match ranking when that flag is on) and
+    /// drops the rest from `results`, `documents`, citations and the prompt; aggregation
+    /// questions are exempt.
+    pub ask_max_documents: usize,
     /// `STRATA_LLM_RERANK_SCREEN_DOCS` (default 0 = off): when above 0 and a request sets
     /// `llm_rerank`, the first this-many candidate documents (retrieval order) are scored by the
     /// rerank provider on a short passage (title + evidence excerpt) before the listwise LLM
@@ -207,9 +276,24 @@ pub struct Config {
     /// the rank-major list head (`crate::search::ScreenOpts`). 0 keeps the pre-existing
     /// retrieval-order shortlist unchanged.
     pub llm_rerank_screen_docs: usize,
-    /// `STRATA_LLM_RERANK_SHORTLIST_DOCS` (default 40, 1..=400): how many of the screen's top
-    /// documents enter the LLM selector shortlist when the screen is on.
+    /// `STRATA_LLM_RERANK_SHORTLIST_DOCS` (default 40, 1..=`search::SCREEN_MAX_DOCS`): how many of
+    /// the screen's top documents enter the LLM selector shortlist when the screen is on. With the
+    /// cross-encoder final selection (`STRATA_LLM_RERANK_FINAL_CE`) and a richer final passage
+    /// (`STRATA_LLM_RERANK_CE_NEAREST_CHUNKS` > 0 or `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK`), a
+    /// deployment that screens N documents re-ranks the screen top-N on that passage by setting
+    /// this to at least N: the bench value is `STRATA_LLM_RERANK_SHORTLIST_DOCS` equal to
+    /// `STRATA_LLM_RERANK_SCREEN_DOCS` (or the single-call final selection threshold
+    /// `STRATA_LLM_RERANK_BATCH_DOCS`, whichever is larger — a shortlist wider than the batch size
+    /// is screened in LLM batches first on the non-CE final path).
     pub llm_rerank_shortlist_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DIRECT` (default false): when the cross-encoder screen and the
+    /// final cross-encoder selection score the same passage (screen dense chunk off, no nearest
+    /// chunks, rich floor off, no LLM screen), skip the duplicate final CE pass and select the
+    /// final documents directly from the screen's full document order (the screen's top documents
+    /// first, then the rank-major head documents the screen did not score). Reuse each screened
+    /// document's screen score in the final CE call for the documents whose final passage is
+    /// byte-identical to the screen passage (`crate::search::ScreenOpts::screen_direct`).
+    pub llm_rerank_screen_direct: bool,
     /// `STRATA_LLM_RERANK_HEAD_DOCS` (default 30, 0..=400): how many rank-major list-head
     /// documents are added to the screened shortlist.
     pub llm_rerank_head_docs: usize,
@@ -266,6 +350,13 @@ pub struct Config {
     /// buried variant-list hits under rank-2,000 documents of the original list and the
     /// best-similarity order placed the gold at 2,400-9,600 on the same rows.
     pub candidate_min_rank: bool,
+    /// `STRATA_CANDIDATE_MIN_RANK_WEIGHTED` (default false): under `STRATA_CANDIDATE_MIN_RANK`,
+    /// rank a chunk/document by `raw_rank / list_weight` (the list weights of
+    /// `expand::dense_weights` and the title/pair/phrase list weights) instead of the raw rank,
+    /// so a high-precision list (original dense weight 25, pair 3.0, title phrase 2.5) keeps
+    /// priority over a wide 512-row title OR list or a 12,000-row lexical list. Off keeps the
+    /// pre-existing raw min-rank order.
+    pub candidate_min_rank_weighted: bool,
     /// `STRATA_LLM_RERANK_FINAL_CE` (default false): rank the final shortlist (screening picks
     /// plus the screen-order head) with the cross-encoder on each document's representative
     /// chunk instead of the final LLM ordering call
@@ -273,7 +364,13 @@ pub struct Config {
     pub llm_rerank_final_ce: bool,
     /// `STRATA_LLM_RERANK_ORIG_DENSE_DOCS` (default 0 = off): how many documents from the head
     /// of the original-question dense list the screen order carries right after the rank-major
-    /// head (`crate::search::ScreenOpts::llm_orig_dense_docs`).
+    /// head (`crate::search::ScreenOpts::llm_orig_dense_docs`). When above 0 the CE screen window
+    /// is widened to at least `head_docs + orig_dense_docs + LLM_RERANK_DENSE_HEAD_DOCS` so a
+    /// configured original-dense head is never silently truncated by
+    /// `STRATA_LLM_RERANK_SCREEN_DOCS`. Bench value: 2,200 covers original-dense document ranks
+    /// beyond the 401-1,600 band that the 1,500-document / 400-orig-dense window missed (32 of
+    /// the 54 zero-recall rows are dense rank <= 1,600, 40 <= 4,000); with 200 rank-major head
+    /// and 100 variant head the screen window becomes 2,500 documents.
     pub llm_rerank_orig_dense_docs: usize,
     /// `STRATA_LLM_RERANK_CE_NEAREST_CHUNKS` (default 0 = off): when above 0 and the final
     /// selection is the cross-encoder (`STRATA_LLM_RERANK_FINAL_CE`), each shortlisted
@@ -292,6 +389,20 @@ pub struct Config {
     /// (`crate::search::ScreenOpts::ce_rich_floor`). Only the top `2 * max_pick` documents of
     /// the rich ranking are re-scored.
     pub llm_rerank_ce_rich_floor: bool,
+    /// `STRATA_LLM_RERANK_CE_MAX_CHUNKS` (default 0 = off, 0..=4): when above 0 and the final
+    /// selection is the cross-encoder (`STRATA_LLM_RERANK_FINAL_CE`), score up to this many
+    /// distinct passages per shortlisted document separately and keep the document's maximum
+    /// score (max-over-k), instead of one concatenated passage. The passages are the
+    /// question-nearest chunk, the question-term-overlap representative chunk, then further
+    /// nearest chunks, deduplicated and capped at k; concatenation is not used.
+    /// (`crate::search::ScreenOpts::ce_max_chunks`).
+    pub llm_rerank_ce_max_chunks: usize,
+    /// `STRATA_LLM_RERANK_DOC_PREFIX` (default false): prepend the document's compact source
+    /// label and publication date (`<source> · <title> · <date>\n`) to cross-encoder passages and
+    /// LLM selector excerpts, so near-duplicate documents from different sources (gmail vs
+    /// confluence, etc.) can be told apart by the model. Off keeps the pre-existing `title\ntext`
+    /// passage byte-identical (`crate::search::ScreenOpts::doc_prefix`).
+    pub llm_rerank_doc_prefix: bool,
     /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
     /// order right after the CE screen window and pre-screened with a short passage
     /// (`crate::search::ScreenOpts::screen_deep_docs`).
@@ -347,6 +458,7 @@ impl fmt::Debug for Config {
             .field("health_cache_s", &self.health_cache_s)
             .field("hnsw_ef_search", &self.hnsw_ef_search)
             .field("exact_scan_max_chunks", &self.exact_scan_max_chunks)
+            .field("ivfflat_probes", &self.ivfflat_probes)
             .field("lexical_stem", &self.lexical_stem)
             .field("metering_redis_url", &self.metering_redis_url)
             .field("metering_stream", &self.metering_stream)
@@ -369,15 +481,27 @@ impl fmt::Debug for Config {
                 "ask_document_context_max_chars",
                 &self.ask_document_context_max_chars,
             )
+            .field("ask_expansion_fair", &self.ask_expansion_fair)
             .field("graph_augment", &self.graph_augment)
+            .field("graph_max_bridge_docs", &self.graph_max_bridge_docs)
             .field("min_rerank_score", &self.min_rerank_score)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
             .field("short_answer_extract", &self.short_answer_extract)
             .field("ask_verify", &self.ask_verify)
+            .field("ask_checklist", &self.ask_checklist)
+            .field("ask_agg_retrieval", &self.ask_agg_retrieval)
+            .field("ask_agg_max_documents", &self.ask_agg_max_documents)
+            .field("ask_agg_step_top_k", &self.ask_agg_step_top_k)
+            .field("ask_agg_score_delta", &self.ask_agg_score_delta)
+            .field("ask_continue_truncated", &self.ask_continue_truncated)
+            .field("ask_source_match", &self.ask_source_match)
+            .field("ask_source_match_docs", &self.ask_source_match_docs)
+            .field("ask_max_documents", &self.ask_max_documents)
             .field("llm_rerank_screen_docs", &self.llm_rerank_screen_docs)
             .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
+            .field("llm_rerank_screen_direct", &self.llm_rerank_screen_direct)
             .field("llm_rerank_head_docs", &self.llm_rerank_head_docs)
             .field("llm_rerank_screen_chars", &self.llm_rerank_screen_chars)
             .field("llm_rerank_full_chars", &self.llm_rerank_full_chars)
@@ -408,6 +532,12 @@ impl fmt::Debug for Config {
                 &self.llm_rerank_screen_concurrency,
             )
             .field("candidate_min_rank", &self.candidate_min_rank)
+            .field(
+                "candidate_min_rank_weighted",
+                &self.candidate_min_rank_weighted,
+            )
+            .field("llm_rerank_ce_max_chunks", &self.llm_rerank_ce_max_chunks)
+            .field("llm_rerank_doc_prefix", &self.llm_rerank_doc_prefix)
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -495,6 +625,7 @@ impl Config {
             health_cache_s: parse(env, "STRATA_HEALTH_CACHE_S", "10")?,
             hnsw_ef_search: parse(env, "STRATA_HNSW_EF_SEARCH", "100")?,
             exact_scan_max_chunks: parse(env, "STRATA_EXACT_SCAN_MAX_CHUNKS", "5000")?,
+            ivfflat_probes: parse(env, "STRATA_IVFFLAT_PROBES", "0")?,
             lexical_stem: parse(env, "STRATA_LEXICAL_STEM", "false")?,
             metering_redis_url: get(env, "METERING_REDIS_URL").map(Secret::new),
             metering_stream: get(env, "METERING_STREAM")
@@ -540,7 +671,13 @@ impl Config {
                 "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS",
                 "160000",
             )?,
+            ask_expansion_fair: parse(env, "STRATA_ASK_EXPANSION_FAIR", "false")?,
             graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
+            graph_max_bridge_docs: parse(
+                env,
+                "STRATA_GRAPH_MAX_BRIDGE_DOCS",
+                &crate::search::GRAPH_DEFAULT_BRIDGE_DOCS.to_string(),
+            )?,
             min_rerank_score: parse(env, "STRATA_MIN_RERANK_SCORE", "0.0")?,
             doc_rerank: parse(env, "STRATA_DOC_RERANK", "false")?,
             doc_rerank_docs: parse(
@@ -556,12 +693,47 @@ impl Config {
             short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
             ask_verify: crate::ask::AskVerify::parse(get(env, "STRATA_ASK_VERIFY"))
                 .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
+            ask_checklist: crate::ask::AskChecklist::parse(get(env, "STRATA_ASK_CHECKLIST"))
+                .map_err(|e| config_err(format!("STRATA_ASK_CHECKLIST is invalid: {e}")))?,
+            ask_agg_retrieval: crate::ask::AskAggRetrieval::parse(get(
+                env,
+                "STRATA_ASK_AGG_RETRIEVAL",
+            ))
+            .map_err(|e| config_err(format!("STRATA_ASK_AGG_RETRIEVAL is invalid: {e}")))?,
+            ask_agg_max_documents: parse(
+                env,
+                "STRATA_ASK_AGG_MAX_DOCUMENTS",
+                &crate::ask::AGG_DEFAULT_MAX_DOCUMENTS.to_string(),
+            )?,
+            ask_agg_step_top_k: parse(
+                env,
+                "STRATA_ASK_AGG_STEP_TOP_K",
+                &crate::ask::AGG_DEFAULT_STEP_TOP_K.to_string(),
+            )?,
+            ask_agg_score_delta: parse(
+                env,
+                "STRATA_ASK_AGG_SCORE_DELTA",
+                &crate::ask::AGG_DEFAULT_SCORE_DELTA.to_string(),
+            )?,
+            ask_continue_truncated: parse(env, "STRATA_ASK_CONTINUE_TRUNCATED", "false")?,
+            ask_source_match: crate::ask::AskSourceMatch::parse(get(
+                env,
+                "STRATA_ASK_SOURCE_MATCH",
+            ))
+            .map_err(|e| config_err(format!("STRATA_ASK_SOURCE_MATCH is invalid: {e}")))?,
+            ask_source_match_docs: parse(
+                env,
+                "STRATA_ASK_SOURCE_MATCH_DOCS",
+                &crate::ask::SOURCE_MATCH_DEFAULT_DOCS.to_string(),
+            )?,
+            ask_max_documents: parse(env, "STRATA_ASK_MAX_DOCUMENTS", "0")?,
             llm_rerank_screen_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DOCS", "0")?,
             llm_rerank_shortlist_docs: parse(
                 env,
                 "STRATA_LLM_RERANK_SHORTLIST_DOCS",
                 &crate::search::SCREEN_DEFAULT_SHORTLIST_DOCS.to_string(),
             )?,
+            llm_rerank_screen_direct: parse(env, "STRATA_LLM_RERANK_SCREEN_DIRECT", "false")?,
             llm_rerank_head_docs: parse(
                 env,
                 "STRATA_LLM_RERANK_HEAD_DOCS",
@@ -608,6 +780,7 @@ impl Config {
             llm_rerank_skip_final: parse(env, "STRATA_LLM_RERANK_SKIP_FINAL", "false")?,
             llm_rerank_final_head_docs: parse(env, "STRATA_LLM_RERANK_FINAL_HEAD_DOCS", "0")?,
             candidate_min_rank: parse(env, "STRATA_CANDIDATE_MIN_RANK", "false")?,
+            candidate_min_rank_weighted: parse(env, "STRATA_CANDIDATE_MIN_RANK_WEIGHTED", "false")?,
             llm_rerank_screen_concurrency: parse(env, "STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "1")?,
             llm_rerank_final_ce: parse(env, "STRATA_LLM_RERANK_FINAL_CE", "false")?,
             llm_rerank_orig_dense_docs: parse(env, "STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "0")?,
@@ -618,6 +791,8 @@ impl Config {
                 "false",
             )?,
             llm_rerank_ce_rich_floor: parse(env, "STRATA_LLM_RERANK_CE_RICH_FLOOR", "false")?,
+            llm_rerank_ce_max_chunks: parse(env, "STRATA_LLM_RERANK_CE_MAX_CHUNKS", "0")?,
+            llm_rerank_doc_prefix: parse(env, "STRATA_LLM_RERANK_DOC_PREFIX", "false")?,
             llm_rerank_screen_deep_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "0")?,
             llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
             llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
@@ -693,9 +868,12 @@ impl Config {
                 self.llm_rerank_screen_docs
             )));
         }
-        if self.llm_rerank_shortlist_docs == 0 || self.llm_rerank_shortlist_docs > 400 {
+        if self.llm_rerank_shortlist_docs == 0
+            || self.llm_rerank_shortlist_docs > crate::search::SCREEN_MAX_DOCS
+        {
             return Err(config_err(format!(
-                "STRATA_LLM_RERANK_SHORTLIST_DOCS must be within [1, 400], got {}",
+                "STRATA_LLM_RERANK_SHORTLIST_DOCS must be within [1, {}], got {}",
+                crate::search::SCREEN_MAX_DOCS,
                 self.llm_rerank_shortlist_docs
             )));
         }
@@ -780,6 +958,22 @@ impl Config {
                 self.llm_rerank_ce_nearest_chunks
             )));
         }
+        if self.llm_rerank_ce_max_chunks > crate::search::CE_MAX_CHUNKS_MAX {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_CE_MAX_CHUNKS must be within [0, {}], got {}",
+                crate::search::CE_MAX_CHUNKS_MAX,
+                self.llm_rerank_ce_max_chunks
+            )));
+        }
+        if self.graph_max_bridge_docs == 0
+            || self.graph_max_bridge_docs > crate::search::GRAPH_MAX_BRIDGE_DOCS
+        {
+            return Err(config_err(format!(
+                "STRATA_GRAPH_MAX_BRIDGE_DOCS must be within [1, {}], got {}",
+                crate::search::GRAPH_MAX_BRIDGE_DOCS,
+                self.graph_max_bridge_docs
+            )));
+        }
         if self.llm_rerank_screen_concurrency == 0 || self.llm_rerank_screen_concurrency > 8 {
             return Err(config_err(format!(
                 "STRATA_LLM_RERANK_SCREEN_CONCURRENCY must be within [1, 8], got {}",
@@ -852,6 +1046,54 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_EXACT_SCAN_MAX_CHUNKS must be within [0, {MAX_EXACT_SCAN_MAX_CHUNKS}], got {}",
                 self.exact_scan_max_chunks
+            )));
+        }
+        if self.ivfflat_probes > crate::db::search::MAX_IVFFLAT_PROBES {
+            return Err(config_err(format!(
+                "STRATA_IVFFLAT_PROBES must be within [0, {}] (0 = off), got {}",
+                crate::db::search::MAX_IVFFLAT_PROBES,
+                self.ivfflat_probes
+            )));
+        }
+        if self.ask_source_match_docs == 0
+            || self.ask_source_match_docs > crate::ask::SOURCE_MATCH_MAX_DOCS
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_SOURCE_MATCH_DOCS must be within [1, {}], got {}",
+                crate::ask::SOURCE_MATCH_MAX_DOCS,
+                self.ask_source_match_docs
+            )));
+        }
+        if self.ask_max_documents > crate::ask::ASK_MAX_DOCUMENTS_MAX {
+            return Err(config_err(format!(
+                "STRATA_ASK_MAX_DOCUMENTS must be within [0, {}], got {}",
+                crate::ask::ASK_MAX_DOCUMENTS_MAX,
+                self.ask_max_documents
+            )));
+        }
+        if !(crate::ask::AGG_MAX_DOCUMENTS_MIN..=crate::ask::AGG_MAX_DOCUMENTS_MAX)
+            .contains(&self.ask_agg_max_documents)
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_AGG_MAX_DOCUMENTS must be within [{}, {}], got {}",
+                crate::ask::AGG_MAX_DOCUMENTS_MIN,
+                crate::ask::AGG_MAX_DOCUMENTS_MAX,
+                self.ask_agg_max_documents
+            )));
+        }
+        if self.ask_agg_step_top_k == 0 || self.ask_agg_step_top_k > crate::ask::AGG_STEP_TOP_K_MAX
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_AGG_STEP_TOP_K must be within [1, {}], got {}",
+                crate::ask::AGG_STEP_TOP_K_MAX,
+                self.ask_agg_step_top_k
+            )));
+        }
+        if !self.ask_agg_score_delta.is_finite() || !(0.0..=1.0).contains(&self.ask_agg_score_delta)
+        {
+            return Err(config_err(format!(
+                "STRATA_ASK_AGG_SCORE_DELTA must be within [0, 1], got {}",
+                self.ask_agg_score_delta
             )));
         }
         if self.ingest_concurrency == 0 {
