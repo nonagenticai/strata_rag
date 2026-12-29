@@ -329,13 +329,22 @@ def test_source_match_helpers_mirror_the_server() -> None:
     ] == ["a"]
 
 
-def test_included_chunks_keeps_ranked_then_fills_in_ord_order() -> None:
-    chunks = tuple(Chunk(i, "x" * 10) for i in range(4))
-    doc = _doc(chunks=chunks, ranked_ords=(2,))
-    # Budget fits the ranked chunk (10) plus 2 more (30 total) but not all 4 (40).
-    kept = snapshot.included_chunks(doc, 30)
-    assert [c.ord for c in kept] == [0, 1, 2]
-    # The ranked chunk always survives, even when it is last.
+def test_included_chunks_uses_one_global_budget_across_documents() -> None:
+    # Both documents share the single global budget, as in the server's expand_document_evidence.
+    chunks_a = tuple(Chunk(i, chr(ord("a") + i) * 10) for i in range(4))
+    chunks_b = tuple(Chunk(i, chr(ord("e") + i) * 10) for i in range(4))
+    doc_a = _doc("dsid_a", chunks=chunks_a, ranked_ords=(0,))
+    doc_b = _doc("dsid_b", chunks=chunks_b, ranked_ords=(0,))
+    # Ranked chunks: 10 + 10 = 20; budget 50 leaves room for 3 more in rank order.
+    # Rank 1 takes all its unranked chunks (30 chars); rank 2 gets none.
+    included = snapshot.included_chunks_for_documents(
+        [doc_a, doc_b], context_max_chars=50
+    )
+    assert [[c.ord for c in chunks] for chunks in included] == [[0, 1, 2, 3], [0]]
+    # The per-document budget trap would have included all four chunks of both documents.
+    assert sum(len(chunks) for chunks in included) == 5
+    # The ranked chunk always survives, even when it is last and the budget is tight.
+    doc = _doc(chunks=tuple(Chunk(i, "x" * 10) for i in range(4)), ranked_ords=(2,))
     kept = snapshot.included_chunks(doc, 10)
     assert [c.ord for c in kept] == [2]
 
@@ -1261,6 +1270,208 @@ def test_replay_rejects_missing_snapshot_row_and_bad_arguments(tmp_path: Path) -
         replay_answer.parse_args(["--out", "o", "--max-docs", "-1"])
     with pytest.raises(SystemExit):
         replay_answer.parse_args(["--out", "o", "--source-match-docs", "0"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--context-max-chars", "-1"])
+    with pytest.raises(SystemExit):
+        replay_answer.parse_args(["--out", "o", "--top-docs", "-1"])
+
+
+def test_replay_parse_args_budget_and_fair_defaults_match_the_server() -> None:
+    args = replay_answer.parse_args(["--out", "o"])
+    assert args.context_max_chars == 160_000
+    assert args.expansion_fair is False
+    assert args.top_docs == 0
+    args = replay_answer.parse_args(
+        ["--out", "o", "--context-max-chars", "5000", "--expansion-fair", "--top-docs", "50"]
+    )
+    assert args.context_max_chars == 5000
+    assert args.expansion_fair is True
+    assert args.top_docs == 50
+
+
+def test_replay_records_budget_mode_and_prompt_truncation(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        chunks=(Chunk(0, "a" * 10), Chunk(1, "b" * 10), Chunk(2, "c" * 10), Chunk(3, "d" * 10)),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+
+    def run(out: Path, *extra: str) -> tuple[dict[str, object], dict[str, object], str]:
+        prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            prompts.append(body["messages"][1]["content"])
+            return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+        with respx.mock(assert_all_called=False) as mock:
+            mock.post(ASK_URL).mock(side_effect=handler)
+            rc = replay_answer.main(
+                [
+                    "--questions",
+                    str(questions),
+                    "--snapshot",
+                    str(snap_path),
+                    "--chat-url",
+                    CHAT_URL,
+                    "--token",
+                    "t",
+                    "--out",
+                    str(out),
+                    "--concurrency",
+                    "1",
+                    *extra,
+                ]
+            )
+        assert rc == 0
+        replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+        meta = json.loads((out / "meta.json").read_text())
+        return replay, meta, prompts[0]
+
+    # Tight cap: ranked 10 + one unranked 10 = 20 of the 40 available chars.
+    replay, meta, prompt = run(tmp_path / "tight", "--context-max-chars", "20")
+    assert replay["context_max_chars"] == 20
+    assert replay["expansion_fair"] is False
+    assert replay["source_chars"] == 20
+    assert replay["source_chars_available"] == 40
+    assert replay["prompt_truncated"] is True
+    assert replay["prompt_over_budget"] is False
+    assert "aaaaaaaaaa" in prompt and "bbbbbbbbbb" in prompt
+    assert "cccccccccc" not in prompt and "dddddddddd" not in prompt
+    assert "partial" not in prompt
+    assert meta["context_max_chars"] == 20
+    assert meta["expansion_fair"] is False
+    assert meta["n_prompt_truncated"] == 1
+    assert meta["n_prompt_over_budget"] == 0
+    assert meta["max_source_chars"] == 20
+    assert meta["max_replayed_prompt_chars"] == replay["prompt_chars"]
+
+    # Roomy cap: every chunk fits, so there is nothing to truncate.
+    replay, meta, prompt = run(tmp_path / "roomy", "--context-max-chars", "1000")
+    assert replay["source_chars"] == 40
+    assert replay["source_chars_available"] == 40
+    assert replay["prompt_truncated"] is False
+    assert "dddddddddd" in prompt
+    assert meta["n_prompt_truncated"] == 0
+
+    # Fair mode on: same tight cap, plus the partial marker in the label.
+    replay, meta, prompt = run(
+        tmp_path / "fair", "--context-max-chars", "20", "--expansion-fair"
+    )
+    assert replay["expansion_fair"] is True
+    assert meta["expansion_fair"] is True
+    assert replay["source_chars"] == 20
+    assert replay["prompt_truncated"] is True
+    assert "partial (2 of 4 passages; not the whole document)" in prompt
+    assert "cccccccccc" not in prompt
+
+
+def test_replay_top_docs_limits_snapshot_rows(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = _three_doc_snapshot(tmp_path)
+    out = tmp_path / "out"
+    prompts_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts_seen.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--top-docs",
+                "2",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "t",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert "Title A" in prompts_seen[0] and "Title B" in prompts_seen[0]
+    assert "Title C" not in prompts_seen[0]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 2
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["top_docs"] == 2
+    assert meta["snapshot"]["top_docs"] == 2
+
+
+def test_replay_expands_before_source_match_reorder_and_cap(tmp_path: Path) -> None:
+    questions = _questions(tmp_path, ["qst_0001"])
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc_a = _doc(
+        "dsid_a",
+        title="Title A",
+        chunks=(Chunk(0, "a" * 10), Chunk(1, "b" * 10), Chunk(2, "c" * 10), Chunk(3, "d" * 10)),
+        ranked_ords=(0,),
+    )
+    doc_b = _doc(
+        "dsid_b",
+        title="Title B",
+        chunks=(Chunk(0, "e" * 10), Chunk(1, "f" * 10), Chunk(2, "g" * 10), Chunk(3, "h" * 10)),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc_a, doc_b))])
+    out = tmp_path / "out"
+    synth_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.SOURCE_MATCH_PROMPT:
+            return httpx.Response(200, json=_chat_response('{"match":[2],"reason":"same"}'))
+        synth_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("Answer [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--context-max-chars",
+                "50",
+                "--source-match",
+                "rank",
+                "--max-docs",
+                "1",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "t",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    prompt = synth_prompts[0]
+    assert "Title B" in prompt and "Title A" not in prompt
+    # Expansion ran on the full retrieval order before source-match moved doc B first and the
+    # cap dropped doc A: doc B keeps only its ranked chunk (doc A took the extra budget).
+    assert "eeeeeeeeee" in prompt
+    assert "ffffffffff" not in prompt
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["n_documents"] == 1
+    assert replay["source_chars"] == 10
+    assert replay["source_chars_available"] == 40
+    assert replay["prompt_truncated"] is True
 # --- deterministic evidence checklist (STRATA_ASK_CHECKLIST) ---------------------------------
 
 
@@ -1583,7 +1794,11 @@ def test_replay_with_checklist_repair_sends_only_uncovered_sentences(
     ("reply", "finish", "status"),
     [
         ("NONE", "stop", 200),
-        ("- The backoff policy starts at 250 ms and doubles after each failure [1].", "length", 200),
+        (
+            "- The backoff policy starts at 250 ms and doubles after each failure [1].",
+            "length",
+            200,
+        ),
         ("bad", "stop", 422),
     ],
 )
