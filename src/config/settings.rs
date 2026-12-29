@@ -279,6 +279,11 @@ pub struct Config {
     /// chunks nearest the original question vector
     /// (`crate::search::ScreenOpts::ce_nearest_chunks`).
     pub llm_rerank_ce_nearest_chunks: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK` (default false): score each screened document's
+    /// cross-encoder passage from the chunk nearest the original question vector instead of the
+    /// representative chunk (`crate::search::ScreenOpts::screen_dense_chunk`). One chunk per
+    /// document either way, so the screen cost is unchanged.
+    pub llm_rerank_screen_dense_chunk: bool,
     /// `STRATA_RERANK_BATCH_CONCURRENCY` (default 8, 1..=64): concurrent rerank provider calls
     /// one search may have in flight (each of at most `search::RERANK_BATCH_SIZE` passages). A
     /// local rerank service serialises concurrent calls and answers 503 under heavy concurrency
@@ -588,6 +593,11 @@ impl Config {
             llm_rerank_final_ce: parse(env, "STRATA_LLM_RERANK_FINAL_CE", "false")?,
             llm_rerank_orig_dense_docs: parse(env, "STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "0")?,
             llm_rerank_ce_nearest_chunks: parse(env, "STRATA_LLM_RERANK_CE_NEAREST_CHUNKS", "0")?,
+            llm_rerank_screen_dense_chunk: parse(
+                env,
+                "STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK",
+                "false",
+            )?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
         };
         cfg.validate()?;
