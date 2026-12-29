@@ -114,7 +114,9 @@ impl StoreView {
 /// `/health` body. Each component is "ok", "down" or "unconfigured" (laya without a licence
 /// token). `embed` / `rerank` / `chat` are the deployment's DEFAULT providers (dev only; a production
 /// deployment has none, so "unconfigured"), never a tenant's registration: `/health` is
-/// unauthenticated. Each is probed with one real call, in the background (see `Engine::health`):
+/// unauthenticated. Each is probed with one real call, in the background, when `Engine::health`
+/// (`/health?probe=true`) runs a probe (a plain `/health` poll reports the cached result, see
+/// `Engine::health_cached`):
 /// "busy" when the call did not answer within the check timeout (probes take no query slot, so: a
 /// slow provider or path), and on "down" `embed_error` / `rerank_error` / `chat_error` carry the error class (`auth`,
 /// `retryable`, `invalid_request`, `invalid_response`, `internal`), never a message, URL or key.
@@ -934,20 +936,18 @@ impl Engine {
         Ok(())
     }
 
-    /// `/health` is unauthenticated, so its report is cached for `STRATA_HEALTH_CACHE_S`, never less
-    /// than `HEALTH_MIN_REPROBE` (also when the setting is 0). A cached "busy" provider is re-probed
-    /// (that provider only) once `HEALTH_MIN_REPROBE` has passed, so it clears soon after the
-    /// provider answers again rather than staying stale for the whole TTL.
+    /// `/health?probe=true`: runs a probe when the cached report is due. The report is cached for
+    /// `STRATA_HEALTH_CACHE_S`, never less than `HEALTH_MIN_REPROBE` (also when the setting is 0).
+    /// A cached "busy" provider is re-probed (that provider only) once `HEALTH_MIN_REPROBE` has
+    /// passed, so it clears soon after the provider answers again rather than staying stale for
+    /// the whole TTL. Plain `/health` polls use [`Engine::health_cached`] and never start a probe.
     ///
     /// Probes never run inside the caller's request: once anything is cached, `/health` answers from
-    /// memory at once and a due probe runs in a spawned task (one at a time, `health_slot`). The
-    /// kubelet probes do not call this: `/ready` checks the database and `/live` only the listener,
-    /// so a 10-20 s kubelet poll never becomes recurring embed/rerank traffic (it would keep an
-    /// idle provider runtime from parking). A caller that waits on a slow upstream (up to
-    /// `HEALTH_CHECK_TIMEOUT` per check) inside the request flapped the pod not-Ready, although
-    /// `/health` always answers 200. Only the very first callers, with nothing cached yet, wait for
-    /// the first probe; it too runs in a task, so a caller that gives up (its own timeout) cannot
-    /// cancel it half-way.
+    /// memory at once and a due probe runs in a spawned task (one at a time, `health_slot`). A
+    /// caller that waits on a slow upstream (up to `HEALTH_CHECK_TIMEOUT` per check) inside the
+    /// request flapped the pod not-Ready, although `/health` always answers 200. Only the very
+    /// first callers, with nothing cached yet, wait for the first probe; it too runs in a task, so
+    /// a caller that gives up (its own timeout) cannot cancel it half-way.
     pub async fn health(self: &Arc<Self>) -> HealthReport {
         let ttl = self.health_ttl();
         loop {
@@ -966,6 +966,31 @@ impl Engine {
             }
             // nothing cached: wait for the running first probe, then read its result
             drop(self.health_slot.acquire().await);
+        }
+    }
+
+    /// Plain `/health`: the cached report when there is one (however old), and otherwise the
+    /// result of one initial probe. A polling caller (kubelet or another service) must not become
+    /// recurring embed/rerank traffic — that keeps an idle provider runtime from parking — so once
+    /// a report exists this answers from memory and issues no provider request.
+    /// [`Engine::health`] (`/health?probe=true`) refreshes it when the cache TTL is due.
+    pub async fn health_cached(self: &Arc<Self>) -> HealthReport {
+        if let Some(c) = self.cached_health() {
+            return c.report;
+        }
+        loop {
+            // nothing cached yet: run the first probe once, then read its result
+            if let Ok(slot) = Arc::clone(&self.health_slot).try_acquire_owned() {
+                let engine = Arc::clone(self);
+                tokio::spawn(async move {
+                    engine.refresh_health().await;
+                    drop(slot);
+                });
+            }
+            drop(self.health_slot.acquire().await);
+            if let Some(c) = self.cached_health() {
+                return c.report;
+            }
         }
     }
 

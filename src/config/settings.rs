@@ -90,8 +90,9 @@ pub struct Config {
     /// Tree `POST /api/eval` scores against (`STRATA_EVAL_TREE`); unset = `tree.json` next to the
     /// questions file, as `strata eval` resolves it.
     pub eval_tree: Option<PathBuf>,
-    /// Seconds a `/health` report is reused (`STRATA_HEALTH_CACHE_S`, default 10; 0 = probe on
-    /// every request). `/health` is unauthenticated and probes laya and the default providers.
+    /// Seconds a probe result is reused by `/health?probe=true` (`STRATA_HEALTH_CACHE_S`, default
+    /// 10; 0 = probe whenever due). A plain `/health` poll answers from the cached report and never
+    /// starts a probe. `/health` is unauthenticated and probes laya and the default providers.
     pub health_cache_s: u64,
     /// `hnsw.ef_search` for the dense searches (`STRATA_HNSW_EF_SEARCH`, default 100, 1..=1000):
     /// candidates per HNSW scan step; higher = better recall, slower scan.

@@ -439,12 +439,14 @@ recurring embed/rerank traffic (it would keep an idle provider runtime, such as 
 on mini2, from parking). The listener binds only after the engine has connected and migrated the
 database, so a 200 also means startup finished.
 
-`/health` is the on-demand component report: 200 with a per-component JSON body (`db`, `embed`,
-`rerank`, `chat`, `laya`; `embed` / `rerank` / `chat` are the dev default providers,
-`unconfigured` in production or without that default — `chat` replaced the old `vllm` component
-and checks `GET {base_url}/models`; a down provider adds `embed_error` / `rerank_error` /
-`chat_error` with its error class), so it reports dependency status, not only that the server is
-up.
+`/health` is the component report: 200 with a per-component JSON body (`db`, `embed`, `rerank`,
+`chat`, `laya`; `embed` / `rerank` / `chat` are the dev default providers, `unconfigured` in
+production or without that default — `chat` replaced the old `vllm` component and checks
+`GET {base_url}/models`; a down provider adds `embed_error` / `rerank_error` / `chat_error` with
+its error class). It answers from the cached report and starts no provider probe on a poll (the
+first call after start runs one initial probe), so a health poll from a kubelet or another service
+cannot keep an idle provider runtime from parking. `GET /health?probe=true` runs a fresh probe
+when `STRATA_HEALTH_CACHE_S` is due, so real dependency checking stays available on demand.
 
 `/ready` is the readiness probe: `200 {"ready":true,"db":"ok"}` when the database answers a bare
 `SELECT 1` within 2 s, `503 {"ready":false,"db":"down"}` otherwise. It deliberately does not run the
