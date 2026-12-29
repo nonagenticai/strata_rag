@@ -726,6 +726,11 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             raw_final = merge_supplement(draft_body, vres.text)
                         elif args.verify == "aggregate":
                             raw_final = merge_aggregate(draft_body, vres.text)
+                            if reply_has_aggregate_correction(vres.text):
+                                # A correction replaces the draft; keep the draft's [n] citations
+                                # the correction does not repeat (mirrors src/ask.rs
+                                # refine_aggregate_answer_with_timeout).
+                                raw_final = preserve_draft_citations(draft_body, raw_final)
                         else:
                             # additive / strict rewrite the draft: keep the draft's [n] citations
                             # the rewrite dropped (mirrors src/ask.rs refine_additive_answer).

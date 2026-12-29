@@ -608,6 +608,73 @@ def test_replay_verify_prompt_file_records_custom_mode(tmp_path: Path) -> None:
     assert meta["verify_mode"] == "custom"
 
 
+def test_replay_with_aggregate_verify_correction_keeps_draft_citations(tmp_path: Path) -> None:
+    path = tmp_path / "questions.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "question_id": "qst_0001",
+                "question_type": "completeness",
+                "source_types": ["slack"],
+                "question": "Across all incident postmortems, which Redwood team was assigned "
+                "the most follow-up action items?",
+                "expected_doc_ids": ["dsid_a"],
+                "gold_answer": "gold",
+                "answer_facts": ["fact"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    calls: list[str] = []
+    draft = "The Platform team has 15 items [1] and 16 follow-ups [2]."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body["messages"][0]["content"])
+        if len(calls) == 1:
+            return httpx.Response(200, json=_chat_response(draft))
+        # The correction replaces the draft and cites only [1].
+        return httpx.Response(200, json=_chat_response("Aggregate: 16 items for Platform [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(path),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                "aggregate",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[1] == prompts.VERIFY_AGGREGATE_PROMPT
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    # The correction replaces the draft and the draft's dropped [2] is re-attached
+    # (mirrors src/ask.rs refine_aggregate_answer_with_timeout).
+    assert answer["answer"] == "Aggregate: 16 items for Platform [1].\n\nAlso cited: [2]"
+    assert answer["document_ids"] == ["dsid_a", "dsid_b"]
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["verify_mode"] == "aggregate"
+    assert replay["aggregate_question"] is True
+
+
 def test_replay_without_verify_records_off(tmp_path: Path) -> None:
     questions = _questions(tmp_path, ["qst_0001"])
     snap_path = tmp_path / "snapshot.jsonl"
