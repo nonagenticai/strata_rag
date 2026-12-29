@@ -888,6 +888,19 @@ async def answer_one(
                 if not args.retrieval_only and isinstance(resp.get("verify"), str)
                 else None
             ),
+            # The deterministic evidence-checklist stage (`AskResponse.checklist` /
+            # `checklist_fired`); None from a server that predates the fields or when off.
+            "checklist": (
+                resp.get("checklist")
+                if not args.retrieval_only and isinstance(resp.get("checklist"), str)
+                else None
+            ),
+            "checklist_fired": (
+                resp.get("checklist_fired")
+                if not args.retrieval_only
+                and isinstance(resp.get("checklist_fired"), bool)
+                else None
+            ),
             "finish_reason": (
                 resp.get("finish_reason")
                 if not args.retrieval_only and isinstance(resp.get("finish_reason"), str)
@@ -1196,6 +1209,7 @@ async def run_async(
             answer_modes_seen: set[str] = set()
             verify_seen: set[str] = set()
             source_match_modes_seen: set[str] = set()
+            checklist_seen: set[str] = set()
 
             async def one(q: Question) -> tuple[dict[str, Any], dict[str, Any]]:
                 async with sem:
@@ -1227,6 +1241,8 @@ async def run_async(
                         and isinstance(row["source_match"].get("mode"), str)
                     ):
                         source_match_modes_seen.add(row["source_match"]["mode"])
+                    if isinstance(row.get("checklist"), str):
+                        checklist_seen.add(row["checklist"])
                 rf.flush()
                 af.flush()
                 done_count = len(resume_ok)
@@ -1247,6 +1263,8 @@ async def run_async(
                             and isinstance(row["source_match"].get("mode"), str)
                         ):
                             source_match_modes_seen.add(row["source_match"]["mode"])
+                        if isinstance(row.get("checklist"), str):
+                            checklist_seen.add(row["checklist"])
                         rf.write(json.dumps(row, ensure_ascii=False) + "\n")
                         af.write(json.dumps(ans, ensure_ascii=False) + "\n")
                         rf.flush()
@@ -1279,6 +1297,8 @@ async def run_async(
                 meta["verify_seen"] = sorted(verify_seen)
             if source_match_modes_seen:
                 meta["source_match_modes_seen"] = sorted(source_match_modes_seen)
+            if checklist_seen:
+                meta["checklist_seen"] = sorted(checklist_seen)
 
             if not args.no_score:
                 summary = score.score_run(

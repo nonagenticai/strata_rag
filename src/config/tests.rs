@@ -758,6 +758,24 @@ fn ask_verify_defaults_off_and_parses() {
 }
 
 #[test]
+fn ask_checklist_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Off);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", "off")])).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Off);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", "quotes")])).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Quotes);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", "repair")])).unwrap();
+    assert_eq!(cfg.ask_checklist, crate::ask::AskChecklist::Repair);
+    for bad in ["maybe", "true", "1"] {
+        assert!(
+            Config::from_map(&map(&[("STRATA_ASK_CHECKLIST", bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn short_answer_extract_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert!(!cfg.short_answer_extract);
