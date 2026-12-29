@@ -46,6 +46,10 @@ pub struct Config {
     /// pool the fill pass fetches) one search may draw (default 50, 1..=`search::MAX_CANDIDATES`).
     /// A wide pool with `max_chunks_per_document: 1` is document-level retrieval: hundreds of
     /// distinct candidate documents are fused, then the best `rerank_candidates` are reranked.
+    /// Under `STRATA_CANDIDATE_MIN_RANK` with the LLM selector or document rerank
+    /// (`max_chunks_per_document > 0`) this budget counts DOCUMENTS, so each document's up-to-3
+    /// sibling chunks no longer divide the pool coverage; the per-list lookup depth is the pool
+    /// clamped to `search::MAX_CANDIDATES`.
     pub candidate_pool: usize,
     /// `STRATA_PROVIDERS_FILE`: the deployment's `providers.toml`.
     pub providers_file: PathBuf,
@@ -219,9 +223,24 @@ pub struct Config {
     /// the rank-major list head (`crate::search::ScreenOpts`). 0 keeps the pre-existing
     /// retrieval-order shortlist unchanged.
     pub llm_rerank_screen_docs: usize,
-    /// `STRATA_LLM_RERANK_SHORTLIST_DOCS` (default 40, 1..=400): how many of the screen's top
-    /// documents enter the LLM selector shortlist when the screen is on.
+    /// `STRATA_LLM_RERANK_SHORTLIST_DOCS` (default 40, 1..=`search::SCREEN_MAX_DOCS`): how many of
+    /// the screen's top documents enter the LLM selector shortlist when the screen is on. With the
+    /// cross-encoder final selection (`STRATA_LLM_RERANK_FINAL_CE`) and a richer final passage
+    /// (`STRATA_LLM_RERANK_CE_NEAREST_CHUNKS` > 0 or `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK`), a
+    /// deployment that screens N documents re-ranks the screen top-N on that passage by setting
+    /// this to at least N: the bench value is `STRATA_LLM_RERANK_SHORTLIST_DOCS` equal to
+    /// `STRATA_LLM_RERANK_SCREEN_DOCS` (or the single-call final selection threshold
+    /// `STRATA_LLM_RERANK_BATCH_DOCS`, whichever is larger — a shortlist wider than the batch size
+    /// is screened in LLM batches first on the non-CE final path).
     pub llm_rerank_shortlist_docs: usize,
+    /// `STRATA_LLM_RERANK_SCREEN_DIRECT` (default false): when the cross-encoder screen and the
+    /// final cross-encoder selection score the same passage (screen dense chunk off, no nearest
+    /// chunks, rich floor off, no LLM screen), skip the duplicate final CE pass and select the
+    /// final documents directly from the screen's full document order (the screen's top documents
+    /// first, then the rank-major head documents the screen did not score). Reuse each screened
+    /// document's screen score in the final CE call for the documents whose final passage is
+    /// byte-identical to the screen passage (`crate::search::ScreenOpts::screen_direct`).
+    pub llm_rerank_screen_direct: bool,
     /// `STRATA_LLM_RERANK_HEAD_DOCS` (default 30, 0..=400): how many rank-major list-head
     /// documents are added to the screened shortlist.
     pub llm_rerank_head_docs: usize,
@@ -278,6 +297,13 @@ pub struct Config {
     /// buried variant-list hits under rank-2,000 documents of the original list and the
     /// best-similarity order placed the gold at 2,400-9,600 on the same rows.
     pub candidate_min_rank: bool,
+    /// `STRATA_CANDIDATE_MIN_RANK_WEIGHTED` (default false): under `STRATA_CANDIDATE_MIN_RANK`,
+    /// rank a chunk/document by `raw_rank / list_weight` (the list weights of
+    /// `expand::dense_weights` and the title/pair/phrase list weights) instead of the raw rank,
+    /// so a high-precision list (original dense weight 25, pair 3.0, title phrase 2.5) keeps
+    /// priority over a wide 512-row title OR list or a 12,000-row lexical list. Off keeps the
+    /// pre-existing raw min-rank order.
+    pub candidate_min_rank_weighted: bool,
     /// `STRATA_LLM_RERANK_FINAL_CE` (default false): rank the final shortlist (screening picks
     /// plus the screen-order head) with the cross-encoder on each document's representative
     /// chunk instead of the final LLM ordering call
@@ -285,7 +311,13 @@ pub struct Config {
     pub llm_rerank_final_ce: bool,
     /// `STRATA_LLM_RERANK_ORIG_DENSE_DOCS` (default 0 = off): how many documents from the head
     /// of the original-question dense list the screen order carries right after the rank-major
-    /// head (`crate::search::ScreenOpts::llm_orig_dense_docs`).
+    /// head (`crate::search::ScreenOpts::llm_orig_dense_docs`). When above 0 the CE screen window
+    /// is widened to at least `head_docs + orig_dense_docs + LLM_RERANK_DENSE_HEAD_DOCS` so a
+    /// configured original-dense head is never silently truncated by
+    /// `STRATA_LLM_RERANK_SCREEN_DOCS`. Bench value: 2,200 covers original-dense document ranks
+    /// beyond the 401-1,600 band that the 1,500-document / 400-orig-dense window missed (32 of
+    /// the 54 zero-recall rows are dense rank <= 1,600, 40 <= 4,000); with 200 rank-major head
+    /// and 100 variant head the screen window becomes 2,500 documents.
     pub llm_rerank_orig_dense_docs: usize,
     /// `STRATA_LLM_RERANK_CE_NEAREST_CHUNKS` (default 0 = off): when above 0 and the final
     /// selection is the cross-encoder (`STRATA_LLM_RERANK_FINAL_CE`), each shortlisted
@@ -392,6 +424,7 @@ impl fmt::Debug for Config {
             .field("ask_continue_truncated", &self.ask_continue_truncated)
             .field("llm_rerank_screen_docs", &self.llm_rerank_screen_docs)
             .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
+            .field("llm_rerank_screen_direct", &self.llm_rerank_screen_direct)
             .field("llm_rerank_head_docs", &self.llm_rerank_head_docs)
             .field("llm_rerank_screen_chars", &self.llm_rerank_screen_chars)
             .field("llm_rerank_full_chars", &self.llm_rerank_full_chars)
@@ -422,6 +455,10 @@ impl fmt::Debug for Config {
                 &self.llm_rerank_screen_concurrency,
             )
             .field("candidate_min_rank", &self.candidate_min_rank)
+            .field(
+                "candidate_min_rank_weighted",
+                &self.candidate_min_rank_weighted,
+            )
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -578,6 +615,7 @@ impl Config {
                 "STRATA_LLM_RERANK_SHORTLIST_DOCS",
                 &crate::search::SCREEN_DEFAULT_SHORTLIST_DOCS.to_string(),
             )?,
+            llm_rerank_screen_direct: parse(env, "STRATA_LLM_RERANK_SCREEN_DIRECT", "false")?,
             llm_rerank_head_docs: parse(
                 env,
                 "STRATA_LLM_RERANK_HEAD_DOCS",
@@ -624,6 +662,7 @@ impl Config {
             llm_rerank_skip_final: parse(env, "STRATA_LLM_RERANK_SKIP_FINAL", "false")?,
             llm_rerank_final_head_docs: parse(env, "STRATA_LLM_RERANK_FINAL_HEAD_DOCS", "0")?,
             candidate_min_rank: parse(env, "STRATA_CANDIDATE_MIN_RANK", "false")?,
+            candidate_min_rank_weighted: parse(env, "STRATA_CANDIDATE_MIN_RANK_WEIGHTED", "false")?,
             llm_rerank_screen_concurrency: parse(env, "STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "1")?,
             llm_rerank_final_ce: parse(env, "STRATA_LLM_RERANK_FINAL_CE", "false")?,
             llm_rerank_orig_dense_docs: parse(env, "STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "0")?,
@@ -709,9 +748,12 @@ impl Config {
                 self.llm_rerank_screen_docs
             )));
         }
-        if self.llm_rerank_shortlist_docs == 0 || self.llm_rerank_shortlist_docs > 400 {
+        if self.llm_rerank_shortlist_docs == 0
+            || self.llm_rerank_shortlist_docs > crate::search::SCREEN_MAX_DOCS
+        {
             return Err(config_err(format!(
-                "STRATA_LLM_RERANK_SHORTLIST_DOCS must be within [1, 400], got {}",
+                "STRATA_LLM_RERANK_SHORTLIST_DOCS must be within [1, {}], got {}",
+                crate::search::SCREEN_MAX_DOCS,
                 self.llm_rerank_shortlist_docs
             )));
         }

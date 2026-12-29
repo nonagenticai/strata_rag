@@ -815,6 +815,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_head_docs, 30);
     assert_eq!(cfg.llm_rerank_screen_chars, 240);
     assert_eq!(cfg.llm_rerank_full_chars, 0);
+    let cfg = Config::from_map(&map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "1500")])).unwrap();
+    assert_eq!(cfg.llm_rerank_shortlist_docs, 1500);
     let cfg = Config::from_map(&map(&[("STRATA_LLM_RERANK_FULL_CHARS", "1500")])).unwrap();
     assert_eq!(cfg.llm_rerank_full_chars, 1500);
     let cfg = Config::from_map(&HashMap::new()).unwrap();
@@ -855,6 +857,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_screen_deep_docs, 0);
     assert_eq!(cfg.llm_rerank_screen_deep_keep, 0);
     assert_eq!(cfg.llm_rerank_screen_deep_chars, 200);
+    assert!(!cfg.llm_rerank_screen_direct);
+    assert!(!cfg.candidate_min_rank_weighted);
     let cfg = Config::from_map(&map(&[
         ("STRATA_LLM_RERANK_BATCH_DOCS", "200"),
         ("STRATA_LLM_RERANK_SCREEN_PICK", "30"),
@@ -866,6 +870,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         ("STRATA_LLM_RERANK_SKIP_FINAL", "true"),
         ("STRATA_LLM_RERANK_FINAL_HEAD_DOCS", "400"),
         ("STRATA_CANDIDATE_MIN_RANK", "true"),
+        ("STRATA_CANDIDATE_MIN_RANK_WEIGHTED", "true"),
+        ("STRATA_LLM_RERANK_SCREEN_DIRECT", "true"),
         ("STRATA_LLM_RERANK_SCREEN_CONCURRENCY", "3"),
         ("STRATA_LLM_RERANK_FINAL_CE", "true"),
         ("STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "400"),
@@ -887,6 +893,8 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert!(cfg.llm_rerank_skip_final);
     assert_eq!(cfg.llm_rerank_final_head_docs, 400);
     assert!(cfg.candidate_min_rank);
+    assert!(cfg.candidate_min_rank_weighted);
+    assert!(cfg.llm_rerank_screen_direct);
     assert_eq!(cfg.llm_rerank_screen_concurrency, 3);
     assert!(cfg.llm_rerank_final_ce);
     assert_eq!(cfg.llm_rerank_orig_dense_docs, 400);
@@ -905,7 +913,7 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         map(&[("STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "4001")]),
         map(&[("STRATA_LLM_RERANK_CE_NEAREST_CHUNKS", "9")]),
         map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "0")]),
-        map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "401")]),
+        map(&[("STRATA_LLM_RERANK_SHORTLIST_DOCS", "4001")]),
         map(&[("STRATA_LLM_RERANK_HEAD_DOCS", "401")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "39")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_CHARS", "1001")]),
