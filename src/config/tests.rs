@@ -830,6 +830,7 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_orig_dense_docs, 0);
     assert_eq!(cfg.llm_rerank_ce_nearest_chunks, 0);
     assert!(!cfg.llm_rerank_screen_dense_chunk);
+    assert!(!cfg.llm_rerank_ce_rich_floor);
     assert_eq!(cfg.llm_rerank_screen_deep_docs, 0);
     assert_eq!(cfg.llm_rerank_screen_deep_keep, 0);
     assert_eq!(cfg.llm_rerank_screen_deep_chars, 200);
@@ -849,6 +850,7 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         ("STRATA_LLM_RERANK_ORIG_DENSE_DOCS", "400"),
         ("STRATA_LLM_RERANK_CE_NEAREST_CHUNKS", "2"),
         ("STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK", "true"),
+        ("STRATA_LLM_RERANK_CE_RICH_FLOOR", "true"),
         ("STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "3000"),
         ("STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "40"),
         ("STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "240"),
@@ -869,6 +871,7 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_orig_dense_docs, 400);
     assert_eq!(cfg.llm_rerank_ce_nearest_chunks, 2);
     assert!(cfg.llm_rerank_screen_dense_chunk);
+    assert!(cfg.llm_rerank_ce_rich_floor);
     assert_eq!(cfg.llm_rerank_screen_deep_docs, 3000);
     assert_eq!(cfg.llm_rerank_screen_deep_keep, 40);
     assert_eq!(cfg.llm_rerank_screen_deep_chars, 240);

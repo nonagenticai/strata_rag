@@ -1182,6 +1182,7 @@ impl Engine {
                     llm_orig_dense_docs: self.cfg.llm_rerank_orig_dense_docs,
                     ce_nearest_chunks: self.cfg.llm_rerank_ce_nearest_chunks,
                     screen_dense_chunk: self.cfg.llm_rerank_screen_dense_chunk,
+                    ce_rich_floor: self.cfg.llm_rerank_ce_rich_floor,
                     screen_deep_docs: self.cfg.llm_rerank_screen_deep_docs,
                     screen_deep_keep: self.cfg.llm_rerank_screen_deep_keep,
                     screen_deep_chars: self.cfg.llm_rerank_screen_deep_chars,

@@ -321,22 +321,32 @@ pub struct ScreenOpts {
     /// selection is the cross-encoder (`llm_final_ce`), each shortlisted document's CE passage
     /// carries its representative chunk plus up to this many chunks nearest the original
     /// question vector (fetched for the shortlist only). Measured on the v11 zero-recall
-    /// EnterpriseRAG-Bench rows: the representative chunk (most question terms) misses the
-    /// answering chunk for several documents (qst_0043 rep CE 0.056 vs dense-nearest 0.748;
-    /// qst_0091 0.593 vs 0.970; qst_0058 0.458 vs 0.974; qst_0110 0.441 vs 0.750), and the
-    /// representative chunk plus the two dense-nearest chunks lifts the gold document's CE
-    /// score to 0.63-0.99 for 8 of the 10 zero-recall rows the CE screen had missed.
+    /// EnterpriseRAG-Bench rows: the representative chunk (most question terms) can be the wrong
+    /// chunk — the chunk nearest the question vector scored 0.748 vs 0.056 for the representative
+    /// chunk on qst_0043 and 0.970 vs 0.593 on qst_0091 — while on qst_0058 and qst_0110 the
+    /// nearest chunk IS the representative chunk. Appending the nearest chunks is not a monotone
+    /// gain: on qst_0185 the rich passage scored 0.318 against 0.519 for the representative chunk
+    /// alone, and qst_0178 scored 0.0048 on every chunk (`ce_rich_floor` guards against this).
     pub ce_nearest_chunks: usize,
     /// `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK` (default false): score each screened document's
     /// cross-encoder passage from the chunk nearest the original question vector instead of the
-    /// representative chunk (the candidate chunk with the most distinct question terms). The
-    /// representative chunk is the wrong chunk for several documents the screen misses: on the
-    /// v11 zero-recall EnterpriseRAG-Bench rows the same gold document scores 0.056 vs 0.748
-    /// (qst_0043), 0.458 vs 0.974 (qst_0058), 0.593 vs 0.970 (qst_0091) and 0.441 vs 0.750
-    /// (qst_0110) with the representative chunk vs the dense-nearest chunk. The screen reads one
-    /// chunk per document either way, so the cost is unchanged; the representative chunk remains
-    /// the fallback when the fetch fails or returns nothing.
+    /// representative chunk (the candidate chunk with the most distinct question terms). On the
+    /// v11 zero-recall EnterpriseRAG-Bench rows the representative chunk is the wrong chunk for
+    /// some documents the screen misses: the same gold document scores 0.056 vs 0.748 (qst_0043)
+    /// and 0.593 vs 0.970 (qst_0091) with the representative chunk vs the dense-nearest chunk
+    /// (on qst_0058 and qst_0110 the nearest chunk is the representative chunk itself). The
+    /// screen reads one chunk per document either way, but the token count differs and the fetch
+    /// adds one SQL query over the screened ids; the representative chunk remains the fallback
+    /// when the fetch fails or returns nothing.
     pub screen_dense_chunk: bool,
+    /// `STRATA_LLM_RERANK_CE_RICH_FLOOR` (default false): when the final cross-encoder selection
+    /// runs with a rich passage (`ce_nearest_chunks > 0`), a document's score is the higher of
+    /// its rich-passage score and its representative-chunk-only score. Appending nearest chunks
+    /// can lower the score of a document whose representative chunk already answers (measured on
+    /// the v11 zero-recall rows: qst_0185 0.318 rich vs 0.519 representative-chunk-only).
+    /// Cost-aware: only the top `2 * max_pick` documents of the rich ranking are re-scored (the
+    /// cut is at `max_pick`), so the extra work is bounded by the final list size.
+    pub ce_rich_floor: bool,
     /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
     /// order immediately beyond the CE screen window (`docs`) and pre-screened with a short
     /// passage (title + the first `screen_deep_chars` characters of the document's screen
@@ -380,6 +390,7 @@ impl ScreenOpts {
         llm_orig_dense_docs: 0,
         ce_nearest_chunks: 0,
         screen_dense_chunk: false,
+        ce_rich_floor: false,
         screen_deep_docs: 0,
         screen_deep_keep: 0,
         screen_deep_chars: 0,
@@ -1267,12 +1278,12 @@ pub async fn search_groups_ef_with_pool(
             // union of the screen's top documents and the rank-major list head.
             // The screen order runs to the wider of the CE screen and the LLM screen: the
             // listwise LLM screen (`STRATA_LLM_RERANK_LLM_SCREEN_DOCS`) reads the same order,
-            // and its picks join the shortlist beside the CE screen's top documents. Measured
-            // on the v11 zero-recall EnterpriseRAG-Bench rows the two screens recover
-            // complementary rows (CE screen 8/18, LLM screen 7-8/14 on the common rows, the
-            // union 12/14), so a deployment that wants both sets both knobs. The deep-band
-            // short-passage screen (`STRATA_LLM_RERANK_SCREEN_DEEP_DOCS`) reads the order right
-            // after the CE screen window, so the order must reach that far.
+            // and its picks join the shortlist beside the CE screen's top documents. On the 18
+            // baseline zero-recall rows the v12 LLM-screen trace (3500 documents) recovered
+            // 10/18 and the union replay recovered 11/18 (`v12_funnel.json`), so a deployment
+            // that wants both sets both knobs. The deep-band short-passage screen
+            // (`STRATA_LLM_RERANK_SCREEN_DEEP_DOCS`) reads the order right after the CE screen
+            // window, so the order must reach that far.
             let order_limit = screen
                 .docs
                 .max(screen.llm_docs)
@@ -1301,8 +1312,12 @@ pub async fn search_groups_ef_with_pool(
             }
             // `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK`: the screen passage is the chunk nearest the
             // original question vector instead of the representative chunk (the candidate chunk
-            // with the most question terms). One chunk per document either way, so the screen
-            // cost is unchanged; the representative chunk is the fallback.
+            // with the most question terms). One chunk per document either way, but the token
+            // count differs and the fetch adds one SQL query over the screened ids; the
+            // representative chunk is the fallback. The fetch is scoped by `owners` (tenant)
+            // and `ids` is a subset of the request-filtered candidate documents, so the request
+            // filter (source_ids / metadata) is honoured transitively — `fetch_document_chunks_by_similarity`
+            // takes no `ChunkFilter` and none is needed for these ids.
             let nearest: HashMap<Uuid, String> = if screen.screen_dense_chunk {
                 match groups.iter().find_map(|g| g.q_vecs.first()) {
                     Some(v) => match crate::db::search::fetch_document_chunks_by_similarity(
@@ -1383,15 +1398,42 @@ pub async fn search_groups_ef_with_pool(
                     Vec::new()
                 }
             };
+            // The rank-major list head and the LLM screen picks are computed whether or not the
+            // CE screen succeeded: a failed or empty CE screen must not disable the LLM screen
+            // when the deployment enables it (`STRATA_LLM_RERANK_LLM_SCREEN_DOCS`).
+            let head = rank_major_head_docs(&candidates, &selector_lists, screen.head_docs);
+            let llm_picks: Vec<Uuid> = if screen.llm_docs > 0 {
+                let mut pairs: Vec<(Uuid, String)> = Vec::new();
+                for doc_id in candidate_docs.iter().take(screen.llm_docs) {
+                    let Some(chunks) = by_doc.get(doc_id) else {
+                        continue;
+                    };
+                    let best = chunks[0];
+                    let title = selector_title(best.chunk.title.as_deref(), title_chars);
+                    let body = evidence_snippet_terms(&best.chunk.text, &terms, screen_chars);
+                    let excerpt = if title.is_empty() {
+                        body
+                    } else {
+                        format!("{title}\n{body}")
+                    };
+                    pairs.push((*doc_id, excerpt));
+                }
+                llm_screen_picks(inf, q_text, &pairs, screen).await
+            } else {
+                Vec::new()
+            };
             if screened.is_empty() {
-                selector_doc_order(
+                // CE screen failed or returned nothing: the retrieval-order shortlist, with the
+                // LLM screen picks (when enabled) merged in front of it.
+                let fallback = selector_doc_order(
                     &candidates,
                     LLM_RERANK_DOCS,
                     LLM_RERANK_HEAD_DOCS,
                     &selector_lists,
                     selector_dense_list_count,
                     LLM_RERANK_DENSE_HEAD_DOCS,
-                )
+                );
+                llm_fallback_shortlist(&llm_picks, &fallback, LLM_RERANK_DOCS)
             } else {
                 tracing::debug!(
                     target: "strata::selector",
@@ -1401,31 +1443,11 @@ pub async fn search_groups_ef_with_pool(
                     "cross-encoder screen"
                 );
                 screened_order = screened.clone();
-                // Union: the screen's top `shortlist_docs`, the LLM screen picks (when the LLM
-                // screen is enabled beside the CE screen), then the rank-major list head
-                // (documents whose excerpt may be uninformative but which sit at the head of a
-                // retrieval list). The final CE selection ranks the whole union.
-                let head = rank_major_head_docs(&candidates, &selector_lists, screen.head_docs);
-                let llm_picks: Vec<Uuid> = if screen.llm_docs > 0 {
-                    let mut pairs: Vec<(Uuid, String)> = Vec::new();
-                    for doc_id in candidate_docs.iter().take(screen.llm_docs) {
-                        let Some(chunks) = by_doc.get(doc_id) else {
-                            continue;
-                        };
-                        let best = chunks[0];
-                        let title = selector_title(best.chunk.title.as_deref(), title_chars);
-                        let body = evidence_snippet_terms(&best.chunk.text, &terms, screen_chars);
-                        let excerpt = if title.is_empty() {
-                            body
-                        } else {
-                            format!("{title}\n{body}")
-                        };
-                        pairs.push((*doc_id, excerpt));
-                    }
-                    llm_screen_picks(inf, q_text, &pairs, screen).await
-                } else {
-                    Vec::new()
-                };
+                // Union: the screen's top `shortlist_docs`, the deep-band picks, the LLM screen
+                // picks (when the LLM screen is enabled beside the CE screen), then the
+                // rank-major list head (documents whose excerpt may be uninformative but which
+                // sit at the head of a retrieval list), deduplicated in that order and capped
+                // like `screened_shortlist`. The final CE selection ranks the whole union.
                 // `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS`: a short-passage stage-1 screen over the
                 // documents just beyond the CE screen window. The band is scored with a short
                 // passage (title + the first `screen_deep_chars` characters of the document's
@@ -1508,21 +1530,15 @@ pub async fn search_groups_ef_with_pool(
                         LLM_RERANK_DOCS,
                     )
                 } else {
-                    let mut order: Vec<Uuid> = Vec::with_capacity(
-                        screen.shortlist_docs + head.len() + llm_picks.len() + deep_picks.len(),
-                    );
-                    let mut seen: HashSet<Uuid> = HashSet::new();
-                    for doc_id in screened_order.iter().take(screen.shortlist_docs) {
-                        if seen.insert(*doc_id) {
-                            order.push(*doc_id);
-                        }
-                    }
-                    for doc_id in llm_picks.iter().chain(deep_picks.iter()).chain(head.iter()) {
-                        if seen.insert(*doc_id) {
-                            order.push(*doc_id);
-                        }
-                    }
-                    order
+                    union_shortlist(
+                        &screened_order,
+                        &llm_picks,
+                        &deep_picks,
+                        &head,
+                        screen.shortlist_docs,
+                        screen.head_docs,
+                        LLM_RERANK_DOCS,
+                    )
                 }
             }
         } else {
@@ -2090,6 +2106,62 @@ fn screened_shortlist(
     order
 }
 
+/// The shortlist when the deep-band picks or the LLM screen picks join the CE screen's top
+/// documents: the screen's top `shortlist_docs`, then the deep-band picks, the LLM screen picks
+/// and the rank-major head, deduplicated in that order and capped the way [`screened_shortlist`]
+/// caps: `shortlist_docs + head_docs` clamped to `[shortlist_docs, limit]`.
+#[allow(clippy::too_many_arguments)]
+fn union_shortlist(
+    screened: &[Uuid],
+    llm_picks: &[Uuid],
+    deep_picks: &[Uuid],
+    head: &[Uuid],
+    shortlist_docs: usize,
+    head_docs: usize,
+    limit: usize,
+) -> Vec<Uuid> {
+    let cap = shortlist_docs
+        .saturating_add(head_docs)
+        .clamp(shortlist_docs, limit);
+    let mut order: Vec<Uuid> = Vec::with_capacity(cap);
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for doc_id in screened.iter().take(shortlist_docs) {
+        if seen.insert(*doc_id) {
+            order.push(*doc_id);
+        }
+    }
+    for doc_id in deep_picks.iter().chain(llm_picks.iter()).chain(head.iter()) {
+        if order.len() >= cap {
+            break;
+        }
+        if seen.insert(*doc_id) {
+            order.push(*doc_id);
+        }
+    }
+    order.truncate(cap);
+    order
+}
+
+/// The shortlist when the CE screen failed or returned nothing: the retrieval-order fallback
+/// list, with the LLM screen picks (when the LLM screen is enabled) merged in front of it and
+/// deduplicated, capped at `limit`.
+fn llm_fallback_shortlist(picks: &[Uuid], fallback: &[Uuid], limit: usize) -> Vec<Uuid> {
+    if picks.is_empty() {
+        return fallback.to_vec();
+    }
+    let mut order: Vec<Uuid> = Vec::with_capacity(limit.min(picks.len() + fallback.len()));
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for doc_id in picks.iter().chain(fallback.iter()) {
+        if order.len() >= limit {
+            break;
+        }
+        if seen.insert(*doc_id) {
+            order.push(*doc_id);
+        }
+    }
+    order
+}
+
 fn rank_major_head_docs(
     candidates: &[ScoredChunk],
     lists: &[Vec<Uuid>],
@@ -2340,10 +2412,37 @@ fn evidence_snippet_terms(text: &str, terms: &HashSet<String>, max_chars: usize)
     out
 }
 
+/// The passage of one document in the cross-encoder final selection: its representative-chunk
+/// passage (`ce`), followed by the question-nearest chunks (`extra`) when the document has any.
+fn ce_final_passage(ce: &str, extra: Option<&str>) -> String {
+    match extra {
+        Some(more) if !more.is_empty() => format!("{ce}\n{more}"),
+        _ => ce.to_string(),
+    }
+}
+
+/// The deduplicated question-nearest chunks of one shortlisted document for the cross-encoder
+/// final selection: blank texts, texts already the tail of the representative passage (`rep_ce`)
+/// and repeats are skipped; the kept texts are joined with a newline (empty when none remain).
+fn nearest_texts_joined(rep_ce: &str, texts: &[String]) -> String {
+    let mut extra: Vec<&str> = Vec::new();
+    for t in texts {
+        let t = t.as_str();
+        if t.trim().is_empty() || rep_ce.ends_with(t) || extra.iter().any(|e| *e == t) {
+            continue;
+        }
+        extra.push(t);
+    }
+    extra.join("\n")
+}
+
 /// Cross-encoder ranking of a document shortlist (`STRATA_LLM_RERANK_FINAL_CE`): score each
-/// document's representative chunk passage (`LlmCandidate::ce`: title + full chunk text) against
+/// document's representative chunk passage (`LlmCandidate::ce`: title + full chunk text), plus
+/// the question-nearest chunks (`extra`, `ScreenOpts::ce_nearest_chunks`) when present, against
 /// the question with the rerank provider and return the `max_pick` best document ids, best first.
-/// A mismatched score count is an error (the caller falls back to the LLM ordering call).
+/// With `rich_floor` (`STRATA_LLM_RERANK_CE_RICH_FLOOR`) the top `2 * max_pick` documents are
+/// also scored on the representative-chunk passage alone and keep the higher score. A mismatched
+/// score count is an error (the caller falls back to the LLM ordering call).
 async fn ce_rank_docs(
     inf: &InferenceHandle,
     question: &str,
@@ -2352,28 +2451,58 @@ async fn ce_rank_docs(
     max_pick: usize,
     rerank_concurrency: usize,
     extra: &HashMap<Uuid, String>,
+    rich_floor: bool,
 ) -> Result<Vec<Uuid>> {
     let mut kept: Vec<Uuid> = Vec::with_capacity(ids.len());
     let mut passages: Vec<String> = Vec::with_capacity(ids.len());
+    let mut rep_passages: Vec<String> = Vec::with_capacity(ids.len());
     for id in ids {
         if let Some(d) = docs.iter().find(|d| d.doc_id == *id) {
             kept.push(*id);
-            match extra.get(id) {
-                Some(more) if !more.is_empty() => passages.push(format!("{}\n{more}", d.ce)),
-                _ => passages.push(d.ce.clone()),
-            }
+            rep_passages.push(d.ce.clone());
+            passages.push(ce_final_passage(&d.ce, extra.get(id).map(String::as_str)));
         }
     }
     if passages.is_empty() {
         return Ok(Vec::new());
     }
-    let scores = rerank_batched(inf, question, &passages, rerank_concurrency).await?;
+    let mut scores = rerank_batched(inf, question, &passages, rerank_concurrency).await?;
     if scores.len() != passages.len() {
         return Err(StrataError::Model(format!(
             "cross-encoder final selection returned {} scores for {} passages",
             scores.len(),
             passages.len()
         )));
+    }
+    if rich_floor && !extra.is_empty() {
+        // `STRATA_LLM_RERANK_CE_RICH_FLOOR`: re-score the top `2 * max_pick` documents of the
+        // rich ranking on the representative-chunk passage alone and keep the higher score, so
+        // an appended nearest chunk cannot lower a document whose representative chunk answers.
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then_with(|| a.cmp(b)));
+        let band: Vec<usize> = order
+            .into_iter()
+            .take(max_pick.max(1).saturating_mul(2))
+            .collect();
+        let rep_batch: Vec<String> = band.iter().map(|i| rep_passages[*i].clone()).collect();
+        match rerank_batched(inf, question, &rep_batch, rerank_concurrency).await {
+            Ok(rep_scores) if rep_scores.len() == band.len() => {
+                for (pos, i) in band.iter().enumerate() {
+                    if rep_scores[pos] > scores[*i] {
+                        scores[*i] = rep_scores[pos];
+                    }
+                }
+            }
+            Ok(rep_scores) => tracing::warn!(
+                got = rep_scores.len(),
+                want = band.len(),
+                "cross-encoder rich-floor re-score returned a mismatched score count; keeping the rich scores"
+            ),
+            Err(err) => tracing::warn!(
+                error = %err,
+                "cross-encoder rich-floor re-score failed; keeping the rich scores"
+            ),
+        }
     }
     let mut ranked: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2404,7 +2533,9 @@ async fn ce_rank_docs(
 /// The chunks of each shortlisted document nearest the original question vector, joined per
 /// document, for the cross-encoder final selection (`ScreenOpts::ce_nearest_chunks`). The
 /// representative chunk is already in the passage (`LlmCandidate::ce`), so a fetched chunk whose
-/// text is that passage's tail is skipped.
+/// text is that passage's tail is skipped. Like the screen nearest-chunk fetch, the query is
+/// scoped by `owners` (tenant) and `ids` is a subset of the request-filtered candidates, so the
+/// request filter is honoured transitively.
 async fn ce_nearest_text(
     pool: &sqlx::PgPool,
     owners: Owners,
@@ -2441,15 +2572,9 @@ async fn ce_nearest_text(
             .find(|d| d.doc_id == doc_id)
             .map(|d| d.ce.clone())
             .unwrap_or_default();
-        let mut extra: Vec<String> = Vec::new();
-        for t in texts {
-            if t.trim().is_empty() || rep_ce.ends_with(&t) || extra.iter().any(|e| e == &t) {
-                continue;
-            }
-            extra.push(t);
-        }
-        if !extra.is_empty() {
-            out.insert(doc_id, extra.join("\n"));
+        let joined = nearest_texts_joined(&rep_ce, &texts);
+        if !joined.is_empty() {
+            out.insert(doc_id, joined);
         }
     }
     out
@@ -2488,7 +2613,7 @@ async fn llm_screen_picks(
     } else {
         screen.llm_screen_concurrency
     };
-    let batches: Vec<Vec<(Uuid, String)>> = pairs.chunks(batch_docs).map(|b| b.to_vec()).collect();
+    let batches = screen_batches(pairs, batch_docs);
     let screen_prompt = llm_screen_prompt(screen_pick);
     let mut picked: Vec<Uuid> = Vec::new();
     for wave in batches.chunks(screen_concurrency) {
@@ -2505,13 +2630,7 @@ async fn llm_screen_picks(
         .await;
         for result in results {
             match result {
-                Ok(ids) => {
-                    for id in ids {
-                        if !picked.contains(&id) {
-                            picked.push(id);
-                        }
-                    }
-                }
+                Ok(ids) => merge_picks(&mut picked, &ids),
                 Err(err) => {
                     tracing::warn!(error = %err, "llm rerank screening batch failed; skipping it")
                 }
@@ -2519,6 +2638,25 @@ async fn llm_screen_picks(
         }
     }
     picked
+}
+
+/// The LLM screening batches: the `(doc_id, excerpt)` pairs split into chunks of `batch_docs`
+/// (empty when `batch_docs` is 0).
+fn screen_batches(pairs: &[(Uuid, String)], batch_docs: usize) -> Vec<&[(Uuid, String)]> {
+    if batch_docs == 0 {
+        return Vec::new();
+    }
+    pairs.chunks(batch_docs).collect()
+}
+
+/// Appends the ids not already picked (order preserved): the union of the LLM screen batches'
+/// picks, deduplicated.
+fn merge_picks(picked: &mut Vec<Uuid>, ids: &[Uuid]) {
+    for id in ids {
+        if !picked.contains(id) {
+            picked.push(*id);
+        }
+    }
 }
 
 /// Select and order documents with the chat model. Short lists get one ordering call; a longer
@@ -2568,6 +2706,7 @@ async fn llm_select_shortlist(
                 max_pick,
                 rerank_concurrency,
                 &extra,
+                screen.ce_rich_floor,
             )
             .await
             {
@@ -2609,6 +2748,7 @@ async fn llm_select_shortlist(
             max_pick,
             rerank_concurrency,
             &extra,
+            screen.ce_rich_floor,
         )
         .await
         {
@@ -4386,6 +4526,107 @@ mod llm_snippet_tests {
         assert_eq!(
             screened_shortlist(&screened, &head, 2, 2, 3),
             vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(4)]
+        );
+    }
+
+    #[test]
+    fn union_shortlist_orders_screen_deep_llm_head_and_caps() {
+        let screened = vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(1)];
+        let deep = vec![Uuid::from_u128(2), Uuid::from_u128(9)];
+        let llm = vec![Uuid::from_u128(4), Uuid::from_u128(3), Uuid::from_u128(5)];
+        let head = vec![Uuid::from_u128(5), Uuid::from_u128(6)];
+        // Order: screened top, deep picks, LLM picks, head; duplicates dropped.
+        assert_eq!(
+            union_shortlist(&screened, &llm, &deep, &head, 2, 4, 400),
+            vec![
+                Uuid::from_u128(3),
+                Uuid::from_u128(2),
+                Uuid::from_u128(9),
+                Uuid::from_u128(4),
+                Uuid::from_u128(5),
+                Uuid::from_u128(6)
+            ]
+        );
+        // Cap = shortlist_docs + head_docs clamped to [shortlist_docs, limit].
+        assert_eq!(
+            union_shortlist(&screened, &llm, &deep, &head, 2, 2, 400),
+            vec![
+                Uuid::from_u128(3),
+                Uuid::from_u128(2),
+                Uuid::from_u128(9),
+                Uuid::from_u128(4)
+            ]
+        );
+        assert_eq!(
+            union_shortlist(&screened, &llm, &deep, &head, 2, 2, 3),
+            vec![Uuid::from_u128(3), Uuid::from_u128(2), Uuid::from_u128(9)]
+        );
+        // With no picks it matches screened_shortlist.
+        assert_eq!(
+            union_shortlist(&screened, &[], &[], &head, 2, 2, 400),
+            screened_shortlist(&screened, &head, 2, 2, 400)
+        );
+    }
+
+    #[test]
+    fn llm_fallback_shortlist_puts_picks_first_then_the_fallback() {
+        let picks = vec![Uuid::from_u128(4), Uuid::from_u128(3)];
+        let fallback = vec![Uuid::from_u128(1), Uuid::from_u128(3), Uuid::from_u128(2)];
+        assert_eq!(
+            llm_fallback_shortlist(&picks, &fallback, 400),
+            vec![
+                Uuid::from_u128(4),
+                Uuid::from_u128(3),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2)
+            ]
+        );
+        // No picks: the fallback is returned unchanged.
+        assert_eq!(llm_fallback_shortlist(&[], &fallback, 2), fallback);
+        // Capped at the limit.
+        assert_eq!(
+            llm_fallback_shortlist(&picks, &fallback, 2),
+            vec![Uuid::from_u128(4), Uuid::from_u128(3)]
+        );
+    }
+
+    #[test]
+    fn screen_batches_splits_pairs_into_batches_and_merge_picks_dedups() {
+        let pairs: Vec<(Uuid, String)> = (1u128..=5).map(|n| (id(n), format!("doc {n}"))).collect();
+        let batches = screen_batches(&pairs, 2);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[2].len(), 1);
+        assert_eq!(batches[0][0].0, id(1));
+        assert!(screen_batches(&pairs, 0).is_empty());
+
+        let mut picked: Vec<Uuid> = vec![id(4), id(3)];
+        merge_picks(&mut picked, &[id(3), id(1), id(4), id(2), id(2)]);
+        assert_eq!(picked, vec![id(4), id(3), id(1), id(2)]);
+    }
+
+    #[test]
+    fn ce_final_passage_appends_the_nearest_chunks_only_when_present() {
+        assert_eq!(ce_final_passage("rep", Some("near")), "rep\nnear");
+        assert_eq!(ce_final_passage("rep", Some("")), "rep");
+        assert_eq!(ce_final_passage("rep", None), "rep");
+    }
+
+    #[test]
+    fn nearest_texts_joined_skips_blank_tail_and_duplicate_chunks() {
+        let texts = vec![
+            "other".to_string(),
+            "   ".to_string(),
+            "tail".to_string(),
+            "other".to_string(),
+            "last".to_string(),
+        ];
+        // "tail" is the tail of the representative passage; blank and repeated texts are skipped.
+        assert_eq!(nearest_texts_joined("title\ntail", &texts), "other\nlast");
+        assert_eq!(nearest_texts_joined("title\ntail", &[]), "");
+        assert_eq!(
+            nearest_texts_joined("rep", &["   ".to_string(), "tail".to_string()]),
+            "tail"
         );
     }
 
