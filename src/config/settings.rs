@@ -105,6 +105,14 @@ pub struct Config {
     /// default 5000, at most 1000000; 0 = always HNSW). A leaf over the threshold uses HNSW. See
     /// `db::search::exact_buckets`.
     pub exact_scan_max_chunks: u64,
+    /// `ivfflat.probes` set per dense-search transaction (`STRATA_IVFFLAT_PROBES`, default 0 =
+    /// leave the planner/DB default; 1..=32768): the number of IVFFlat lists scanned per ANN
+    /// query. Applied with `SET LOCAL` beside `hnsw.iterative_scan`/`hnsw.ef_search`; the HNSW
+    /// settings only take effect when the planner uses an HNSW index and are ignored by an
+    /// IVFFlat plan, so a store indexed with IVFFlat needs this knob for higher recall (measured
+    /// on the EnterpriseRAG-Bench store: raises dense top-12,000 gold-document reach from 45/54
+    /// at probes 64 to 47/54 at probes 128). 0 leaves the database-level setting untouched.
+    pub ivfflat_probes: u32,
     /// Fuse an English-stemmed lexical list as a third RRF list (`STRATA_LEXICAL_STEM`, default
     /// false): "cranes" then matches "crane". English-only; migration 0027 added the stored
     /// `chunks.tsv_english` column and its GIN index (a one-time full heap rewrite under ACCESS
@@ -186,6 +194,11 @@ pub struct Config {
     /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
     /// query, as if the request set `graph: true`.
     pub graph_augment: bool,
+    /// `STRATA_GRAPH_MAX_BRIDGE_DOCS` (default 8, 1..=32): most bridge documents graph
+    /// augmentation merges per query. Kept small so a query's base results are never crowded out
+    /// by entity-linked bridge documents (a bridge only enters the top `top_k` when its
+    /// cross-encoder score beats the weakest base result).
+    pub graph_max_bridge_docs: usize,
     /// `STRATA_MIN_RERANK_SCORE` (default 0.0, within [0, 1]): when above 0, results whose
     /// cross-encoder rerank score is below this value are dropped for every query that does not
     /// set its own `min_rerank_score` (`top_k` stays a ceiling).
@@ -352,6 +365,20 @@ pub struct Config {
     /// (`crate::search::ScreenOpts::ce_rich_floor`). Only the top `2 * max_pick` documents of
     /// the rich ranking are re-scored.
     pub llm_rerank_ce_rich_floor: bool,
+    /// `STRATA_LLM_RERANK_CE_MAX_CHUNKS` (default 0 = off, 0..=4): when above 0 and the final
+    /// selection is the cross-encoder (`STRATA_LLM_RERANK_FINAL_CE`), score up to this many
+    /// distinct passages per shortlisted document separately and keep the document's maximum
+    /// score (max-over-k), instead of one concatenated passage. The passages are the
+    /// question-nearest chunk, the question-term-overlap representative chunk, then further
+    /// nearest chunks, deduplicated and capped at k; concatenation is not used.
+    /// (`crate::search::ScreenOpts::ce_max_chunks`).
+    pub llm_rerank_ce_max_chunks: usize,
+    /// `STRATA_LLM_RERANK_DOC_PREFIX` (default false): prepend the document's compact source
+    /// label and publication date (`<source> · <title> · <date>\n`) to cross-encoder passages and
+    /// LLM selector excerpts, so near-duplicate documents from different sources (gmail vs
+    /// confluence, etc.) can be told apart by the model. Off keeps the pre-existing `title\ntext`
+    /// passage byte-identical (`crate::search::ScreenOpts::doc_prefix`).
+    pub llm_rerank_doc_prefix: bool,
     /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
     /// order right after the CE screen window and pre-screened with a short passage
     /// (`crate::search::ScreenOpts::screen_deep_docs`).
@@ -407,6 +434,7 @@ impl fmt::Debug for Config {
             .field("health_cache_s", &self.health_cache_s)
             .field("hnsw_ef_search", &self.hnsw_ef_search)
             .field("exact_scan_max_chunks", &self.exact_scan_max_chunks)
+            .field("ivfflat_probes", &self.ivfflat_probes)
             .field("lexical_stem", &self.lexical_stem)
             .field("metering_redis_url", &self.metering_redis_url)
             .field("metering_stream", &self.metering_stream)
@@ -431,6 +459,7 @@ impl fmt::Debug for Config {
             )
             .field("ask_expansion_fair", &self.ask_expansion_fair)
             .field("graph_augment", &self.graph_augment)
+            .field("graph_max_bridge_docs", &self.graph_max_bridge_docs)
             .field("min_rerank_score", &self.min_rerank_score)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
@@ -478,6 +507,8 @@ impl fmt::Debug for Config {
                 "candidate_min_rank_weighted",
                 &self.candidate_min_rank_weighted,
             )
+            .field("llm_rerank_ce_max_chunks", &self.llm_rerank_ce_max_chunks)
+            .field("llm_rerank_doc_prefix", &self.llm_rerank_doc_prefix)
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -565,6 +596,7 @@ impl Config {
             health_cache_s: parse(env, "STRATA_HEALTH_CACHE_S", "10")?,
             hnsw_ef_search: parse(env, "STRATA_HNSW_EF_SEARCH", "100")?,
             exact_scan_max_chunks: parse(env, "STRATA_EXACT_SCAN_MAX_CHUNKS", "5000")?,
+            ivfflat_probes: parse(env, "STRATA_IVFFLAT_PROBES", "0")?,
             lexical_stem: parse(env, "STRATA_LEXICAL_STEM", "false")?,
             metering_redis_url: get(env, "METERING_REDIS_URL").map(Secret::new),
             metering_stream: get(env, "METERING_STREAM")
@@ -612,6 +644,11 @@ impl Config {
             )?,
             ask_expansion_fair: parse(env, "STRATA_ASK_EXPANSION_FAIR", "false")?,
             graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
+            graph_max_bridge_docs: parse(
+                env,
+                "STRATA_GRAPH_MAX_BRIDGE_DOCS",
+                &crate::search::GRAPH_DEFAULT_BRIDGE_DOCS.to_string(),
+            )?,
             min_rerank_score: parse(env, "STRATA_MIN_RERANK_SCORE", "0.0")?,
             doc_rerank: parse(env, "STRATA_DOC_RERANK", "false")?,
             doc_rerank_docs: parse(
@@ -703,6 +740,8 @@ impl Config {
                 "false",
             )?,
             llm_rerank_ce_rich_floor: parse(env, "STRATA_LLM_RERANK_CE_RICH_FLOOR", "false")?,
+            llm_rerank_ce_max_chunks: parse(env, "STRATA_LLM_RERANK_CE_MAX_CHUNKS", "0")?,
+            llm_rerank_doc_prefix: parse(env, "STRATA_LLM_RERANK_DOC_PREFIX", "false")?,
             llm_rerank_screen_deep_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "0")?,
             llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
             llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
@@ -868,6 +907,22 @@ impl Config {
                 self.llm_rerank_ce_nearest_chunks
             )));
         }
+        if self.llm_rerank_ce_max_chunks > crate::search::CE_MAX_CHUNKS_MAX {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_CE_MAX_CHUNKS must be within [0, {}], got {}",
+                crate::search::CE_MAX_CHUNKS_MAX,
+                self.llm_rerank_ce_max_chunks
+            )));
+        }
+        if self.graph_max_bridge_docs == 0
+            || self.graph_max_bridge_docs > crate::search::GRAPH_MAX_BRIDGE_DOCS
+        {
+            return Err(config_err(format!(
+                "STRATA_GRAPH_MAX_BRIDGE_DOCS must be within [1, {}], got {}",
+                crate::search::GRAPH_MAX_BRIDGE_DOCS,
+                self.graph_max_bridge_docs
+            )));
+        }
         if self.llm_rerank_screen_concurrency == 0 || self.llm_rerank_screen_concurrency > 8 {
             return Err(config_err(format!(
                 "STRATA_LLM_RERANK_SCREEN_CONCURRENCY must be within [1, 8], got {}",
@@ -940,6 +995,13 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_EXACT_SCAN_MAX_CHUNKS must be within [0, {MAX_EXACT_SCAN_MAX_CHUNKS}], got {}",
                 self.exact_scan_max_chunks
+            )));
+        }
+        if self.ivfflat_probes > crate::db::search::MAX_IVFFLAT_PROBES {
+            return Err(config_err(format!(
+                "STRATA_IVFFLAT_PROBES must be within [0, {}] (0 = off), got {}",
+                crate::db::search::MAX_IVFFLAT_PROBES,
+                self.ivfflat_probes
             )));
         }
         if self.ask_source_match_docs == 0

@@ -196,6 +196,16 @@ pub const DOC_RERANK_MAX_CHUNKS: usize = 64;
 /// per shortlisted document.
 const LLM_RERANK_CE_DENSE_CHUNK: bool = false;
 
+/// Ceiling on `ScreenOpts::ce_max_chunks` (`STRATA_LLM_RERANK_CE_MAX_CHUNKS`, default 0 = off):
+/// at most this many distinct passages are cross-encoded per shortlisted document in max-over-k
+/// mode.
+pub const CE_MAX_CHUNKS_MAX: usize = 4;
+/// Default number of bridge documents graph augmentation merges per query
+/// (`STRATA_GRAPH_MAX_BRIDGE_DOCS`).
+pub const GRAPH_DEFAULT_BRIDGE_DOCS: usize = 8;
+/// Ceiling on `STRATA_GRAPH_MAX_BRIDGE_DOCS`.
+pub const GRAPH_MAX_BRIDGE_DOCS: usize = 32;
+
 /// Cross-encoder screening of the candidate documents before the listwise LLM selector
 /// (`STRATA_LLM_RERANK_SCREEN_DOCS`, default 0 = off, the pre-existing retrieval-order shortlist).
 /// Measured on the 94 zero-recall EnterpriseRAG-Bench rows: the candidate pool (1,600 chunks,
@@ -350,6 +360,20 @@ pub struct ScreenOpts {
     /// in the rich ranking (qst_0185 rank 127 of 454, qst_0178 197). Cost: one extra CE pass
     /// over the documents that carry nearest chunks (about the shortlist size).
     pub ce_rich_floor: bool,
+    /// `STRATA_LLM_RERANK_CE_MAX_CHUNKS` (default 0 = off, 0..=[`CE_MAX_CHUNKS_MAX`]): when above
+    /// 0 and the final selection is the cross-encoder (`llm_final_ce`), score up to this many
+    /// distinct passages per shortlisted document separately and keep the document's maximum
+    /// score (max-over-k). Passages: the question-nearest chunk, the question-term-overlap
+    /// representative chunk, then further nearest chunks up to k; duplicate passages are skipped
+    /// and concatenation is not used in this mode. Off keeps the single-passage path
+    /// byte-identical.
+    pub ce_max_chunks: usize,
+    /// `STRATA_LLM_RERANK_DOC_PREFIX` (default false): prepend the document's compact source
+    /// label and publication date (`<source> · <title> · <date>\n`) to cross-encoder passages and
+    /// LLM selector excerpts, so near-duplicates from different sources are distinguishable.
+    /// Off keeps the pre-existing `title\ntext` passage byte-identical; with no source/date the
+    /// prefixed builder is byte-identical too.
+    pub doc_prefix: bool,
     /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
     /// order immediately beyond the CE screen window (`docs`) and pre-screened with a short
     /// passage (title + the first `screen_deep_chars` characters of the document's screen
@@ -407,6 +431,8 @@ impl ScreenOpts {
         ce_nearest_chunks: 0,
         screen_dense_chunk: false,
         ce_rich_floor: false,
+        ce_max_chunks: 0,
+        doc_prefix: false,
         screen_deep_docs: 0,
         screen_deep_keep: 0,
         screen_deep_chars: 0,
@@ -674,8 +700,12 @@ impl DocRerankOpts {
 const MAX_FILL_PASSES: usize = 4;
 /// Ceiling on one fill pass' fetched rows per list. Each starved retry doubles the previous pass'
 /// window (starting at the candidate pool), capped here so pathological input cannot turn the fill
-/// loop into an unbounded scan.
-const MAX_FILL_FETCH: usize = CANDIDATES * 32;
+/// loop into an unbounded scan. Scales with the configured candidate pool (a single pass starts
+/// at `candidate_pool`), so a 12,000-row pool is not capped at the 50-row pool's 1,600-row
+/// ceiling; the default pool of 50 yields the pre-existing 1,600 rows.
+fn max_fill_fetch(candidate_pool: usize) -> usize {
+    candidate_pool.max(1).saturating_mul(32)
+}
 /// Ceiling on the fill passes, independent of `top_k`: bounds the retries on pathological input.
 /// The `MAX_FILL_TOTAL` row budget normally stops the loop first.
 const MAX_FILL_PASS_CEILING: usize = 12;
@@ -684,7 +714,7 @@ const MAX_FILL_PASS_CEILING: usize = 12;
 /// ladder starts 50 + 100 + 200 + 400 + 800 = 1,550 and continues in 1,600-row steps up to
 /// `MAX_FILL_TOTAL` (5,550), so a wide candidate pool fits one pass. Without this bound a tenant
 /// could ingest one huge repetitive document and force `MAX_FILL_PASS_CEILING` passes at
-/// `MAX_FILL_FETCH` rows each — up to 12 × 1,600 = 19,200 rows scanned per list on a capped query.
+/// `max_fill_fetch` rows each — up to 12 × 1,600 = 19,200 rows scanned per list on a capped query at the default pool.
 /// The budget is what stops the loop when the cap keeps starving `top_k`: a document larger than
 /// 1,550 fetched ids still starves it. The search then returns the rows it did find within the
 /// budget (never an error); exclusion lists grow only by ids a completed pass actually fetched.
@@ -752,6 +782,9 @@ pub struct SearchTimings {
     /// Screening batches (LLM screen or CE screen / deep band) that still failed after their
     /// bounded retry; their picks/scores fell back to ordering last. Additive diagnostic counter.
     pub screen_failed_batches: u32,
+    /// Query-time graph augmentation wall time (`QueryRequest::graph` /
+    /// `STRATA_GRAPH_AUGMENT`); 0 when the stage did not run. Additive field.
+    pub graph: u64,
 }
 
 pub(crate) fn elapsed_ms(t: Instant) -> u64 {
@@ -836,6 +869,7 @@ pub async fn search_leaves(
         DEFAULT_EF_SEARCH,
         DEFAULT_EXACT_SCAN_MAX_CHUNKS,
         lexical_stem,
+        0,
     )
     .await
 }
@@ -856,6 +890,7 @@ pub async fn search_leaves_ef(
     ef_search: u32,
     exact_max_chunks: u64,
     lexical_stem: bool,
+    ivfflat_probes: u32,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings)> {
     // Restore the eval contract for this entry point: an empty scope is a no-op, not an error.
     // The eval paths (`eval::flat`, `tenant_eval::flat`) pass their tree's leaves here, and a tree
@@ -880,6 +915,7 @@ pub async fn search_leaves_ef(
         exact_max_chunks,
         lexical_stem,
         None,
+        ivfflat_probes,
     )
     .await?;
     Ok((hits, timings))
@@ -924,7 +960,7 @@ fn fill_pass_budget(top_k: usize, max_per_document: usize) -> usize {
 /// after a pass' fetch, one document can fill the candidate pool and starve `top_k`; when that
 /// happens, further passes re-query excluding the chunk ids each completed pass fetched and append
 /// their fused order after the previous pass'. Each retry doubles its fetch window up to
-/// `MAX_FILL_FETCH`, but the per-list `LIMIT` summed across every pass is capped at
+/// `max_fill_fetch`, but the per-list `LIMIT` summed across every pass is capped at
 /// `MAX_FILL_TOTAL` (5,550 rows; the default 50-row pool ladder is
 /// 50 + 100 + 200 + 400 + 800, then 1,600-row steps up to the budget), so the
 /// pass-count ceiling can never turn a tenant's one huge repetitive document into ~19,200 rows of
@@ -951,6 +987,7 @@ pub async fn search_groups_ef(
     exact_max_chunks: u64,
     lexical_stem: bool,
     prec: Option<&Precedence>,
+    ivfflat_probes: u32,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     search_groups_ef_with_pool(
         pool,
@@ -975,6 +1012,7 @@ pub async fn search_groups_ef(
         RERANK_BATCH_CONCURRENCY,
         DocRerankOpts::OFF,
         0.0,
+        ivfflat_probes,
     )
     .await
 }
@@ -1007,6 +1045,7 @@ pub async fn search_groups_ef_with_pool(
     rerank_concurrency: usize,
     doc_rerank: DocRerankOpts,
     min_rerank_score: f32,
+    ivfflat_probes: u32,
 ) -> Result<(Vec<ScoredChunk>, SearchTimings, Vec<GroupSearch>)> {
     let supplied = groups.len();
     let groups: Vec<DenseGroup<'_>> = groups
@@ -1046,7 +1085,7 @@ pub async fn search_groups_ef_with_pool(
     // Only FETCHED ids are excluded: an id fused past the fetch budget was never fetched and must
     // stay eligible for a later pass. The cap counts across all passes, so a later pass can never
     // add a second chunk of a document an earlier pass already filled. Each retry doubles its
-    // fetch window (up to `MAX_FILL_FETCH`) and the per-list `LIMIT` summed across passes is capped
+    // fetch window (up to `max_fill_fetch`) and the per-list `LIMIT` summed across passes is capped
     // at `MAX_FILL_TOTAL`, so a document larger than the old 4 x 50 budget is walked within a small
     // total budget rather than an unbounded scan. `max_per_document == 0` never enters a second
     // pass and never sets `exclude_chunks`.
@@ -1059,7 +1098,7 @@ pub async fn search_groups_ef_with_pool(
     // Cumulative per-list rows this search has asked for, summed across passes. `MAX_FILL_TOTAL`
     // bounds the TOTAL work, not just the pass count: a tenant who ingests one huge repetitive
     // document can keep the cap starving `top_k`, and without this the doubling window would
-    // rescan up to `MAX_FILL_PASS_CEILING` times at `MAX_FILL_FETCH` rows each (~19,200 per list).
+    // rescan up to `MAX_FILL_PASS_CEILING` times at `max_fill_fetch` rows each (~19,200 per list at the default pool).
     let mut fill_total: usize = 0;
     let mut paths: Option<Vec<DensePath>> = None;
     let mut group_searches: Vec<GroupSearch> = Vec::new();
@@ -1098,6 +1137,7 @@ pub async fn search_groups_ef_with_pool(
             lexical_stem,
             lexical_queries,
             research_queries,
+            ivfflat_probes,
         )
         .await?;
         fill_total += pass_limit;
@@ -1148,7 +1188,7 @@ pub async fn search_groups_ef_with_pool(
                     }
                 }
             }
-            let docs_of = crate::db::search::chunk_documents(pool, &union).await?;
+            let docs_of = crate::db::search::chunk_documents(pool, owners, &union).await?;
             let best = min_rank_keys(&pass.lists, &pass.weights, screen.min_rank_weighted);
             let missing: MinRankKey = (f32::INFINITY, usize::MAX, usize::MAX);
             let mut by_doc: HashMap<Uuid, Vec<(MinRankKey, Uuid)>> = HashMap::new();
@@ -1327,7 +1367,7 @@ pub async fn search_groups_ef_with_pool(
         pass_filter.exclude_chunks = seen.iter().copied().collect();
         // A pass that was flooded by one capped document fetched only a window of it; widen the
         // next window so the document is walked in logarithmically many passes.
-        fill_limit = (fill_limit * 2).min(MAX_FILL_FETCH);
+        fill_limit = (fill_limit * 2).min(max_fill_fetch(candidate_pool));
     }
     let passes = u32::try_from(pass_no).unwrap_or(u32::MAX);
     // Across all passes the rerank budget is still the first `rerank_budget` rows of the combined
@@ -1342,6 +1382,7 @@ pub async fn search_groups_ef_with_pool(
                 rerank: 0,
                 passes,
                 screen_failed_batches: 0,
+                graph: 0,
             },
             group_searches,
         ));
@@ -1511,9 +1552,12 @@ pub async fn search_groups_ef_with_pool(
                 if screen.screen_dense_chunk {
                     bodies.insert(*doc_id, body.to_string());
                 }
-                passages.push(rerank_passage(
+                passages.push(rerank_passage_doc(
+                    &best.chunk.source,
                     (!title.is_empty()).then_some(title.as_str()),
+                    &best.chunk.metadata,
                     body,
+                    screen.doc_prefix,
                 ));
             }
             screen_bodies = bodies;
@@ -1575,11 +1619,13 @@ pub async fn search_groups_ef_with_pool(
                     let best = chunks[0];
                     let title = selector_title(best.chunk.title.as_deref(), title_chars);
                     let body = evidence_snippet_terms(&best.chunk.text, &terms, screen_chars);
-                    let excerpt = if title.is_empty() {
-                        body
-                    } else {
-                        format!("{title}\n{body}")
-                    };
+                    let excerpt = rerank_passage_doc(
+                        &best.chunk.source,
+                        (!title.is_empty()).then_some(title.as_str()),
+                        &best.chunk.metadata,
+                        &body,
+                        screen.doc_prefix,
+                    );
                     pairs.push((*doc_id, excerpt));
                 }
                 llm_screen_picks(inf, q_text, &pairs, screen, &mut screen_failed_batches).await
@@ -1683,9 +1729,12 @@ pub async fn search_groups_ef_with_pool(
                                 &best.chunk.text,
                             );
                             let body = evidence_snippet_terms(text, &terms, deep_chars);
-                            d_passages.push(rerank_passage(
+                            d_passages.push(rerank_passage_doc(
+                                &best.chunk.source,
                                 (!title.is_empty()).then_some(title.as_str()),
+                                &best.chunk.metadata,
                                 &body,
+                                screen.doc_prefix,
                             ));
                         }
                         let ScreenRerank {
@@ -1853,11 +1902,13 @@ pub async fn search_groups_ef_with_pool(
                 }
             }
             let with_title = |body: &str| {
-                if title.is_empty() {
-                    body.to_string()
-                } else {
-                    format!("{title}\n{body}")
-                }
+                rerank_passage_doc(
+                    &best.chunk.source,
+                    (!title.is_empty()).then_some(title.as_str()),
+                    &best.chunk.metadata,
+                    body,
+                    screen.doc_prefix,
+                )
             };
             // The cross-encoder passage of the document: its title (when it has one) and the
             // whole chunk text, the same format the chunk rerank uses. A truncated excerpt hides
@@ -1868,7 +1919,13 @@ pub async fn search_groups_ef_with_pool(
             // (`screen_bodies`), so a screen lift is not demoted by re-scoring a different
             // chunk; the representative-chunk passage is kept separately for `ce_rich_floor`.
             let title_opt = (!title.is_empty()).then_some(title.as_str());
-            let rep_ce = rerank_passage(title_opt, &best.chunk.text);
+            let rep_ce = rerank_passage_doc(
+                &best.chunk.source,
+                title_opt,
+                &best.chunk.metadata,
+                &best.chunk.text,
+                screen.doc_prefix,
+            );
             let rich_text: Option<String> = ce_chunks
                 .get(doc_id)
                 .filter(|texts| !texts.is_empty())
@@ -1878,9 +1935,18 @@ pub async fn search_groups_ef_with_pool(
                 rich_text.as_deref(),
                 &best.chunk.text,
             );
-            let ce = rerank_passage(title_opt, ce_text);
+            let ce = rerank_passage_doc(
+                &best.chunk.source,
+                title_opt,
+                &best.chunk.metadata,
+                ce_text,
+                screen.doc_prefix,
+            );
             docs.push(LlmCandidate {
                 doc_id: *doc_id,
+                title: title.clone(),
+                source: best.chunk.source.clone(),
+                metadata: best.chunk.metadata.clone(),
                 screen: with_title(&screen_body),
                 full: with_title(&full_body),
                 ce,
@@ -1914,7 +1980,8 @@ pub async fn search_groups_ef_with_pool(
             .iter()
             .find_map(|g| g.q_vecs.first())
             .map(|v| v.as_slice());
-        let mut selection = llm_select_shortlist(
+        let strict_prompt = llm_rerank_strict_prompt(max_pick);
+        let selection = llm_select_shortlist(
             inf,
             pool,
             owners,
@@ -1923,31 +1990,13 @@ pub async fn search_groups_ef_with_pool(
             &llm_shortlist,
             top_k,
             &final_prompt,
+            &strict_prompt,
             screen,
             rerank_concurrency,
             &screened_reuse,
             &mut screen_failed_batches,
         )
         .await;
-        if matches!(&selection, Ok(selected) if selected.is_empty()) {
-            // One retry with a stricter prompt: the model sometimes answers an empty list for a
-            // shortlist of on-topic documents. Past it, the cross-encoder screen order is used.
-            selection = llm_select_shortlist(
-                inf,
-                pool,
-                owners,
-                qvec,
-                q_text,
-                &llm_shortlist,
-                top_k,
-                &llm_rerank_strict_prompt(max_pick),
-                screen,
-                rerank_concurrency,
-                &screened_reuse,
-                &mut screen_failed_batches,
-            )
-            .await;
-        }
         match selection {
             Ok(selected) if !selected.is_empty() => {
                 // Diagnostic (RUST_LOG=strata::selector=debug): the shortlist handed to the
@@ -2054,9 +2103,13 @@ pub async fn search_groups_ef_with_pool(
         let passages: Vec<String> = flat
             .iter()
             .map(|&i| {
-                rerank_passage(
-                    candidates[i].chunk.title.as_deref(),
-                    &candidates[i].chunk.text,
+                let c = &candidates[i].chunk;
+                rerank_passage_doc(
+                    &c.source,
+                    c.title.as_deref(),
+                    &c.metadata,
+                    &c.text,
+                    screen.doc_prefix,
                 )
             })
             .collect();
@@ -2136,7 +2189,15 @@ pub async fn search_groups_ef_with_pool(
             selector_failure_rerank_budget(n_rerank, llm_rerank, !screened_order.is_empty());
         let passages: Vec<String> = candidates[..rerank_n]
             .iter()
-            .map(|c| rerank_passage(c.chunk.title.as_deref(), &c.chunk.text))
+            .map(|c| {
+                rerank_passage_doc(
+                    &c.chunk.source,
+                    c.chunk.title.as_deref(),
+                    &c.chunk.metadata,
+                    &c.chunk.text,
+                    screen.doc_prefix,
+                )
+            })
             .collect();
         let scores = rerank_batched(inf, q_text, &passages, rerank_concurrency).await?;
         if scores.len() != rerank_n {
@@ -2184,6 +2245,7 @@ pub async fn search_groups_ef_with_pool(
                 doc_rerank,
                 &retrieval_doc_order,
                 rerank_concurrency,
+                screen.doc_prefix,
             )
             .await;
         }
@@ -2217,6 +2279,7 @@ pub async fn search_groups_ef_with_pool(
                 doc_rerank,
                 &retrieval_doc_order,
                 rerank_concurrency,
+                screen.doc_prefix,
             )
             .await;
         }
@@ -2236,6 +2299,7 @@ pub async fn search_groups_ef_with_pool(
             rerank: elapsed_ms(t_rerank),
             passes,
             screen_failed_batches,
+            graph: 0,
         },
         group_searches,
     ))
@@ -2261,6 +2325,12 @@ fn selector_title(title: Option<&str>, max_chars: usize) -> String {
 /// and the longer excerpt used to order the shortlisted documents.
 struct LlmCandidate {
     doc_id: Uuid,
+    /// The document's capped selector title (empty when it has none).
+    title: String,
+    /// The document's `source` label (for the optional doc-prefix passage header).
+    source: String,
+    /// The document's metadata (for the optional compact date in the passage header).
+    metadata: serde_json::Map<String, serde_json::Value>,
     screen: String,
     full: String,
     /// Cross-encoder passage of the document for the final selection
@@ -2289,7 +2359,7 @@ fn is_short_numeric_term(w: &str) -> bool {
 
 /// The content words of `question`: lowercased alphanumeric/underscore tokens of at least three
 /// characters or short numeric tokens (`48`, `5`, `v4`) that are not question stopwords.
-fn question_terms(question: &str) -> HashSet<String> {
+pub(crate) fn question_terms(question: &str) -> HashSet<String> {
     question
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| !w.is_empty())
@@ -2303,7 +2373,7 @@ fn question_terms(question: &str) -> HashSet<String> {
 /// Number of distinct terms of `terms` that occur as words in `text` (the same word
 /// normalisation as `evidence_snippet`). Used to pick a document's representative chunk for the
 /// LLM selector: the section that carries the question's vocabulary is the one to show.
-fn question_term_overlap(text: &str, terms: &HashSet<String>) -> usize {
+pub(crate) fn question_term_overlap(text: &str, terms: &HashSet<String>) -> usize {
     if terms.is_empty() {
         return 0;
     }
@@ -2736,6 +2806,7 @@ fn evidence_snippet_terms(text: &str, terms: &HashSet<String>, max_chars: usize)
 fn screen_passage_matches_final_ce(screen: &ScreenOpts) -> bool {
     !screen.screen_dense_chunk
         && screen.ce_nearest_chunks == 0
+        && screen.ce_max_chunks == 0
         && !screen.ce_rich_floor
         && screen.llm_docs == 0
         && !LLM_RERANK_CE_DENSE_CHUNK
@@ -2870,13 +2941,100 @@ fn apply_rich_floor(scores: &mut [f32], band: &[usize], rep_scores: &[f32]) {
     }
 }
 
+/// The options of the final cross-encoder selection ([`ce_rank_docs`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct CeRankOpts {
+    /// `STRATA_LLM_RERANK_CE_RICH_FLOOR`: re-score the representative-chunk passage alone and keep
+    /// the higher score.
+    rich_floor: bool,
+    /// `STRATA_LLM_RERANK_CE_MAX_CHUNKS` (0 = off, the pre-existing single-passage path): score up
+    /// to this many distinct passages per document separately and keep the per-document maximum.
+    max_chunks: usize,
+    /// `STRATA_LLM_RERANK_DOC_PREFIX`: prefix the document source label and date on passages.
+    doc_prefix: bool,
+}
+
+/// Passages for one document in max-over-k mode: the question-nearest chunk first, then the
+/// question-term-overlap representative chunk ([`LlmCandidate::rep_ce`]), then further nearest
+/// chunks, up to `max_chunks` distinct passages. Duplicate passages (e.g. a nearest chunk that IS
+/// the representative chunk) and blank texts are skipped; concatenation is not used. With
+/// `include_rep` (rich floor) the representative passage is always included. Falls back to the
+/// representative or final-CE passage when no nearest chunk is available.
+fn ce_max_passages(
+    doc: &LlmCandidate,
+    nearest: &[String],
+    max_chunks: usize,
+    include_rep: bool,
+    doc_prefix: bool,
+) -> Vec<String> {
+    let cap = max_chunks.max(1);
+    let mut out: Vec<String> = Vec::with_capacity(cap + usize::from(include_rep));
+    let title = (!doc.title.is_empty()).then_some(doc.title.as_str());
+    let build = |text: &str| -> String {
+        rerank_passage_doc(&doc.source, title, &doc.metadata, text, doc_prefix)
+    };
+    let push_unique = |out: &mut Vec<String>, passage: String| {
+        if !passage.trim().is_empty() && !out.contains(&passage) {
+            out.push(passage);
+        }
+    };
+    let mut nearest_iter = nearest.iter().filter(|t| !t.trim().is_empty());
+    if let Some(first) = nearest_iter.next() {
+        push_unique(&mut out, build(first));
+    }
+    if cap >= 2 || include_rep {
+        push_unique(&mut out, doc.rep_ce.clone());
+    }
+    for text in nearest_iter {
+        if out.len() >= cap {
+            break;
+        }
+        push_unique(&mut out, build(text));
+    }
+    if out.is_empty() {
+        let fallback = if !doc.rep_ce.trim().is_empty() {
+            doc.rep_ce.clone()
+        } else {
+            doc.ce.clone()
+        };
+        if !fallback.trim().is_empty() {
+            out.push(fallback);
+        }
+    }
+    out.truncate(cap);
+    if include_rep && !doc.rep_ce.trim().is_empty() && !out.contains(&doc.rep_ce) {
+        out.push(doc.rep_ce.clone());
+    }
+    out
+}
+
+/// Per-document score in max-over-k mode: the maximum score over the document's scored passages
+/// (`entry_docs[i]` is the document index of `entry_scores[i]`). A document without an entry
+/// stays `f32::MIN`.
+fn aggregate_doc_max(entry_docs: &[usize], entry_scores: &[f32], doc_count: usize) -> Vec<f32> {
+    let mut scores = vec![f32::MIN; doc_count];
+    for (&di, &score) in entry_docs.iter().zip(entry_scores) {
+        if let Some(cur) = scores.get_mut(di)
+            && score > *cur
+        {
+            *cur = score;
+        }
+    }
+    scores
+}
+
 /// Cross-encoder ranking of a document shortlist (`STRATA_LLM_RERANK_FINAL_CE`): score each
 /// document's representative chunk passage (`LlmCandidate::ce`: title + full chunk text), plus
 /// the question-nearest chunks (`extra`, `ScreenOpts::ce_nearest_chunks`) when present, against
 /// the question with the rerank provider and return the `max_pick` best document ids, best first.
 /// With `rich_floor` (`STRATA_LLM_RERANK_CE_RICH_FLOOR`) every shortlisted document that carries
 /// nearest chunks is also scored on the representative-chunk passage alone and keeps the higher
-/// score. A mismatched score count is an error (the caller falls back to the LLM ordering call).
+/// score. With `opts.max_chunks > 0` (`STRATA_LLM_RERANK_CE_MAX_CHUNKS`) up to k distinct passages
+/// per document (`chunks`: the question-nearest chunk texts) are scored separately and the
+/// per-document maximum is kept; concatenation is not used in that mode. Both paths dedupe the
+/// requested ids defensively (a repeated document id is scored once) and look documents up by a
+/// `HashMap` keyed by Uuid. A mismatched score count is an error (the caller falls back to the LLM
+/// ordering call).
 #[allow(clippy::too_many_arguments)]
 async fn ce_rank_docs(
     inf: &InferenceHandle,
@@ -2886,109 +3044,182 @@ async fn ce_rank_docs(
     max_pick: usize,
     rerank_concurrency: usize,
     extra: &HashMap<Uuid, String>,
-    rich_floor: bool,
+    chunks: &HashMap<Uuid, Vec<String>>,
+    opts: CeRankOpts,
     screen_scores: &ScreenScores,
 ) -> Result<Vec<Uuid>> {
+    let by_id: HashMap<Uuid, &LlmCandidate> = docs.iter().map(|d| (d.doc_id, d)).collect();
     let mut kept: Vec<Uuid> = Vec::with_capacity(ids.len());
-    let mut passages: Vec<String> = Vec::with_capacity(ids.len());
-    let mut rep_passages: Vec<String> = Vec::with_capacity(ids.len());
-    let mut has_extra: Vec<bool> = Vec::with_capacity(ids.len());
+    let mut seen: HashSet<Uuid> = HashSet::with_capacity(ids.len());
     for id in ids {
-        if let Some(d) = docs.iter().find(|d| d.doc_id == *id) {
+        if seen.insert(*id) && by_id.contains_key(id) {
             kept.push(*id);
+        }
+    }
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scores: Vec<f32> = if opts.max_chunks > 0 {
+        // Max-over-k: up to `opts.max_chunks` distinct passages per document, scored separately,
+        // keeping the document's maximum score. Concatenation is not used in this mode.
+        let mut entry_docs: Vec<usize> = Vec::with_capacity(kept.len());
+        let mut entry_ids: Vec<Uuid> = Vec::with_capacity(kept.len());
+        let mut entry_passages: Vec<String> = Vec::with_capacity(kept.len());
+        for (di, id) in kept.iter().enumerate() {
+            let doc = by_id[id];
+            let nearest = chunks.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            for passage in ce_max_passages(
+                doc,
+                nearest,
+                opts.max_chunks,
+                opts.rich_floor,
+                opts.doc_prefix,
+            ) {
+                entry_docs.push(di);
+                entry_ids.push(*id);
+                entry_passages.push(passage);
+            }
+        }
+        if entry_passages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reuse: Vec<Option<f32>> = if screen_scores.passages.is_empty() {
+            vec![None; entry_passages.len()]
+        } else {
+            let entries: Vec<(Uuid, String)> = entry_ids
+                .iter()
+                .copied()
+                .zip(entry_passages.iter().cloned())
+                .collect();
+            screen_score_reuse(&entries, screen_scores)
+        };
+        let fresh_idx: Vec<usize> = reuse
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_none().then_some(i))
+            .collect();
+        let fresh_passages: Vec<String> = fresh_idx
+            .iter()
+            .map(|&i| entry_passages[i].clone())
+            .collect();
+        let fresh_scores = if fresh_passages.is_empty() {
+            Vec::new()
+        } else {
+            let scores = rerank_batched(inf, question, &fresh_passages, rerank_concurrency).await?;
+            if scores.len() != fresh_passages.len() {
+                return Err(StrataError::Model(format!(
+                    "cross-encoder final selection returned {} scores for {} passages",
+                    scores.len(),
+                    fresh_passages.len()
+                )));
+            }
+            scores
+        };
+        let mut entry_scores: Vec<f32> = reuse.iter().map(|s| s.unwrap_or(f32::MIN)).collect();
+        for (pos, &i) in fresh_idx.iter().enumerate() {
+            entry_scores[i] = fresh_scores[pos];
+        }
+        aggregate_doc_max(&entry_docs, &entry_scores, kept.len())
+    } else {
+        // Single-passage path: byte-identical to the pre-existing final CE selection.
+        let mut passages: Vec<String> = Vec::with_capacity(kept.len());
+        let mut rep_passages: Vec<String> = Vec::with_capacity(kept.len());
+        let mut has_extra: Vec<bool> = Vec::with_capacity(kept.len());
+        for id in &kept {
+            let d = by_id[id];
             rep_passages.push(d.rep_ce.clone());
             let more = extra.get(id).map(String::as_str);
             has_extra.push(more.is_some_and(|m| !m.is_empty()));
             passages.push(ce_final_passage(&d.ce, more));
         }
-    }
-    if passages.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Reuse the screen's score for any document whose final passage is byte-identical to the
-    // passage the screen scored (`STRATA_LLM_RERANK_SCREEN_DIRECT`); the remaining documents get
-    // a fresh cross-encoder call. With the flag off `screen_scores` is empty and every document
-    // is scored exactly as before.
-    let reuse: Vec<Option<f32>> = if screen_scores.passages.is_empty() {
-        vec![None; passages.len()]
-    } else {
-        let entries: Vec<(Uuid, String)> =
-            kept.iter().copied().zip(passages.iter().cloned()).collect();
-        screen_score_reuse(&entries, screen_scores)
-    };
-    let fresh_idx: Vec<usize> = reuse
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.is_none().then_some(i))
-        .collect();
-    let fresh_passages: Vec<String> = fresh_idx.iter().map(|&i| passages[i].clone()).collect();
-    let fresh_scores = if fresh_passages.is_empty() {
-        Vec::new()
-    } else {
-        let scores = rerank_batched(inf, question, &fresh_passages, rerank_concurrency).await?;
-        if scores.len() != fresh_passages.len() {
-            return Err(StrataError::Model(format!(
-                "cross-encoder final selection returned {} scores for {} passages",
-                scores.len(),
-                fresh_passages.len()
-            )));
+        // Reuse the screen's score for any document whose final passage is byte-identical to the
+        // passage the screen scored (`STRATA_LLM_RERANK_SCREEN_DIRECT`); the remaining documents
+        // get a fresh cross-encoder call. With the flag off `screen_scores` is empty and every
+        // document is scored exactly as before.
+        let reuse: Vec<Option<f32>> = if screen_scores.passages.is_empty() {
+            vec![None; passages.len()]
+        } else {
+            let entries: Vec<(Uuid, String)> =
+                kept.iter().copied().zip(passages.iter().cloned()).collect();
+            screen_score_reuse(&entries, screen_scores)
+        };
+        let fresh_idx: Vec<usize> = reuse
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_none().then_some(i))
+            .collect();
+        let fresh_passages: Vec<String> = fresh_idx.iter().map(|&i| passages[i].clone()).collect();
+        let fresh_scores = if fresh_passages.is_empty() {
+            Vec::new()
+        } else {
+            let scores = rerank_batched(inf, question, &fresh_passages, rerank_concurrency).await?;
+            if scores.len() != fresh_passages.len() {
+                return Err(StrataError::Model(format!(
+                    "cross-encoder final selection returned {} scores for {} passages",
+                    scores.len(),
+                    fresh_passages.len()
+                )));
+            }
+            scores
+        };
+        let mut scores: Vec<f32> = reuse.iter().map(|s| s.unwrap_or(f32::MIN)).collect();
+        for (pos, &i) in fresh_idx.iter().enumerate() {
+            scores[i] = fresh_scores[pos];
         }
-        scores
-    };
-    let mut scores: Vec<f32> = reuse.iter().map(|s| s.unwrap_or(f32::MIN)).collect();
-    for (pos, &i) in fresh_idx.iter().enumerate() {
-        scores[i] = fresh_scores[pos];
-    }
-    if rich_floor {
-        // `STRATA_LLM_RERANK_CE_RICH_FLOOR`: re-score every shortlisted document that carries a
-        // rich passage on its representative-chunk passage alone and keep the higher score, so
-        // an appended nearest chunk cannot lower a document whose representative chunk answers.
-        // The whole shortlist is covered: the documents the rich passage pushes below the cut
-        // sit deep in the rich ranking (qst_0185 rank 127 of 454, qst_0178 197). A representative
-        // passage the screen already scored is reused the same way.
-        let band = rich_floor_band(&has_extra);
-        if !band.is_empty() {
-            let entries: Vec<(Uuid, String)> = band
-                .iter()
-                .map(|&i| (kept[i], rep_passages[i].clone()))
-                .collect();
-            let reuse = if screen_scores.passages.is_empty() {
-                vec![None; band.len()]
-            } else {
-                screen_score_reuse(&entries, screen_scores)
-            };
-            let fresh_idx: Vec<usize> = reuse
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| s.is_none().then_some(i))
-                .collect();
-            let rep_batch: Vec<String> = fresh_idx.iter().map(|&i| entries[i].1.clone()).collect();
-            if rep_batch.is_empty() {
-                let rep_scores: Vec<f32> = reuse.iter().map(|s| s.unwrap_or(f32::MIN)).collect();
-                apply_rich_floor(&mut scores, &band, &rep_scores);
-            } else {
-                match rerank_batched(inf, question, &rep_batch, rerank_concurrency).await {
-                    Ok(fresh) if fresh.len() == rep_batch.len() => {
-                        let mut rep_scores: Vec<f32> =
-                            reuse.iter().map(|s| s.unwrap_or(f32::MIN)).collect();
-                        for (pos, &i) in fresh_idx.iter().enumerate() {
-                            rep_scores[i] = fresh[pos];
+        if opts.rich_floor {
+            // `STRATA_LLM_RERANK_CE_RICH_FLOOR`: re-score every shortlisted document that carries
+            // a rich passage on its representative-chunk passage alone and keep the higher score,
+            // so an appended nearest chunk cannot lower a document whose representative chunk
+            // answers. The whole shortlist is covered: the documents the rich passage pushes
+            // below the cut sit deep in the rich ranking (qst_0185 rank 127 of 454, qst_0178
+            // 197). A representative passage the screen already scored is reused the same way.
+            let band = rich_floor_band(&has_extra);
+            if !band.is_empty() {
+                let entries: Vec<(Uuid, String)> = band
+                    .iter()
+                    .map(|&i| (kept[i], rep_passages[i].clone()))
+                    .collect();
+                let reuse = if screen_scores.passages.is_empty() {
+                    vec![None; band.len()]
+                } else {
+                    screen_score_reuse(&entries, screen_scores)
+                };
+                let fresh_idx: Vec<usize> = reuse
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.is_none().then_some(i))
+                    .collect();
+                let rep_batch: Vec<String> =
+                    fresh_idx.iter().map(|&i| entries[i].1.clone()).collect();
+                if rep_batch.is_empty() {
+                    let rep_scores: Vec<f32> =
+                        reuse.iter().map(|s| s.unwrap_or(f32::MIN)).collect();
+                    apply_rich_floor(&mut scores, &band, &rep_scores);
+                } else {
+                    match rerank_batched(inf, question, &rep_batch, rerank_concurrency).await {
+                        Ok(fresh) if fresh.len() == rep_batch.len() => {
+                            let mut rep_scores: Vec<f32> =
+                                reuse.iter().map(|s| s.unwrap_or(f32::MIN)).collect();
+                            for (pos, &i) in fresh_idx.iter().enumerate() {
+                                rep_scores[i] = fresh[pos];
+                            }
+                            apply_rich_floor(&mut scores, &band, &rep_scores);
                         }
-                        apply_rich_floor(&mut scores, &band, &rep_scores);
+                        Ok(fresh) => tracing::warn!(
+                            got = fresh.len(),
+                            want = rep_batch.len(),
+                            "cross-encoder rich-floor re-score returned a mismatched score count; keeping the rich scores"
+                        ),
+                        Err(err) => tracing::warn!(
+                            error = %err,
+                            "cross-encoder rich-floor re-score failed; keeping the rich scores"
+                        ),
                     }
-                    Ok(fresh) => tracing::warn!(
-                        got = fresh.len(),
-                        want = rep_batch.len(),
-                        "cross-encoder rich-floor re-score returned a mismatched score count; keeping the rich scores"
-                    ),
-                    Err(err) => tracing::warn!(
-                        error = %err,
-                        "cross-encoder rich-floor re-score failed; keeping the rich scores"
-                    ),
                 }
             }
         }
-    }
+        scores
+    };
     let mut ranked: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     // Diagnostic (RUST_LOG=strata::selector=debug): the shortlist ranking with scores, in
@@ -3013,6 +3244,40 @@ async fn ce_rank_docs(
         .take(max_pick.max(1))
         .map(|(i, _)| kept[i])
         .collect())
+}
+
+/// Up to `per_doc` chunk texts nearest the original question vector for each id, in similarity
+/// order, for max-over-k cross-encoder scoring (individual chunk passages, not concatenated).
+/// Owner-scoped and fail-soft: empty when no vector is available or the fetch fails.
+async fn ce_near_texts(
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    qvec: Option<&[f32]>,
+    ids: &[Uuid],
+    per_doc: usize,
+) -> HashMap<Uuid, Vec<String>> {
+    if per_doc == 0 || ids.is_empty() {
+        return HashMap::new();
+    }
+    let Some(v) = qvec else {
+        return HashMap::new();
+    };
+    let rows = match crate::db::search::fetch_document_chunks_by_similarity(
+        pool, owners, ids, v, per_doc,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "ce nearest chunk fetch failed; using the representative chunk");
+            return HashMap::new();
+        }
+    };
+    let mut out: HashMap<Uuid, Vec<String>> = HashMap::new();
+    for (doc_id, text) in rows {
+        out.entry(doc_id).or_default().push(text);
+    }
+    out
 }
 
 /// The chunks of each shortlisted document nearest the original question vector, joined per
@@ -3046,23 +3311,75 @@ async fn ce_nearest_text(
             return HashMap::new();
         }
     };
+    let by_id: HashMap<Uuid, &LlmCandidate> = docs.iter().map(|d| (d.doc_id, d)).collect();
     let mut by_doc: HashMap<Uuid, Vec<String>> = HashMap::new();
     for (doc_id, text) in rows {
         by_doc.entry(doc_id).or_default().push(text);
     }
     let mut out: HashMap<Uuid, String> = HashMap::new();
     for (doc_id, texts) in by_doc {
-        let rep_ce = docs
-            .iter()
-            .find(|d| d.doc_id == doc_id)
-            .map(|d| d.ce.clone())
-            .unwrap_or_default();
+        let rep_ce = by_id.get(&doc_id).map(|d| d.ce.clone()).unwrap_or_default();
         let joined = nearest_texts_joined(&rep_ce, &texts);
         if !joined.is_empty() {
             out.insert(doc_id, joined);
         }
     }
     out
+}
+
+/// The final cross-encoder ranking of `ids` in `docs`: chooses the max-over-k chunk fetch
+/// (`STRATA_LLM_RERANK_CE_MAX_CHUNKS`) or the pre-existing single-passage path
+/// (`STRATA_LLM_RERANK_CE_NEAREST_CHUNKS` concatenation) and calls [`ce_rank_docs`].
+#[allow(clippy::too_many_arguments)]
+async fn ce_rank_shortlist(
+    inf: &InferenceHandle,
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    qvec: Option<&[f32]>,
+    question: &str,
+    docs: &[LlmCandidate],
+    ids: &[Uuid],
+    max_pick: usize,
+    rerank_concurrency: usize,
+    screen: ScreenOpts,
+    screen_scores: &ScreenScores,
+) -> Result<Vec<Uuid>> {
+    let opts = CeRankOpts {
+        rich_floor: screen.ce_rich_floor,
+        max_chunks: screen.ce_max_chunks,
+        doc_prefix: screen.doc_prefix,
+    };
+    if screen.ce_max_chunks > 0 {
+        let chunks = ce_near_texts(pool, owners, qvec, ids, screen.ce_max_chunks).await;
+        ce_rank_docs(
+            inf,
+            question,
+            docs,
+            ids,
+            max_pick,
+            rerank_concurrency,
+            &HashMap::new(),
+            &chunks,
+            opts,
+            screen_scores,
+        )
+        .await
+    } else {
+        let extra = ce_nearest_text(pool, owners, qvec, docs, ids, screen.ce_nearest_chunks).await;
+        ce_rank_docs(
+            inf,
+            question,
+            docs,
+            ids,
+            max_pick,
+            rerank_concurrency,
+            &extra,
+            &HashMap::new(),
+            opts,
+            screen_scores,
+        )
+        .await
+    }
 }
 
 /// The listwise LLM screening pass over `pairs` (`(doc_id, screen excerpt)`): batches of
@@ -3176,11 +3493,36 @@ fn merge_picks(picked: &mut Vec<Uuid>, ids: &[Uuid]) {
     }
 }
 
+/// The final LLM ordering call over `docs` with `prompt`, plus one retry with `strict_prompt`
+/// over the SAME pairs when the model answers an empty selection (the model sometimes refuses an
+/// on-topic shortlist). Re-screening batches is never repeated: the retry only re-asks the final
+/// ordering step (`Finding 11`: an empty-selection retry used to re-enter `llm_select_shortlist`
+/// from the top and re-run every screening batch and the CE screen).
+async fn llm_final_ordering(
+    inf: &InferenceHandle,
+    question: &str,
+    docs: &[(Uuid, String)],
+    prompt: &str,
+    strict_prompt: &str,
+    max_tokens: u32,
+    max_pick: usize,
+) -> Result<Vec<Uuid>> {
+    let selected = llm_select_documents(inf, question, docs, prompt, max_tokens, max_pick).await?;
+    if !selected.is_empty() {
+        return Ok(selected);
+    }
+    llm_select_documents(inf, question, docs, strict_prompt, max_tokens, max_pick).await
+}
+
 /// Select and order documents with the chat model. Short lists get one ordering call; a longer
 /// shortlist is first screened in batches (each asks for up to `screen_pick` inclusive picks),
 /// then the union of the picks is ordered by a final call over the longer excerpts. With
 /// `screen.llm_final_ce` the final ordering is a cross-encoder ranking of the same shortlist
-/// (`ce_rank_docs`) instead of the LLM call; a failed cross-encoder call falls back to the LLM.
+/// (`ce_rank_shortlist`) instead of the LLM call; a failed cross-encoder call falls back to the
+/// LLM. `screen.llm_skip_final` is honoured on BOTH branches: the final ordering step is skipped
+/// and the shortlist ids (single-call branch) or screening picks (long-shortlist branch) are
+/// returned as-is for the caller's chunk rerank. `strict_prompt` retries only the final ordering
+/// call over the same document pairs (`llm_final_ordering`).
 #[allow(clippy::too_many_arguments)]
 async fn llm_select_shortlist(
     inf: &InferenceHandle,
@@ -3191,6 +3533,7 @@ async fn llm_select_shortlist(
     docs: &[LlmCandidate],
     top_k: usize,
     prompt: &str,
+    strict_prompt: &str,
     screen: ScreenOpts,
     rerank_concurrency: usize,
     screen_scores: &ScreenScores,
@@ -3218,40 +3561,52 @@ async fn llm_select_shortlist(
     if screen.screen_direct && screen.llm_final_ce && screen_passage_matches_final_ce(&screen) {
         return Ok(docs.iter().take(max_pick).map(|d| d.doc_id).collect());
     }
+    // `STRATA_LLM_RERANK_SKIP_FINAL` on the single-call branch (shortlist <= batch_docs): skip
+    // the final ordering step and return the shortlist ids as-is for the caller's chunk rerank
+    // (the long-shortlist branch below already honoured it).
+    if screen.llm_skip_final && docs.len() <= batch_docs {
+        return Ok(docs.iter().map(|d| d.doc_id).collect());
+    }
     let mut ce_failed = false;
-    if docs.len() <= batch_docs || screen.llm_final_ce {
-        if screen.llm_final_ce {
-            let ids: Vec<Uuid> = docs.iter().map(|d| d.doc_id).collect();
-            let extra =
-                ce_nearest_text(pool, owners, qvec, docs, &ids, screen.ce_nearest_chunks).await;
-            match ce_rank_docs(
-                inf,
-                question,
-                docs,
-                &ids,
-                max_pick,
-                rerank_concurrency,
-                &extra,
-                screen.ce_rich_floor,
-                screen_scores,
-            )
-            .await
-            {
-                Ok(ranked) => return Ok(ranked),
-                Err(err) => {
-                    ce_failed = true;
-                    tracing::warn!(
-                        error = %err,
-                        "cross-encoder final selection failed; using the LLM ordering call"
-                    );
-                }
+    if screen.llm_final_ce {
+        let ids: Vec<Uuid> = docs.iter().map(|d| d.doc_id).collect();
+        match ce_rank_shortlist(
+            inf,
+            pool,
+            owners,
+            qvec,
+            question,
+            docs,
+            &ids,
+            max_pick,
+            rerank_concurrency,
+            screen,
+            screen_scores,
+        )
+        .await
+        {
+            Ok(ranked) => return Ok(ranked),
+            Err(err) => {
+                ce_failed = true;
+                tracing::warn!(
+                    error = %err,
+                    "cross-encoder final selection failed; using the LLM ordering call"
+                );
             }
         }
-        if docs.len() <= batch_docs {
-            let pairs: Vec<(Uuid, String)> =
-                docs.iter().map(|d| (d.doc_id, d.full.clone())).collect();
-            return llm_select_documents(inf, question, &pairs, prompt, max_tokens, max_pick).await;
-        }
+    }
+    if docs.len() <= batch_docs {
+        let pairs: Vec<(Uuid, String)> = docs.iter().map(|d| (d.doc_id, d.full.clone())).collect();
+        return llm_final_ordering(
+            inf,
+            question,
+            &pairs,
+            prompt,
+            strict_prompt,
+            max_tokens,
+            max_pick,
+        )
+        .await;
     }
     let pairs: Vec<(Uuid, String)> = docs.iter().map(|d| (d.doc_id, d.screen.clone())).collect();
     let picked = llm_screen_picks(inf, question, &pairs, screen, failed_batches).await;
@@ -3272,16 +3627,17 @@ async fn llm_select_shortlist(
     }
     if screen.llm_final_ce && !ce_failed {
         let ids: Vec<Uuid> = final_docs.iter().map(|(id, _)| *id).collect();
-        let extra = ce_nearest_text(pool, owners, qvec, docs, &ids, screen.ce_nearest_chunks).await;
-        match ce_rank_docs(
+        match ce_rank_shortlist(
             inf,
+            pool,
+            owners,
+            qvec,
             question,
             docs,
             &ids,
             max_pick,
             rerank_concurrency,
-            &extra,
-            screen.ce_rich_floor,
+            screen,
             screen_scores,
         )
         .await
@@ -3293,7 +3649,16 @@ async fn llm_select_shortlist(
             ),
         }
     }
-    llm_select_documents(inf, question, &final_docs, prompt, max_tokens, max_pick).await
+    llm_final_ordering(
+        inf,
+        question,
+        &final_docs,
+        prompt,
+        strict_prompt,
+        max_tokens,
+        max_pick,
+    )
+    .await
 }
 
 /// The `(doc_id, full excerpt)` pairs the final ordering call reads: first the first
@@ -3316,6 +3681,7 @@ fn final_selection_docs(
     } else {
         final_cap
     };
+    let by_id: HashMap<Uuid, &LlmCandidate> = docs.iter().map(|d| (d.doc_id, d)).collect();
     let mut out: Vec<(Uuid, String)> = Vec::new();
     let mut seen: HashSet<Uuid> = HashSet::new();
     for d in docs.iter().take(head_slots) {
@@ -3331,7 +3697,7 @@ fn final_selection_docs(
             break;
         }
         if seen.insert(*id)
-            && let Some(d) = docs.iter().find(|d| d.doc_id == *id)
+            && let Some(d) = by_id.get(id)
         {
             out.push((*id, d.full.clone()));
         }
@@ -3485,13 +3851,94 @@ async fn llm_select_documents(
     Ok(out)
 }
 
+/// Metadata keys that carry a document's publication/update date, in order of preference.
+const DOC_DATE_METADATA_KEYS: [&str; 3] = ["date", "created_at", "updated_at"];
+
+/// Compact publication date from a document's metadata (`date`, `created_at` or `updated_at`):
+/// the trimmed value cut at the first `T`/whitespace (an ISO timestamp loses its time part) and
+/// capped at 10 characters. `None` when no usable date is present.
+fn document_date(metadata: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    for key in DOC_DATE_METADATA_KEYS {
+        let raw = match metadata.get(key) {
+            Some(serde_json::Value::String(s)) => s.trim().to_string(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        let head = raw
+            .split(|c: char| c == 'T' || c == 't' || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .trim();
+        if head.is_empty() {
+            continue;
+        }
+        let compact: String = head.chars().take(10).collect();
+        return Some(compact);
+    }
+    None
+}
+
+/// The header line of a cross-encoder / selector passage: `<source> · <title> · <date>` (present
+/// parts joined with ` · `) when `prefix` is on, else the trimmed title alone. With `prefix` off,
+/// or with no source and date, this is the pre-existing title header (a byte-identical passage).
+fn passage_header(
+    source: &str,
+    title: Option<&str>,
+    metadata: &serde_json::Map<String, serde_json::Value>,
+    prefix: bool,
+) -> Option<String> {
+    let title = title.map(str::trim).filter(|t| !t.is_empty());
+    if !prefix {
+        return title.map(str::to_string);
+    }
+    let source = source.trim();
+    let date = document_date(metadata);
+    let mut parts: Vec<&str> = Vec::new();
+    if !source.is_empty() {
+        parts.push(source);
+    }
+    if let Some(t) = title {
+        parts.push(t);
+    }
+    if let Some(d) = date.as_deref() {
+        parts.push(d);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// Builds a passage from an optional header line and the body text: `header\ntext`, or just
+/// `text` when the header is absent.
+fn passage_with_header(header: Option<&str>, text: &str) -> String {
+    match header {
+        Some(header) if !header.is_empty() => format!("{header}\n{text}"),
+        _ => text.to_string(),
+    }
+}
+
 /// The passage text one chunk is reranked as: its document title first when it has one, so the
 /// cross-encoder sees the document's name as well as the chunk text.
+#[cfg(test)]
 fn rerank_passage(title: Option<&str>, text: &str) -> String {
-    match title.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(title) => format!("{title}\n{text}"),
-        None => text.to_string(),
-    }
+    let header = title.map(str::trim).filter(|t| !t.is_empty());
+    passage_with_header(header, text)
+}
+
+/// [`rerank_passage`] with the document source label and compact publication date
+/// (`STRATA_LLM_RERANK_DOC_PREFIX`): `source · title · date\ntext` when `prefix` is on; with
+/// `prefix` off, or with no source and date, byte-identical to [`rerank_passage`].
+pub(crate) fn rerank_passage_doc(
+    source: &str,
+    title: Option<&str>,
+    metadata: &serde_json::Map<String, serde_json::Value>,
+    text: &str,
+    prefix: bool,
+) -> String {
+    let header = passage_header(source, title, metadata, prefix);
+    passage_with_header(header.as_deref(), text)
 }
 
 /// The body of one cross-encoder screen passage: the question-nearest chunk when it was fetched
@@ -3557,6 +4004,7 @@ async fn doc_rerank_refine(
     opts: DocRerankOpts,
     retrieval_doc_order: &[Uuid],
     rerank_concurrency: usize,
+    doc_prefix: bool,
 ) -> Vec<ScoredChunk> {
     let mut best_by_doc: HashMap<Uuid, f32> = HashMap::new();
     for c in &candidates {
@@ -3616,7 +4064,15 @@ async fn doc_rerank_refine(
     }
     let passages: Vec<String> = to_score
         .iter()
-        .map(|c| rerank_passage(c.title.as_deref(), &c.text))
+        .map(|c| {
+            rerank_passage_doc(
+                &c.source,
+                c.title.as_deref(),
+                &c.metadata,
+                &c.text,
+                doc_prefix,
+            )
+        })
         .collect();
     let scores = match rerank_batched(inf, q_text, &passages, rerank_concurrency).await {
         Ok(scores) if scores.len() == to_score.len() => scores,
@@ -3751,6 +4207,7 @@ async fn search_pass(
     lexical_stem: bool,
     lexical_queries: &[String],
     research_queries: &[String],
+    ivfflat_probes: u32,
 ) -> Result<PassResult> {
     // The auxiliary title-lexical, title-phrase and pair-AND lists read at most
     // `MAX_PAIR_QUERIES` expansion/research queries; allocate those slots round-robin between the
@@ -3793,11 +4250,20 @@ async fn search_pass(
                                     limit,
                                     ef_search,
                                     overfetch_factor,
+                                    ivfflat_probes,
                                 )
                                 .await
                             } else {
                                 dense_search_path(
-                                    pool, owners, g.leaves, v, limit, filter, ef_search, path,
+                                    pool,
+                                    owners,
+                                    g.leaves,
+                                    v,
+                                    limit,
+                                    filter,
+                                    ef_search,
+                                    path,
+                                    ivfflat_probes,
                                 )
                                 .await
                             }
@@ -3836,6 +4302,7 @@ async fn search_pass(
                                     filter,
                                     ef_search,
                                     DensePath::Exact,
+                                    ivfflat_probes,
                                 )
                                 .await?;
                                 for (id, sim) in rows {
@@ -3872,11 +4339,20 @@ async fn search_pass(
                                         limit,
                                         ef_search,
                                         overfetch_factor,
+                                        ivfflat_probes,
                                     )
                                     .await
                                 } else {
                                     dense_search_path(
-                                        pool, owners, g.leaves, v, limit, filter, ef_search, path,
+                                        pool,
+                                        owners,
+                                        g.leaves,
+                                        v,
+                                        limit,
+                                        filter,
+                                        ef_search,
+                                        path,
+                                        ivfflat_probes,
                                     )
                                     .await
                                 }
@@ -3993,6 +4469,7 @@ async fn search_pass(
         filter,
         ef_search,
         overfetch_factor,
+        ivfflat_probes,
     );
     // Expansion search queries become selective pair-AND lexical lists on a large corpus.
     let pair_limit = limit.min(PAIR_LIST_LIMIT as i64);
@@ -4255,6 +4732,7 @@ fn phrase_queries(text: &str) -> Vec<String> {
 /// expansion variant: rewrites that paraphrase the question's topic find semantically matching
 /// titles even when the original question's words do not). Empty lists are dropped so a database
 /// with no title embeddings adds no list to the fusion.
+#[allow(clippy::too_many_arguments)]
 async fn title_dense_lists(
     pool: &sqlx::PgPool,
     owners: Owners,
@@ -4263,6 +4741,7 @@ async fn title_dense_lists(
     filter: &ChunkFilter,
     ef_search: u32,
     overfetch_factor: i64,
+    ivfflat_probes: u32,
 ) -> Result<Vec<Vec<(Uuid, f32)>>> {
     // Bounded concurrency (4): the 10 expansion vectors used to run one after another (~40
     // sequential transactions dominated flat-search latency), while launching all of them at once
@@ -4287,6 +4766,7 @@ async fn title_dense_lists(
                         filter,
                         ef_search,
                         overfetch_factor,
+                        ivfflat_probes,
                     )
                     .await?;
                     Ok::<_, StrataError>((i, list))
@@ -4722,6 +5202,7 @@ mod tests {
             DEFAULT_EXACT_SCAN_MAX_CHUNKS,
             false,
             None,
+            0,
         )
         .await
         .expect("no groups is a no-op");
@@ -4973,6 +5454,9 @@ mod llm_snippet_tests {
     fn llm_candidate_batches_keep_the_screen_and_full_excerpts() {
         let c = LlmCandidate {
             doc_id: Uuid::nil(),
+            title: "Doc".to_string(),
+            source: "gmail".to_string(),
+            metadata: serde_json::Map::new(),
             screen: "t".repeat(10),
             full: "t".repeat(20),
             ce: "t".repeat(20),
@@ -4987,6 +5471,9 @@ mod llm_snippet_tests {
         let docs: Vec<LlmCandidate> = (0..160u128)
             .map(|i| LlmCandidate {
                 doc_id: Uuid::from_u128(i + 1),
+                title: format!("t{i}"),
+                source: String::new(),
+                metadata: serde_json::Map::new(),
                 screen: format!("s{i}"),
                 full: format!("f{i}"),
                 ce: format!("c{i}"),
@@ -5035,6 +5522,9 @@ mod llm_snippet_tests {
         let docs: Vec<LlmCandidate> = (0..20u128)
             .map(|i| LlmCandidate {
                 doc_id: Uuid::from_u128(i + 1),
+                title: format!("t{i}"),
+                source: String::new(),
+                metadata: serde_json::Map::new(),
                 screen: format!("s{i}"),
                 full: format!("f{i}"),
                 ce: format!("c{i}"),
@@ -5657,6 +6147,10 @@ mod llm_snippet_tests {
                 ..ScreenOpts::OFF
             },
             ScreenOpts {
+                ce_max_chunks: 2,
+                ..ScreenOpts::OFF
+            },
+            ScreenOpts {
                 llm_docs: 10,
                 ..ScreenOpts::OFF
             },
@@ -5968,6 +6462,362 @@ mod llm_snippet_tests {
         fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[test]
+    fn max_fill_fetch_scales_with_the_candidate_pool() {
+        assert_eq!(max_fill_fetch(CANDIDATES), 1_600, "default pool unchanged");
+        assert_eq!(max_fill_fetch(12_000), 384_000);
+        assert_eq!(max_fill_fetch(0), 32, "never zero for a degenerate pool");
+    }
+
+    #[test]
+    fn rerank_passage_doc_prefixes_source_title_and_date_only_when_enabled() {
+        let empty = serde_json::Map::new();
+        // prefix off: byte-identical to rerank_passage, source ignored.
+        assert_eq!(
+            rerank_passage_doc("gmail", Some(" Doc "), &empty, "body", false),
+            "Doc\nbody"
+        );
+        assert_eq!(rerank_passage_doc("", None, &empty, "body", false), "body");
+        // prefix on with empty source/metadata: byte-identical to the no-prefix passage.
+        assert_eq!(
+            rerank_passage_doc("", Some("Doc"), &empty, "body", true),
+            rerank_passage(Some("Doc"), "body")
+        );
+        assert_eq!(rerank_passage_doc("", None, &empty, "body", true), "body");
+        // source only, source + title, source + title + ISO date.
+        assert_eq!(
+            rerank_passage_doc("gmail", None, &empty, "body", true),
+            "gmail\nbody"
+        );
+        assert_eq!(
+            rerank_passage_doc("gmail", Some("Doc"), &empty, "body", true),
+            "gmail · Doc\nbody"
+        );
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "updated_at".to_string(),
+            serde_json::Value::String("2024-03-15T10:00:00Z".to_string()),
+        );
+        assert_eq!(
+            rerank_passage_doc("gmail", Some("Doc"), &meta, "body", true),
+            "gmail · Doc · 2024-03-15\nbody"
+        );
+        // `date` wins over `created_at`/`updated_at`; empty values are skipped.
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "created_at".to_string(),
+            serde_json::Value::String("2023-01-02".to_string()),
+        );
+        meta.insert(
+            "date".to_string(),
+            serde_json::Value::String("2024-05-06 12:00".to_string()),
+        );
+        assert_eq!(document_date(&meta).as_deref(), Some("2024-05-06"));
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "date".to_string(),
+            serde_json::Value::String("   ".to_string()),
+        );
+        assert_eq!(document_date(&meta), None);
+    }
+
+    fn candidate(doc: u128, title: &str, rep: &str) -> LlmCandidate {
+        LlmCandidate {
+            doc_id: Uuid::from_u128(doc),
+            title: title.to_string(),
+            source: String::new(),
+            metadata: serde_json::Map::new(),
+            screen: String::new(),
+            full: String::new(),
+            ce: rep.to_string(),
+            rep_ce: rep.to_string(),
+        }
+    }
+
+    #[test]
+    fn ce_max_passages_dedupes_and_caps_at_k() {
+        let doc = candidate(1, "Doc", "Doc\nrep chunk");
+        // nearest[0] is the representative chunk: duplicate skipped; nearest[1] is new.
+        let nearest = vec!["rep chunk".to_string(), "near two".to_string()];
+        assert_eq!(
+            ce_max_passages(&doc, &nearest, 3, false, false),
+            vec!["Doc\nrep chunk", "Doc\nnear two"]
+        );
+        // k=1: the question-nearest chunk only (no concatenation).
+        assert_eq!(
+            ce_max_passages(&doc, &nearest, 1, false, false),
+            vec!["Doc\nrep chunk"]
+        );
+        // k=2 with two distinct nearest chunks: nearest first, then the representative chunk.
+        let doc2 = candidate(2, "Doc", "Doc\nrep chunk");
+        let nearest2 = vec!["near one".to_string(), "near two".to_string()];
+        assert_eq!(
+            ce_max_passages(&doc2, &nearest2, 2, false, false),
+            vec!["Doc\nnear one", "Doc\nrep chunk"]
+        );
+        // k=3 then takes the extra nearest chunk.
+        assert_eq!(
+            ce_max_passages(&doc2, &nearest2, 3, false, false),
+            vec!["Doc\nnear one", "Doc\nrep chunk", "Doc\nnear two"]
+        );
+        // No nearest chunks: falls back to the representative passage.
+        assert_eq!(
+            ce_max_passages(&doc, &[], 2, false, false),
+            vec!["Doc\nrep chunk"]
+        );
+        // rich floor (include_rep) keeps the representative passage at k=1.
+        assert_eq!(
+            ce_max_passages(&doc, &nearest2, 1, true, false),
+            vec!["Doc\nnear one", "Doc\nrep chunk"]
+        );
+    }
+
+    #[test]
+    fn aggregate_doc_max_takes_the_best_passage_per_document() {
+        let scores = aggregate_doc_max(&[0, 0, 1, 2, 2], &[0.2, 0.9, 0.5, 0.1, 0.7], 3);
+        assert_eq!(scores, vec![0.9, 0.5, 0.7]);
+        // A document without entries stays f32::MIN.
+        let scores = aggregate_doc_max(&[0], &[0.4], 2);
+        assert_eq!(scores[0], 0.4);
+        assert_eq!(scores[1], f32::MIN);
+    }
+
+    /// Reranker for the max-over-k test: scores by a marker word in the passage.
+    struct CeMarkerReranker {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::inference::Reranker for CeMarkerReranker {
+        fn score(&mut self, _query: &str, passages: &[String]) -> Result<Vec<f32>> {
+            self.seen
+                .lock()
+                .expect("lock")
+                .extend(passages.iter().cloned());
+            Ok(passages
+                .iter()
+                .map(|p| {
+                    if p.contains("near") {
+                        0.9
+                    } else if p.contains("rep") {
+                        0.2
+                    } else {
+                        0.1
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn ce_rank_docs_max_over_k_keeps_the_best_chunk_and_dedupes_docs() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inf = InferenceHandle::in_process(
+            Box::new(crate::inference::FakeEmbedder),
+            Box::new(CeMarkerReranker {
+                seen: std::sync::Arc::clone(&seen),
+            }),
+        );
+        let docs = vec![
+            candidate(1, "Doc One", "Doc One\nrep chunk"),
+            candidate(2, "Doc Two", "Doc Two\nrep only"),
+        ];
+        let mut chunks = HashMap::new();
+        // Doc 1: nearest chunk scores 0.9 (max), rep scores 0.2; the duplicate nearest text is
+        // deduped. Doc 2 has no nearest chunks (falls back to rep, 0.2).
+        chunks.insert(id(1), vec!["near one".to_string(), "rep chunk".to_string()]);
+        let ids = vec![id(1), id(2), id(1)];
+        let opts = CeRankOpts {
+            rich_floor: false,
+            max_chunks: 2,
+            doc_prefix: false,
+        };
+        let ranked = ce_rank_docs(
+            &inf,
+            "q",
+            &docs,
+            &ids,
+            5,
+            4,
+            &HashMap::new(),
+            &chunks,
+            opts,
+            &ScreenScores::default(),
+        )
+        .await
+        .expect("rank");
+        // Duplicate id 1 is scored once; doc 1 leads on its 0.9 nearest-chunk score.
+        assert_eq!(ranked, vec![id(1), id(2)]);
+        let seen = seen.lock().expect("lock").clone();
+        assert_eq!(
+            seen.len(),
+            3,
+            "doc1: nearest + rep; doc2: rep; no duplicate passage: {seen:?}"
+        );
+        assert_eq!(
+            seen.iter().filter(|p| p.contains("Doc One")).count(),
+            2,
+            "the duplicate nearest chunk passage was not scored twice: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ce_rank_docs_single_passage_path_is_unchanged_when_max_chunks_off() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inf = InferenceHandle::in_process(
+            Box::new(crate::inference::FakeEmbedder),
+            Box::new(CeMarkerReranker {
+                seen: std::sync::Arc::clone(&seen),
+            }),
+        );
+        let docs = vec![candidate(1, "Doc One", "Doc One\nrep chunk")];
+        let mut extra = HashMap::new();
+        extra.insert(id(1), "nearest tail".to_string());
+        let ranked = ce_rank_docs(
+            &inf,
+            "q",
+            &docs,
+            &[id(1)],
+            5,
+            4,
+            &extra,
+            &HashMap::new(),
+            CeRankOpts::default(),
+            &ScreenScores::default(),
+        )
+        .await
+        .expect("rank");
+        assert_eq!(ranked, vec![id(1)]);
+        let seen = seen.lock().expect("lock").clone();
+        assert_eq!(
+            seen,
+            vec!["Doc One\nrep chunk\nnearest tail".to_string()],
+            "off: concatenated single passage, byte-identical"
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_final_short_circuits_the_single_call_branch() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .expect("lazy pool");
+        // A chat lane that fails if called: skip_final must not make the LLM call.
+        struct FailingChat;
+        impl crate::inference::Chat for FailingChat {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [ChatMessage],
+                _max_tokens: u32,
+                _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+            ) -> crate::routing::BoxFut<'a, Result<String>> {
+                Box::pin(async { Err(StrataError::GenerationUnavailable("must not call".into())) })
+            }
+            fn complete_stream<'a>(
+                &'a self,
+                messages: &'a [ChatMessage],
+                max_tokens: u32,
+                routed: Option<&'a crate::clients::chat::RouterIdentity>,
+                _on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+            ) -> crate::routing::BoxFut<'a, Result<String>> {
+                self.complete(messages, max_tokens, routed)
+            }
+            fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let inf = InferenceHandle::fake().with_chat(std::sync::Arc::new(FailingChat));
+        let docs = vec![candidate(1, "A", "A\nrep"), candidate(2, "B", "B\nrep")];
+        let screen = ScreenOpts {
+            llm_skip_final: true,
+            llm_batch_docs: 10,
+            ..ScreenOpts::OFF
+        };
+        let mut failed = 0u32;
+        let out = llm_select_shortlist(
+            &inf,
+            &pool,
+            Tenant::new(Uuid::from_u128(1)).unwrap().into(),
+            None,
+            "q",
+            &docs,
+            5,
+            "prompt",
+            "strict",
+            screen,
+            4,
+            &ScreenScores::default(),
+            &mut failed,
+        )
+        .await
+        .expect("skip_final returns the shortlist ids as-is");
+        assert_eq!(out, vec![id(1), id(2)]);
+    }
+
+    #[tokio::test]
+    async fn llm_final_ordering_retries_only_the_final_step_with_the_same_pairs() {
+        struct SequenceChat {
+            replies: std::sync::Mutex<Vec<String>>,
+            prompts: std::sync::Mutex<Vec<String>>,
+        }
+        impl crate::inference::Chat for SequenceChat {
+            fn complete<'a>(
+                &'a self,
+                messages: &'a [ChatMessage],
+                _max_tokens: u32,
+                _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+            ) -> crate::routing::BoxFut<'a, Result<String>> {
+                self.prompts
+                    .lock()
+                    .expect("lock")
+                    .push(messages[0].content.clone());
+                let reply = {
+                    let mut replies = self.replies.lock().expect("lock");
+                    if replies.is_empty() {
+                        String::new()
+                    } else {
+                        replies.remove(0)
+                    }
+                };
+                Box::pin(async move {
+                    if reply.is_empty() {
+                        Err(StrataError::GenerationUnavailable("no reply".into()))
+                    } else {
+                        Ok(reply)
+                    }
+                })
+            }
+            fn complete_stream<'a>(
+                &'a self,
+                messages: &'a [ChatMessage],
+                max_tokens: u32,
+                routed: Option<&'a crate::clients::chat::RouterIdentity>,
+                _on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+            ) -> crate::routing::BoxFut<'a, Result<String>> {
+                self.complete(messages, max_tokens, routed)
+            }
+            fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let chat = std::sync::Arc::new(SequenceChat {
+            replies: std::sync::Mutex::new(vec![
+                r#"{"docs":[]}"#.to_string(),
+                r#"{"docs":[2]}"#.to_string(),
+            ]),
+            prompts: std::sync::Mutex::new(Vec::new()),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
+        let docs = vec![
+            (id(1), "doc one".to_string()),
+            (id(2), "doc two".to_string()),
+        ];
+        let out = llm_final_ordering(&inf, "q", &docs, "normal", "strict", 100, 5)
+            .await
+            .expect("retry succeeds");
+        assert_eq!(out, vec![id(2)]);
+        let prompts = chat.prompts.lock().expect("lock").clone();
+        assert_eq!(prompts, vec!["normal".to_string(), "strict".to_string()]);
     }
 
     #[tokio::test]

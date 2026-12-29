@@ -890,6 +890,10 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_screen_deep_chars, 200);
     assert!(!cfg.llm_rerank_screen_direct);
     assert!(!cfg.candidate_min_rank_weighted);
+    assert_eq!(cfg.ivfflat_probes, 0);
+    assert_eq!(cfg.graph_max_bridge_docs, 8);
+    assert_eq!(cfg.llm_rerank_ce_max_chunks, 0);
+    assert!(!cfg.llm_rerank_doc_prefix);
     let cfg = Config::from_map(&map(&[
         ("STRATA_LLM_RERANK_BATCH_DOCS", "200"),
         ("STRATA_LLM_RERANK_SCREEN_PICK", "30"),
@@ -912,6 +916,10 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         ("STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "3000"),
         ("STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "40"),
         ("STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "240"),
+        ("STRATA_IVFFLAT_PROBES", "128"),
+        ("STRATA_GRAPH_MAX_BRIDGE_DOCS", "12"),
+        ("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "2"),
+        ("STRATA_LLM_RERANK_DOC_PREFIX", "true"),
     ]))
     .unwrap();
     assert_eq!(cfg.llm_rerank_batch_docs, 200);
@@ -935,6 +943,10 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     assert_eq!(cfg.llm_rerank_screen_deep_docs, 3000);
     assert_eq!(cfg.llm_rerank_screen_deep_keep, 40);
     assert_eq!(cfg.llm_rerank_screen_deep_chars, 240);
+    assert_eq!(cfg.ivfflat_probes, 128);
+    assert_eq!(cfg.graph_max_bridge_docs, 12);
+    assert_eq!(cfg.llm_rerank_ce_max_chunks, 2);
+    assert!(cfg.llm_rerank_doc_prefix);
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.rerank_batch_concurrency, 8);
     let cfg = Config::from_map(&map(&[("STRATA_RERANK_BATCH_CONCURRENCY", "2")])).unwrap();
@@ -967,6 +979,57 @@ fn llm_rerank_screen_defaults_off_and_validate_bounds() {
         map(&[("STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "401")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "39")]),
         map(&[("STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "1001")]),
+        map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "5")]),
+        map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "-1")]),
+        map(&[("STRATA_LLM_RERANK_DOC_PREFIX", "maybe")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "0")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "33")]),
+        map(&[("STRATA_IVFFLAT_PROBES", "32769")]),
+        map(&[("STRATA_IVFFLAT_PROBES", "-1")]),
+        map(&[("STRATA_IVFFLAT_PROBES", "many")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn ivfflat_probes_defaults_off_and_validates_pgvector_bounds() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.ivfflat_probes, 0, "off by default");
+    let c = Config::from_map(&map(&[("STRATA_IVFFLAT_PROBES", "128")])).unwrap();
+    assert_eq!(c.ivfflat_probes, 128);
+    let c = Config::from_map(&map(&[("STRATA_IVFFLAT_PROBES", "32768")])).unwrap();
+    assert_eq!(c.ivfflat_probes, crate::db::search::MAX_IVFFLAT_PROBES);
+    for bad in ["32769", "-1", "many"] {
+        assert!(
+            Config::from_map(&map(&[("STRATA_IVFFLAT_PROBES", bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn ce_max_chunks_and_graph_bridge_cap_defaults_and_validation() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.llm_rerank_ce_max_chunks, 0);
+    assert!(!c.llm_rerank_doc_prefix);
+    assert_eq!(c.graph_max_bridge_docs, 8);
+    assert_eq!(
+        Config::from_map(&map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "4")]))
+            .unwrap()
+            .llm_rerank_ce_max_chunks,
+        crate::search::CE_MAX_CHUNKS_MAX
+    );
+    assert_eq!(
+        Config::from_map(&map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "32")]))
+            .unwrap()
+            .graph_max_bridge_docs,
+        crate::search::GRAPH_MAX_BRIDGE_DOCS
+    );
+    for bad in [
+        map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "5")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "0")]),
+        map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "33")]),
     ] {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
     }

@@ -8,12 +8,12 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::db::search::{ChunkFilter, ChunkText, Owners, fetch_chunks};
+use crate::db::search::{ChunkFilter, ChunkText, Owners, fetch_document_chunks};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
 use crate::precedence::Layer;
-use crate::search::Scores;
+use crate::search::{Scores, question_term_overlap, question_terms, rerank_passage_doc};
 use crate::tenant::Tenant;
 
 use super::engine::Readable;
@@ -23,7 +23,8 @@ use super::types::QueryResult;
 const MAX_SEED_DOCS: usize = 10;
 /// Seed entities read per query, highest IDF first, hubs excluded.
 const MAX_SEED_ENTITIES: i64 = 25;
-/// Bridge documents merged per query, scored by summed seed-entity IDF.
+/// Bridge documents fetched per query, scored by summed seed-entity IDF (the caller caps the
+/// number merged with `STRATA_GRAPH_MAX_BRIDGE_DOCS`).
 const MAX_BRIDGE_DOCS: i64 = 32;
 /// Seed entities of `seed_docs`: non-hub entities of the caller's tenant, highest IDF first.
 const SEED_ENTITIES_SQL: &str = "WITH leaves AS ( \
@@ -57,23 +58,112 @@ GROUP BY d.id \
 ORDER BY sum(e.idf) DESC, count(*) DESC, d.id ASC \
 LIMIT $6";
 
-/// One chunk id per bridge document: its lowest-`ord` chunk.
-const BRIDGE_CHUNK_IDS_SQL: &str = "SELECT DISTINCT ON (c.document_id) c.id \
-FROM chunks c \
-JOIN documents d ON d.id = c.document_id \
-JOIN stores s ON s.id = d.store_id \
-WHERE c.document_id = ANY($1) \
-  AND s.id = ANY($2) \
-  AND s.tenant = ANY($3) \
-ORDER BY c.document_id, c.ord ASC, c.id ASC";
-
-/// Reranks the bridge passages against `question`; the same title-prefixed format the search
-/// uses.
-fn passage(title: Option<&str>, text: &str) -> String {
-    match title.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(title) => format!("{title}\n{text}"),
-        None => text.to_string(),
+/// The best chunk of one bridge document for the cross-encoder: the chunk with the highest
+/// question-term overlap (ties by lowest `ord`, then chunk id). This replaces the old lowest-`ord`
+/// chunk, which for a long document is typically a header/overview whose CE score is not
+/// comparable to the base hits' selected-chunk scores.
+fn pick_bridge_chunk(chunks: Vec<ChunkText>, terms: &HashSet<String>) -> Option<ChunkText> {
+    if chunks.is_empty() {
+        return None;
     }
+    let mut scored: Vec<(usize, ChunkText)> = chunks
+        .into_iter()
+        .map(|c| (question_term_overlap(&c.text, terms), c))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.ord.cmp(&b.1.ord))
+            .then_with(|| a.1.chunk_id.cmp(&b.1.chunk_id))
+    });
+    scored.into_iter().next().map(|(_, c)| c)
+}
+
+/// Merges reranked bridge rows into `results` without ever dropping a base result: a bridge row
+/// is accepted only when there is room below `top_k` (`results.len() < top_k`) or its CE score
+/// strictly beats the weakest (k-th) base score, so a lower-scoring bridge never displaces a base
+/// result. At most `bridge_cap` bridge rows are appended; the merged list is ordered by rerank
+/// score (stable, base results ahead on ties). Base results are never removed, so the returned
+/// list is the base results plus up to `bridge_cap` accepted bridge rows.
+fn merge_bridge_results(
+    results: Vec<QueryResult>,
+    bridges: Vec<(QueryResult, f32)>,
+    top_k: usize,
+    bridge_cap: usize,
+) -> Vec<QueryResult> {
+    if bridge_cap == 0 || bridges.is_empty() {
+        return results;
+    }
+    let base_len = results.len();
+    let threshold = if base_len >= top_k && top_k > 0 {
+        results
+            .iter()
+            .map(|r| r.scores.rerank.unwrap_or(f32::MIN))
+            .fold(f32::INFINITY, f32::min)
+    } else {
+        f32::NEG_INFINITY
+    };
+    let mut accepted: Vec<(QueryResult, f32)> = bridges
+        .into_iter()
+        .filter(|(_, score)| *score > threshold)
+        .collect();
+    accepted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    accepted.truncate(bridge_cap);
+    let mut merged = results;
+    for (mut row, score) in accepted {
+        row.scores.rerank = Some(score);
+        merged.push(row);
+    }
+    // Stable: rerank ties keep the base results ahead of bridge rows, and rows without a rerank
+    // score sort below every reranked row.
+    merged.sort_by(|a, b| {
+        let (a, b) = (
+            a.scores.rerank.unwrap_or(f32::MIN),
+            b.scores.rerank.unwrap_or(f32::MIN),
+        );
+        b.total_cmp(&a)
+    });
+    merged
+}
+
+/// Scores the bridge rows against `question` with the rerank provider and merges them into
+/// `results` (`merge_bridge_results`). Any error propagates so the caller keeps the base results.
+async fn score_and_merge_bridges(
+    inf: &InferenceHandle,
+    question: &str,
+    results: Vec<QueryResult>,
+    bridge_rows: Vec<QueryResult>,
+    top_k: usize,
+    bridge_cap: usize,
+    doc_prefix: bool,
+) -> Result<Vec<QueryResult>> {
+    if bridge_rows.is_empty() || bridge_cap == 0 {
+        return Ok(results);
+    }
+    if !inf.has_rerank() {
+        return Ok(results);
+    }
+    let passages: Vec<String> = bridge_rows
+        .iter()
+        .map(|r| {
+            rerank_passage_doc(
+                &r.source,
+                r.title.as_deref(),
+                &r.metadata,
+                &r.text,
+                doc_prefix,
+            )
+        })
+        .collect();
+    let scores = inf.rerank(question.to_string(), passages).await?;
+    if scores.len() != bridge_rows.len() {
+        return Err(StrataError::Model(format!(
+            "reranker returned {} scores for {} passages",
+            scores.len(),
+            bridge_rows.len()
+        )));
+    }
+    let scored: Vec<(QueryResult, f32)> = bridge_rows.into_iter().zip(scores).collect();
+    Ok(merge_bridge_results(results, scored, top_k, bridge_cap))
 }
 
 fn result_from_chunk(readable: &Readable, owners: Owners, chunk: ChunkText) -> QueryResult {
@@ -119,6 +209,8 @@ pub(super) async fn augment(
     filter: &ChunkFilter,
     results: Vec<QueryResult>,
     top_k: usize,
+    bridge_cap: usize,
+    doc_prefix: bool,
 ) -> Result<Vec<QueryResult>> {
     if results.is_empty() || leaves.is_empty() {
         return Ok(results);
@@ -154,7 +246,7 @@ pub(super) async fn augment(
         .bind(seed_docs.as_slice())
         .bind(leaves)
         .bind(owner_ids.as_slice())
-        .bind(MAX_BRIDGE_DOCS)
+        .bind(bridge_cap.min(MAX_BRIDGE_DOCS as usize) as i64)
         .bind(filter.source_ids.as_deref())
         .bind(filter.metadata.as_ref().map(sqlx::types::Json))
         .fetch_all(&engine.pool)
@@ -166,16 +258,11 @@ pub(super) async fn augment(
         return Ok(results);
     }
 
-    let chunk_ids: Vec<Uuid> = sqlx::query_scalar(BRIDGE_CHUNK_IDS_SQL)
-        .bind(bridge_docs.as_slice())
-        .bind(leaves)
-        .bind(owner_ids.as_slice())
-        .fetch_all(&engine.pool)
-        .await?;
-    let fetched = fetch_chunks(&engine.pool, owners, &chunk_ids).await?;
-    let mut by_doc: HashMap<Uuid, ChunkText> = HashMap::with_capacity(fetched.len());
+    let terms = question_terms(question);
+    let fetched = fetch_document_chunks(&engine.pool, owners, &bridge_docs).await?;
+    let mut by_doc: HashMap<Uuid, Vec<ChunkText>> = HashMap::with_capacity(fetched.len());
     for chunk in fetched {
-        by_doc.entry(chunk.document_id).or_insert(chunk);
+        by_doc.entry(chunk.document_id).or_default().push(chunk);
     }
 
     let mut bridge_rows: Vec<QueryResult> = Vec::new();
@@ -183,45 +270,182 @@ pub(super) async fn augment(
         if existing_docs.contains(&doc) {
             continue;
         }
-        let Some(chunk) = by_doc.remove(&doc) else {
+        let Some(chunks) = by_doc.remove(&doc) else {
+            continue;
+        };
+        let Some(chunk) = pick_bridge_chunk(chunks, &terms) else {
             continue;
         };
         bridge_rows.push(result_from_chunk(readable, owners, chunk));
     }
-    if bridge_rows.is_empty() {
-        return Ok(results);
-    }
-    if !inf.has_rerank() {
-        return Ok(results);
+    score_and_merge_bridges(
+        inf,
+        question,
+        results,
+        bridge_rows,
+        top_k,
+        bridge_cap,
+        doc_prefix,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::{FakeEmbedder, Reranker};
+    use crate::search::Scores;
+
+    /// Deterministic reranker for the merge tests: passages containing "HIGH" score 0.95,
+    /// "MID" 0.5, "LOW" 0.1, anything else 0.0.
+    struct TierReranker;
+
+    impl Reranker for TierReranker {
+        fn score(&mut self, _query: &str, passages: &[String]) -> Result<Vec<f32>> {
+            Ok(passages
+                .iter()
+                .map(|p| {
+                    if p.contains("HIGH") {
+                        0.95
+                    } else if p.contains("MID") {
+                        0.5
+                    } else if p.contains("LOW") {
+                        0.1
+                    } else {
+                        0.0
+                    }
+                })
+                .collect())
+        }
     }
 
-    let passages: Vec<String> = bridge_rows
-        .iter()
-        .map(|r| passage(r.title.as_deref(), &r.text))
-        .collect();
-    let scores = inf.rerank(question.to_string(), passages).await?;
-    if scores.len() != bridge_rows.len() {
-        return Err(StrataError::Model(format!(
-            "reranker returned {} scores for {} passages",
-            scores.len(),
-            bridge_rows.len()
-        )));
+    fn result(doc: u128, score: Option<f32>, text: &str) -> QueryResult {
+        QueryResult {
+            chunk_id: Uuid::from_u128(doc * 100),
+            document_id: Uuid::from_u128(doc),
+            store_path: vec!["leaf".to_string()],
+            layer: Layer::Tenant,
+            pack: None,
+            ord: 0,
+            text: text.to_string(),
+            page_start: None,
+            page_end: None,
+            source: String::new(),
+            title: None,
+            scores: Scores {
+                dense: None,
+                lexical: None,
+                rerank: score,
+            },
+            source_id: None,
+            source_run: None,
+            metadata: serde_json::Map::new(),
+        }
     }
 
-    let mut merged = results;
-    for (mut row, score) in bridge_rows.into_iter().zip(scores) {
-        row.scores.rerank = Some(score);
-        merged.push(row);
+    fn doc_ids(rows: &[QueryResult]) -> Vec<u128> {
+        rows.iter().map(|r| r.document_id.as_u128()).collect()
     }
-    // Stable: rerank ties keep the base results ahead of bridge rows, and rows without a rerank
-    // score sort below every reranked row.
-    merged.sort_by(|a, b| {
-        let (a, b) = (
-            a.scores.rerank.unwrap_or(f32::MIN),
-            b.scores.rerank.unwrap_or(f32::MIN),
+
+    fn handle() -> InferenceHandle {
+        InferenceHandle::in_process(Box::new(FakeEmbedder), Box::new(TierReranker))
+    }
+
+    #[tokio::test]
+    async fn lower_scoring_bridge_does_not_displace_base_docs() {
+        let base = vec![
+            result(1, Some(0.9), "base a"),
+            result(2, Some(0.8), "base b"),
+        ];
+        let bridges = vec![result(9, None, "LOW bridge")];
+        let out = score_and_merge_bridges(&handle(), "q", base, bridges, 2, 8, false)
+            .await
+            .expect("merge");
+        assert_eq!(
+            doc_ids(&out),
+            vec![1, 2],
+            "base docs kept, low bridge rejected"
         );
-        b.total_cmp(&a)
-    });
-    merged.truncate(top_k);
-    Ok(merged)
+        assert_eq!(out[0].scores.rerank, Some(0.9));
+    }
+
+    #[tokio::test]
+    async fn higher_scoring_bridge_enters_and_base_docs_are_kept() {
+        let base = vec![
+            result(1, Some(0.9), "base a"),
+            result(2, Some(0.8), "base b"),
+        ];
+        let bridges = vec![result(9, None, "HIGH bridge")];
+        let out = score_and_merge_bridges(&handle(), "q", base, bridges, 2, 8, false)
+            .await
+            .expect("merge");
+        // The bridge ranks first; both base documents are still present (never lost).
+        assert_eq!(out[0].document_id.as_u128(), 9);
+        assert_eq!(out[0].scores.rerank, Some(0.95));
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 1));
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 2));
+    }
+
+    #[tokio::test]
+    async fn bridge_cap_is_respected() {
+        let base = vec![result(1, Some(0.1), "base a")];
+        let bridges: Vec<QueryResult> = (10..15).map(|i| result(i, None, "HIGH bridge")).collect();
+        let out = score_and_merge_bridges(&handle(), "q", base, bridges, 10, 2, false)
+            .await
+            .expect("merge");
+        // base + at most 2 bridges.
+        assert_eq!(out.len(), 3, "{:?}", doc_ids(&out));
+        assert!(out.iter().any(|r| r.document_id.as_u128() == 1));
+        assert_eq!(
+            out.iter().filter(|r| r.document_id.as_u128() >= 10).count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_with_room_appends_without_dropping_base() {
+        let base = vec![result(1, Some(0.5), "base a")];
+        let bridges = vec![
+            result(9, None, "LOW bridge"),
+            result(10, None, "MID bridge"),
+        ];
+        let out = score_and_merge_bridges(&handle(), "q", base, bridges, 10, 8, false)
+            .await
+            .expect("merge");
+        assert_eq!(doc_ids(&out), vec![1, 10, 9]);
+    }
+
+    #[test]
+    fn pick_bridge_chunk_prefers_question_term_overlap_not_lowest_ord() {
+        let chunk = |doc: u128, ord: i32, id: u128, text: &str| ChunkText {
+            chunk_id: Uuid::from_u128(id),
+            document_id: Uuid::from_u128(doc),
+            store_id: Uuid::nil(),
+            owner: Uuid::nil(),
+            ord,
+            text: text.to_string(),
+            page_start: None,
+            page_end: None,
+            source: "s".to_string(),
+            title: None,
+            source_id: None,
+            source_run: None,
+            metadata: serde_json::Map::new(),
+            topic_keys: Vec::new(),
+        };
+        let chunks = vec![
+            chunk(1, 0, 100, "header overview unrelated"),
+            chunk(1, 2, 101, "the retry timeout default is 30"),
+            chunk(1, 1, 102, "retry mentioned once"),
+        ];
+        let terms = question_terms("what is the retry timeout?");
+        let picked = pick_bridge_chunk(chunks, &terms).expect("chunk");
+        assert_eq!(
+            picked.chunk_id,
+            Uuid::from_u128(101),
+            "highest overlap wins"
+        );
+        // Empty input yields None.
+        assert!(pick_bridge_chunk(Vec::new(), &terms).is_none());
+    }
 }

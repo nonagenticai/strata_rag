@@ -237,6 +237,7 @@ async fn the_diversity_cap_starves_top_k_for_a_document_larger_than_the_total_fi
         DEFAULT_EXACT_SCAN_MAX_CHUNKS,
         false,
         None,
+        0,
     )
     .await
     .expect("a starved search returns what it found, not an error");
@@ -307,6 +308,7 @@ async fn the_fill_loop_does_not_requery_when_the_first_pass_fills_top_k() {
         DEFAULT_EXACT_SCAN_MAX_CHUNKS,
         false,
         None,
+        0,
     )
     .await
     .expect("capped search");
@@ -333,6 +335,7 @@ async fn the_fill_loop_does_not_requery_when_the_first_pass_fills_top_k() {
         DEFAULT_EXACT_SCAN_MAX_CHUNKS,
         false,
         None,
+        0,
     )
     .await
     .expect("uncapped search");

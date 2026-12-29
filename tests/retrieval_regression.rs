@@ -294,6 +294,7 @@ async fn fused_candidate_order(
         &filter,
         DEFAULT_EF_SEARCH,
         path,
+        0,
     )
     .await
     .expect("dense");

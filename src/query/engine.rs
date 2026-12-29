@@ -1041,6 +1041,7 @@ impl Engine {
                     chunks_per_doc: 1,
                 },
                 0.0,
+                self.cfg.ivfflat_probes,
             )
             .await;
             match phase0 {
@@ -1126,7 +1127,7 @@ impl Engine {
         let candidate_pool = req
             .candidate_pool
             .map_or(self.cfg.candidate_pool, |n| n.min(self.cfg.candidate_pool));
-        let (hits, st, searches) = if leaves.is_empty() {
+        let (hits, mut st, searches) = if leaves.is_empty() {
             // An empty tree or a childless router routes no leaves: a valid empty result. A caller
             // naming an empty scope is rejected earlier (`validate`), and `search_groups_ef` now
             // errors on a supplied group set with nothing searchable in it, so answer this
@@ -1190,6 +1191,8 @@ impl Engine {
                     ce_nearest_chunks: self.cfg.llm_rerank_ce_nearest_chunks,
                     screen_dense_chunk: self.cfg.llm_rerank_screen_dense_chunk,
                     ce_rich_floor: self.cfg.llm_rerank_ce_rich_floor,
+                    ce_max_chunks: self.cfg.llm_rerank_ce_max_chunks,
+                    doc_prefix: self.cfg.llm_rerank_doc_prefix,
                     screen_deep_docs: self.cfg.llm_rerank_screen_deep_docs,
                     screen_deep_keep: self.cfg.llm_rerank_screen_deep_keep,
                     screen_deep_chars: self.cfg.llm_rerank_screen_deep_chars,
@@ -1206,6 +1209,7 @@ impl Engine {
                     chunks_per_doc: self.cfg.doc_rerank_chunks,
                 },
                 req.min_rerank_score.unwrap_or(self.cfg.min_rerank_score),
+                self.cfg.ivfflat_probes,
             )
             .await?
         };
@@ -1264,6 +1268,7 @@ impl Engine {
             .iter()
             .all(|leaf| r.layer(*leaf) != Some(Layer::Platform));
         if (req.graph || self.cfg.graph_augment) && tenant_only_leaves && !results.is_empty() {
+            let t_graph = Instant::now();
             match super::graph::augment(
                 self,
                 tenant,
@@ -1275,6 +1280,8 @@ impl Engine {
                 &filter,
                 results.clone(),
                 req.top_k,
+                self.cfg.graph_max_bridge_docs,
+                self.cfg.llm_rerank_doc_prefix,
             )
             .await
             {
@@ -1283,6 +1290,7 @@ impl Engine {
                     tracing::warn!(error = %err, "graph augmentation failed; keeping base results")
                 }
             }
+            st.graph = st.graph.saturating_add(elapsed_ms(t_graph));
         }
         routing.leaves = leaves;
 
