@@ -239,25 +239,29 @@ def _is_ticked_bullet(line: str) -> bool:
 def merge_supplement(draft: str, reply: str) -> str:
     """Append a supplement-pass reply (only missing facts) to the draft answer.
 
-    The draft is kept verbatim: the supplement can only add lines. A reply of ``NONE`` (or one
-    with no bullet lines and no text) leaves the draft unchanged. When the reply carries bullet
-    lines (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble
-    or reasoning the model emitted is dropped; a prose-only reply is appended whole. Ticked
+    The draft is kept verbatim: the supplement can only add lines. A reply of ``NONE`` only (or
+    one with no bullet lines and no text) leaves the draft unchanged; a ``NONE`` first line does
+    not discard bullets or prose that follow it (``NONE\\n- fact [1]`` appends the fact, mirroring
+    ``merge_aggregate``), and ``NONE`` lines are skipped. When the reply carries bullet lines
+    (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble or
+    reasoning the model emitted is dropped; a prose-only reply is appended whole. Ticked
     checklist bullets (``… ✓`` / ``… ✔``) are dropped, and when the reply had bullet lines but
     every one was ticked nothing is appended. Mirrors ``merge_supplement`` in ``src/ask.rs``.
     """
     text = reply.strip()
     if not text:
         return draft
-    first = text.splitlines()[0].strip().strip("*_`. ").upper()
-    if first == "NONE":
-        return draft
     bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line)]
     bullets = [line for line in bullet_lines if not _is_ticked_bullet(line)]
     if bullet_lines and not bullets:
         # A bulleted checklist whose every line was ticked: no fact to append.
         return draft
-    body = "\n".join(bullets) if bullets else text
+    prose = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not _is_none_line(line)
+    ]
+    body = "\n".join(bullets) if bullets else "\n".join(prose)
     if not body.strip():
         return draft
     return draft.rstrip() + "\n\nAdditional details from the sources:\n" + body.strip()
@@ -271,7 +275,8 @@ def _classify_aggregate_line(line: str) -> tuple[str, str]:
     label is accepted (``**Aggregate:** 16 items``, ``### Aggregate: 16``, ``- **Aggregate:**``,
     ``**Unavailable:** ...``): heading marks, a bullet marker and ``*`` / backtick emphasis are
     stripped from a special line's text (``_`` is kept: identifiers such as
-    ``overall_timeout_ms``).
+    ``overall_timeout_ms``). The ``Aggregate:`` label itself is stripped from the correction's
+    text so the user-visible answer does not keep the reply's protocol label.
     """
     trimmed = line.strip()
     if not trimmed:
@@ -284,7 +289,11 @@ def _classify_aggregate_line(line: str) -> tuple[str, str]:
     cleaned = "".join(c for c in s if c not in "*`").strip()
     lower = cleaned.lower()
     if lower.startswith("aggregate:"):
-        return ("aggregate", cleaned)
+        rest = cleaned[len("aggregate:") :].strip()
+        if not rest:
+            # A bare `Aggregate:` label with no correction text is not a replacement answer.
+            return ("other", trimmed)
+        return ("aggregate", rest)
     if lower.startswith("unavailable:"):
         return ("unavailable", cleaned)
     if _is_bullet_line(trimmed):
@@ -308,7 +317,8 @@ def merge_aggregate(draft: str, reply: str) -> str:
 
     - An ``Aggregate:`` correction means the draft's count or winner is wrong: the reply is the
       corrected answer (corrected sentence first, then the enumerated items) and **replaces**
-      the draft, so the draft's old figure is not kept beside the corrected one.
+      the draft, so the draft's old figure is not kept beside the corrected one. The
+      ``Aggregate:`` protocol label is stripped from the corrected sentence.
     - An ``Unavailable:`` note is **prepended** so the answer leads with the caveat that the
       sources do not state the exact asked value; the draft follows.
     - Missing-item bullets are appended under "Additional items from the sources:"; ticked

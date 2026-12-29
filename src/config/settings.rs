@@ -168,9 +168,17 @@ pub struct Config {
     /// of each retrieved document (bounded by `ask_document_context_max_chars`) in the answer
     /// prompt, not only the matched chunks.
     pub ask_expand_documents: bool,
-    /// `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default 160000): total characters of expanded
-    /// document chunks an ask may add.
+    /// `STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS` (default 160000): total characters of prompt
+    /// source text an ask may carry when documents are expanded — the ranked chunks plus every
+    /// expanded chunk added to them (the ranked chunks are counted against this cap too).
     pub ask_document_context_max_chars: usize,
+    /// `STRATA_ASK_EXPANSION_FAIR` (default false): when true, document-evidence expansion
+    /// allocates a fair share of the character budget to every retrieved document before any
+    /// document takes the surplus (two passes), marks documents whose expansion was truncated in
+    /// the prompt (`partial (k of m passages; not the whole document)`), and stitches consecutive
+    /// chunks without repeating an exact suffix/prefix overlap (≥ 20 chars). Off keeps the
+    /// historical rank-ordered prompt byte-identical.
+    pub ask_expansion_fair: bool,
     /// `STRATA_GRAPH_AUGMENT` (default false): enable query-time graph augmentation for every
     /// query, as if the request set `graph: true`.
     pub graph_augment: bool,
@@ -196,8 +204,14 @@ pub struct Config {
     /// `STRATA_ASK_VERIFY` (default off): the answer-stage verification pass after a synthesis
     /// answer is generated — `supplement` appends only the facts the draft is missing
     /// (`crate::ask::refine_supplement_answer`), `additive` replaces the draft with the rewritten
-    /// complete answer (`crate::ask::refine_additive_answer`).
+    /// complete answer (`crate::ask::refine_additive_answer`), `aggregate` runs the
+    /// source-by-source checklist on aggregation questions (`crate::ask::refine_aggregate_answer`).
     pub ask_verify: crate::ask::AskVerify,
+    /// `STRATA_ASK_CONTINUE_TRUNCATED` (default false): when a synthesis answer ends with
+    /// `finish_reason: "length"` and the request's `max_tokens` was below `MAX_ANSWER_TOKENS`,
+    /// retry the generation once at `MAX_ANSWER_TOKENS` and keep the reply that did not hit
+    /// `length` (or the longer text if both did). Fail-soft: a failed retry keeps the first reply.
+    pub ask_continue_truncated: bool,
     /// `STRATA_LLM_RERANK_SCREEN_DOCS` (default 0 = off): when above 0 and a request sets
     /// `llm_rerank`, the first this-many candidate documents (retrieval order) are scored by the
     /// rerank provider on a short passage (title + evidence excerpt) before the listwise LLM
@@ -367,6 +381,7 @@ impl fmt::Debug for Config {
                 "ask_document_context_max_chars",
                 &self.ask_document_context_max_chars,
             )
+            .field("ask_expansion_fair", &self.ask_expansion_fair)
             .field("graph_augment", &self.graph_augment)
             .field("min_rerank_score", &self.min_rerank_score)
             .field("doc_rerank", &self.doc_rerank)
@@ -374,6 +389,7 @@ impl fmt::Debug for Config {
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
             .field("short_answer_extract", &self.short_answer_extract)
             .field("ask_verify", &self.ask_verify)
+            .field("ask_continue_truncated", &self.ask_continue_truncated)
             .field("llm_rerank_screen_docs", &self.llm_rerank_screen_docs)
             .field("llm_rerank_shortlist_docs", &self.llm_rerank_shortlist_docs)
             .field("llm_rerank_head_docs", &self.llm_rerank_head_docs)
@@ -538,6 +554,7 @@ impl Config {
                 "STRATA_ASK_DOCUMENT_CONTEXT_MAX_CHARS",
                 "160000",
             )?,
+            ask_expansion_fair: parse(env, "STRATA_ASK_EXPANSION_FAIR", "false")?,
             graph_augment: parse(env, "STRATA_GRAPH_AUGMENT", "false")?,
             min_rerank_score: parse(env, "STRATA_MIN_RERANK_SCORE", "0.0")?,
             doc_rerank: parse(env, "STRATA_DOC_RERANK", "false")?,
@@ -554,6 +571,7 @@ impl Config {
             short_answer_extract: parse(env, "STRATA_SHORT_ANSWER_EXTRACT", "false")?,
             ask_verify: crate::ask::AskVerify::parse(get(env, "STRATA_ASK_VERIFY"))
                 .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
+            ask_continue_truncated: parse(env, "STRATA_ASK_CONTINUE_TRUNCATED", "false")?,
             llm_rerank_screen_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DOCS", "0")?,
             llm_rerank_shortlist_docs: parse(
                 env,

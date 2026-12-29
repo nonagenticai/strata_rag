@@ -147,6 +147,14 @@ impl fmt::Debug for ChatClient {
     }
 }
 
+/// One completion: the trimmed answer text and the provider's `finish_reason` (`"stop"`,
+/// `"length"`, …; `None` when the provider sends none). A `"length"` reply is truncated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReply {
+    pub text: String,
+    pub finish_reason: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<ChatChoice>,
@@ -155,6 +163,8 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChoiceMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +215,9 @@ struct StreamChunk {
 struct StreamChoice {
     #[serde(default)]
     delta: Option<StreamDelta>,
+    /// Sent on the final chunk (`"stop"`, `"length"`, …); absent on content deltas.
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -330,6 +343,28 @@ impl ChatClient {
         max_tokens: u32,
         routed: Option<&RouterIdentity>,
     ) -> Result<String> {
+        Ok(self
+            .complete_outcome_for(messages, max_tokens, routed)
+            .await?
+            .text)
+    }
+
+    /// [`Self::complete`], returning the first choice's `finish_reason` too.
+    pub async fn complete_outcome(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+    ) -> Result<ChatReply> {
+        self.complete_outcome_for(messages, max_tokens, None).await
+    }
+
+    /// [`Self::complete_outcome`], with `routed` (when given) sent as the router's identity headers.
+    pub async fn complete_outcome_for(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        routed: Option<&RouterIdentity>,
+    ) -> Result<ChatReply> {
         let body = self.body(messages, max_tokens, self.options);
         let headers = match routed {
             Some(id) => id.headers().map_err(|name| {
@@ -342,16 +377,25 @@ impl ChatClient {
             .http
             .post_json_with("/chat/completions", &body, MAX_RESPONSE_BYTES, &headers)
             .await?;
-        resp.choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
+        let Some(choice) = resp.choices.into_iter().next() else {
+            return Err(self
+                .http
+                .error(ErrorClass::InvalidResponse, "empty completion"));
+        };
+        let finish_reason = choice.finish_reason;
+        let text = choice
+            .message
+            .content
             .map(|c| c.into_text().trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 self.http
                     .error(ErrorClass::InvalidResponse, "empty completion")
-            })
+            })?;
+        Ok(ChatReply {
+            text,
+            finish_reason,
+        })
     }
 
     /// [`Self::complete`], streamed: `stream: true` on the same body; every content delta is
@@ -365,6 +409,21 @@ impl ChatClient {
         routed: Option<&RouterIdentity>,
         on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> Result<String> {
+        Ok(self
+            .complete_stream_outcome_for(messages, max_tokens, routed, on_delta)
+            .await?
+            .text)
+    }
+
+    /// [`Self::complete_stream_for`], returning the stream's final `finish_reason` too (the last
+    /// non-null `choices[].finish_reason` frame, `None` when the provider sent none).
+    pub async fn complete_stream_outcome_for(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        routed: Option<&RouterIdentity>,
+        on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> Result<ChatReply> {
         let mut body = self.body(messages, max_tokens, self.options);
         body["stream"] = json!(true);
         let headers = match routed {
@@ -380,6 +439,7 @@ impl ChatClient {
             .await?;
         let mut parser = SseParser::default();
         let mut answer = String::new();
+        let mut finish_reason: Option<String> = None;
         let mut total = 0usize;
         'stream: while let Some(chunk) = resp.chunk().await.map_err(|e| {
             self.http.error(
@@ -403,6 +463,9 @@ impl ChatClient {
                         .error(ErrorClass::InvalidResponse, format!("stream decode: {e}"))
                 })?;
                 for choice in decoded.choices {
+                    if let Some(reason) = choice.finish_reason {
+                        finish_reason = Some(reason);
+                    }
                     let Some(delta) = choice.delta.and_then(|d| d.content) else {
                         continue;
                     };
@@ -420,7 +483,10 @@ impl ChatClient {
                 .http
                 .error(ErrorClass::InvalidResponse, "empty completion"));
         }
-        Ok(answer)
+        Ok(ChatReply {
+            text: answer,
+            finish_reason,
+        })
     }
 
     /// Registration probe: one tiny completion (`max_tokens = 1`, never thinking: a provider that
@@ -467,6 +533,29 @@ impl Chat for ChatClient {
         on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> BoxFut<'a, Result<String>> {
         Box::pin(ChatClient::complete_stream_for(
+            self, messages, max_tokens, routed, on_delta,
+        ))
+    }
+
+    fn complete_outcome<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        max_tokens: u32,
+        routed: Option<&'a RouterIdentity>,
+    ) -> BoxFut<'a, Result<ChatReply>> {
+        Box::pin(ChatClient::complete_outcome_for(
+            self, messages, max_tokens, routed,
+        ))
+    }
+
+    fn complete_stream_outcome<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        max_tokens: u32,
+        routed: Option<&'a RouterIdentity>,
+        on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> BoxFut<'a, Result<ChatReply>> {
+        Box::pin(ChatClient::complete_stream_outcome_for(
             self, messages, max_tokens, routed, on_delta,
         ))
     }
@@ -801,6 +890,44 @@ mod tests {
         let (base, _) = mock(|| axum::Json(json!({"choices": []})).into_response()).await;
         let err = client(&base).complete(&msgs(), 8).await.unwrap_err();
         assert_eq!(error_class(&err), "invalid_response");
+    }
+
+    #[tokio::test]
+    async fn chat_response_parses_finish_reason() {
+        // A present finish_reason is returned with the text; `complete` still yields the text.
+        let (base, _) = mock(|| {
+            axum::Json(json!({"choices": [{"index": 0, "finish_reason": "length",
+                "message": {"role": "assistant", "content": "cut off mid"}}]}))
+            .into_response()
+        })
+        .await;
+        let out = client(&base).complete_outcome(&msgs(), 8).await.unwrap();
+        assert_eq!(out.text, "cut off mid");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        assert_eq!(
+            client(&base).complete(&msgs(), 8).await.unwrap(),
+            "cut off mid"
+        );
+        // A missing field is None (providers that omit it stay accepted).
+        let (base, _) = mock(|| content(json!("ok"))).await;
+        let out = client(&base).complete_outcome(&msgs(), 8).await.unwrap();
+        assert_eq!(out.text, "ok");
+        assert_eq!(out.finish_reason, None);
+    }
+
+    #[tokio::test]
+    async fn stream_outcome_carries_the_final_finish_reason() {
+        let frames = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                      data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+                      data: [DONE]\n\n";
+        let (base, _) = mock(move || sse(frames)).await;
+        let mut sink = |_: &str| -> Result<()> { Ok(()) };
+        let out = client(&base)
+            .complete_stream_outcome(&msgs(), 8, None, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(out.text, "hi");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
     }
 
     #[tokio::test]

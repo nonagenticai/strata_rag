@@ -767,6 +767,27 @@ fn short_answer_extract_defaults_off_and_parses() {
 }
 
 #[test]
+fn ask_expansion_fair_and_continue_truncated_default_off_and_parse() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.ask_expansion_fair);
+    assert!(!cfg.ask_continue_truncated);
+    assert_eq!(cfg.ask_document_context_max_chars, 160_000);
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_ASK_EXPANSION_FAIR", "true"),
+        ("STRATA_ASK_CONTINUE_TRUNCATED", "true"),
+    ]))
+    .unwrap();
+    assert!(cfg.ask_expansion_fair);
+    assert!(cfg.ask_continue_truncated);
+    for bad in [
+        map(&[("STRATA_ASK_EXPANSION_FAIR", "maybe")]),
+        map(&[("STRATA_ASK_CONTINUE_TRUNCATED", "maybe")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.llm_rerank_screen_docs, 0);

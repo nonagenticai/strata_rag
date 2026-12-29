@@ -174,6 +174,15 @@ impl AnswerMode {
             ))),
         }
     }
+
+    /// The contract's name as reported on [`AskResponse::answer_mode`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Synthesis => "synthesis",
+            Self::Span => "span",
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -248,6 +257,17 @@ pub struct AskResponse {
     /// The strategy this ask actually ran: `"single"`, `"scaffold"` or `"multi_hop"` —
     /// resolved from the request, else the server's `STRATA_ASK_STRATEGY` default.
     pub strategy: String,
+    /// The answer contract the answer was generated with: `"legacy"`, `"synthesis"` or `"span"`
+    /// (see [`AnswerMode`]).
+    pub answer_mode: String,
+    /// The verification pass that actually ran after generation: `"off"`, `"additive"`,
+    /// `"supplement"` or `"aggregate"`. `"off"` when none ran (including an `aggregate` server
+    /// default on a question that is not an aggregation question, and the streaming path).
+    pub verify: String,
+    /// The provider's `finish_reason` for the synthesis reply (`"length"` = truncated at the
+    /// token budget, `"stop"` = complete); absent when the provider reports none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
     pub timings_ms: AskTimings,
     /// The query's stages plus `chat`, the generation (see `QueryResponse::providers`).
     pub providers: StageProviders,
@@ -282,6 +302,25 @@ pub struct PreparedAsk {
     pub(crate) expand_documents: bool,
     /// Which answer contract the prompt was built for.
     pub(crate) answer_mode: AnswerMode,
+    /// Each retrieved document's total chunk count in the store, from the document-evidence
+    /// expansion; empty when expansion did not run or failed. Used (only with
+    /// `STRATA_ASK_EXPANSION_FAIR`) to mark a document the prompt shows only partly.
+    pub(crate) chunk_totals: HashMap<Uuid, usize>,
+}
+
+impl PreparedAsk {
+    /// The `Sources:` block for this ask's sources: fair-mode partial markers and overlap
+    /// stripping when `fair` is on, byte-identical to [`source_block`] when off.
+    fn sources_block(&self, fair: bool) -> String {
+        if !fair {
+            return source_block(&self.resp.results);
+        }
+        source_block_ex(
+            &self.resp.results,
+            (!self.chunk_totals.is_empty()).then_some(&self.chunk_totals),
+            true,
+        )
+    }
 }
 
 /// The retrieved chunks grouped by document: first-appearance order, each group in `ord` order.
@@ -497,6 +536,44 @@ fn system_prompt(instructions: Option<&str>, layered: bool) -> String {
 /// The `Sources:` block of the user message: one `[n] (label)` block per document — its chunks
 /// in document order, blank-line separated — each followed by a blank line.
 fn source_block(results: &[QueryResult]) -> String {
+    source_block_ex(results, None, false)
+}
+
+/// The byte length of the longest suffix of `previous` that is an exact prefix of `next`, when
+/// that overlap is at least 20 characters long (chunk overlap from the chunker repeats the
+/// boundary text verbatim); `0` when there is no such overlap. The returned length is a valid
+/// char boundary in `next`.
+fn overlap_suffix_prefix_len(previous: &str, next: &str) -> usize {
+    const MIN_OVERLAP_CHARS: usize = 20;
+    let max_overlap = previous.chars().count().min(next.chars().count());
+    if max_overlap < MIN_OVERLAP_CHARS {
+        return 0;
+    }
+    let mut boundaries: Vec<usize> = next.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(next.len());
+    for chars in (MIN_OVERLAP_CHARS..=max_overlap).rev() {
+        let end = boundaries[chars];
+        if previous.ends_with(&next[..end]) {
+            return end;
+        }
+    }
+    0
+}
+
+/// [`source_block`] with the fair-expansion prompt behaviour (`STRATA_ASK_EXPANSION_FAIR`):
+/// when `fair` is on,
+/// - a document that shows fewer chunks than `chunk_totals` says the store has gets a
+///   ` · partial (k of m passages; not the whole document)` label suffix (the `Sources:` line is
+///   the only place the warning lives; the system prompt stays unchanged);
+/// - consecutive chunks of one document are stitched without repeating an exact suffix/prefix
+///   overlap of at least 20 characters ([`overlap_suffix_prefix_len`]).
+///
+/// When `fair` is off the output is byte-identical to the historical block.
+fn source_block_ex(
+    results: &[QueryResult],
+    chunk_totals: Option<&HashMap<Uuid, usize>>,
+    fair: bool,
+) -> String {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
     let mut user = String::from("Sources:\n\n");
     if results.is_empty() {
@@ -504,16 +581,31 @@ fn source_block(results: &[QueryResult]) -> String {
     }
     for (n, idx) in group_documents(results).iter().enumerate() {
         let first = &results[idx[0]];
-        user.push_str(&format!(
-            "[{}] ({})\n",
-            n + 1,
-            source_label(first, merged_pages(results, idx), layered)
-        ));
+        let mut label = source_label(first, merged_pages(results, idx), layered);
+        if fair
+            && let Some(total) = chunk_totals.and_then(|counts| counts.get(&first.document_id))
+            && *total > idx.len()
+        {
+            label.push_str(&format!(
+                " · partial ({} of {} passages; not the whole document)",
+                idx.len(),
+                total
+            ));
+        }
+        user.push_str(&format!("[{}] ({})\n", n + 1, label));
+        let mut previous: Option<&str> = None;
         for (k, &i) in idx.iter().enumerate() {
             if k > 0 {
                 user.push_str("\n\n");
             }
-            user.push_str(results[i].text.trim_end());
+            let text = results[i].text.trim_end();
+            if fair && let Some(prior) = previous {
+                let overlap = overlap_suffix_prefix_len(prior, text);
+                user.push_str(&text[overlap..]);
+            } else {
+                user.push_str(text);
+            }
+            previous = Some(text);
         }
         user.push_str("\n\n");
     }
@@ -550,8 +642,25 @@ pub fn build_prompt_mode(
     results: &[QueryResult],
     instructions: Option<&str>,
 ) -> Vec<ChatMessage> {
+    build_prompt_mode_ex(mode, query, results, instructions, None, false)
+}
+
+/// [`build_prompt_mode`] with the fair-expansion source block ([`source_block_ex`]).
+fn build_prompt_mode_ex(
+    mode: AnswerMode,
+    query: &str,
+    results: &[QueryResult],
+    instructions: Option<&str>,
+    chunk_totals: Option<&HashMap<Uuid, usize>>,
+    fair: bool,
+) -> Vec<ChatMessage> {
     let layered = results.iter().any(|r| r.layer == Layer::Platform);
-    let user = assemble_user(&source_block(results), None, query);
+    let block = if fair {
+        source_block_ex(results, chunk_totals, true)
+    } else {
+        source_block(results)
+    };
+    let user = assemble_user(&block, None, query);
     vec![
         ChatMessage {
             role: "system".to_string(),
@@ -1107,21 +1216,13 @@ fn is_ticked_bullet(line: &str) -> bool {
 /// bullet lines of the reply (so any preamble, checklist or reasoning the model emitted is
 /// dropped); a prose-only reply is appended whole. Ticked checklist bullets (`… ✓` / `… ✔`) are
 /// dropped, and when the reply had bullet lines but every one was ticked nothing is appended.
-/// An empty or `NONE` reply returns the draft unchanged. Mirrors `merge_supplement` in
+/// An empty or `NONE`-only reply returns the draft unchanged; a `NONE` first line does not
+/// discard bullets or prose that follow it (`NONE\n- fact [1]` appends the fact, mirroring
+/// `merge_aggregate`), and `NONE` lines are skipped. Mirrors `merge_supplement` in
 /// `eval/enterpriserag/replay_answer.py`.
 pub fn merge_supplement(draft: &str, reply: &str) -> String {
     let text = reply.trim();
     if text.is_empty() {
-        return draft.to_string();
-    }
-    let first = text
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '.' | ' '))
-        .to_ascii_uppercase();
-    if first == "NONE" {
         return draft.to_string();
     }
     let bullet_lines: Vec<&str> = text
@@ -1138,8 +1239,13 @@ pub fn merge_supplement(draft: &str, reply: &str) -> String {
     if !bullet_lines.is_empty() && bullets.is_empty() {
         return draft.to_string();
     }
+    let prose: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !is_none_line(line))
+        .collect();
     let body = if bullets.is_empty() {
-        text.to_string()
+        prose.join("\n")
     } else {
         bullets.join("\n")
     };
@@ -1155,7 +1261,8 @@ pub fn merge_supplement(draft: &str, reply: &str) -> String {
 
 /// One line of an aggregation-checklist reply, classified after markdown normalisation.
 enum AggregateLine {
-    /// `Aggregate: …` — a corrected count or winner (the draft's is wrong).
+    /// `Aggregate: …` — a corrected count or winner (the draft's is wrong); the text is the
+    /// corrected sentence with the `Aggregate:` label stripped.
     Aggregate(String),
     /// `Unavailable: …` — the sources do not state the exact value the question asks for.
     Unavailable(String),
@@ -1168,7 +1275,8 @@ enum AggregateLine {
 /// Classify one reply line. Markdown around the label is accepted (`**Aggregate:** 16 items`,
 /// `### Aggregate: 16 items`, `- **Aggregate:** 16 items`, `**Unavailable:** …`): heading marks,
 /// a bullet marker and `*` / backtick emphasis are stripped from a special line's text. `_` is
-/// kept (identifiers such as `overall_timeout_ms`).
+/// kept (identifiers such as `overall_timeout_ms`). The `Aggregate:` label itself is stripped
+/// from the correction's text so the user-visible answer does not keep the reply's protocol label.
 fn classify_aggregate_line(line: &str) -> AggregateLine {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -1185,7 +1293,15 @@ fn classify_aggregate_line(line: &str) -> AggregateLine {
     let cleaned = cleaned.trim();
     let lower = cleaned.to_lowercase();
     if lower.starts_with("aggregate:") {
-        return AggregateLine::Aggregate(cleaned.to_string());
+        let rest = cleaned
+            .get("aggregate:".len()..)
+            .map(str::trim)
+            .unwrap_or("");
+        // A bare `Aggregate:` label with no correction text is not a replacement answer.
+        if rest.is_empty() {
+            return AggregateLine::Other;
+        }
+        return AggregateLine::Aggregate(rest.to_string());
     }
     if lower.starts_with("unavailable:") {
         return AggregateLine::Unavailable(cleaned.to_string());
@@ -1218,7 +1334,8 @@ fn is_none_line(line: &str) -> bool {
 /// line ([`classify_aggregate_line`], markdown-tolerant):
 /// - An `Aggregate: …` correction means the draft's count or winner is wrong. The reply is the
 ///   corrected answer (corrected sentence first, then the enumerated items), so it **replaces**
-///   the draft: the draft's old figure is not kept beside the corrected one.
+///   the draft: the draft's old figure is not kept beside the corrected one. The `Aggregate:`
+///   protocol label is stripped from the corrected sentence.
 /// - An `Unavailable: …` note is **prepended** to the draft, so the answer leads with the caveat
 ///   that the sources do not state the exact asked value; the draft's body follows.
 /// - Missing-item bullets are appended under "Additional items from the sources:" with the draft
@@ -1352,9 +1469,16 @@ fn preserve_draft_citations(draft: &str, reply: &str) -> String {
     format!("{reply}\n\nAlso cited: {}", markers.join(" "))
 }
 
+/// Output budget of an answer-stage verify call: the draft's own budget, floored at 4096 tokens
+/// so a verify reply is not cut off at a small synthesis cap, capped at [`MAX_ANSWER_TOKENS`].
+fn verify_max_tokens(draft_max_tokens: u32) -> u32 {
+    draft_max_tokens.clamp(4096, MAX_ANSWER_TOKENS)
+}
+
 /// One verification chat call over the numbered sources and the draft body, bounded by
-/// `timeout`. `None` means the call failed, timed out or returned a blank reply (fail-soft:
-/// the caller keeps the draft).
+/// `timeout`. `None` means the call failed, timed out, returned a blank reply, or was truncated
+/// (`finish_reason == "length"` — a truncated verify reply is corrupt and is never applied;
+/// fail-soft: the caller keeps the draft).
 #[allow(clippy::too_many_arguments)]
 async fn verify_chat(
     inf: &InferenceHandle,
@@ -1376,9 +1500,15 @@ async fn verify_chat(
             content: format!("{sources}Question: {question}\n\nDraft answer:\n{body}\n"),
         },
     ];
-    match tokio::time::timeout(timeout, inf.chat(&messages, max_tokens)).await {
+    match tokio::time::timeout(timeout, inf.chat_outcome(&messages, max_tokens)).await {
         Ok(Ok(reply)) => {
-            let text = reply.trim().to_string();
+            if reply.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    "{label} reply was truncated (finish_reason=length); keeping the draft answer"
+                );
+                return None;
+            }
+            let text = reply.text.trim().to_string();
             (!text.is_empty()).then_some(text)
         }
         Ok(Err(err)) => {
@@ -1762,22 +1892,187 @@ fn stable_prefix_len(text: &str) -> usize {
     cut
 }
 
+/// The result of document-evidence expansion: the expanded results plus, per document, the total
+/// number of chunks the document has in the store (for the fair-mode partial marker).
+struct ExpandedEvidence {
+    results: Vec<QueryResult>,
+    chunk_totals: HashMap<Uuid, usize>,
+}
+
+/// Minimum per-document character share of the fair-share expansion (`STRATA_ASK_EXPANSION_FAIR`):
+/// a document's fair share is `max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)` added
+/// characters, where `remaining` is the budget left after the ranked chunks (roughly one short
+/// chunk). When the equal share is at least this floor, the pass-1 shares fit the remaining
+/// budget, so every document gets its share before any document takes the surplus.
+const EXPANSION_FAIR_MIN_CHARS: usize = 1_000;
+
+/// Choose the extra (unranked) chunks to add for `document_ids` (rank order), within `cap` total
+/// prompt-source characters (`ranked_chars` already counts the ranked chunks). Returns the chunks
+/// to add and every document's total chunk count in the store.
+///
+/// With `fair` off this is the historical rank-ordered pass: each document's unranked chunks are
+/// taken in `ord` order while the running total fits `cap`; the first chunk that does not fit
+/// ends that document's expansion.
+///
+/// With `fair` on, two passes: (1) every document in `document_ids` may add chunks up to
+/// `max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)` characters (the budget `remaining` left
+/// after the ranked chunks) — documents in rank order, chunks in `ord` order, stopping that
+/// document at the first chunk that does not fit its share; (2) the remaining global budget is
+/// distributed over the documents in rank order for their remaining chunks. The global `cap` is
+/// never exceeded.
+fn allocate_extra_chunks(
+    document_ids: &[Uuid],
+    ranked_chars: usize,
+    ranked: &HashSet<(Uuid, i32)>,
+    fetched: Vec<crate::db::search::ChunkText>,
+    cap: usize,
+    fair: bool,
+) -> (Vec<crate::db::search::ChunkText>, HashMap<Uuid, usize>) {
+    // fetch_document_chunks orders by document_id, ord; group and sort by (ord, chunk_id), count
+    // each document's total chunks, and keep the unranked candidates (contiguous by ord, skipping
+    // ords the ranked rows already carry) in `ord` order.
+    let mut by_document: HashMap<Uuid, Vec<crate::db::search::ChunkText>> = HashMap::new();
+    for c in fetched {
+        by_document.entry(c.document_id).or_default().push(c);
+    }
+    let mut totals: HashMap<Uuid, usize> = HashMap::new();
+    let mut candidates: HashMap<Uuid, Vec<crate::db::search::ChunkText>> = HashMap::new();
+    for (doc, mut chunks) in by_document {
+        chunks.sort_by_key(|c| (c.ord, c.chunk_id));
+        totals.insert(doc, chunks.len());
+        let mut seen_ord: HashSet<i32> = HashSet::new();
+        for &(ranked_doc, ord) in ranked.iter() {
+            if ranked_doc == doc {
+                seen_ord.insert(ord);
+            }
+        }
+        let list: Vec<_> = chunks
+            .into_iter()
+            .filter(|c| seen_ord.insert(c.ord))
+            .collect();
+        candidates.insert(doc, list);
+    }
+    let mut chars = ranked_chars;
+    let mut added: Vec<crate::db::search::ChunkText> = Vec::new();
+    let mut cursors: HashMap<Uuid, usize> = HashMap::new();
+    if !fair {
+        for doc in document_ids {
+            let mut idx = 0usize;
+            if let Some(list) = candidates.get(doc) {
+                while idx < list.len() {
+                    let len = list[idx].text.chars().count();
+                    if chars.saturating_add(len) > cap {
+                        break;
+                    }
+                    chars = chars.saturating_add(len);
+                    added.push(list[idx].clone());
+                    idx += 1;
+                }
+            }
+            cursors.insert(*doc, idx);
+        }
+        return (added, totals);
+    }
+    // Pass 1: fair share per document, in rank order. The share is an equal slice of the budget
+    // left after the ranked chunks (`cap - ranked_chars`), so the shares fit the remaining budget
+    // and cannot starve the late-ranked documents.
+    let n_docs = document_ids.len().max(1);
+    let remaining = cap.saturating_sub(ranked_chars);
+    let share = (remaining / n_docs).max(EXPANSION_FAIR_MIN_CHARS);
+    for doc in document_ids {
+        let mut idx = 0usize;
+        if let Some(list) = candidates.get(doc) {
+            let mut spent = 0usize;
+            while idx < list.len() {
+                let len = list[idx].text.chars().count();
+                if spent.saturating_add(len) > share {
+                    break;
+                }
+                if chars.saturating_add(len) > cap {
+                    break;
+                }
+                spent = spent.saturating_add(len);
+                chars = chars.saturating_add(len);
+                added.push(list[idx].clone());
+                idx += 1;
+            }
+        }
+        cursors.insert(*doc, idx);
+    }
+    // Pass 2: the remaining global budget, in rank order, for each document's remaining chunks.
+    for doc in document_ids {
+        let start = cursors.get(doc).copied().unwrap_or(0);
+        if let Some(list) = candidates.get(doc) {
+            let mut idx = start;
+            while idx < list.len() {
+                let len = list[idx].text.chars().count();
+                if chars.saturating_add(len) > cap {
+                    break;
+                }
+                chars = chars.saturating_add(len);
+                added.push(list[idx].clone());
+                idx += 1;
+            }
+        }
+    }
+    (added, totals)
+}
+
+/// Generate the answer reply, returning its `finish_reason` too. When `continue_truncated` is
+/// set, the synthesis reply ended with `finish_reason: "length"` and the request's budget was
+/// below [`MAX_ANSWER_TOKENS`], retry once at [`MAX_ANSWER_TOKENS`] and keep the reply that did
+/// not hit `length` (or the longer text when both did). Fail-soft: a failed retry keeps the first
+/// reply.
+async fn generate_answer(
+    inf: &InferenceHandle,
+    messages: &[ChatMessage],
+    max_tokens: u32,
+    continue_truncated: bool,
+) -> Result<crate::clients::chat::ChatReply> {
+    let first = inf.chat_outcome(messages, max_tokens).await?;
+    if continue_truncated
+        && first.finish_reason.as_deref() == Some("length")
+        && max_tokens < MAX_ANSWER_TOKENS
+    {
+        match inf.chat_outcome(messages, MAX_ANSWER_TOKENS).await {
+            Ok(retry) => {
+                let retry_truncated = retry.finish_reason.as_deref() == Some("length");
+                if !retry_truncated || retry.text.chars().count() > first.text.chars().count() {
+                    return Ok(retry);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "truncated-answer continuation failed; keeping the first reply"
+                );
+            }
+        }
+    }
+    Ok(first)
+}
+
 impl Engine {
     /// Adds every not-yet-included chunk of each document present in `results` (owner-scoped,
     /// bounded by `ask_document_context_max_chars`), copying the document's store path, layer,
     /// source labels and metadata from its ranked chunk. Existing ranked rows stay first and
     /// unchanged; added rows carry empty scores. Documents with no ranked chunk are not added.
+    ///
+    /// With `STRATA_ASK_EXPANSION_FAIR` on, [`allocate_extra_chunks`] gives every document a fair
+    /// share of the budget before any document takes the surplus; off keeps the historical
+    /// rank-ordered allocation. The per-document total chunk count is returned for the partial
+    /// label in the prompt.
     async fn expand_document_evidence(
         &self,
         tenant: Tenant,
-        mut results: Vec<QueryResult>,
-    ) -> Result<Vec<QueryResult>> {
+        results: &[QueryResult],
+    ) -> Result<ExpandedEvidence> {
         let mut templates: HashMap<Uuid, QueryResult> = HashMap::new();
         let mut document_ids: Vec<Uuid> = Vec::new();
         let mut seen_documents: HashSet<Uuid> = HashSet::new();
         let mut have: HashSet<(Uuid, i32)> = HashSet::new();
         let mut chars: usize = 0;
-        for r in &results {
+        for r in results {
             chars = chars.saturating_add(r.text.chars().count());
             have.insert((r.document_id, r.ord));
             if seen_documents.insert(r.document_id) {
@@ -1791,55 +2086,65 @@ impl Engine {
         };
         let fetched =
             crate::db::search::fetch_document_chunks(&self.pool, owners, &document_ids).await?;
-        // fetch_document_chunks orders by document_id, ord; regroup in result rank order so the
-        // budget is spent on the highest-ranked documents first, and keep each document's added
-        // chunks a contiguous prefix (a chunk that does not fit ends that document's expansion
-        // rather than letting a later, smaller chunk leave a gap).
-        let mut by_document: HashMap<Uuid, Vec<crate::db::search::ChunkText>> = HashMap::new();
-        for c in fetched {
-            by_document.entry(c.document_id).or_default().push(c);
-        }
-        for document_id in &document_ids {
-            let Some(mut chunks) = by_document.remove(document_id) else {
+        let (added, chunk_totals) = allocate_extra_chunks(
+            &document_ids,
+            chars,
+            &have,
+            fetched,
+            self.cfg.ask_document_context_max_chars,
+            self.cfg.ask_expansion_fair,
+        );
+        let mut results = results.to_vec();
+        for c in added {
+            let Some(t) = templates.get(&c.document_id) else {
                 continue;
             };
-            chunks.sort_by_key(|c| (c.ord, c.chunk_id));
-            for c in chunks {
-                if !have.insert((c.document_id, c.ord)) {
-                    continue;
-                }
-                let Some(t) = templates.get(&c.document_id) else {
-                    continue;
-                };
-                let len = c.text.chars().count();
-                if chars.saturating_add(len) > self.cfg.ask_document_context_max_chars {
-                    break;
-                }
-                chars = chars.saturating_add(len);
-                results.push(QueryResult {
-                    chunk_id: c.chunk_id,
-                    document_id: c.document_id,
-                    store_path: t.store_path.clone(),
-                    layer: t.layer,
-                    pack: t.pack.clone(),
-                    ord: c.ord,
-                    text: c.text,
-                    page_start: c.page_start,
-                    page_end: c.page_end,
-                    source: c.source,
-                    title: c.title,
-                    scores: Scores {
-                        dense: None,
-                        lexical: None,
-                        rerank: None,
-                    },
-                    source_id: c.source_id,
-                    source_run: c.source_run,
-                    metadata: c.metadata,
-                });
+            results.push(QueryResult {
+                chunk_id: c.chunk_id,
+                document_id: c.document_id,
+                store_path: t.store_path.clone(),
+                layer: t.layer,
+                pack: t.pack.clone(),
+                ord: c.ord,
+                text: c.text,
+                page_start: c.page_start,
+                page_end: c.page_end,
+                source: c.source,
+                title: c.title,
+                scores: Scores {
+                    dense: None,
+                    lexical: None,
+                    rerank: None,
+                },
+                source_id: c.source_id,
+                source_run: c.source_run,
+                metadata: c.metadata,
+            });
+        }
+        Ok(ExpandedEvidence {
+            results,
+            chunk_totals,
+        })
+    }
+
+    /// [`Self::expand_document_evidence`] fail-soft (F9): a transient expansion error logs a
+    /// warning and keeps the ranked sources unchanged, instead of failing the whole ask. Returns
+    /// the results to use and the per-document chunk totals (empty when expansion failed).
+    async fn expand_documents_or_keep(
+        &self,
+        tenant: Tenant,
+        results: &[QueryResult],
+    ) -> (Vec<QueryResult>, HashMap<Uuid, usize>) {
+        match self.expand_document_evidence(tenant, results).await {
+            Ok(expanded) => (expanded.results, expanded.chunk_totals),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "document evidence expansion failed; keeping the ranked sources"
+                );
+                (results.to_vec(), HashMap::new())
             }
         }
-        Ok(results)
     }
 
     /// Validation and retrieval for one ask, before generation: the split `/api/ask/stream`
@@ -1872,16 +2177,23 @@ impl Engine {
         };
         let answer_mode = AnswerMode::parse(req.answer_mode.as_deref())?;
         let mut resp = self.query(tenant, &req.query).await?;
+        let mut chunk_totals: HashMap<Uuid, usize> = HashMap::new();
         if self.cfg.ask_expand_documents && !resp.results.is_empty() {
-            resp.results = self.expand_document_evidence(tenant, resp.results).await?;
+            // Fail-soft (F9): a transient expansion error keeps the ranked sources rather than
+            // failing the whole ask (mirrors the multi-hop degradation in `plan_ask`).
+            let (results, totals) = self.expand_documents_or_keep(tenant, &resp.results).await;
+            resp.results = results;
+            chunk_totals = totals;
         }
         let documents = documents(&resp.results);
         let question = req.query.query.trim().to_string();
-        let messages = build_prompt_mode(
+        let messages = build_prompt_mode_ex(
             answer_mode,
             &question,
             &resp.results,
             req.instructions.as_deref(),
+            (!chunk_totals.is_empty()).then_some(&chunk_totals),
+            self.cfg.ask_expansion_fair,
         );
         Ok(PreparedAsk {
             inf,
@@ -1896,6 +2208,7 @@ impl Engine {
             query: req.query.clone(),
             expand_documents: self.cfg.ask_expand_documents,
             answer_mode,
+            chunk_totals,
         })
     }
 
@@ -1996,8 +2309,11 @@ impl Engine {
                         .await;
                         merged = promote_step_scores(merged, &step_best);
                         if prepared.expand_documents {
-                            match self.expand_document_evidence(tenant, merged.clone()).await {
-                                Ok(expanded) => merged = expanded,
+                            match self.expand_document_evidence(tenant, &merged).await {
+                                Ok(expanded) => {
+                                    merged = expanded.results;
+                                    prepared.chunk_totals = expanded.chunk_totals;
+                                }
                                 Err(e) => tracing::warn!(
                                     error = %e,
                                     "document evidence expansion failed; keeping the merged sources"
@@ -2021,11 +2337,8 @@ impl Engine {
                         );
                     }
                 }
-                let user = assemble_user(
-                    &source_block(&prepared.resp.results),
-                    Some(&scaffold::notes(&plan)),
-                    &prepared.question,
-                );
+                let block = prepared.sources_block(self.cfg.ask_expansion_fair);
+                let user = assemble_user(&block, Some(&scaffold::notes(&plan)), &prepared.question);
                 prepared.messages =
                     vec![prepared.messages[0].clone(), ChatMessage::new("user", user)];
                 prepared.scaffold = Some(scaffold::ScaffoldInfo {
@@ -2054,59 +2367,88 @@ impl Engine {
             .plan_ask(tenant, self.prepare_ask(tenant, req).await?)
             .await;
         let t = Instant::now();
-        let answer = prepared
-            .inf
-            .chat(&prepared.messages, prepared.max_tokens)
-            .await?;
-        let answer = match prepared.answer_mode {
+        let continue_truncated =
+            self.cfg.ask_continue_truncated && prepared.answer_mode == AnswerMode::Synthesis;
+        let reply = generate_answer(
+            &prepared.inf,
+            &prepared.messages,
+            prepared.max_tokens,
+            continue_truncated,
+        )
+        .await?;
+        let synthesis_finish_reason = reply.finish_reason;
+        let answer = reply.text;
+        let verify_budget = verify_max_tokens(prepared.max_tokens);
+        let (answer, verify) = match prepared.answer_mode {
             AnswerMode::Span => {
-                let sources = source_block(&prepared.resp.results);
-                refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_span_answer(&prepared.inf, &prepared.question, &answer, &sources).await,
+                    "off",
+                )
             }
             AnswerMode::Synthesis if self.cfg.ask_verify == AskVerify::Additive => {
-                let sources = source_block(&prepared.resp.results);
-                refine_additive_answer(
-                    &prepared.inf,
-                    &prepared.question,
-                    &answer,
-                    &sources,
-                    prepared.max_tokens,
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_additive_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await,
+                    "additive",
                 )
-                .await
             }
             AnswerMode::Synthesis if self.cfg.ask_verify == AskVerify::Supplement => {
-                let sources = source_block(&prepared.resp.results);
-                refine_supplement_answer(
-                    &prepared.inf,
-                    &prepared.question,
-                    &answer,
-                    &sources,
-                    prepared.max_tokens,
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_supplement_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await,
+                    "supplement",
                 )
-                .await
             }
             AnswerMode::Synthesis
                 if self.cfg.ask_verify == AskVerify::Aggregate
                     && is_aggregation_question(&prepared.question) =>
             {
-                let sources = source_block(&prepared.resp.results);
-                refine_aggregate_answer(
-                    &prepared.inf,
-                    &prepared.question,
-                    &answer,
-                    &sources,
-                    prepared.max_tokens,
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_aggregate_answer(
+                        &prepared.inf,
+                        &prepared.question,
+                        &answer,
+                        &sources,
+                        verify_budget,
+                    )
+                    .await,
+                    "aggregate",
                 )
-                .await
             }
-            AnswerMode::Synthesis => answer,
+            AnswerMode::Synthesis => (answer, "off"),
             AnswerMode::Legacy if self.cfg.short_answer_extract => {
-                let sources = source_block(&prepared.resp.results);
-                refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await
+                let sources = prepared.sources_block(self.cfg.ask_expansion_fair);
+                (
+                    refine_short_answer(&prepared.inf, &prepared.question, &answer, &sources).await,
+                    "off",
+                )
             }
-            AnswerMode::Legacy => answer,
+            AnswerMode::Legacy => (answer, "off"),
         };
-        Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
+        Ok(Self::finish_ask(
+            prepared,
+            answer,
+            elapsed_ms(t),
+            synthesis_finish_reason,
+            verify,
+        ))
     }
 
     /// [`Self::ask`] from an already-prepared ask, streamed: `on_delta` receives each content
@@ -2124,19 +2466,33 @@ impl Engine {
         on_delta: &mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> Result<AskResponse> {
         let t = Instant::now();
-        let answer = prepared
+        let reply = prepared
             .inf
-            .chat_stream(&prepared.messages, prepared.max_tokens, on_delta)
+            .chat_stream_outcome(&prepared.messages, prepared.max_tokens, on_delta)
             .await?;
-        Ok(Self::finish_ask(prepared, answer, elapsed_ms(t)))
+        let finish_reason = reply.finish_reason;
+        Ok(Self::finish_ask(
+            prepared,
+            reply.text,
+            elapsed_ms(t),
+            finish_reason,
+            "off",
+        ))
     }
 
-    fn finish_ask(prepared: PreparedAsk, answer: String, generate: u64) -> AskResponse {
-        // The trailing `Short answer:` line is split off first so the body is the prose answer.
+    fn finish_ask(
+        prepared: PreparedAsk,
+        answer: String,
+        generate: u64,
+        finish_reason: Option<String>,
+        verify: &str,
+    ) -> AskResponse {
+        // Markers are parsed BEFORE `split_short_answer` removes the trailing `Short answer:`
+        // line (a citation written only in that line still counts) and BEFORE `with_source_urls`
+        // rewrites them: an answer whose citations have already become URLs would cite nothing.
+        let citations = extract_citations(&answer, &prepared.documents);
+        // The trailing `Short answer:` line is split off so the body is the prose answer.
         let (answer_body, short_answer) = split_short_answer(&answer);
-        // Markers are parsed BEFORE they are rewritten: an answer whose citations have already
-        // become URLs would cite nothing.
-        let citations = extract_citations(&answer_body, &prepared.documents);
         let answer = with_source_urls(&answer_body, &prepared.documents);
         let mut providers = prepared.resp.providers;
         providers.chat = prepared.inf.chat_provider().map(StageProvider::from);
@@ -2149,6 +2505,9 @@ impl Engine {
             results: prepared.resp.results,
             routing: prepared.resp.routing,
             strategy: prepared.strategy.as_str().to_string(),
+            answer_mode: prepared.answer_mode.as_str().to_string(),
+            verify: verify.to_string(),
+            finish_reason,
             timings_ms: AskTimings {
                 query: prepared.resp.timings_ms,
                 generate,
@@ -2927,13 +3286,15 @@ mod tests {
         // the corrected sentence leads, then the enumerated items.
         let reply = "Checked every source:\n- One more item for Platform [4].\n- Another item [7].\nAggregate: 16 items for Platform [1][4][7].";
         let merged = merge_aggregate(draft, reply);
-        assert!(merged.starts_with("Aggregate: 16 items for Platform [1][4][7]."));
+        // The `Aggregate:` protocol label is stripped from the user-visible replacement.
+        assert!(merged.starts_with("16 items for Platform [1][4][7]."));
         assert!(merged.contains("- One more item for Platform [4]."));
+        assert!(!merged.contains("Aggregate:"));
         assert!(!merged.contains("15 items"), "the old figure must be gone");
         assert!(!merged.contains("Checked every source"));
         assert_eq!(
             merge_aggregate(draft, "Aggregate: 16 items for Platform [1]."),
-            "Aggregate: 16 items for Platform [1]."
+            "16 items for Platform [1]."
         );
         // An Unavailable: note is prepended so the caveat leads the answer; the draft follows.
         let unavail = merge_aggregate(draft, "Unavailable: the sources do not state the rate.");
@@ -2963,9 +3324,10 @@ mod tests {
         ] {
             let merged = merge_aggregate(draft, reply);
             assert!(
-                merged.starts_with("Aggregate: 16 items for Platform [1][4]."),
+                merged.starts_with("16 items for Platform [1][4]."),
                 "reply {reply:?} → {merged:?}"
             );
+            assert!(!merged.contains("Aggregate:"));
             assert!(!merged.contains("15 items"), "reply {reply:?} → {merged:?}");
             assert!(!merged.contains('*'), "markdown stripped: {merged:?}");
         }
@@ -2977,7 +3339,7 @@ mod tests {
         );
         // NONE followed by an Aggregate line is a correction, not a plain NONE.
         let none_agg = merge_aggregate(draft, "NONE\nAggregate: 16 items for Platform [1].");
-        assert_eq!(none_agg, "Aggregate: 16 items for Platform [1].");
+        assert_eq!(none_agg, "16 items for Platform [1].");
         assert!(reply_has_aggregate_correction(
             "NONE\n**Aggregate:** 16 items [1]."
         ));
@@ -3063,6 +3425,18 @@ mod tests {
         assert!(!merged.contains("Here is what I found"));
         let prose = merge_supplement(draft, "The timeout is 30 s [2].");
         assert!(prose.ends_with("The timeout is 30 s [2]."));
+        // A NONE first line does not discard bullets that follow it (mirrors merge_aggregate).
+        let none_then_bullets = merge_supplement(draft, "NONE\n- The total limit is 50 MiB [2].");
+        assert!(none_then_bullets.starts_with(draft));
+        assert!(none_then_bullets.contains("Additional details from the sources:"));
+        assert!(none_then_bullets.contains("- The total limit is 50 MiB [2]."));
+        assert!(!none_then_bullets.contains("NONE"));
+        // NONE followed by prose keeps the prose.
+        let none_then_prose = merge_supplement(draft, "NONE\nThe timeout is 30 s [2].");
+        assert!(none_then_prose.ends_with("The timeout is 30 s [2]."));
+        assert!(!none_then_prose.contains("NONE"));
+        // NONE-only replies (even several) still leave the draft unchanged.
+        assert_eq!(merge_supplement(draft, "NONE\nNONE"), draft);
     }
 
     #[test]
@@ -3086,7 +3460,7 @@ mod tests {
             draft,
             "- covered item ✓\n- One more item [4].\nAggregate: 16 items [1][4].",
         );
-        assert_eq!(mixed, "Aggregate: 16 items [1][4].\n\n- One more item [4].");
+        assert_eq!(mixed, "16 items [1][4].\n\n- One more item [4].");
         assert!(!mixed.contains('✓'));
         // Ticked bullets only (no correction) → the draft unchanged.
         assert_eq!(
@@ -3123,10 +3497,12 @@ mod tests {
         assert!(new_src.ends_with("\n\nAlso cited: [2]"));
     }
 
-    /// A chat provider for the verify-pass tests: returns a fixed reply, an error, or hangs.
+    /// A chat provider for the verify-pass tests: returns a fixed reply, an error, or hangs,
+    /// with a configurable `finish_reason`.
     struct FakeChat {
         reply: std::result::Result<String, String>,
         hang: bool,
+        finish: Option<String>,
     }
 
     impl crate::inference::Chat for FakeChat {
@@ -3149,6 +3525,30 @@ mod tests {
             })
         }
 
+        fn complete_outcome<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<crate::clients::chat::ChatReply>> {
+            let reply = self.reply.clone();
+            let hang = self.hang;
+            let finish = self.finish.clone();
+            Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                let text = reply.map_err(|message| StrataError::Upstream {
+                    service: "chat",
+                    message,
+                })?;
+                Ok(crate::clients::chat::ChatReply {
+                    text,
+                    finish_reason: finish,
+                })
+            })
+        }
+
         fn complete_stream<'a>(
             &'a self,
             messages: &'a [ChatMessage],
@@ -3164,11 +3564,90 @@ mod tests {
         }
     }
 
-    fn fake_chat(reply: std::result::Result<&str, &str>, hang: bool) -> InferenceHandle {
+    fn fake_chat_with_finish(
+        reply: std::result::Result<&str, &str>,
+        hang: bool,
+        finish: Option<&str>,
+    ) -> InferenceHandle {
         InferenceHandle::fake().with_chat(std::sync::Arc::new(FakeChat {
             reply: reply.map(|s| s.to_string()).map_err(|s| s.to_string()),
             hang,
+            finish: finish.map(str::to_string),
         }))
+    }
+
+    fn fake_chat(reply: std::result::Result<&str, &str>, hang: bool) -> InferenceHandle {
+        fake_chat_with_finish(reply, hang, None)
+    }
+
+    /// A chat provider returning a scripted sequence of `(text, finish_reason)` replies and
+    /// recording the `max_tokens` of every call (for the truncation/continuation tests).
+    struct ScriptedChat {
+        replies: std::sync::Mutex<std::collections::VecDeque<(String, Option<String>)>>,
+        seen_max_tokens: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl crate::inference::Chat for ScriptedChat {
+        fn complete<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            Box::pin(async move { Err(StrataError::Model("complete is not scripted".to_string())) })
+        }
+
+        fn complete_outcome<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+        ) -> crate::routing::BoxFut<'a, Result<crate::clients::chat::ChatReply>> {
+            self.seen_max_tokens.lock().unwrap().push(max_tokens);
+            let reply = self.replies.lock().unwrap().pop_front();
+            Box::pin(async move {
+                let (text, finish_reason) =
+                    reply.ok_or_else(|| StrataError::Model("script exhausted".to_string()))?;
+                Ok(crate::clients::chat::ChatReply {
+                    text,
+                    finish_reason,
+                })
+            })
+        }
+
+        fn complete_stream<'a>(
+            &'a self,
+            _messages: &'a [ChatMessage],
+            _max_tokens: u32,
+            _routed: Option<&'a crate::clients::chat::RouterIdentity>,
+            _on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
+        ) -> crate::routing::BoxFut<'a, Result<String>> {
+            Box::pin(async move {
+                Err(StrataError::Model(
+                    "complete_stream is not scripted".to_string(),
+                ))
+            })
+        }
+
+        fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn scripted_chat(
+        replies: &[(&str, Option<&str>)],
+    ) -> (InferenceHandle, std::sync::Arc<ScriptedChat>) {
+        let chat = std::sync::Arc::new(ScriptedChat {
+            replies: std::sync::Mutex::new(
+                replies
+                    .iter()
+                    .map(|reply| (reply.0.to_string(), reply.1.map(str::to_string)))
+                    .collect(),
+            ),
+            seen_max_tokens: std::sync::Mutex::new(Vec::new()),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
+        (inf, chat)
     }
 
     const SHORT: std::time::Duration = std::time::Duration::from_millis(50);
@@ -3264,8 +3743,9 @@ mod tests {
         );
         let draft = "The Platform team has 15 items [1].\nShort answer: Platform";
         let out = refine_aggregate_answer(&inf, "which team?", draft, "[1] doc", 512).await;
-        // The correction replaces the draft and the draft's stale Short answer span is dropped.
-        assert!(out.starts_with("Aggregate: 16 items for Platform [1][4]."));
+        // The correction replaces the draft, its `Aggregate:` label is stripped, and the draft's
+        // stale Short answer span is dropped.
+        assert!(out.starts_with("16 items for Platform [1][4]."));
         assert!(out.contains("- One more item [4]."));
         assert!(!out.contains("15 items"));
         assert!(!out.contains("Short answer:"));
@@ -3285,10 +3765,7 @@ mod tests {
         let draft_two = "The Platform team has 15 items [1] and 16 follow-ups [2].";
         let partial = fake_chat(Ok("Aggregate: 16 items for Platform [1]."), false);
         let corrected = refine_aggregate_answer(&partial, "q", draft_two, "[1] doc", 512).await;
-        assert_eq!(
-            corrected,
-            "Aggregate: 16 items for Platform [1].\n\nAlso cited: [2]"
-        );
+        assert_eq!(corrected, "16 items for Platform [1].\n\nAlso cited: [2]");
         let doc = |n: usize| AskDocument {
             number: n,
             document_id: Uuid::now_v7(),
@@ -3330,5 +3807,369 @@ mod tests {
                 "missing {needle:?}"
             );
         }
+    }
+
+    // --- F2: fair-share document expansion ---
+
+    #[test]
+    fn overlap_suffix_prefix_len_finds_the_longest_shared_boundary() {
+        let shared = "four five six seven eight"; // 25 chars
+        let prev = format!("one two three {shared}");
+        let next = format!("{shared} nine ten");
+        let k = overlap_suffix_prefix_len(&prev, &next);
+        assert_eq!(&next[..k], shared);
+        assert_eq!(&next[k..], " nine ten");
+        // Short overlaps (< 20 chars) are ignored.
+        assert_eq!(
+            overlap_suffix_prefix_len("ends with ABCDEFGHIJ", "ABCDEFGHIJ next"),
+            0
+        );
+        // No overlap at all.
+        assert_eq!(overlap_suffix_prefix_len("aaaa", "bbbb"), 0);
+        // The next chunk repeats the whole previous chunk.
+        let full = "x".repeat(25);
+        assert_eq!(overlap_suffix_prefix_len(&full, &full), full.len());
+        // Unicode text: the returned length is a char boundary of `next`.
+        let uni = "héllo wörld — èté automne hiver printemps";
+        let prev = format!("prefix {uni}");
+        let next = format!("{uni} suffix");
+        let k = overlap_suffix_prefix_len(&prev, &next);
+        assert_eq!(&next[..k], uni);
+    }
+
+    #[test]
+    fn source_block_fair_mode_marks_partial_documents_and_strips_overlap() {
+        let doc = Uuid::now_v7();
+        let shared = "shared boundary phrase here ok"; // 29 chars
+        let first = format!("alpha first passage {shared}");
+        let second = format!("{shared} and the tail of the second passage");
+        let a = chunk_of(doc, &first, 0, &["library"]);
+        let b = chunk_of(doc, &second, 1, &["library"]);
+        let rs = vec![a, b];
+        let totals: HashMap<Uuid, usize> = [(doc, 3)].into_iter().collect();
+        // Off: byte-identical to the historical block, no marker, overlap repeated.
+        let off = source_block_ex(&rs, Some(&totals), false);
+        assert_eq!(off, source_block(&rs));
+        assert!(!off.contains("partial"));
+        assert_eq!(off.matches(shared).count(), 2);
+        // On: partial marker and the shared boundary text appears once.
+        let fair = source_block_ex(&rs, Some(&totals), true);
+        assert!(
+            fair.contains("library · src · partial (2 of 3 passages; not the whole document)"),
+            "{fair}"
+        );
+        assert_eq!(fair.matches(shared).count(), 1);
+        assert!(fair.contains("and the tail of the second passage"));
+        // A complete document (included == total) gets no marker.
+        let complete: HashMap<Uuid, usize> = [(doc, 2)].into_iter().collect();
+        assert!(!source_block_ex(&rs, Some(&complete), true).contains("partial"));
+    }
+
+    fn chunk_text(doc: Uuid, ord: i32, text: &str) -> crate::db::search::ChunkText {
+        crate::db::search::ChunkText {
+            chunk_id: Uuid::now_v7(),
+            document_id: doc,
+            store_id: Uuid::now_v7(),
+            owner: Uuid::now_v7(),
+            ord,
+            text: text.to_string(),
+            page_start: None,
+            page_end: None,
+            source: "src".to_string(),
+            title: None,
+            source_id: None,
+            source_run: None,
+            metadata: serde_json::Map::new(),
+            topic_keys: Vec::new(),
+        }
+    }
+
+    /// 3 documents: ranked ord 0 (100 chars) and 9 unranked chunks of 1,000 chars each.
+    fn fair_fixture() -> (
+        Vec<Uuid>,
+        HashSet<(Uuid, i32)>,
+        Vec<crate::db::search::ChunkText>,
+    ) {
+        let docs: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let mut ranked = HashSet::new();
+        let mut fetched = Vec::new();
+        for &doc in &docs {
+            ranked.insert((doc, 0));
+            for ord in 0..10 {
+                let len = if ord == 0 { 100 } else { 1_000 };
+                fetched.push(chunk_text(doc, ord, &"x".repeat(len)));
+            }
+        }
+        (docs, ranked, fetched)
+    }
+
+    #[test]
+    fn allocate_extra_chunks_fair_share_precedes_the_rank_one_surplus() {
+        let (docs, ranked, fetched) = fair_fixture();
+        // cap 10,300 = 300 ranked chars + 10,000 expansion budget: share = 3,333 per document,
+        // so pass 1 adds 3 chunks to every document (9,000) and pass 2 gives the 1,000 left to
+        // rank 1.
+        let (added, totals) = allocate_extra_chunks(&docs, 300, &ranked, fetched, 10_300, true);
+        for &doc in &docs {
+            assert_eq!(totals[&doc], 10);
+        }
+        let count = |doc: Uuid| added.iter().filter(|c| c.document_id == doc).count();
+        assert_eq!(count(docs[0]), 4);
+        assert_eq!(count(docs[1]), 3);
+        assert_eq!(count(docs[2]), 3);
+        let total_chars: usize = 300 + added.iter().map(|c| c.text.chars().count()).sum::<usize>();
+        assert!(total_chars <= 10_300, "global cap respected: {total_chars}");
+        // The surplus chunk is added in pass 2, after every document got its share.
+        let last = added.last().unwrap();
+        assert_eq!(last.document_id, docs[0]);
+        assert_eq!(last.ord, 4);
+    }
+
+    #[test]
+    fn allocate_extra_chunks_without_fair_fills_rank_one_first() {
+        let (docs, ranked, fetched) = fair_fixture();
+        let (added, totals) = allocate_extra_chunks(&docs, 300, &ranked, fetched, 10_300, false);
+        for &doc in &docs {
+            assert_eq!(totals[&doc], 10);
+        }
+        let count = |doc: Uuid| added.iter().filter(|c| c.document_id == doc).count();
+        // Historical rank-ordered allocation: rank 1 takes its 9 chunks, rank 2 only one, rank 3
+        // none.
+        assert_eq!(count(docs[0]), 9);
+        assert_eq!(count(docs[1]), 1);
+        assert_eq!(count(docs[2]), 0);
+        let total_chars: usize = 300 + added.iter().map(|c| c.text.chars().count()).sum::<usize>();
+        assert_eq!(total_chars, 10_300);
+    }
+
+    #[test]
+    fn fair_expansion_prompt_is_byte_identical_when_off() {
+        let rs = vec![result("quantum photons", &["library", "physics"])];
+        let mut totals = HashMap::new();
+        totals.insert(rs[0].document_id, 7);
+        let plain = build_prompt_mode(AnswerMode::Synthesis, "q?", &rs, None);
+        let off =
+            build_prompt_mode_ex(AnswerMode::Synthesis, "q?", &rs, None, Some(&totals), false);
+        assert_eq!(plain[0].role, off[0].role);
+        assert_eq!(plain[0].content, off[0].content);
+        assert_eq!(plain[1].role, off[1].role);
+        assert_eq!(plain[1].content, off[1].content);
+        let fair =
+            build_prompt_mode_ex(AnswerMode::Synthesis, "q?", &rs, None, Some(&totals), true);
+        assert!(
+            fair[1]
+                .content
+                .contains("partial (1 of 7 passages; not the whole document)")
+        );
+        assert_eq!(
+            fair[0].content, plain[0].content,
+            "the system prompt is unchanged in fair mode"
+        );
+    }
+
+    // --- F4: finish_reason / truncation / verify budget ---
+
+    #[tokio::test]
+    async fn verify_passes_reject_a_truncated_reply_and_keep_the_draft() {
+        let draft = "The limit is 10 MiB [1].";
+        let trunc = fake_chat_with_finish(
+            Ok("- The total limit is 50 MiB [2]."),
+            false,
+            Some("length"),
+        );
+        assert_eq!(
+            refine_supplement_answer(&trunc, "q", draft, "[1] doc", 512).await,
+            draft
+        );
+        let trunc = fake_chat_with_finish(
+            Ok("The limit is 10 MiB [1], the cap 50 MiB [2]."),
+            false,
+            Some("length"),
+        );
+        assert_eq!(
+            refine_additive_answer(&trunc, "q", draft, "[1] doc [2] doc", 512).await,
+            draft
+        );
+        let trunc = fake_chat_with_finish(
+            Ok("Aggregate: 16 items for Platform [1]."),
+            false,
+            Some("length"),
+        );
+        assert_eq!(
+            refine_aggregate_answer(&trunc, "which team?", draft, "[1] doc", 512).await,
+            draft
+        );
+        // A stop finish_reason applies the reply as before.
+        let stop =
+            fake_chat_with_finish(Ok("- The total limit is 50 MiB [2]."), false, Some("stop"));
+        assert!(
+            refine_supplement_answer(&stop, "q", draft, "[1] doc", 512)
+                .await
+                .contains("The total limit is 50 MiB [2].")
+        );
+    }
+
+    #[test]
+    fn verify_max_tokens_floors_at_4096_and_caps_at_max_answer_tokens() {
+        assert_eq!(verify_max_tokens(512), 4096);
+        assert_eq!(verify_max_tokens(2048), 4096);
+        assert_eq!(verify_max_tokens(4096), 4096);
+        assert_eq!(verify_max_tokens(7000), 7000);
+        assert_eq!(verify_max_tokens(MAX_ANSWER_TOKENS), MAX_ANSWER_TOKENS);
+    }
+
+    fn chat_messages() -> Vec<ChatMessage> {
+        vec![ChatMessage::new("user", "q")]
+    }
+
+    #[tokio::test]
+    async fn generate_answer_continues_a_truncated_reply_when_enabled() {
+        let messages = chat_messages();
+        let (inf, chat) = scripted_chat(&[
+            ("cut off mid", Some("length")),
+            ("the complete longer answer", Some("stop")),
+        ]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "the complete longer answer");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            *chat.seen_max_tokens.lock().unwrap(),
+            vec![2048, MAX_ANSWER_TOKENS]
+        );
+        // Disabled: no retry, the first (truncated) reply stands.
+        let (inf, chat) = scripted_chat(&[("cut off mid", Some("length"))]);
+        let out = generate_answer(&inf, &messages, 2048, false).await.unwrap();
+        assert_eq!(out.text, "cut off mid");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![2048]);
+        // Both truncated: the longer text is kept.
+        let (inf, _) = scripted_chat(&[
+            ("short", Some("length")),
+            ("a longer second reply", Some("length")),
+        ]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "a longer second reply");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        // Both truncated and the retry is shorter: the first reply stands.
+        let (inf, _) = scripted_chat(&[
+            ("a longer first reply", Some("length")),
+            ("short", Some("length")),
+        ]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "a longer first reply");
+        // Already at MAX_ANSWER_TOKENS: no retry.
+        let (inf, chat) = scripted_chat(&[("cut off", Some("length"))]);
+        let out = generate_answer(&inf, &messages, MAX_ANSWER_TOKENS, true)
+            .await
+            .unwrap();
+        assert_eq!(out.text, "cut off");
+        assert_eq!(
+            *chat.seen_max_tokens.lock().unwrap(),
+            vec![MAX_ANSWER_TOKENS]
+        );
+        // A failed retry keeps the first reply (fail-soft).
+        let (inf, _) = scripted_chat(&[("first reply", Some("length"))]);
+        let out = generate_answer(&inf, &messages, 2048, true).await.unwrap();
+        assert_eq!(out.text, "first reply");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+    }
+
+    fn prepared_for_finish(answer_mode: AnswerMode, documents: Vec<AskDocument>) -> PreparedAsk {
+        PreparedAsk {
+            inf: InferenceHandle::fake(),
+            messages: Vec::new(),
+            max_tokens: 100,
+            documents,
+            resp: QueryResponse {
+                results: Vec::new(),
+                routing: RoutingInfo {
+                    mode_used: None,
+                    leaves: Vec::new(),
+                    laya_consulted: false,
+                    laya_fallback: None,
+                    summary_hits: Vec::new(),
+                    bridge: Vec::new(),
+                },
+                timings_ms: Timings::default(),
+                providers: StageProviders::default(),
+                timings_by_model: Vec::new(),
+                expansion: None,
+            },
+            strategy: scaffold::Strategy::Single,
+            scaffold: None,
+            question: "q".to_string(),
+            instructions: None,
+            query: QueryRequest::new("q"),
+            expand_documents: false,
+            answer_mode,
+            chunk_totals: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn finish_ask_reports_finish_reason_answer_mode_verify_and_short_answer_citations() {
+        let doc = |n: usize, chunk: Uuid| AskDocument {
+            number: n,
+            document_id: Uuid::now_v7(),
+            store_path: Vec::new(),
+            layer: Layer::Tenant,
+            pack: None,
+            source: String::new(),
+            title: Some(format!("doc {n}")),
+            page_start: None,
+            page_end: None,
+            chunk_ids: vec![chunk],
+        };
+        let (c1, c2) = (Uuid::now_v7(), Uuid::now_v7());
+        let prepared = prepared_for_finish(AnswerMode::Synthesis, vec![doc(1, c1), doc(2, c2)]);
+        let resp = Engine::finish_ask(
+            prepared,
+            "The answer is five [1].\nShort answer: five [2]".to_string(),
+            12,
+            Some("length".to_string()),
+            "supplement",
+        );
+        assert_eq!(resp.finish_reason.as_deref(), Some("length"));
+        assert_eq!(resp.answer_mode, "synthesis");
+        assert_eq!(resp.verify, "supplement");
+        assert_eq!(resp.short_answer.as_deref(), Some("five"));
+        // The citation written only in the `Short answer:` line is counted too.
+        assert_eq!(resp.citations, vec![c1, c2]);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["finish_reason"], "length");
+        assert_eq!(json["answer_mode"], "synthesis");
+        assert_eq!(json["verify"], "supplement");
+        // No finish_reason: the field is omitted from the response JSON.
+        let prepared = prepared_for_finish(AnswerMode::Legacy, Vec::new());
+        let resp = Engine::finish_ask(prepared, "answer".to_string(), 1, None, "off");
+        assert_eq!(resp.answer_mode, "legacy");
+        let json = serde_json::to_value(&resp).unwrap();
+        assert!(json.get("finish_reason").is_none(), "{json}");
+    }
+
+    // --- F9: fail-soft document expansion ---
+
+    #[tokio::test]
+    async fn expansion_failure_keeps_the_ranked_sources() {
+        let cfg = crate::config::Config::from_map(&std::collections::HashMap::new()).unwrap();
+        // A lazy pool to an unreachable port: acquiring a connection fails in expansion.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://strata_rag:strata_rag@127.0.0.1:1/strata_rag")
+            .expect("lazy pool");
+        let engine = Engine::new(
+            pool,
+            InferenceHandle::fake(),
+            std::sync::Arc::new(crate::text::WhitespaceCounter),
+            cfg,
+        );
+        let tenant = Tenant::parse("0195f48b-d000-7000-8000-000000000001").unwrap();
+        let rs = vec![result("ranked chunk text", &["library"])];
+        let (kept, totals) = engine.expand_documents_or_keep(tenant, &rs).await;
+        assert_eq!(kept.len(), 1, "ranked sources kept on expansion failure");
+        assert_eq!(kept[0].chunk_id, rs[0].chunk_id);
+        assert_eq!(kept[0].text, "ranked chunk text");
+        assert!(totals.is_empty());
     }
 }

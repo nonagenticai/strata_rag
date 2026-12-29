@@ -99,13 +99,15 @@ def test_merge_aggregate_matches_the_server_contract() -> None:
     draft = "The Platform team has 15 items [1]."
     assert merge_aggregate(draft, "NONE") == draft
     assert merge_aggregate(draft, "") == draft
-    # An Aggregate: correction replaces the draft (the old figure is not kept beside it).
+    # An Aggregate: correction replaces the draft (the old figure is not kept beside it); the
+    # `Aggregate:` protocol label is stripped from the user-visible replacement.
     merged = merge_aggregate(
         draft, "- One more item [4].\nAggregate: 16 items for Platform [1][4]."
     )
-    assert merged == "Aggregate: 16 items for Platform [1][4].\n\n- One more item [4]."
+    assert merged == "16 items for Platform [1][4].\n\n- One more item [4]."
     assert "15 items" not in merged
-    assert merge_aggregate(draft, "Aggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    assert "Aggregate:" not in merged
+    assert merge_aggregate(draft, "Aggregate: 16 items [1].") == "16 items [1]."
     # An Unavailable: note is prepended; the draft follows.
     unavail = merge_aggregate(draft, "Unavailable: the sources do not state the rate.")
     assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
@@ -125,10 +127,11 @@ def test_merge_aggregate_parses_markdown_and_none_followed_by_special_lines() ->
         "- **Aggregate:** 16 items for Platform [1][4].",
     ):
         merged = merge_aggregate(draft, reply)
-        assert merged == "Aggregate: 16 items for Platform [1][4].", reply
+        assert merged == "16 items for Platform [1][4].", reply
+        assert "Aggregate:" not in merged, reply
     unavail = merge_aggregate(draft, "**Unavailable:** the sources do not state the rate.")
     assert unavail == "Unavailable: the sources do not state the rate.\n\n" + draft
-    assert merge_aggregate(draft, "NONE\nAggregate: 16 items [1].") == "Aggregate: 16 items [1]."
+    assert merge_aggregate(draft, "NONE\nAggregate: 16 items [1].") == "16 items [1]."
     assert replay_answer.reply_has_aggregate_correction("NONE\n**Aggregate:** 16 items [1].")
     assert not replay_answer.reply_has_aggregate_correction("NONE\n- an item [1].")
 
@@ -401,6 +404,20 @@ def test_merge_supplement_keeps_the_draft_and_appends_only_bullets() -> None:
     assert "Here is what I found" not in merged
     prose = replay_answer.merge_supplement(draft, "The timeout is 30 s [2].")
     assert prose.endswith("The timeout is 30 s [2].")
+    # A NONE first line does not discard bullets that follow it (mirrors merge_aggregate).
+    none_bullets = replay_answer.merge_supplement(
+        draft, "NONE\n- The total limit is 50 MiB [2]."
+    )
+    assert none_bullets.startswith(draft)
+    assert "Additional details from the sources:" in none_bullets
+    assert "- The total limit is 50 MiB [2]." in none_bullets
+    assert "NONE" not in none_bullets
+    # NONE followed by prose keeps the prose.
+    none_prose = replay_answer.merge_supplement(draft, "NONE\nThe timeout is 30 s [2].")
+    assert none_prose.endswith("The timeout is 30 s [2].")
+    assert "NONE" not in none_prose
+    # NONE-only replies leave the draft unchanged.
+    assert replay_answer.merge_supplement(draft, "NONE\nNONE") == draft
 
 
 def test_merge_supplement_drops_ticked_bullets() -> None:
@@ -421,7 +438,7 @@ def test_merge_aggregate_drops_ticked_bullets() -> None:
     mixed = replay_answer.merge_aggregate(
         draft, "- covered item ✓\n- One more item [4].\nAggregate: 16 items [1][4]."
     )
-    assert mixed == "Aggregate: 16 items [1][4].\n\n- One more item [4]."
+    assert mixed == "16 items [1][4].\n\n- One more item [4]."
     assert "✓" not in mixed
     assert replay_answer.merge_aggregate(draft, "- covered item ✓\n- another ✔") == draft
     kept = replay_answer.merge_aggregate(draft, "- covered item ✓\n- Real item [4].")
@@ -668,7 +685,7 @@ def test_replay_with_aggregate_verify_correction_keeps_draft_citations(tmp_path:
     answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
     # The correction replaces the draft and the draft's dropped [2] is re-attached
     # (mirrors src/ask.rs refine_aggregate_answer_with_timeout).
-    assert answer["answer"] == "Aggregate: 16 items for Platform [1].\n\nAlso cited: [2]"
+    assert answer["answer"] == "16 items for Platform [1].\n\nAlso cited: [2]"
     assert answer["document_ids"] == ["dsid_a", "dsid_b"]
     replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
     assert replay["verify_mode"] == "aggregate"
