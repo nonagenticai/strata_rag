@@ -2159,8 +2159,8 @@ fn union_shortlist(
 }
 
 /// The cap on the shortlist union (the CE screen's top documents, the deep-band picks, the LLM
-/// screen picks and the rank-major head): the slots each contributor can fill — `shortlist_docs`
-/// + `deep_keep` + `ceil(llm_docs / batch_docs) * screen_pick` picks + `head_docs` — never above
+/// screen picks and the rank-major head): the slots each contributor can fill (`shortlist_docs`,
+/// `deep_keep`, `ceil(llm_docs / batch_docs) * screen_pick` picks and `head_docs`), never above
 /// `batch_docs`, the LLM screen's batch size: `llm_select_shortlist` runs its single-call branch
 /// when the shortlist is at most `batch_docs` long, so a longer union would be screened again in
 /// batches. With the EnterpriseRAG-Bench bench values (shortlist 50, LLM screen 3000 in 6
@@ -4766,13 +4766,13 @@ mod llm_snippet_tests {
 
     #[test]
     fn apply_rich_floor_keeps_the_higher_score_per_band_document() {
-        let mut scores = vec![0.318_f32, 0.9, 0.2, 0.5];
+        let mut scores = vec![0.31_f32, 0.9, 0.2, 0.5];
         let band = vec![0usize, 2, 3];
-        let rep = vec![0.519_f32, 0.1, 0.7];
+        let rep = vec![0.52_f32, 0.1, 0.7];
         apply_rich_floor(&mut scores, &band, &rep);
-        // 0: rep 0.519 > rich 0.318 -> 0.519; 2: rep 0.1 < rich 0.2 -> 0.2; 3: rep 0.7 > 0.5 ->
+        // 0: rep 0.52 > rich 0.31 -> 0.52; 2: rep 0.1 < rich 0.2 -> 0.2; 3: rep 0.7 > 0.5 ->
         // 0.7; 1 is not in the band -> unchanged.
-        assert_eq!(scores, vec![0.519_f32, 0.9, 0.2, 0.7]);
+        assert_eq!(scores, vec![0.52_f32, 0.9, 0.2, 0.7]);
         // A short rep score slice leaves the remaining documents unchanged.
         let mut scores = vec![0.1_f32, 0.2];
         apply_rich_floor(&mut scores, &[0, 1], &[0.5]);
