@@ -150,7 +150,8 @@ pub struct Config {
     pub db_statement_timeout_ms: u64,
     /// Milliseconds a non-streaming HTTP request may take before the API answers 408
     /// (`STRATA_REQUEST_TIMEOUT_MS`, default 60000). `/api/ask`, `/api/ask/stream`, `/health`,
-    /// `/ready` and `/metrics` are deliberately exempt (generation and probes may run long).
+    /// `/ready`, `/live` and `/metrics` are deliberately exempt (generation and probes may run
+    /// long).
     pub request_timeout_ms: u64,
     /// `STRATA_PLATFORM_OWNER` (non-nil uuid): the tenant owning platform knowledge packs
     /// (`crate::platform`). Unset = platform knowledge off; every `/api/platform` route is 404.

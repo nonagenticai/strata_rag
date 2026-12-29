@@ -62,7 +62,7 @@ The database URL defaults to the `docker compose` container, so this local run n
 
 ## Usage
 
-Health is the only unauthenticated route; with the dev providers above reachable it answers:
+The probes are unauthenticated; with the dev providers above reachable `/health` answers:
 
 ```bash
 curl -s http://127.0.0.1:8092/health
@@ -432,12 +432,19 @@ Other tuning knobs are in `.env.example`.
 
 Base images are `debian:13-slim` from Docker Hub, pinned by digest in the `Dockerfile`. There is no
 glibc Rust image, so the builder is `debian:13-slim` with Rust installed through rustup, and the
-runtime is `debian:13-slim`. The image runs as uid 65532 and has a `HEALTHCHECK` on
-`/health`. `/health` returns 200 with a per-component JSON body (`db`, `embed`, `rerank`, `chat`,
-`laya`; `embed` / `rerank` / `chat` are the dev default providers, `unconfigured` in production or
-without that default — `chat` replaced the old `vllm` component and checks `GET {base_url}/models`;
-a down provider adds `embed_error` / `rerank_error` / `chat_error` with its error class), so the healthcheck shows the
-server is up, not that its dependencies are.
+runtime is `debian:13-slim`. The image runs as uid 65532 and has a `HEALTHCHECK` on `/live`.
+`/live` is the liveness and startup probe: `200 {"live":true}` whenever the listener answers, with
+no database query and no provider probe — a kubelet probe firing every 10–20 s must not become
+recurring embed/rerank traffic (it would keep an idle provider runtime, such as the MLX text host
+on mini2, from parking). The listener binds only after the engine has connected and migrated the
+database, so a 200 also means startup finished.
+
+`/health` is the on-demand component report: 200 with a per-component JSON body (`db`, `embed`,
+`rerank`, `chat`, `laya`; `embed` / `rerank` / `chat` are the dev default providers,
+`unconfigured` in production or without that default — `chat` replaced the old `vllm` component
+and checks `GET {base_url}/models`; a down provider adds `embed_error` / `rerank_error` /
+`chat_error` with its error class), so it reports dependency status, not only that the server is
+up.
 
 `/ready` is the readiness probe: `200 {"ready":true,"db":"ok"}` when the database answers a bare
 `SELECT 1` within 2 s, `503 {"ready":false,"db":"down"}` otherwise. It deliberately does not run the
@@ -450,8 +457,8 @@ route is described and a route added without an annotation does not compile.
 
 `STRATA_REQUEST_TIMEOUT_MS` (default `60000`) bounds every non-streaming route; past it the API
 answers `408 {"error":{"code":"request_timeout",...}}`. `/api/ask`, `/api/ask/stream`, `/health`,
-`/ready`, `/metrics` and `/api/openapi.json` are exempt (a long answer or a probe is not a hung
-request).
+`/ready`, `/live`, `/metrics` and `/api/openapi.json` are exempt (a long answer or a probe is not
+a hung request).
 `STRATA_DB_STATEMENT_TIMEOUT_MS` (default `30000`, `0` = off) sets `statement_timeout` on every
 pooled connection; the migration connection runs without it, so a rewrite migration is not cut
 short.
