@@ -3,16 +3,50 @@
 Status: implementation record (2026-12-29). Follow-up to
 [`erb-quality-plan-2.md`](erb-quality-plan-2.md). This document claims **no new measured
 score**: the bench stack is stopped (replicas 0) and none of the slices below has been run on
-the full 500. Every new flag defaults off / unchanged, and the off path is byte-identical to the
-pre-slice code (`src/config/settings.rs`, `src/config/tests.rs`).
+the full 500.
+
+**Off-path scope.** Every **new** env flag defaults to its pre-change behaviour (most default
+off; see the slice table), and with all new flags off the synthesis prompt and expansion path
+(`allocate_extra_chunks` fair-off and `build_prompt_mode_ex`) is byte-identical to the pre-slice
+code (`fair_expansion_prompt_is_byte_identical_when_off`, `src/config/tests.rs`). It is **not**
+true that every existing configuration is unchanged with the new flags off: the retrieval-fixes
+and retrieval-design slices landed these always-on behaviour changes (intended, but they alter
+existing flag combinations and must be accounted for in a v11-vs-new bench comparison):
+
+- `STRATA_LLM_RERANK_FINAL_CE=true` with a shortlist longer than
+  `STRATA_LLM_RERANK_BATCH_DOCS` (the recommended 1500 vs default 400): the cross-encoder
+  scores the whole shortlist (`ce_rank_shortlist` over every shortlist document) instead of
+  first LLM-screening batches down to `final_docs`; `llm_screen_picks` runs only when
+  `STRATA_LLM_RERANK_SKIP_FINAL=true` (honoured on both shortlist branches).
+- `STRATA_CANDIDATE_MIN_RANK=true` + `llm_rerank` + `max_chunks_per_document > 0`:
+  `min_rank_pool_ids` counts documents instead of chunk ids, so the candidate pool can grow up
+  to ~3x.
+- `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK=true`: the final CE passage is the screen's
+  nearest-chunk body (`final_ce_body`) instead of the representative chunk;
+  `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS>0`: the deep-band passage is `evidence_snippet_terms` +
+  the dense chunk instead of the old short body.
+- `graph: true` / `STRATA_GRAPH_AUGMENT`: bridge chunk selection uses question-term overlap
+  (`pick_bridge_chunk`); the merge keeps every base row and caps the result at `top_k` (bridges
+  fill only the room below `top_k`, up to `STRATA_GRAPH_MAX_BRIDGE_DOCS`; a full base accepts
+  no bridge and a scoreless base never accepts every bridge).
+- `rerank_batched` partial failure is fail-soft (`f32::MIN` for a failed batch, error only
+  when every batch fails); `SearchTimings.search` now includes the screen/selector time.
+- `question_terms` keeps short numeric tokens (changing selector excerpts, representative-chunk
+  overlap and graph bridge scoring for numeric questions); auxiliary title/phrase/pair query
+  slots round-robin rewrites and research queries.
+
+Everything else is flag-gated by the new flags in the table below.
 
 ## 1. Slices landed on lane/erb-quality-098
 
-Lane branch `lane/erb-quality-098`, lane start `6ff2e4c` (on `origin/main`), tip `8165d2a`.
-Slice branches were merged into the lane locally (`f0a0195` retrieval-fixes, `a67cbb4`
-source-match, `a8ffe7e` checklist); the whole lane is one delivery unit and at most one PR.
+Lane branch `lane/erb-quality-098`, lane start `6ff2e4c` (on `origin/main`), merged
+`origin/main` at `932cc02` (base `8913bee`, #209/#210), validation fixes at `7b3e257` (lane
+code head before this record commit; this docs record lands directly on top of it). Slice
+branches were merged into the lane locally (`f0a0195` retrieval-fixes, `a67cbb4` source-match,
+`a8ffe7e` checklist, `3148a53` harness-parity); the whole lane is one delivery unit and at most
+one PR.
 
-| slice | findings | commit | new env flags (values, default) | Rust unit tests added |
+| slice | findings | commit | new flags (values, default) | Rust unit tests added |
 |---|---|---|---|---|
 | answer-fixes | F2, F4, F9, F10, F11 (+ `answer_mode`/`verify`/`finish_reason` on response and `run.py` meta) | `543142e` | `STRATA_ASK_EXPANSION_FAIR` bool, default false; `STRATA_ASK_CONTINUE_TRUNCATED` bool, default false | +13 (lib 536 passed) |
 | retrieval-fixes | retrieval findings 1–7 | `dfc93a7` | `STRATA_LLM_RERANK_SCREEN_DIRECT` bool, default false; `STRATA_CANDIDATE_MIN_RANK_WEIGHTED` bool, default false | +19 net (20 added, 1 removed; lib 542) |
@@ -20,6 +54,8 @@ source-match, `a8ffe7e` checklist); the whole lane is one delivery unit and at m
 | checklist | M2 deterministic evidence-checklist / quote coverage | `1a657d7` | `STRATA_ASK_CHECKLIST` `off\|quotes\|repair`, default `off` | +15 (lib 551 on base `543142e`) |
 | retrieval-design | retrieval findings 8–11 + IVFFlat probes knob | `2970452` | `STRATA_LLM_RERANK_CE_MAX_CHUNKS` 0..=4, default 0; `STRATA_LLM_RERANK_DOC_PREFIX` bool, default false; `STRATA_GRAPH_MAX_BRIDGE_DOCS` 1..=32, default 8; `STRATA_IVFFLAT_PROBES` 0..=32768, default 0 (off) | +17 (lib 584) |
 | agg-retrieval | R1 aggregation-coverage retrieval | `8165d2a` | `STRATA_ASK_AGG_RETRIEVAL` `off\|topics`, default `off`; `STRATA_ASK_AGG_MAX_DOCUMENTS` 50..=100, default 60; `STRATA_ASK_AGG_STEP_TOP_K` 1..=10, default 5; `STRATA_ASK_AGG_SCORE_DELTA` 0.0..=1.0, default 0.05 | +11 (lib 610) |
+| harness-parity | F7 snapshot global-budget renderer + replay budget/truncation parity | `9ce800e` (merged `3148a53`) | none in Rust; Python `replay_answer.py`: `--context-max-chars` (default 160000), `--expansion-fair` (default false), `--top-docs` (default 0) | 0 (Python 157 → 171) |
+| validation fixes | adversarial validation blockers 1–2, should-fixes 3–6, nits 8–10 | `7b3e257` | none new | +9 net (lib 619 after merging `origin/main`; Python 171 → 175) |
 
 What landed in each slice:
 
@@ -54,12 +90,12 @@ What landed in each slice:
 - **retrieval-design** (`2970452`, `src/search.rs`, `src/query/graph.rs`, `src/query/engine.rs`,
   `src/db/search.rs`): CE max-over-k (`STRATA_LLM_RERANK_CE_MAX_CHUNKS`); `source · title · date`
   doc prefix on CE passages and selector excerpts (`STRATA_LLM_RERANK_DOC_PREFIX`); graph
-  top-overlap bridge chunk, protected merge (base docs never dropped), bridge cap
-  (`STRATA_GRAPH_MAX_BRIDGE_DOCS`), `SearchTimings::graph`; strict always-on fixes (`skip_final`
-  single-call, strict retry of only the final ordering step, owner-scoped `chunk_documents`,
-  `max_fill_fetch`, HashMap lookups, `expand.rs` doc drift); `ivfflat.probes` set with `SET LOCAL`
-  per dense/title-dense transaction (`STRATA_IVFFLAT_PROBES`). `EnsureIndexes` / cluster
-  manifests untouched.
+  top-overlap bridge chunk, protected merge (base docs never dropped, result capped at `top_k`,
+  bridges fill room only), bridge cap (`STRATA_GRAPH_MAX_BRIDGE_DOCS`); strict always-on fixes
+  (`skip_final` single-call, strict retry of only the final ordering step, owner-scoped
+  `chunk_documents`, `max_fill_fetch`, HashMap lookups, `expand.rs` doc drift);
+  `ivfflat.probes` set with `SET LOCAL` per dense/title-dense transaction
+  (`STRATA_IVFFLAT_PROBES`). `EnsureIndexes` / cluster manifests untouched.
 - **agg-retrieval** (`8165d2a`, `src/ask.rs`): `topics` runs up to 4 focused sub-query retrieval
   steps for an aggregation question (`is_aggregation_question`), merges and reranks against the
   original question, selects by coverage (top-k documents plus a `STRATA_ASK_AGG_SCORE_DELTA`
@@ -67,6 +103,22 @@ What landed in each slice:
   `Engine::prepare_ask` so both `/api/ask` and `/api/ask/stream` use it;
   `AskResponse.agg_retrieval { subqueries, docs_added }`. No Python eval mirror yet (the
   snapshot has no rerank scores; R1 is validated with `replay_retrieval.py`).
+- **harness-parity** (`9ce800e`): `eval/enterpriserag/snapshot.py` global-budget renderer
+  parity with `src/ask.rs` (`included_chunks_for_documents` fair/off, overlap stripping,
+  `partial (k of m passages; not the whole document)` marker, `source_budget_stats`), replay
+  CLI `--context-max-chars` / `--expansion-fair` / `--top-docs`, allocation on the full
+  snapshot before source-match reorder/doc cap, per-row budget/mode/truncation fields and meta
+  aggregates; `tests/test_snapshot_parity.py` fixtures and updated replay tests.
+- **validation fixes** (`7b3e257`): `rerank_screen` all-batches-failed fallback (retrieval
+  order, no `f32::MIN` reuse, stable tie order); `SCREEN_DIRECT` requires a completed screen
+  (`docs > 0`, non-empty order, zero failed batches, passage match) and `llm_skip_final` is
+  honoured first on both shortlist branches; graph bridge merge capped at `top_k` with base
+  rows kept and no scoreless-base broad acceptance; `merge_step_results` continues past the
+  document cap; fair-share expansion drops the 1000-char floor when `remaining < n_docs *
+  floor`; LLM screening retry keeps batch pick order; dead `SearchTimings.graph` removed;
+  Python replay mirrors `verify_max_tokens` (4096..=8192), rejects truncated verify/checklist
+  and source-match replies, and keeps the synthesis `finish_reason` (verify's stored
+  separately); `origin/main` `8913bee` merged at `932cc02`.
 
 ## 2. Recommended bench configuration for the next measured run
 
@@ -93,7 +145,7 @@ v11-compatible base (keep): `STRATA_LLM_RERANK_SCREEN_DOCS=1500`,
 | retrieval | `STRATA_LLM_RERANK_ORIG_DENSE_DOCS` | `2200` | documented bench value in `settings.rs` (window becomes 2500 with head 200 + variant 100); replay check on the 11 in-pool-unseen rows |
 | retrieval | `STRATA_LLM_RERANK_SCREEN_DENSE_CHUNK` | `true` | free passage swap (dense-nearest chunk); with retrieval finding 3 the final CE scores the same chunk |
 | retrieval | `STRATA_LLM_RERANK_SCREEN_DIRECT` | `true` | new (R2); with identical screen/final passages it skips the duplicate final CE pass / reuses screen scores; replay gate: 50-row replay unchanged 26/50 + 2 dropped rows recovered, rerank time lower |
-| retrieval | `STRATA_GRAPH_MAX_BRIDGE_DOCS` | `8` | default cap; base results are never dropped, a bridge enters only above the weakest base score |
+| retrieval | `STRATA_GRAPH_MAX_BRIDGE_DOCS` | `8` | default cap; base results are never dropped and the merged list is capped at `top_k`: a bridge enters only when there is room below `top_k` |
 
 ### 2.2 Measure first in a small replay (do not enable until the replay passes)
 
@@ -179,8 +231,11 @@ uv run python replay_retrieval.py --ids <50-zero-recall-ids.txt> \
 - **No bench measurement**: bench stack stopped (replicas 0); no full-500 run, no 50-row
   retrieval replay and no answer replay with any of these slices; every gate in §2 is pending.
 - **Deferred from the implementation notes**:
-  - `STRATA_ASK_VERIFY`, `STRATA_ASK_CHECKLIST` and `STRATA_ASK_SOURCE_MATCH` do not run on
-    `POST /api/ask/stream` (checklist documented on both docs; same scope as verify).
+  - Only `STRATA_ASK_VERIFY` and `STRATA_ASK_CHECKLIST` are non-streaming (they run in
+    `Engine::ask`, not `Engine::ask_prepared`). `STRATA_ASK_SOURCE_MATCH` and the
+    `STRATA_ASK_MAX_DOCUMENTS` cap run in `Engine::prepare_ask`, so match lines, matched-first
+    reordering, the cap and the `source_match` response field all apply to both `POST /api/ask`
+    and `POST /api/ask/stream` (agg-retrieval likewise runs in `prepare_ask`).
   - R1 eval mirror in `replay_answer.py` not built (snapshot carries no rerank scores;
     `replay_retrieval.py` is R1's validation).
   - Postgres-backed integration tests not added (`tests/ask.rs`, `tests/retrieval_integrity.rs`
@@ -189,11 +244,10 @@ uv run python replay_retrieval.py --ids <50-zero-recall-ids.txt> \
     chat/rerank are unit-tested, all test targets compile.
   - IVFFlat / `EnsureIndexes` ops not touched (deployment item; `STRATA_IVFFLAT_PROBES` is a code
     knob only).
-  - Python `snapshot.py` fair-expansion parity (fair mode is a Rust-only env flag; replay renders
-    the historical prompt unchanged).
 - **Not built**: M5 deterministic tally, M6 claim check / abstention gate, R4 evidence-sufficiency
-  loop, M4 decompose-extract-synthesize; F3/F5/F6 (verify replacement / prompt / request override),
-  F7 snapshot global-budget rewrite; prompt variants v17+ not adopted (a wash at oracle470).
+  loop, M4 decompose-extract-synthesize; F3/F5/F6 (verify replacement / prompt / request override);
+  prompt variants v17+ not adopted (a wash at oracle470). (F7 snapshot global-budget parity
+  landed in harness-parity `9ce800e`.)
 
 ## 5. Reproducibility
 
@@ -209,9 +263,12 @@ uv run python replay_retrieval.py --ids <50-zero-recall-ids.txt> \
 - **Test evidence**: Rust lib tests counted on the lane commits — baseline `origin/main` 523
   passed (+2 ignored) → 536 (answer-fixes) → 542 (retrieval-fixes, on the main base) → 548
   (source-match) → 551 (checklist, on the answer-fixes base) → 584 (retrieval-design, merged
-  lane) → 599 after the checklist merge → **610 passed, 0 failed, 2 ignored** at the lane tip
-  (`8165d2a`). Python eval suite: 140 → 147 (source-match) → 150 (checklist) passed. Each slice
-  ran `cargo fmt --all -- --check` and `cargo-guard.py clippy --all-targets -- -D warnings`
-  clean; DB-backed integration tests and benchmarks were not run per slice rules.
+  lane) → 599 after the checklist merge → 610 at `3148a53` → **619 passed, 0 failed, 2 ignored**
+  after merging `origin/main` `8913bee` and the validation fixes (`7b3e257`; this record commit
+  adds docs only). Python eval suite: 140 → 147 (source-match) → 150 (checklist) → 171
+  (harness-parity, 157 baseline + parity fixtures) → 175 passed after the validation fixes.
+  `cargo fmt --all -- --check`, `cargo-guard.py clippy --all-targets -- -D warnings` and
+  `ruff check .` are clean; DB-backed integration tests and benchmarks were not run per slice
+  rules.
 - **Lane**: one branch, one unit, at most one PR; slice branches merge into
   `lane/erb-quality-098` locally (this docs slice follows the same pattern).

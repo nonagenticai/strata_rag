@@ -294,13 +294,15 @@ Total ≈ 5 days plus one full run.
 
 ## 7. Implementation — lane/erb-quality-098 (2026-12-29)
 
-Status: code landed on `lane/erb-quality-098` (tip `8165d2a`), **not measured**; bench stack
+Status: code landed on `lane/erb-quality-098` (code head `7b3e257`, merged `origin/main`
+`8913bee` at `932cc02`; the record docs commit lands on top), **not measured**; bench stack
 stopped (replicas 0). Full record:
 [`erb-quality-implementation.md`](erb-quality-implementation.md) — slice commits and flags,
-recommended bench configuration with replay commands, honest ceiling, remaining work, and
-reproducibility. Summary:
+always-on behaviour changes vs flag-gated ones (off-path scope), recommended bench
+configuration with replay commands, honest ceiling, remaining work, and reproducibility.
+Summary:
 
-| slice | findings | commit | new env flags (default all off / unchanged) | Rust tests added |
+| slice | findings | commit | new flags (default off / unchanged unless noted) | Rust tests added |
 |---|---|---|---|---|
 | answer-fixes | F2, F4, F9, F10, F11 | `543142e` | `STRATA_ASK_EXPANSION_FAIR`, `STRATA_ASK_CONTINUE_TRUNCATED` | +13 |
 | retrieval-fixes | retrieval 1–7 | `dfc93a7` | `STRATA_LLM_RERANK_SCREEN_DIRECT`, `STRATA_CANDIDATE_MIN_RANK_WEIGHTED` | +19 |
@@ -308,8 +310,17 @@ reproducibility. Summary:
 | checklist | M2 | `1a657d7` | `STRATA_ASK_CHECKLIST` | +15 |
 | retrieval-design | retrieval 8–11 + IVFFlat knob | `2970452` | `STRATA_LLM_RERANK_CE_MAX_CHUNKS`, `STRATA_LLM_RERANK_DOC_PREFIX`, `STRATA_GRAPH_MAX_BRIDGE_DOCS`, `STRATA_IVFFLAT_PROBES` | +17 |
 | agg-retrieval | R1 | `8165d2a` | `STRATA_ASK_AGG_RETRIEVAL`, `STRATA_ASK_AGG_MAX_DOCUMENTS`, `STRATA_ASK_AGG_STEP_TOP_K`, `STRATA_ASK_AGG_SCORE_DELTA` | +11 |
+| harness-parity | F7 snapshot budget parity | `9ce800e` | none in Rust (Python `--context-max-chars`, `--expansion-fair`, `--top-docs`) | 0 (Python 157→171) |
+| validation fixes | validation blockers 1–2, should-fixes 3–6, nits 8–10 | `7b3e257` | none new | +9 net |
 
-Lane lib tests: 610 passed, 0 failed, 2 ignored. Recommended next measured config keeps
+Not every existing configuration is byte-identical with the new flags off: the always-on
+changes (CE over the whole shortlist when `FINAL_CE` is on; document-counted min-rank pool;
+nearest-chunk final CE passage; graph merge/bridge-chunk semantics; fail-soft `rerank_batched`
+and screen/selector time in `SearchTimings.search`; numeric question terms and query slot
+sharing) are listed with reasons under "Off-path scope" in the implementation record.
+
+Lane lib tests: 619 passed, 0 failed, 2 ignored (after merging `origin/main` `8913bee` and the
+validation fixes). Python eval suite: 175 passed. Recommended next measured config keeps
 `STRATA_ASK_VERIFY=supplement`, `STRATA_LLM_RERANK_SCREEN_DOCS=1500`, `FINAL_CE=true`,
 `SHORTLIST_DOCS=1500`, `HEAD_DOCS=200`, `ORIG_DENSE_DOCS=2200`, `SCREEN_DENSE_CHUNK=true`,
 `SCREEN_DIRECT=true`, `STRATA_ASK_EXPANSION_FAIR=true`, `STRATA_ASK_CHECKLIST=quotes`,
