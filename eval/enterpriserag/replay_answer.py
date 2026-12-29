@@ -225,13 +225,26 @@ def postprocess_answer(
     return body, span, cited
 
 
+def _is_bullet_line(line: str) -> bool:
+    s = line.strip()
+    return s[:2] in ("- ", "* ", "• ") or s[:1] in ("-", "•")
+
+
+def _is_ticked_bullet(line: str) -> bool:
+    """A ticked checklist item (``… ✓`` / ``… ✔``) is not a fact: the verification prompts
+    forbid check marks and a ticked line is a checklist item, never a fact."""
+    return line.rstrip().endswith(("✓", "✔"))
+
+
 def merge_supplement(draft: str, reply: str) -> str:
     """Append a supplement-pass reply (only missing facts) to the draft answer.
 
     The draft is kept verbatim: the supplement can only add lines. A reply of ``NONE`` (or one
     with no bullet lines and no text) leaves the draft unchanged. When the reply carries bullet
     lines (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble
-    or reasoning the model emitted is dropped; a prose-only reply is appended whole.
+    or reasoning the model emitted is dropped; a prose-only reply is appended whole. Ticked
+    checklist bullets (``… ✓`` / ``… ✔``) are dropped, and when the reply had bullet lines but
+    every one was ticked nothing is appended. Mirrors ``merge_supplement`` in ``src/ask.rs``.
     """
     text = reply.strip()
     if not text:
@@ -239,12 +252,11 @@ def merge_supplement(draft: str, reply: str) -> str:
     first = text.splitlines()[0].strip().strip("*_`. ").upper()
     if first == "NONE":
         return draft
-    bullets = [
-        line.strip()
-        for line in text.splitlines()
-        if (line.strip()[:2] in ("- ", "* ", "• ") or line.strip()[:1] in ("-", "•"))
-        and not line.strip().endswith(("✓", "✔"))
-    ]
+    bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line)]
+    bullets = [line for line in bullet_lines if not _is_ticked_bullet(line)]
+    if bullet_lines and not bullets:
+        # A bulleted checklist whose every line was ticked: no fact to append.
+        return draft
     body = "\n".join(bullets) if bullets else text
     if not body.strip():
         return draft
@@ -257,9 +269,9 @@ def merge_aggregate(draft: str, reply: str) -> str:
 
     The draft is kept verbatim: the checklist pass can only add lines. Bullet lines are appended
     under the supplement heading, and any ``Aggregate:`` (corrected count or winner) or
-    ``Unavailable:`` line the reply carries is appended as its own paragraph. A ``NONE`` or empty
-    reply leaves the draft unchanged; a prose-only reply with neither bullets nor those lines is
-    appended whole.
+    ``Unavailable:`` line the reply carries is appended as its own paragraph. Ticked checklist
+    bullets are dropped. A ``NONE`` or empty reply leaves the draft unchanged; a prose-only reply
+    with neither bullets nor those lines is appended whole.
     """
     text = reply.strip()
     if not text:
@@ -267,22 +279,21 @@ def merge_aggregate(draft: str, reply: str) -> str:
     first = text.splitlines()[0].strip().strip("*_`. ").upper()
     if first == "NONE":
         return draft
-    bullets = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip()[:2] in ("- ", "* ", "• ") or line.strip()[:1] in ("-", "•")
-    ]
+    bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line)]
+    bullets = [line for line in bullet_lines if not _is_ticked_bullet(line)]
     special = [
         line.strip()
         for line in text.splitlines()
         if line.strip().lower().startswith(("aggregate:", "unavailable:"))
     ]
+    if bullet_lines and not bullets and not special:
+        return draft
     out = draft.rstrip()
     if bullets:
         out += "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
     for line in special:
         out += "\n\n" + line
-    if not bullets and not special:
+    if not bullet_lines and not special:
         out += "\n\n" + text
     return out
 
@@ -475,6 +486,11 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     verify_prompt = (
         resolve_prompt("v11", args.verify_prompt_file) if args.verify_prompt_file else None
     ) or (VERIFY_PROMPTS[args.verify] if args.verify else None)
+    # The verify mode recorded in meta.json: off / additive / supplement / aggregate, or
+    # "custom" for a --verify-prompt-file without --verify.
+    verify_mode = (
+        args.verify if args.verify else ("custom" if args.verify_prompt_file is not None else "off")
+    )
     backoff = parse_backoff(args.retry_backoff)
     snap, snap_info = build_snapshot(args, questions)
 
@@ -564,7 +580,13 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         {"role": "system", "content": verify_prompt},
                         {
                             "role": "user",
-                            "content": messages[1]["content"] + "\n\nDraft answer:\n" + draft_body,
+                            # Same rendering as the server's verify user message in
+                            # src/ask.rs ("{sources}Question: {question}\n\nDraft
+                            # answer:\n{body}\n"), including the trailing newline.
+                            "content": messages[1]["content"]
+                            + "\n\nDraft answer:\n"
+                            + draft_body
+                            + "\n",
                         },
                     ]
                     try:
@@ -607,6 +629,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         "latency_ms": round(latency_ms, 1),
                         "attempts": attempts,
                         "verify": verify_prompt is not None,
+                        "verify_mode": verify_mode,
                     }
                 )
                 return {"answer": answer_row, "replay": meta}
@@ -658,6 +681,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "temperature": args.temperature,
         "enable_reasoning": args.enable_reasoning,
         "verify": verify_prompt is not None,
+        "verify_mode": verify_mode,
         "context_max_chars": args.context_max_chars,
         "concurrency": args.concurrency,
         "retries": args.retries,
