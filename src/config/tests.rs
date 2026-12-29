@@ -788,6 +788,37 @@ fn ask_expansion_fair_and_continue_truncated_default_off_and_parse() {
 }
 
 #[test]
+fn ask_source_match_and_max_documents_default_off_and_parse() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Off);
+    assert_eq!(cfg.ask_source_match_docs, 20);
+    assert_eq!(cfg.ask_max_documents, 0);
+    let cfg = Config::from_map(&map(&[
+        ("STRATA_ASK_SOURCE_MATCH", "rank"),
+        ("STRATA_ASK_SOURCE_MATCH_DOCS", "12"),
+        ("STRATA_ASK_MAX_DOCUMENTS", "10"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Rank);
+    assert_eq!(cfg.ask_source_match_docs, 12);
+    assert_eq!(cfg.ask_max_documents, 10);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_SOURCE_MATCH", "select")])).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Select);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_SOURCE_MATCH", "off")])).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Off);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_SOURCE_MATCH", "false")])).unwrap();
+    assert_eq!(cfg.ask_source_match, crate::ask::AskSourceMatch::Off);
+    for bad in [
+        map(&[("STRATA_ASK_SOURCE_MATCH", "maybe")]),
+        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "0")]),
+        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "201")]),
+        map(&[("STRATA_ASK_MAX_DOCUMENTS", "51")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn llm_rerank_screen_defaults_off_and_validate_bounds() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.llm_rerank_screen_docs, 0);
