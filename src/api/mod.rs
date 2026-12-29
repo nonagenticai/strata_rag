@@ -1,5 +1,6 @@
 //! HTTP API (axum 0.8). Unversioned `/api/<resource>` routes plus `/health` (component report),
-//! `/ready` (readiness: the database answers) and `/metrics`.
+//! `/ready` (readiness: the database answers), `/live` (liveness: the listener is up, no
+//! dependency probe) and `/metrics`.
 
 pub mod auth;
 mod error;
@@ -69,7 +70,7 @@ fn router_with(engine: Arc<Engine>, tokens: auth::ApiTokens) -> Router {
         .with_state(engine)
         // inside the auth layer: the tenant it resolved, for the request's log event
         .layer(axum::middleware::from_fn(crate::metrics::capture_tenant))
-        // Every route (and every unknown path) but `/health`, `/ready`, `/metrics` and
+        // Every route (and every unknown path) but `/health`, `/ready`, `/live`, `/metrics` and
         // `/api/openapi.json` needs a bearer token when STRATA_API_TOKENS is set (unauthenticated
         // requests learn nothing about routes), and a tenant: the token's own, or X-Tenant-Id
         // (see `auth`).
@@ -105,6 +106,7 @@ fn untimed_routes() -> OpenApiRouter<handlers::AppState> {
         .routes(routes!(handlers::ask_stream))
         .routes(routes!(handlers::health))
         .routes(routes!(handlers::ready))
+        .routes(routes!(handlers::live))
         .routes(routes!(openapi::metrics))
         .routes(routes!(openapi::openapi_json))
 }
@@ -317,7 +319,7 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
     } else {
         tracing::info!(
             tokens = engine.cfg.api_tokens.len(),
-            "bearer token auth (tenant-scoped) on for every route except /health and /metrics"
+            "bearer token auth (tenant-scoped) on for every route except /health, /ready, /live, /metrics and /api/openapi.json"
         );
     }
     let listener = match tokio::net::TcpListener::bind(bind).await {

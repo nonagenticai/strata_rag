@@ -62,10 +62,11 @@ ENV STRATA_BIND=0.0.0.0:8092 \
 WORKDIR /var/lib/strata
 USER 65532:65532
 EXPOSE 8092
-# /health answers 200 with a JSON component report even when a dependency is down, so this is a
-# liveness check of the HTTP server; read the body for db/embed/rerank/chat/laya status.
+# /live answers 200 {"live":true} without touching the database or probing providers, so this is
+# a liveness check of the HTTP server that cannot wake an idle embed/rerank runtime; /health is
+# the on-demand component report (db/embed/rerank/chat/laya status).
 # start-period covers DB connect + migrations.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8092/health"]
+    CMD ["curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8092/live"]
 ENTRYPOINT ["/usr/local/bin/strata"]
 CMD ["serve"]

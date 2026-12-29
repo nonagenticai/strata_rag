@@ -941,11 +941,13 @@ impl Engine {
     ///
     /// Probes never run inside the caller's request: once anything is cached, `/health` answers from
     /// memory at once and a due probe runs in a spawned task (one at a time, `health_slot`). The
-    /// kubelet's readiness probe calls this with a 1 s timeout; a probe that waits on a slow upstream
-    /// (up to `HEALTH_CHECK_TIMEOUT` per check) inside the request flapped the pod not-Ready every
-    /// time an upstream was slow, although `/health` always answers 200. Only the very first callers,
-    /// with nothing cached yet, wait for the first probe; it too runs in a task, so a caller that
-    /// gives up (the kubelet's timeout) cannot cancel it half-way.
+    /// kubelet probes do not call this: `/ready` checks the database and `/live` only the listener,
+    /// so a 10-20 s kubelet poll never becomes recurring embed/rerank traffic (it would keep an
+    /// idle provider runtime from parking). A caller that waits on a slow upstream (up to
+    /// `HEALTH_CHECK_TIMEOUT` per check) inside the request flapped the pod not-Ready, although
+    /// `/health` always answers 200. Only the very first callers, with nothing cached yet, wait for
+    /// the first probe; it too runs in a task, so a caller that gives up (its own timeout) cannot
+    /// cancel it half-way.
     pub async fn health(self: &Arc<Self>) -> HealthReport {
         let ttl = self.health_ttl();
         loop {

@@ -1846,6 +1846,28 @@ pub async fn health(State(engine): State<AppState>) -> Json<HealthReport> {
     Json(engine.health().await)
 }
 
+/// `GET /live` body: always `{"live":true}`.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct LiveReport {
+    pub live: bool,
+}
+
+/// `GET /live`: the liveness and startup probe. Always 200 `{"live":true}`: no database query and
+/// no provider probe, so a kubelet probe can never become recurring embed/rerank traffic (which
+/// would keep an idle provider runtime, e.g. the MLX text host on mini2, from parking). The
+/// listener binds only after the engine has connected and migrated the database, so a 200 here
+/// also means startup finished. `/health` stays the on-demand component report and `/ready` the
+/// database readiness check.
+#[utoipa::path(
+    get,
+    path = "/live",
+    tag = "meta",
+    responses((status = 200, description = "live=true; the listener is up (no dependency probe)", body = LiveReport))
+)]
+pub async fn live() -> Json<LiveReport> {
+    Json(LiveReport { live: true })
+}
+
 /// How long `/ready` waits for its bare `SELECT 1` before calling the database down. A pod that
 /// cannot answer this is not serving, and the probe's own `timeoutSeconds` is the outer bound.
 const READY_DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);

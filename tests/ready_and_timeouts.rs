@@ -1,5 +1,6 @@
-//! Readiness and timeouts: `GET /ready` answers from a bare `SELECT 1` (503 when the database is
-//! unreachable), `STRATA_REQUEST_TIMEOUT_MS` bounds a non-streaming route with the standard JSON
+//! Readiness, liveness and timeouts: `GET /ready` answers from a bare `SELECT 1` (503 when the
+//! database is unreachable), `GET /live` answers 200 without touching the database or probing
+//! providers, `STRATA_REQUEST_TIMEOUT_MS` bounds a non-streaming route with the standard JSON
 //! 408, and `STRATA_DB_STATEMENT_TIMEOUT_MS` reaches every pooled connection.
 
 mod common;
@@ -68,6 +69,55 @@ async fn ready_is_503_when_the_database_is_unreachable() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(v["ready"], false);
     assert_eq!(v["db"], "down");
+}
+
+#[tokio::test]
+async fn live_is_200_without_touching_the_database() {
+    let (engine, _db) = common::test_engine().await;
+    // A closed pool is a database this pod cannot use: the liveness probe must not care.
+    engine.pool.close().await;
+    let resp = app_of(engine)
+        .oneshot(get("/live"))
+        .await
+        .expect("infallible");
+    let status = resp.status();
+    let v = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v, serde_json::json!({"live": true}));
+}
+
+#[tokio::test]
+async fn live_does_not_probe_providers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::get as axum_get;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let mock = common::mock::spawn(axum::Router::new().route(
+        "/v1/models",
+        axum_get(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                "{}"
+            }
+        }),
+    ))
+    .await;
+    let (engine, _db) = common::test_engine().await;
+    let app = app_of(engine.with_chat(common::chat_at(&mock, 60)));
+    for _ in 0..5 {
+        let resp = app.clone().oneshot(get("/live")).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["live"], true);
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the liveness probe must not reach the provider"
+    );
 }
 
 #[tokio::test]
