@@ -1227,6 +1227,8 @@ impl Engine {
                     screen_deep_chars: self.cfg.llm_rerank_screen_deep_chars,
                     screen_direct: self.cfg.llm_rerank_screen_direct,
                     min_rank_weighted: self.cfg.candidate_min_rank_weighted,
+                    specificity_weight: self.cfg.llm_rerank_specificity_weight,
+                    rare_chunk: self.cfg.llm_rerank_rare_chunk,
                 },
                 // The HyDE passage's terms anchor the evidence snippets alongside the question's
                 // terms (the answer sentence often uses the hypothetical answer's vocabulary).

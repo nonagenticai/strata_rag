@@ -435,6 +435,21 @@ pub struct Config {
     /// confluence, etc.) can be told apart by the model. Off keeps the pre-existing `title\ntext`
     /// passage byte-identical (`crate::search::ScreenOpts::doc_prefix`).
     pub llm_rerank_doc_prefix: bool,
+    /// `STRATA_LLM_RERANK_SPECIFICITY_WEIGHT` (default 0.0 = off, 0.0..=1.0): after the final
+    /// cross-encoder ranks the shortlist (`STRATA_LLM_RERANK_FINAL_CE`), blend an IDF-weighted
+    /// content-specificity score computed over the shortlist's documents into each document's
+    /// CE score (`ce + weight * normalised_specificity`, specificity divided by the shortlist
+    /// maximum). The score rewards question content terms present in the document (IDF), the
+    /// best chunk's IDF coverage, bigram IDF, distinctive terms present in at most
+    /// `max(5, 0.12 * n)` documents and rare question terms in the title. 0.0 skips the
+    /// computation and keeps the cross-encoder order byte-identical.
+    pub llm_rerank_specificity_weight: f32,
+    /// `STRATA_LLM_RERANK_RARE_CHUNK` (default false): pick each document's representative chunk
+    /// for the CE screen/final passage and the max-over-k passage list by the question's rare
+    /// terms first (quoted spans, digit/underscore/hyphen identifiers, capitalised mid-sentence
+    /// and all-caps words), then question-term overlap, dense similarity, chunk order and id.
+    /// Off keeps the pre-existing question-term-overlap representative byte-identical.
+    pub llm_rerank_rare_chunk: bool,
     /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
     /// order right after the CE screen window and pre-screened with a short passage
     /// (`crate::search::ScreenOpts::screen_deep_docs`).
@@ -574,6 +589,11 @@ impl fmt::Debug for Config {
             )
             .field("llm_rerank_ce_max_chunks", &self.llm_rerank_ce_max_chunks)
             .field("llm_rerank_doc_prefix", &self.llm_rerank_doc_prefix)
+            .field(
+                "llm_rerank_specificity_weight",
+                &self.llm_rerank_specificity_weight,
+            )
+            .field("llm_rerank_rare_chunk", &self.llm_rerank_rare_chunk)
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -833,6 +853,12 @@ impl Config {
             llm_rerank_ce_rich_floor: parse(env, "STRATA_LLM_RERANK_CE_RICH_FLOOR", "false")?,
             llm_rerank_ce_max_chunks: parse(env, "STRATA_LLM_RERANK_CE_MAX_CHUNKS", "0")?,
             llm_rerank_doc_prefix: parse(env, "STRATA_LLM_RERANK_DOC_PREFIX", "false")?,
+            llm_rerank_specificity_weight: parse(
+                env,
+                "STRATA_LLM_RERANK_SPECIFICITY_WEIGHT",
+                "0.0",
+            )?,
+            llm_rerank_rare_chunk: parse(env, "STRATA_LLM_RERANK_RARE_CHUNK", "false")?,
             llm_rerank_screen_deep_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "0")?,
             llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
             llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
@@ -1003,6 +1029,14 @@ impl Config {
                 "STRATA_LLM_RERANK_CE_MAX_CHUNKS must be within [0, {}], got {}",
                 crate::search::CE_MAX_CHUNKS_MAX,
                 self.llm_rerank_ce_max_chunks
+            )));
+        }
+        if !self.llm_rerank_specificity_weight.is_finite()
+            || !(0.0..=1.0).contains(&self.llm_rerank_specificity_weight)
+        {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SPECIFICITY_WEIGHT must be within [0, 1], got {}",
+                self.llm_rerank_specificity_weight
             )));
         }
         if self.graph_max_bridge_docs == 0

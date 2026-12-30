@@ -1124,3 +1124,37 @@ fn ce_max_chunks_and_graph_bridge_cap_defaults_and_validation() {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn specificity_weight_and_rare_chunk_defaults_and_validation() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.llm_rerank_specificity_weight, 0.0);
+    assert!(!c.llm_rerank_rare_chunk);
+    let c = Config::from_map(&map(&[
+        ("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "0.35"),
+        ("STRATA_LLM_RERANK_RARE_CHUNK", "true"),
+    ]))
+    .unwrap();
+    assert!((c.llm_rerank_specificity_weight - 0.35).abs() < 1e-6);
+    assert!(c.llm_rerank_rare_chunk);
+    assert_eq!(
+        Config::from_map(&map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "1.0")]))
+            .unwrap()
+            .llm_rerank_specificity_weight,
+        1.0
+    );
+    assert!(
+        !Config::from_map(&map(&[("STRATA_LLM_RERANK_RARE_CHUNK", "false")]))
+            .unwrap()
+            .llm_rerank_rare_chunk
+    );
+    for bad in [
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "-0.01")]),
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "1.01")]),
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "NaN")]),
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "many")]),
+        map(&[("STRATA_LLM_RERANK_RARE_CHUNK", "maybe")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
