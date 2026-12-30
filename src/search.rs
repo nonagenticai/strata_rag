@@ -7532,7 +7532,7 @@ mod llm_snippet_tests {
         ));
         assert!(!screen_direct_eligible(
             &ScreenOpts {
-                screen_dense_chunk: true,
+                ce_nearest_chunks: 1,
                 ..base
             },
             0,

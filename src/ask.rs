@@ -7452,7 +7452,7 @@ mod tests {
         let draft = "The limit is 10 MiB [1].";
         // Noise artifacts are rejected: HR, table row, numbered artifact, emoji, chat reaction,
         // timestamp.
-        let noise = "---\n| key | value |\n3. [4] - age: 2 business days.\n\
+        let noise = "---\n| key | value |\n3. [4] - age: 2 working days.\n\
 :hourglass_flowing_sand:\nmike: +1 to pushing full SSO to v1.\n\
 [09:30] A stray line about the quota for the production workspace.\n\
 - 1. numbered bullet item [1].";
