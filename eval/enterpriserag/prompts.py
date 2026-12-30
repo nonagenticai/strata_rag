@@ -334,6 +334,22 @@ VERIFY_CHECKLIST_PROMPT = (
     "draft is missing, reply with exactly: NONE"
 )
 
+# Validated fact-quote completeness pass (STRATA_ASK_FACT_QUOTES, default off): one bounded
+# chat call asks for up to 8 missing facts tied to the question's subparts as strict JSON;
+# each quote is validated as a whitespace-normalised verbatim substring of the cited source.
+# Mirrors FACT_QUOTES_PROMPT in src/ask.rs.
+FACT_QUOTES_PROMPT = (
+    "You are given a question, its numbered subparts, a draft answer and numbered sources. "
+    "Find facts that answer the question's subparts and are missing from the draft. Each fact "
+    "must be supported by a sentence quoted verbatim from exactly one numbered source. Output "
+    'strict JSON only, in exactly this form: {"facts":[{"subpart":1,"source":2,"quote":'
+    '"verbatim sentence from source 2","attribute":"field the question asks for"}]} where '
+    "subpart is the 1-based subpart number the fact answers, source is the 1-based source "
+    "number the quote comes from, quote is an exact sentence from that source, and attribute "
+    "names the field asked for. Output at most 8 facts. If no fact is missing, output "
+    '{"facts":[]}. Do not output any other text.'
+)
+
 VERIFY_PROMPTS: dict[str, str] = {
     "strict": VERIFY_SYSTEM_PROMPT,
     "additive": VERIFY_ADDITIVE_PROMPT,

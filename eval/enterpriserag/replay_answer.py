@@ -43,6 +43,7 @@ import httpx
 
 from constants import QUESTIONS_FILE
 from prompts import (
+    FACT_QUOTES_PROMPT,
     PROMPTS,
     SOURCE_MATCH_PROMPT,
     VERIFY_CHECKLIST_PROMPT,
@@ -164,6 +165,14 @@ class ChatResult:
 VERIFY_MIN_TOKENS = 4096
 MAX_ANSWER_TOKENS = 8192
 
+# Server-equivalent wall-clock bounds (src/ask.rs): verify/aggregate/checklist/fact-quotes 180 s,
+# source-match 60 s. A timed-out pass is fail-soft and keeps the draft exactly like the server.
+SUPPLEMENT_VERIFY_TIMEOUT_S = 180.0
+AGGREGATE_VERIFY_TIMEOUT_S = 180.0
+CHECKLIST_VERIFY_TIMEOUT_S = 180.0
+FACT_QUOTES_TIMEOUT_S = 180.0
+SOURCE_MATCH_TIMEOUT_S = 60.0
+
 
 def verify_max_tokens(draft_max_tokens: int) -> int:
     """The verify / checklist token budget (mirror of ``verify_max_tokens`` in src/ask.rs)."""
@@ -257,14 +266,420 @@ def _with_short_answer(text: str, span: str | None) -> str:
 
 
 def _is_bullet_line(line: str) -> bool:
-    s = line.strip()
-    return s[:2] in ("- ", "* ", "• ") or s[:1] in ("-", "•")
+    """True when ``line`` is a bullet line (``- ...``, ``* ...``, ``• ...`` or an exact ``-``).
+    A markdown horizontal rule (``---``, ``--``) or a negative number (``-5``) is not a bullet."""
+    return (
+        line.startswith("- ")
+        or line.startswith("* ")
+        or line.startswith("• ")
+        or line.strip() == "-"
+    )
 
 
 def _is_ticked_bullet(line: str) -> bool:
     """A ticked checklist item (``… ✓`` / ``… ✔``) is not a fact: the verification prompts
     forbid check marks and a ticked line is a checklist item, never a fact."""
     return line.rstrip().endswith(("✓", "✔"))
+
+
+def _is_slack_emoji_only(s: str) -> bool:
+    tokens = s.split()
+    return bool(tokens) and all(
+        len(t) >= 3
+        and t.startswith(":")
+        and t.endswith(":")
+        and all(ch.isascii() and (ch.isalnum() or ch in "_+-") for ch in t[1:-1])
+        for t in tokens
+    )
+
+
+def _starts_with_timestamp(s: str) -> bool:
+    t = s.lstrip("[").lstrip()
+    chars = t[:5]
+    return (
+        len(chars) == 5
+        and chars[0].isascii()
+        and chars[0].isdigit()
+        and chars[1].isascii()
+        and chars[1].isdigit()
+        and chars[2] == ":"
+        and chars[3].isascii()
+        and chars[3].isdigit()
+        and chars[4].isascii()
+        and chars[4].isdigit()
+    )
+
+
+def _is_speaker_reaction(s: str) -> bool:
+    if ":" not in s:
+        return False
+    speaker, rest = s.split(":", 1)
+    speaker = speaker.strip()
+    rest = rest.strip()
+    handle_like = (
+        bool(speaker)
+        and len(speaker) <= 32
+        and all(
+            (ch.isascii() and ch.islower()) or (ch.isascii() and ch.isdigit()) or ch in "_.-"
+            for ch in speaker
+        )
+    )
+    return handle_like and (rest.startswith("+") or not rest)
+
+
+def _is_chat_noise(sentence: str) -> bool:
+    """Chat/system noise rather than source prose (mirrors ``is_chat_noise`` in
+    ``src/ask_checklist.rs``): horizontal rules, tables, emoji/Slack-emoji, timestamps and chat
+    speaker reactions."""
+    s = sentence.strip()
+    if not s:
+        return True
+    rule_chars = sum(1 for c in s if c in "-*_=")
+    if rule_chars >= 3 and all(c in "-*_=" or c.isspace() for c in s):
+        return True
+    if s.count("|") >= 2 or s.startswith("|") or s.endswith("|"):
+        return True
+    if not any(c.isalnum() for c in s) or _is_slack_emoji_only(s):
+        return True
+    if _starts_with_timestamp(s):
+        return True
+    return _is_speaker_reaction(s)
+
+
+def _starts_with_numbering(s: str) -> bool:
+    i = 1 if s.startswith("(") else 0
+    start = i
+    while i < len(s) and s[i].isascii() and s[i].isdigit():
+        i += 1
+    if i == start or i >= len(s) or s[i] not in ".)":
+        return False
+    after = s[i + 1 :]
+    return not after or after[0].isspace()
+
+
+def _is_noise_line(line: str) -> bool:
+    """True when ``line`` is a markdown/table/numbering/chat-noise artifact (mirrors
+    ``is_noise_line`` in ``src/ask.rs``)."""
+    s = line.strip()
+    return _is_chat_noise(s) or _starts_with_numbering(s)
+
+
+# Hardening caps for the verify/merge passes (mirror src/ask.rs): at most 6 appended lines, each
+# at most 240 chars, at most 1500 chars added in total; a raw line over 400 chars is rejected.
+MERGE_MAX_LINES = 6
+MERGE_MAX_LINE_CHARS = 240
+MERGE_REJECT_LINE_CHARS = 400
+MERGE_MAX_ADDED_CHARS = 1500
+
+
+def _strip_bullet_marker(line: str) -> str:
+    for marker in ("- ", "* ", "• "):
+        if line.startswith(marker):
+            return line[len(marker) :].lstrip()
+    return line
+
+
+def _trailing_citation_suffix(line: str) -> str | None:
+    trimmed = line.rstrip()
+    body = trimmed[:-1] if trimmed.endswith(".") else trimmed
+    if not body.endswith("]"):
+        return None
+    open_ = body.rfind("[")
+    if open_ < 0:
+        return None
+    inner = body[open_ + 1 : -1]
+    if not inner:
+        return None
+    for part in inner.split(","):
+        part = part.strip()
+        if not part or not all(c.isascii() and c.isdigit() for c in part):
+            return None
+    return trimmed[open_:]
+
+
+def _truncate_merge_line(line: str, max_chars: int) -> str:
+    if len(line) <= max_chars:
+        return line
+    citation = _trailing_citation_suffix(line)
+    body_limit = max(max_chars - (len(citation) + 1), 0) if citation else max_chars
+    body = line[:body_limit].rstrip()
+    if citation and body:
+        return f"{body} {citation}"
+    return body
+
+
+def _sanitize_merge_line(line: str) -> str | None:
+    trimmed = line.strip()
+    if not trimmed:
+        return None
+    if len(trimmed) > MERGE_REJECT_LINE_CHARS:
+        return None
+    body = _strip_bullet_marker(trimmed).strip()
+    if not body or _is_noise_line(body) or _is_noise_line(trimmed):
+        return None
+    text = _truncate_merge_line(trimmed, MERGE_MAX_LINE_CHARS)
+    if not text.strip():
+        return None
+    return text
+
+
+_KV_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "for",
+        "with",
+        "by",
+        "from",
+        "as",
+        "and",
+        "or",
+        "that",
+        "this",
+        "these",
+        "those",
+        "it",
+        "its",
+        "has",
+        "have",
+        "had",
+        "set",
+        "equals",
+        "equal",
+        "using",
+        "per",
+        "over",
+        "under",
+        "about",
+        "into",
+        "than",
+        "then",
+        "there",
+        "their",
+        "they",
+        "we",
+        "you",
+        "can",
+        "should",
+        "must",
+        "will",
+        "would",
+        "may",
+        "might",
+        "also",
+        "not",
+        "no",
+        "only",
+        "all",
+        "each",
+        "every",
+        "more",
+        "most",
+        "one",
+        "two",
+        "other",
+        "another",
+        "such",
+        "so",
+        "if",
+        "when",
+        "which",
+        "what",
+        "who",
+        "where",
+        "how",
+    }
+)
+
+
+def _merge_tokens(text: str) -> list[str]:
+    """Tokenize a merge line for key/value and near-duplicate comparison (mirrors
+    ``merge_tokens`` in ``src/ask.rs``)."""
+    chars = list(text)
+    out: list[str] = []
+    cur: list[str] = []
+    for i, c in enumerate(chars):
+        if (
+            c == ","
+            and 0 < i < len(chars) - 1
+            and chars[i - 1].isascii()
+            and chars[i - 1].isdigit()
+            and chars[i + 1].isascii()
+            and chars[i + 1].isdigit()
+        ):
+            continue
+        if c.isalnum() or c in "_.-$%/":
+            cur.append(c)
+        elif cur:
+            tok = "".join(cur).strip(".-/$%").lower()
+            cur = []
+            if tok:
+                out.append(tok)
+    if cur:
+        tok = "".join(cur).strip(".-/$%").lower()
+        if tok:
+            out.append(tok)
+    return out
+
+
+def _normalize_kv_value(token: str) -> str:
+    v = token.strip(".,;:()").lstrip("$").rstrip("%").lower()
+    core = v.rstrip("abcdefghijklmnopqrstuvwxyz")
+    if core != v and core and all(c.isascii() and (c.isdigit() or c == ".") for c in core):
+        v = core
+    if all(c.isascii() and (c.isdigit() or c == ".") for c in v) and v.count(".") == 1:
+        int_part, frac = v.split(".", 1)
+        frac = frac.rstrip("0")
+        v = int_part if not frac else f"{int_part}.{frac}"
+    return v
+
+
+def _is_value_token(token: str) -> bool:
+    return any(c.isascii() and c.isdigit() for c in token) or (
+        "_" in token and any(c.isalpha() for c in token)
+    )
+
+
+def _strip_citation_markers_for_span(text: str) -> str:
+    """Strip bracketed citation markers such as ``[1]``, ``[2, 5]``, ``[G1]``."""
+    out: list[str] = []
+    rest = text
+    while True:
+        open_ = rest.find("[")
+        if open_ < 0:
+            out.append(rest)
+            break
+        out.append(rest[:open_])
+        after = rest[open_ + 1 :]
+        close = after.find("]")
+        if close < 0:
+            out.append("[")
+            out.append(after)
+            break
+        inner = after[:close]
+        numeric = bool(inner)
+        for part in inner.split(","):
+            part = part.strip()
+            if part[:1] in ("G", "g"):
+                part = part[1:]
+            if not part or not all(c.isascii() and c.isdigit() for c in part):
+                numeric = False
+                break
+        if not numeric:
+            out.append("[" + inner + "]")
+        rest = after[close + 1 :]
+    return "".join(out)
+
+
+def _extract_key_values(line: str) -> list[tuple[str, str]]:
+    stripped = _strip_citation_markers_for_span(line)
+    out: list[tuple[str, str]] = []
+    for clause in re.split(r"[.,;\n]", stripped):
+        clause = clause.replace(":", " is ").replace("=", " is ")
+        tokens = _merge_tokens(clause)
+        idx = next((i for i, t in enumerate(tokens) if _is_value_token(t)), None)
+        if idx is None:
+            continue
+        value = _normalize_kv_value(tokens[idx])
+        if not value:
+            continue
+        key_tokens = [t for t in tokens[:idx] if t not in _KV_STOPWORDS and len(t) >= 2]
+        if not key_tokens:
+            continue
+        start = max(len(key_tokens) - 3, 0)
+        out.append((" ".join(key_tokens[start:]), value))
+    return out
+
+
+def _conflicts_with_draft(line: str, draft_kvs: Sequence[tuple[str, str]]) -> bool:
+    return any(
+        d_key == b_key and d_value != b_value
+        for b_key, b_value in _extract_key_values(line)
+        for d_key, d_value in draft_kvs
+    )
+
+
+def _near_identical_key(text: str) -> list[str]:
+    stripped = _strip_citation_markers_for_span(text)
+    body = _strip_bullet_marker(stripped.strip())
+    return _merge_tokens(body)
+
+
+def _near_identical(a: Sequence[str], b: Sequence[str]) -> bool:
+    if not a or not b:
+        return False
+    if list(a) == list(b):
+        return True
+    shared = sum(1 for w in a if w in b)
+    union = list(a)
+    for w in b:
+        if w not in union:
+            union.append(w)
+    if shared >= 4 and shared * 5 >= len(union) * 4:
+        return True
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 2 and all(w in long for w in short)
+
+
+def _normalized_line_key(text: str) -> str:
+    stripped = _strip_citation_markers_for_span(text)
+    body = _strip_bullet_marker(stripped.strip())
+    return _collapse_whitespace(body).lower()
+
+
+def _collect_merge_lines(lines: Sequence[str], draft: str, check_draft_conflict: bool) -> list[str]:
+    """Filter and cap merge candidate lines (mirrors ``collect_merge_lines`` in src/ask.rs)."""
+    draft_kvs: list[tuple[str, str]] = []
+    if check_draft_conflict:
+        for line in draft.splitlines():
+            draft_kvs.extend(_extract_key_values(line))
+    draft_keys: list[list[str]] = []
+    for line in draft.splitlines():
+        key = _near_identical_key(line)
+        if key:
+            draft_keys.append(key)
+    draft_flat = _normalized_line_key(draft)
+    out: list[str] = []
+    seen: list[list[str]] = []
+    added_chars = 0
+    for raw in lines:
+        if len(out) >= MERGE_MAX_LINES:
+            break
+        line = _sanitize_merge_line(raw)
+        if line is None:
+            continue
+        key = _near_identical_key(line)
+        if not key:
+            continue
+        flat = _normalized_line_key(line)
+        if len(flat) >= 12 and flat in draft_flat:
+            continue
+        if any(_near_identical(k, key) for k in draft_keys):
+            continue
+        if any(_near_identical(k, key) for k in seen):
+            continue
+        if check_draft_conflict and _conflicts_with_draft(line, draft_kvs):
+            continue
+        cost = len(line) + 1
+        if added_chars + cost > MERGE_MAX_ADDED_CHARS:
+            break
+        added_chars += cost
+        seen.append(key)
+        out.append(line)
+    return out
 
 
 def merge_supplement(draft: str, reply: str) -> str:
@@ -277,21 +692,28 @@ def merge_supplement(draft: str, reply: str) -> str:
     (``- ...``, ``* ...``, ``• ...``), only those lines are appended, so any stray preamble or
     reasoning the model emitted is dropped; a prose-only reply is appended whole. Ticked
     checklist bullets (``… ✓`` / ``… ✔``) are dropped, and when the reply had bullet lines but
-    every one was ticked nothing is appended. Mirrors ``merge_supplement`` in ``src/ask.rs``.
+    every one was ticked nothing is appended. Hardened by ``_collect_merge_lines`` (mirrors
+    ``merge_supplement`` in ``src/ask.rs``): caps, noise rejection, near-duplicate rejection and
+    conflicting numeric/identifier value rejection against the draft.
     """
     text = reply.strip()
     if not text:
         return draft
-    bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line)]
+    bullet_lines = [line.strip() for line in text.splitlines() if _is_bullet_line(line.strip())]
     bullets = [line for line in bullet_lines if not _is_ticked_bullet(line)]
     if bullet_lines and not bullets:
         # A bulleted checklist whose every line was ticked: no fact to append.
         return draft
-    prose = [line.strip() for line in text.splitlines() if line.strip() and not _is_none_line(line)]
-    body = "\n".join(bullets) if bullets else "\n".join(prose)
-    if not body.strip():
+    prose = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not _is_none_line(line.strip())
+    ]
+    raw = bullets if bullets else prose
+    kept = _collect_merge_lines(raw, draft, True)
+    if not kept:
         return draft
-    return draft.rstrip() + "\n\nAdditional details from the sources:\n" + body.strip()
+    return draft.rstrip() + "\n\nAdditional details from the sources:\n" + "\n".join(kept)
 
 
 def _classify_aggregate_line(line: str) -> tuple[str, str]:
@@ -309,7 +731,7 @@ def _classify_aggregate_line(line: str) -> tuple[str, str]:
     if not trimmed:
         return ("other", "")
     s = trimmed.lstrip("#").lstrip()
-    for marker in ("- ", "* ", "• ", "-", "•"):
+    for marker in ("- ", "* ", "• "):
         if s.startswith(marker):
             s = s[len(marker) :].lstrip()
             break
@@ -345,15 +767,17 @@ def merge_aggregate(draft: str, reply: str) -> str:
     - An ``Aggregate:`` correction means the draft's count or winner is wrong: the reply is the
       corrected answer (corrected sentence first, then the enumerated items) and **replaces**
       the draft, so the draft's old figure is not kept beside the corrected one. The
-      ``Aggregate:`` protocol label is stripped from the corrected sentence.
+      ``Aggregate:`` protocol label is stripped from the corrected sentence. The correction is
+      exempt from the conflicting-value rule.
     - An ``Unavailable:`` note is **prepended** so the answer leads with the caveat that the
       sources do not state the exact asked value; the draft follows.
     - Missing-item bullets are appended under "Additional items from the sources:"; ticked
       checklist bullets (… ✓ / … ✔) are dropped, and a bulleted reply whose every bullet was
       ticked adds nothing.
-    A ``NONE`` line leaves the draft unchanged unless the reply also carries bullets or a
-    special line (``NONE\\nAggregate: ...`` is a correction); a prose-only reply is appended
-    whole.
+    Bullets and prose go through ``_collect_merge_lines`` (caps, noise, dedupe and conflicting
+    value rejection against the draft). A ``NONE`` line leaves the draft unchanged unless the
+    reply also carries bullets or a special line (``NONE\\nAggregate: ...`` is a correction); a
+    prose-only reply is appended whole.
     """
     text = reply.strip()
     if not text:
@@ -381,23 +805,33 @@ def merge_aggregate(draft: str, reply: str) -> str:
                 prose.append(trimmed)
     if aggregate is not None:
         out = aggregate
-        if bullets:
-            out += "\n\n" + "\n".join(bullets)
+        # The corrected reply replaces the draft, so its items are not checked against the
+        # draft's old values.
+        kept = _collect_merge_lines(bullets, draft, False)
+        if kept:
+            out += "\n\n" + "\n".join(kept)
         if unavailable is not None:
             out += "\n\n" + unavailable
         return out
     if unavailable is not None:
         out = unavailable + "\n\n" + draft.rstrip()
-        if bullets:
-            out += "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
+        kept = _collect_merge_lines(bullets, draft, True)
+        if kept:
+            out += "\n\nAdditional items from the sources:\n" + "\n".join(kept)
         return out
     if bullets:
-        return draft.rstrip() + "\n\nAdditional items from the sources:\n" + "\n".join(bullets)
+        kept = _collect_merge_lines(bullets, draft, True)
+        if not kept:
+            return draft
+        return draft.rstrip() + "\n\nAdditional items from the sources:\n" + "\n".join(kept)
     if bullet_lines:
         return draft
     if not prose:
         return draft
-    return draft.rstrip() + "\n\n" + "\n".join(prose)
+    kept = _collect_merge_lines(prose, draft, True)
+    if not kept:
+        return draft
+    return draft.rstrip() + "\n\n" + "\n".join(kept)
 
 
 def citation_numbers(text: str) -> list[int]:
@@ -464,10 +898,12 @@ def is_aggregation_question(question: str) -> bool:
     """Mirror of ``is_aggregation_question`` in ``src/ask.rs``: gates the aggregate pass.
 
     True when the question asks for several items spread across the sources: a count or
-    superlative over all sources ("how many", "which ... the most"), an explicit enumeration
-    ("list every", "across all", "all"/"every"/"each"), a complete procedure ("complete SOP",
-    "end-to-end process", "procedure", "workflow"), "which <plural noun>", or a multi-part
-    question (two or more interrogative-led question clauses).
+    superlative ("how many", "how much", "the most/fewest/least", "highest/largest/greatest
+    number"), an explicit enumeration phrase ("list all/every/the", "name all/every", "across
+    all", "enumerate all/every"), a complete-procedure phrase ("the complete ...", "complete
+    SOP/procedure/list", "end-to-end process", "procedure for"), or a multi-part question (two
+    or more interrogative-led question clauses). Bare ``all``/``each``/``every``, generic
+    ``which <plural>`` and bare ``complete``/``procedure``/``workflow`` are not cues.
     """
     lower = question.lower()
     words = re.findall(r"\w+", lower)
@@ -492,20 +928,22 @@ def is_aggregation_question(question: str) -> bool:
             ("name", "all"),
             ("name", "every"),
             ("across", "all"),
+            ("enumerate", "all"),
+            ("enumerate", "every"),
         )
     ):
         return True
-    if any(w in words for w in ("all", "every", "each", "everything", "enumerate")):
-        return True
-    if "end-to-end" in lower or any(w in words for w in ("complete", "procedure", "workflow")):
-        return True
+    # Complete-procedure phrases (phrase patterns, not bare words).
     if any(
-        words[i] == "which"
-        and len(words[i + 1]) > 3
-        and words[i + 1].endswith("s")
-        and not words[i + 1].endswith("ss")
-        and words[i + 1] not in ("status", "process", "access", "address", "analysis", "basis")
-        for i in range(len(words) - 1)
+        phrase in lower
+        for phrase in (
+            "the complete ",
+            "complete sop",
+            "complete procedure",
+            "complete list",
+            "end-to-end process",
+            "procedure for",
+        )
     ):
         return True
     return question_clause_count(question) >= 2
@@ -514,7 +952,9 @@ def is_aggregation_question(question: str) -> bool:
 # --- Source-match commitment + single-fact document cap (mirrors src/ask.rs) ----------------
 
 SOURCE_MATCH_EXCERPT_CHARS = 160
-SOURCE_MATCH_MAX_TOKENS = 120
+SOURCE_MATCH_MAX_TOKENS = 200
+SOURCE_MATCH_MAX_DOCS = 50
+SOURCE_MATCH_DEFAULT_DOCS = 20
 
 _QUESTION_STOPWORDS = frozenset(
     {
@@ -894,25 +1334,77 @@ def cap_documents_for_question(documents: Sequence[Doc], question: str, max_docs
     return cap_documents(documents, max_docs)
 
 
-def _source_excerpt(text: str, limit: int = SOURCE_MATCH_EXCERPT_CHARS) -> str:
-    return _collapse_whitespace(text)[:limit]
+def _find_term_char_index(chars: Sequence[str], term: str) -> int | None:
+    """First char index of ``term`` in ``chars`` (case-insensitive, word-boundary at the
+    alphanumeric/underscore ends of the term; mirrors ``find_term_char_index`` in src/ask.rs)."""
+    term_chars = list(term.lower())
+    if not term_chars or len(term_chars) > len(chars):
+        return None
+    lower = [(c.lower() or c)[0] for c in chars]
+
+    def is_boundary(ch: str) -> bool:
+        return ch.isalnum() or ch == "_"
+
+    first_bound = is_boundary(term_chars[0])
+    last_bound = is_boundary(term_chars[-1])
+    for start in range(len(lower) - len(term_chars) + 1):
+        if lower[start : start + len(term_chars)] != term_chars:
+            continue
+        before_ok = not first_bound or start == 0 or not is_boundary(lower[start - 1])
+        end = start + len(term_chars)
+        after_ok = not last_bound or end >= len(lower) or not is_boundary(lower[end])
+        if before_ok and after_ok:
+            return start
+    return None
 
 
-def _best_chunk(doc: Doc) -> Chunk | None:
-    by_ord = {c.ord: c for c in doc.chunks}
+def _question_centered_excerpt(
+    text: str, terms: QuestionTerms, limit: int = SOURCE_MATCH_EXCERPT_CHARS
+) -> str:
+    """A bounded excerpt of ``text`` (whitespace collapsed, at most ``limit`` chars) centred on
+    the first occurrence of a rare question term; the leading chars when none occurs (mirrors
+    ``question_centered_excerpt`` in src/ask.rs)."""
+    flat = _collapse_whitespace(text)
+    chars = list(flat)
+    if len(chars) <= limit:
+        return flat
+    hits = [idx for term in terms.terms if (idx := _find_term_char_index(chars, term)) is not None]
+    if not hits:
+        return "".join(chars[:limit])
+    pos = min(hits)
+    start = max(pos - limit // 3, 0)
+    if start + limit > len(chars):
+        start = max(len(chars) - limit, 0)
+    end = min(start + limit, len(chars))
+    return "".join(chars[start:end])
+
+
+def _best_chunk(doc: Doc, chunks: Sequence[Chunk] | None = None) -> Chunk | None:
+    pool = list(doc.chunks if chunks is None else chunks)
+    by_ord = {c.ord: c for c in pool}
     for ranked in doc.ranked_ords:
         if ranked in by_ord:
             return by_ord[ranked]
-    ordered = sorted(doc.chunks, key=lambda c: c.ord)
+    ordered = sorted(pool, key=lambda c: c.ord)
     return ordered[0] if ordered else None
 
 
-def source_match_candidates(documents: Sequence[Doc], max_docs: int) -> list[tuple[int, str, str]]:
+def source_match_candidates(
+    terms: QuestionTerms,
+    documents: Sequence[Doc],
+    max_docs: int,
+    *,
+    included: Sequence[Sequence[Chunk]] | None = None,
+) -> list[tuple[int, str, str]]:
     """The compact top-``max_docs`` source list for the source-match call: ``(k, dsid, line)``
-    with ``line`` ``[k] source · title · first 160 chars of best chunk`` (mirrors
-    ``source_match_candidates`` in ``src/ask.rs``)."""
+    with ``line`` ``[k] source · title · deterministic match line · question-centered excerpt``
+    (mirrors ``source_match_candidates`` in ``src/ask.rs``). ``included`` (aligned with
+    ``documents``) restricts the scanned text to the chunks the context budget kept."""
+    if included is not None and len(included) != len(documents):
+        raise ValueError("included chunks must align with documents")
     out: list[tuple[int, str, str]] = []
-    for n, doc in enumerate(documents[:max_docs], 1):
+    for i, doc in enumerate(documents[:max_docs]):
+        chunks = list(included[i] if included is not None else doc.chunks)
         parts: list[str] = []
         source = doc.source.strip()
         if source:
@@ -920,13 +1412,17 @@ def source_match_candidates(documents: Sequence[Doc], max_docs: int) -> list[tup
         title = (doc.title or "").strip()
         if title:
             parts.append(title)
-        chunk = _best_chunk(doc)
+        combined = "\n".join(c.text for c in sorted(chunks, key=lambda c: c.ord))
+        match_line = source_match_line(terms, doc.title, combined)
+        if match_line:
+            parts.append(match_line)
+        chunk = _best_chunk(doc, chunks)
         if chunk is not None:
-            excerpt = _source_excerpt(chunk.text)
+            excerpt = _question_centered_excerpt(chunk.text, terms)
             if excerpt:
                 parts.append(excerpt)
-        line = (f"[{n}] " + " · ".join(parts)).rstrip()
-        out.append((n, doc.dsid, line))
+        line = (f"[{i + 1}] " + " · ".join(parts)).rstrip()
+        out.append((i + 1, doc.dsid, line))
     return out
 
 
@@ -975,8 +1471,10 @@ def source_match_chat_messages(
 # ---------------------------------------------------------------------------------------------
 
 CHECKLIST_HEADER = "Additional details from the sources:"
-_EVIDENCE_PER_SOURCE_SUBPART = 3
-_EVIDENCE_MAX = 24
+EVIDENCE_PER_SOURCE = 2
+EVIDENCE_MAX = 6
+EVIDENCE_CONTENT_SHARE_DEN = 5
+EVIDENCE_CONTENT_SHARE_NUM = 3
 _SENTENCE_MIN_CHARS = 40
 _SENTENCE_MAX_CHARS = 400
 
@@ -1513,6 +2011,8 @@ def _is_checklist_noise(sentence: str) -> bool:
     s = sentence.strip()
     if s.endswith(("✓", "✔")):
         return True
+    if _is_chat_noise(s):
+        return True
     s = s.lstrip("-*• ")
     return s.startswith(("[ ]", "[x]", "[X]", "☐", "☑"))
 
@@ -1564,19 +2064,23 @@ def _content_terms(text: str) -> list[tuple[str, int, bool]]:
 def evidence_sentences(
     sources: Sequence[ChecklistSource], subparts: Sequence[str]
 ) -> list[Evidence]:
-    """Covering source sentences per (source, subpart) (mirrors ``evidence_sentences``)."""
+    """Covering source sentences per source (mirrors ``evidence_sentences`` in
+    ``src/ask_checklist.rs``): a sentence is eligible with >=1 rare/numeric term or >=60% of the
+    subpart's content terms; chat/markdown noise is excluded; at most ``EVIDENCE_PER_SOURCE``
+    sentences per source and ``EVIDENCE_MAX`` total, deduplicated by ``(source, sentence)``."""
     out: list[Evidence] = []
     seen: set[tuple[int, str]] = set()
     subpart_terms = [_content_terms(s) for s in subparts]
     for source in sources:
-        if len(out) >= _EVIDENCE_MAX:
+        if len(out) >= EVIDENCE_MAX:
             break
         title_tokens = set(canonical_tokens(source.title)) if source.title else set()
         sentences = split_sentences(source.text)
         sentence_tokens = [set(canonical_tokens(s)) for s in sentences]
         chosen: set[int] = set()
+        taken_in_source = 0
         for terms in subpart_terms:
-            if len(out) >= _EVIDENCE_MAX:
+            if len(out) >= EVIDENCE_MAX or taken_in_source >= EVIDENCE_PER_SOURCE:
                 break
             if not terms:
                 continue
@@ -1593,13 +2097,16 @@ def evidence_sentences(
                         if is_rare:
                             matched_rare += 1
                         score += weight * 2 if token in title_tokens else weight
-                if not (matched_content >= 2 or (matched_rare >= 1 and matched_content >= 1)):
+                share_ok = (
+                    matched_content * EVIDENCE_CONTENT_SHARE_DEN
+                    >= len(terms) * EVIDENCE_CONTENT_SHARE_NUM
+                )
+                if not (matched_rare >= 1 or share_ok):
                     continue
                 scored.append((score, idx))
             scored.sort(key=lambda pair: (-pair[0], pair[1]))
-            taken = 0
             for _score, idx in scored:
-                if taken >= _EVIDENCE_PER_SOURCE_SUBPART or len(out) >= _EVIDENCE_MAX:
+                if taken_in_source >= EVIDENCE_PER_SOURCE or len(out) >= EVIDENCE_MAX:
                     break
                 if idx in chosen:
                     continue
@@ -1609,12 +2116,14 @@ def evidence_sentences(
                 seen.add((source.number, sentence))
                 chosen.add(idx)
                 out.append(Evidence(source.number, sentence))
-                taken += 1
+                taken_in_source += 1
     return out
 
 
 def uncovered_evidence(draft: str, evidence: Sequence[Evidence]) -> list[Evidence]:
-    """Evidence sentences the draft does not cover (mirrors ``uncovered_evidence``)."""
+    """Evidence sentences the draft does not cover (mirrors ``uncovered_evidence``): a sentence
+    is covered when every salient token is in the draft, the draft contains it verbatim, or at
+    least 80% of its content terms already appear in the draft (semantic paraphrase coverage)."""
     draft_tokens = set(canonical_tokens(draft))
     out: list[Evidence] = []
     seen: set[str] = set()
@@ -1629,6 +2138,16 @@ def uncovered_evidence(draft: str, evidence: Sequence[Evidence]) -> list[Evidenc
             continue
         if all(token in draft_tokens for token in salient):
             continue
+        content = [
+            token
+            for token in canonical_tokens(sentence)
+            if token not in _STOPWORDS
+            and not (len(token) == 1 and not (token.isascii() and token.isdigit()))
+        ]
+        if content:
+            covered = sum(1 for token in content if token in draft_tokens)
+            if covered * 5 >= len(content) * 4:
+                continue
         if sentence in seen:
             continue
         seen.add(sentence)
@@ -1743,6 +2262,195 @@ def checklist_user_message(question: str, draft_body: str, uncovered: Sequence[E
     )
     for ev in uncovered:
         out += f"- {ev.sentence.strip()} [{ev.number}]\n"
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Validated fact-quote completeness pass (src/ask.rs FACT_QUOTES_PROMPT; STRATA_ASK_FACT_QUOTES)
+# ---------------------------------------------------------------------------------------------
+
+FACT_QUOTES_MAX = 8
+FACT_QUOTES_MAX_ADDED_CHARS = 1500
+FACT_QUOTE_MAX_CHARS = 400
+
+
+def is_refusal_like_reply(reply: str) -> bool:
+    """True when a verify reply is a ``NONE`` sentinel or a refusal rather than a rewritten
+    answer (mirrors ``is_refusal_like_reply`` in src/ask.rs)."""
+    text = reply.strip()
+    if not text:
+        return True
+    if all(_is_none_line(line) for line in text.splitlines()):
+        return True
+    lower = _collapse_whitespace(text).lower()
+    prefixes = (
+        "i'm sorry",
+        "i am sorry",
+        "sorry",
+        "i apologize",
+        "apologies",
+        "i cannot",
+        "i can't",
+        "i am unable",
+        "i'm unable",
+        "i am not able",
+        "i don't know",
+        "i do not know",
+        "as an ai",
+        "unable to answer",
+        "cannot answer",
+    )
+    return any(lower.startswith(prefix) for prefix in prefixes)
+
+
+@dataclass(frozen=True)
+class FactQuote:
+    subpart: int
+    source: int
+    quote: str
+    attribute: str
+
+
+def _json_number_to_index(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def parse_fact_quotes(reply: str) -> list[FactQuote] | None:
+    """Parse a fact-quotes reply (mirrors ``parse_fact_quotes`` in src/ask.rs): JSON object
+    ``{"facts":[...]}`` (optionally fenced) or a bare JSON array; ``NONE`` is an empty list;
+    malformed shapes return ``None``."""
+    trimmed = reply.strip()
+    if not trimmed:
+        return None
+    if _is_none_line(trimmed):
+        return []
+    body = _strip_json_fence(trimmed)
+    if body is None:
+        return None
+    try:
+        value = json.loads(body.strip())
+    except (ValueError, TypeError):
+        return None
+    items: object
+    if isinstance(value, dict):
+        items = value.get("facts")
+        if not isinstance(items, list):
+            return None
+    elif isinstance(value, list):
+        items = value
+    else:
+        return None
+    out: list[FactQuote] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        subpart = _json_number_to_index(item.get("subpart"))
+        source = _json_number_to_index(item.get("source"))
+        quote = item.get("quote")
+        attribute = item.get("attribute")
+        if subpart is None or source is None:
+            return None
+        if not isinstance(quote, str) or not isinstance(attribute, str):
+            return None
+        out.append(FactQuote(subpart, source, quote, attribute))
+    return out
+
+
+def validate_fact_quotes(
+    parsed: Sequence[FactQuote],
+    draft_body: str,
+    sources: Sequence[ChecklistSource],
+    n_subparts: int,
+) -> list[FactQuote]:
+    """Validate parsed fact quotes against the draft and numbered sources (mirrors
+    ``validate_fact_quotes`` in src/ask.rs): in-range source/subpart, whitespace-normalised
+    verbatim substring of the cited source's text, non-noise and <=400 chars, not already in
+    the draft, at least one salient token absent from the draft, deduped, and capped at
+    ``FACT_QUOTES_MAX`` quotes and ``FACT_QUOTES_MAX_ADDED_CHARS`` rendered chars."""
+    draft_tokens = set(canonical_tokens(draft_body))
+    draft_flat = _collapse_whitespace(draft_body).lower()
+    normalized_sources = {s.number: _collapse_whitespace(s.text) for s in sources}
+    out: list[FactQuote] = []
+    seen: set[str] = set()
+    added_chars = 0
+    for fact in parsed:
+        if len(out) >= FACT_QUOTES_MAX:
+            break
+        if fact.subpart == 0 or fact.subpart > n_subparts:
+            continue
+        source_text = normalized_sources.get(fact.source)
+        if source_text is None:
+            continue
+        quote = _collapse_whitespace(fact.quote.strip())
+        quote_chars = len(quote)
+        if not quote or quote_chars > FACT_QUOTE_MAX_CHARS or _is_noise_line(quote):
+            continue
+        if quote not in source_text:
+            continue
+        if quote.lower() in draft_flat:
+            continue
+        salient = salient_tokens(quote)
+        if not salient or not any(token not in draft_tokens for token in salient):
+            continue
+        key = quote.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        rendered_len = quote_chars + len(str(fact.source)) + 5
+        if added_chars + rendered_len > FACT_QUOTES_MAX_ADDED_CHARS:
+            break
+        added_chars += rendered_len
+        out.append(FactQuote(fact.subpart, fact.source, quote, fact.attribute))
+    return out
+
+
+def render_fact_quotes(quotes: Sequence[FactQuote]) -> str:
+    """Render validated fact quotes as deterministic ``- <quote> [n]`` bullets under the shared
+    checklist header; empty when there is nothing to append."""
+    if not quotes:
+        return ""
+    lines = [f"- {q.quote} [{q.source}]" for q in quotes]
+    return CHECKLIST_HEADER + "\n" + "\n".join(lines)
+
+
+def merge_fact_quotes(
+    draft_body: str,
+    reply: str,
+    sources: Sequence[ChecklistSource],
+    n_subparts: int,
+) -> str | None:
+    """Parse, validate and append fact-quote bullets to ``draft_body`` (mirrors
+    ``merge_fact_quotes`` in src/ask.rs); ``None`` when the reply is malformed or nothing
+    validates."""
+    parsed = parse_fact_quotes(reply)
+    if parsed is None:
+        return None
+    validated = validate_fact_quotes(parsed, draft_body, sources, n_subparts)
+    if not validated:
+        return None
+    rendered = render_fact_quotes(validated)
+    return draft_body.rstrip() + "\n\n" + rendered
+
+
+def fact_quotes_user_message(
+    question: str,
+    subparts: Sequence[str],
+    draft_body: str,
+    sources: Sequence[ChecklistSource],
+) -> str:
+    """The fact-quotes call's user message (mirrors ``fact_quotes_user_message`` in src/ask.rs)."""
+    out = f"Question: {question}\n\nSubparts:\n"
+    for i, subpart in enumerate(subparts, 1):
+        out += f"{i}. {subpart.strip()}\n"
+    out += f"\nDraft answer:\n{draft_body}\n\nSources:\n"
+    for source in sources:
+        out += f"[{source.number}]"
+        title = (source.title or "").strip()
+        if title:
+            out += " " + title
+        out += "\n" + source.text.strip() + "\n\n"
     return out
 
 
@@ -1863,9 +2571,32 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--source-match-docs",
         type=int,
-        default=20,
+        default=SOURCE_MATCH_DEFAULT_DOCS,
         help="top-N documents considered by the source-match line/call (mirrors "
-        "STRATA_ASK_SOURCE_MATCH_DOCS, default 20)",
+        "STRATA_ASK_SOURCE_MATCH_DOCS, default 20, 1..=50)",
+    )
+    ap.add_argument(
+        "--fact-quotes",
+        action="store_true",
+        help="mirror STRATA_ASK_FACT_QUOTES (default false): one bounded chat call asks for up "
+        "to 8 missing facts as strict JSON; each quote is validated as a verbatim substring of "
+        "the cited source and appended as `- <quote> [n]` bullets after verify/checklist",
+    )
+    ap.add_argument(
+        "--continue-truncated",
+        action="store_true",
+        help="mirror STRATA_ASK_CONTINUE_TRUNCATED (default false): when a synthesis reply ends "
+        "with finish_reason=length and --max-tokens < 8192, retry once at 8192 tokens and keep "
+        "the reply that did not hit length (or the longer text if both did); not applied with "
+        "--draft-from (no synthesis call)",
+    )
+    ap.add_argument(
+        "--draft-from",
+        type=Path,
+        default=None,
+        help="reuse each row's recorded draft_reply from <dir>/replay.jsonl (or answers.jsonl) "
+        "as a fixed synthesis draft, skipping the synthesis chat call so variants are compared "
+        "on the identical draft",
     )
     ap.add_argument("--chat-url", default=os.environ.get("REPLAY_CHAT_URL", DEFAULT_CHAT_URL))
     ap.add_argument("--model", default=DEFAULT_MODEL)
@@ -1925,13 +2656,39 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         ap.error("--max-tokens must be >= 1")
     if args.max_docs < 0:
         ap.error("--max-docs must be >= 0")
-    if args.source_match_docs < 1:
-        ap.error("--source-match-docs must be >= 1")
+    if args.source_match_docs < 1 or args.source_match_docs > SOURCE_MATCH_MAX_DOCS:
+        ap.error(f"--source-match-docs must be between 1 and {SOURCE_MATCH_MAX_DOCS}")
     if args.context_max_chars < 0:
         ap.error("--context-max-chars must be >= 0")
     if args.top_docs < 0:
         ap.error("--top-docs must be >= 0")
     return args
+
+
+def _load_draft_from(run_dir: Path) -> dict[str, dict[str, Any]]:
+    """Question-id -> source replay row with a recorded ``draft_reply`` from a previous run.
+
+    Reads ``<run_dir>/replay.jsonl`` (falling back to ``answers.jsonl`` when needed); raises
+    ``ReplayError`` when no file exists or no row carries a non-empty ``draft_reply``.
+    """
+    candidates = [run_dir / "replay.jsonl", run_dir / "answers.jsonl"]
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
+        raise ReplayError(f"--draft-from {run_dir}: no replay.jsonl or answers.jsonl")
+    for path in existing:
+        rows: dict[str, dict[str, Any]] = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as e:
+                raise ReplayError(f"--draft-from {path}: invalid JSON line: {e}") from e
+            if isinstance(row, dict) and isinstance(row.get("question_id"), str):
+                rows[row["question_id"]] = row
+        if any(isinstance(r.get("draft_reply"), str) and r["draft_reply"] for r in rows.values()):
+            return rows
+    raise ReplayError(f"--draft-from {run_dir}: no row carries draft_reply")
 
 
 async def run_async(args: argparse.Namespace) -> dict[str, Any]:
@@ -1954,6 +2711,13 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
     # Verify passes and checklist repair share the server's floored/capped budget.
     verify_budget = verify_max_tokens(args.max_tokens)
     snap, snap_info = build_snapshot(args, questions)
+    draft_from: Path | None = getattr(args, "draft_from", None)
+    draft_rows: dict[str, dict[str, Any]] | None = None
+    draft_source = "synthesis"
+    if draft_from is not None:
+        draft_rows = _load_draft_from(draft_from)
+        draft_source = str(draft_from)
+        log(f"draft-from {draft_source}: {len(draft_rows)} recorded row(s)")
 
     token = args.token or load_token(args.token_file, args.token_key)
     headers = _chat_headers(token, args.tenant)
@@ -2014,36 +2778,71 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                     "question_id": q.question_id,
                     "question_type": q.question_type,
                     "prompt": args.prompt,
+                    "draft_source": draft_source,
                 }
+                draft_reply: str | None = None
+                draft_finish_reason: str | None = None
+                if draft_rows is not None:
+                    draft_row = draft_rows.get(q.question_id)
+                    raw_draft = draft_row.get("draft_reply") if draft_row else None
+                    if not isinstance(raw_draft, str) or not raw_draft:
+                        errors += 1
+                        meta["error"] = f"draft_from: no draft_reply for {q.question_id}"
+                        return {
+                            "answer": {
+                                "question_id": q.question_id,
+                                "answer": "",
+                                "document_ids": [],
+                            },
+                            "replay": meta,
+                        }
+                    draft_reply = raw_draft
+                    raw_finish = (
+                        draft_row.get("draft_finish_reason", draft_row.get("finish_reason"))
+                        if draft_row is not None
+                        else None
+                    )
+                    draft_finish_reason = str(raw_finish) if raw_finish is not None else None
                 match_lines: dict[str, str] = {}
+                matched: list[int] = []
                 if args.source_match != "off":
                     terms = question_terms(q.question)
+                    included_for_sm = [included_by_dsid[d.dsid] for d in documents]
                     match_lines = match_lines_for_documents(
                         terms,
                         documents,
                         args.source_match_docs,
-                        included=[included_by_dsid[d.dsid] for d in documents],
+                        included=included_for_sm,
                     )
-                    candidates = source_match_candidates(documents, args.source_match_docs)
-                    matched: list[int] = []
+                    candidates = source_match_candidates(
+                        terms,
+                        documents,
+                        args.source_match_docs,
+                        included=included_for_sm,
+                    )
                     if candidates:
+                        sm_start = time.perf_counter()
                         try:
-                            sm_res = await chat_complete(
-                                http,
-                                url,
-                                headers,
-                                model=args.model,
-                                messages=source_match_chat_messages(q.question, candidates),
-                                max_tokens=SOURCE_MATCH_MAX_TOKENS,
-                                temperature=args.temperature,
-                                enable_reasoning=args.enable_reasoning,
-                                retries=args.retries,
-                                backoff=backoff,
+                            sm_res = await asyncio.wait_for(
+                                chat_complete(
+                                    http,
+                                    url,
+                                    headers,
+                                    model=args.model,
+                                    messages=source_match_chat_messages(q.question, candidates),
+                                    max_tokens=SOURCE_MATCH_MAX_TOKENS,
+                                    temperature=args.temperature,
+                                    enable_reasoning=args.enable_reasoning,
+                                    retries=args.retries,
+                                    backoff=backoff,
+                                ),
+                                timeout=SOURCE_MATCH_TIMEOUT_S,
                             )
                             if sm_res.finish_reason == "length":
                                 # Mirrors match_sources_with_timeout in src/ask.rs: a truncated
                                 # reply is rejected and the original source order is kept.
                                 meta["source_match_error"] = "truncated reply"
+                                meta["source_match_truncated"] = True
                             else:
                                 parsed = parse_source_match(sm_res.text, len(candidates))
                                 if parsed is None:
@@ -2052,13 +2851,23 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                                     matched = parsed
                             meta["source_match_latency_ms"] = round(sm_res.latency_ms, 1)
                             meta["source_match_attempts"] = sm_res.attempts
+                        except TimeoutError:
+                            # Mirrors SOURCE_MATCH_TIMEOUT=60 s: fail-soft, original order.
+                            meta["source_match_timeout"] = True
+                            meta["source_match_error"] = "timeout"
+                            meta["source_match_latency_ms"] = round(
+                                (time.perf_counter() - sm_start) * 1000.0, 1
+                            )
                         except Exception as e:
                             meta["source_match_error"] = f"{type(e).__name__}: {e}"[:300]
                     if matched:
                         documents = reorder_documents(documents, matched)
                     meta["source_match_mode"] = args.source_match
                     meta["source_match_matched"] = matched
-                documents = cap_documents_for_question(documents, q.question, args.max_docs)
+                # `select` caps only when the source-match model named at least one matching
+                # source; when it matched none (empty/failed/invalid reply) every source is kept.
+                if args.source_match != "select" or matched:
+                    documents = cap_documents_for_question(documents, q.question, args.max_docs)
                 included = [included_by_dsid[doc.dsid] for doc in documents]
                 messages = render_messages(
                     system_prompt,
@@ -2086,24 +2895,75 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 meta["prompt_truncated"] = budget.prompt_truncated
                 meta["prompt_over_budget"] = budget.prompt_over_budget
                 checklist_fired = False
+                fact_quotes_fired = False
                 answer_row = {"question_id": q.question_id, "answer": "", "document_ids": []}
                 try:
-                    res = await chat_complete(
-                        http,
-                        url,
-                        headers,
-                        model=args.model,
-                        messages=messages,
-                        max_tokens=args.max_tokens,
-                        temperature=args.temperature,
-                        enable_reasoning=args.enable_reasoning,
-                        retries=args.retries,
-                        backoff=backoff,
-                    )
+                    if draft_reply is not None:
+                        # --draft-from: reuse the recorded synthesis draft; no synthesis call.
+                        res = ChatResult(
+                            text=draft_reply,
+                            finish_reason=draft_finish_reason,
+                            attempts=0,
+                            latency_ms=0.0,
+                        )
+                    else:
+                        res = await chat_complete(
+                            http,
+                            url,
+                            headers,
+                            model=args.model,
+                            messages=messages,
+                            max_tokens=args.max_tokens,
+                            temperature=args.temperature,
+                            enable_reasoning=args.enable_reasoning,
+                            retries=args.retries,
+                            backoff=backoff,
+                        )
+                        if (
+                            args.continue_truncated
+                            and res.finish_reason == "length"
+                            and args.max_tokens < MAX_ANSWER_TOKENS
+                        ):
+                            # Mirrors generate_answer + STRATA_ASK_CONTINUE_TRUNCATED in
+                            # src/ask.rs: retry once at MAX_ANSWER_TOKENS, keep the reply that
+                            # did not hit length (or the longer text if both did).
+                            meta["continue_truncated_retried"] = True
+                            first_res = res
+                            try:
+                                retry = await chat_complete(
+                                    http,
+                                    url,
+                                    headers,
+                                    model=args.model,
+                                    messages=messages,
+                                    max_tokens=MAX_ANSWER_TOKENS,
+                                    temperature=args.temperature,
+                                    enable_reasoning=args.enable_reasoning,
+                                    retries=args.retries,
+                                    backoff=backoff,
+                                )
+                                retry_truncated = retry.finish_reason == "length"
+                                if not retry_truncated or len(retry.text) > len(first_res.text):
+                                    chosen = retry
+                                    meta["continue_truncated_outcome"] = "retry"
+                                else:
+                                    chosen = first_res
+                                    meta["continue_truncated_outcome"] = "first"
+                                res = ChatResult(
+                                    text=chosen.text,
+                                    finish_reason=chosen.finish_reason,
+                                    attempts=first_res.attempts + retry.attempts,
+                                    latency_ms=first_res.latency_ms + retry.latency_ms,
+                                )
+                            except Exception as e:
+                                meta["continue_truncated_error"] = f"{type(e).__name__}: {e}"[:300]
+                                res = first_res
                 except Exception as e:
                     errors += 1
                     meta["error"] = f"{type(e).__name__}: {e}"[:500]
                     return {"answer": answer_row, "replay": meta}
+                meta["draft_reply"] = res.text
+                meta["draft_finish_reason"] = res.finish_reason
                 draft_body, draft_span, _draft_docs = postprocess_answer(res.text, documents)
                 raw_final = res.text
                 latency_ms = res.latency_ms
@@ -2131,75 +2991,101 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             + "\n",
                         },
                     ]
+                    verify_timeout_s = (
+                        AGGREGATE_VERIFY_TIMEOUT_S
+                        if args.verify == "aggregate"
+                        else SUPPLEMENT_VERIFY_TIMEOUT_S
+                    )
                     try:
-                        vres = await chat_complete(
-                            http,
-                            url,
-                            headers,
-                            model=args.model,
-                            messages=verify_messages,
-                            max_tokens=verify_budget,
-                            temperature=args.temperature,
-                            enable_reasoning=args.enable_reasoning,
-                            retries=args.retries,
-                            backoff=backoff,
-                        )
-                        latency_ms += vres.latency_ms
-                        attempts += vres.attempts
-                        meta["verify_latency_ms"] = round(vres.latency_ms, 1)
-                        meta["verify_chars"] = len(vres.text)
-                        # The answer's own finish_reason is the synthesis reply's; the verify
-                        # reply's is recorded separately.
-                        meta["verify_finish_reason"] = vres.finish_reason
-                        if vres.finish_reason == "length":
-                            # Mirrors verify_chat in src/ask.rs: a truncated verify reply is
-                            # corrupt and is never applied; keep the draft.
-                            meta["verify_truncated"] = True
-                        elif not vres.text.strip():
-                            # A blank verify reply keeps the draft (verify_chat in src/ask.rs).
-                            raw_final = res.text
-                        elif args.verify == "supplement":
-                            merged = merge_supplement(draft_body, vres.text)
-                            # An unchanged draft keeps the original text verbatim (including its
-                            # Short answer line); an applied supplement re-attaches the cleaned
-                            # draft span (refine_supplement_answer in src/ask.rs).
-                            raw_final = (
-                                res.text
-                                if merged == draft_body
-                                else _with_short_answer(merged, draft_span)
+                        v_start = time.perf_counter()
+                        vres: ChatResult | None
+                        try:
+                            vres = await asyncio.wait_for(
+                                chat_complete(
+                                    http,
+                                    url,
+                                    headers,
+                                    model=args.model,
+                                    messages=verify_messages,
+                                    max_tokens=verify_budget,
+                                    temperature=args.temperature,
+                                    enable_reasoning=args.enable_reasoning,
+                                    retries=args.retries,
+                                    backoff=backoff,
+                                ),
+                                timeout=verify_timeout_s,
                             )
-                        elif args.verify == "aggregate":
-                            merged = merge_aggregate(draft_body, vres.text)
-                            if merged == draft_body:
+                        except TimeoutError:
+                            vres = None
+                            meta["verify_timeout"] = True
+                            meta["verify_error"] = "timeout"
+                            meta["verify_latency_ms"] = round(
+                                (time.perf_counter() - v_start) * 1000.0, 1
+                            )
+                        if vres is not None:
+                            latency_ms += vres.latency_ms
+                            attempts += vres.attempts
+                            meta["verify_latency_ms"] = round(vres.latency_ms, 1)
+                            meta["verify_chars"] = len(vres.text)
+                            # The answer's own finish_reason is the synthesis reply's; the
+                            # verify reply's is recorded separately.
+                            meta["verify_finish_reason"] = vres.finish_reason
+                            if vres.finish_reason == "length":
+                                # Mirrors verify_chat in src/ask.rs: a truncated verify reply
+                                # is corrupt and is never applied; keep the draft.
+                                meta["verify_truncated"] = True
+                            elif not vres.text.strip():
+                                # A blank verify reply keeps the draft (verify_chat).
                                 raw_final = res.text
-                            elif reply_has_aggregate_correction(vres.text):
-                                # A correction replaces the draft and drops its stale Short
-                                # answer span; keep the draft's [n] citations the correction
-                                # does not repeat (mirrors src/ask.rs
-                                # refine_aggregate_answer_with_timeout).
-                                raw_final = preserve_draft_citations(draft_body, merged)
+                            elif args.verify == "additive" and is_refusal_like_reply(vres.text):
+                                # A NONE/refusal reply must never replace the draft (mirrors
+                                # refine_additive_answer_with_timeout in src/ask.rs).
+                                meta["verify_refusal_rejected"] = True
+                                raw_final = res.text
+                            elif args.verify == "supplement":
+                                merged = merge_supplement(draft_body, vres.text)
+                                # An unchanged draft keeps the original text verbatim
+                                # (including its Short answer line); an applied supplement
+                                # re-attaches the cleaned draft span.
+                                raw_final = (
+                                    res.text
+                                    if merged == draft_body
+                                    else _with_short_answer(merged, draft_span)
+                                )
+                            elif args.verify == "aggregate":
+                                merged = merge_aggregate(draft_body, vres.text)
+                                if merged == draft_body:
+                                    raw_final = res.text
+                                elif reply_has_aggregate_correction(vres.text):
+                                    # A correction replaces the draft and drops its stale Short
+                                    # answer span; keep the draft's [n] citations the
+                                    # correction does not repeat.
+                                    raw_final = preserve_draft_citations(draft_body, merged)
+                                else:
+                                    raw_final = _with_short_answer(merged, draft_span)
                             else:
-                                raw_final = _with_short_answer(merged, draft_span)
-                        else:
-                            # additive / strict rewrite the draft: keep the draft's [n] citations
-                            # the rewrite dropped and re-attach the draft's Short answer span
-                            # (mirrors src/ask.rs refine_additive_answer).
-                            raw_final = _with_short_answer(
-                                preserve_draft_citations(draft_body, vres.text), draft_span
-                            )
+                                # additive / strict rewrite the draft: keep the draft's [n]
+                                # citations the rewrite dropped and re-attach the draft's
+                                # Short answer span (refine_additive_answer in src/ask.rs).
+                                raw_final = _with_short_answer(
+                                    preserve_draft_citations(draft_body, vres.text),
+                                    draft_span,
+                                )
                     except Exception as e:
                         meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
-                if checklist_mode is not None:
-                    # Mirrors STRATA_ASK_CHECKLIST (src/ask.rs + src/ask_checklist.rs) run after
-                    # the verify stage: quotes appends uncovered source sentences verbatim with
-                    # no chat call; checklist (repair) sends only those sentences to one bounded
-                    # chat call and merges the bullets append-only (merge_supplement).
+                cl_sources: list[ChecklistSource] = []
+                if checklist_mode is not None or args.fact_quotes:
                     cl_sources = checklist_sources(
                         documents,
                         context_max_chars=args.context_max_chars,
                         fair=args.expansion_fair,
                         included=included,
                     )
+                if checklist_mode is not None:
+                    # Mirrors STRATA_ASK_CHECKLIST (src/ask.rs + src/ask_checklist.rs) run after
+                    # the verify stage: quotes appends uncovered source sentences verbatim with
+                    # no chat call; checklist (repair) sends only those sentences to one bounded
+                    # chat call and merges the bullets append-only (merge_supplement).
                     answer_body, answer_span = split_short_answer(raw_final)
                     if checklist_mode == "checklist-quotes":
                         raw_final, checklist_fired = apply_checklist_quotes(
@@ -2218,37 +3104,114 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                                 },
                             ]
                             try:
-                                cres = await chat_complete(
-                                    http,
-                                    url,
-                                    headers,
-                                    model=args.model,
-                                    messages=cl_messages,
-                                    max_tokens=verify_budget,
-                                    temperature=args.temperature,
-                                    enable_reasoning=args.enable_reasoning,
-                                    retries=args.retries,
-                                    backoff=backoff,
-                                )
-                                meta["checklist_latency_ms"] = round(cres.latency_ms, 1)
-                                meta["checklist_chars"] = len(cres.text)
-                                meta["checklist_finish_reason"] = cres.finish_reason
-                                if cres.finish_reason == "length":
-                                    meta["checklist_truncated"] = True
-                                elif cres.text.strip():
-                                    merged = merge_supplement(answer_body, cres.text)
-                                    if merged != answer_body:
-                                        raw_final = (
-                                            f"{merged}\nShort answer: {answer_span}"
-                                            if answer_span is not None
-                                            else merged
-                                        )
-                                        checklist_fired = True
-                                        latency_ms += cres.latency_ms
-                                        attempts += cres.attempts
+                                c_start = time.perf_counter()
+                                cres: ChatResult | None
+                                try:
+                                    cres = await asyncio.wait_for(
+                                        chat_complete(
+                                            http,
+                                            url,
+                                            headers,
+                                            model=args.model,
+                                            messages=cl_messages,
+                                            max_tokens=verify_budget,
+                                            temperature=args.temperature,
+                                            enable_reasoning=args.enable_reasoning,
+                                            retries=args.retries,
+                                            backoff=backoff,
+                                        ),
+                                        timeout=CHECKLIST_VERIFY_TIMEOUT_S,
+                                    )
+                                except TimeoutError:
+                                    cres = None
+                                    meta["checklist_timeout"] = True
+                                    meta["checklist_error"] = "timeout"
+                                    meta["checklist_latency_ms"] = round(
+                                        (time.perf_counter() - c_start) * 1000.0, 1
+                                    )
+                                if cres is not None:
+                                    meta["checklist_latency_ms"] = round(cres.latency_ms, 1)
+                                    meta["checklist_chars"] = len(cres.text)
+                                    meta["checklist_finish_reason"] = cres.finish_reason
+                                    if cres.finish_reason == "length":
+                                        meta["checklist_truncated"] = True
+                                    elif cres.text.strip():
+                                        merged = merge_supplement(answer_body, cres.text)
+                                        if merged != answer_body:
+                                            raw_final = (
+                                                f"{merged}\nShort answer: {answer_span}"
+                                                if answer_span is not None
+                                                else merged
+                                            )
+                                            checklist_fired = True
+                                            latency_ms += cres.latency_ms
+                                            attempts += cres.attempts
                             except Exception as e:
                                 meta["checklist_error"] = f"{type(e).__name__}: {e}"[:300]
                     meta["checklist_fired"] = checklist_fired
+                if args.fact_quotes:
+                    # Mirrors STRATA_ASK_FACT_QUOTES (src/ask.rs refine_fact_quotes_answer):
+                    # runs after verify and checklist; fail-soft keeps the draft unchanged.
+                    fq_body, fq_span = split_short_answer(raw_final)
+                    fq_subparts = question_subparts(q.question)
+                    if fq_body.strip() and cl_sources and fq_subparts:
+                        fq_messages = [
+                            {"role": "system", "content": FACT_QUOTES_PROMPT},
+                            {
+                                "role": "user",
+                                "content": fact_quotes_user_message(
+                                    q.question, fq_subparts, fq_body, cl_sources
+                                ),
+                            },
+                        ]
+                        try:
+                            fq_start = time.perf_counter()
+                            fq_res: ChatResult | None
+                            try:
+                                fq_res = await asyncio.wait_for(
+                                    chat_complete(
+                                        http,
+                                        url,
+                                        headers,
+                                        model=args.model,
+                                        messages=fq_messages,
+                                        max_tokens=verify_budget,
+                                        temperature=args.temperature,
+                                        enable_reasoning=args.enable_reasoning,
+                                        retries=args.retries,
+                                        backoff=backoff,
+                                    ),
+                                    timeout=FACT_QUOTES_TIMEOUT_S,
+                                )
+                            except TimeoutError:
+                                fq_res = None
+                                meta["fact_quotes_timeout"] = True
+                                meta["fact_quotes_error"] = "timeout"
+                                meta["fact_quotes_latency_ms"] = round(
+                                    (time.perf_counter() - fq_start) * 1000.0, 1
+                                )
+                            if fq_res is not None:
+                                meta["fact_quotes_latency_ms"] = round(fq_res.latency_ms, 1)
+                                meta["fact_quotes_chars"] = len(fq_res.text)
+                                meta["fact_quotes_finish_reason"] = fq_res.finish_reason
+                                if fq_res.finish_reason == "length":
+                                    meta["fact_quotes_truncated"] = True
+                                else:
+                                    merged_fq = merge_fact_quotes(
+                                        fq_body, fq_res.text, cl_sources, len(fq_subparts)
+                                    )
+                                    if merged_fq is not None:
+                                        raw_final = (
+                                            f"{merged_fq}\nShort answer: {fq_span}"
+                                            if fq_span is not None
+                                            else merged_fq
+                                        )
+                                        fact_quotes_fired = True
+                                        latency_ms += fq_res.latency_ms
+                                        attempts += fq_res.attempts
+                        except Exception as e:
+                            meta["fact_quotes_error"] = f"{type(e).__name__}: {e}"[:300]
+                    meta["fact_quotes_fired"] = fact_quotes_fired
                 body, span, doc_ids = postprocess_answer(raw_final, documents)
                 answer_row["answer"] = body
                 answer_row["document_ids"] = doc_ids
@@ -2266,6 +3229,8 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         "verify_mode": verify_mode,
                         "checklist": checklist_mode is not None,
                         "checklist_fired": checklist_fired,
+                        "fact_quotes": bool(getattr(args, "fact_quotes", False)),
+                        "fact_quotes_fired": fact_quotes_fired,
                     }
                 )
                 return {"answer": answer_row, "replay": meta}
@@ -2326,6 +3291,9 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
         "verify": verify_prompt is not None,
         "verify_mode": verify_mode,
         "checklist": checklist_mode is not None,
+        "fact_quotes": bool(getattr(args, "fact_quotes", False)),
+        "continue_truncated": bool(getattr(args, "continue_truncated", False)),
+        "draft_source": draft_source,
         "context_max_chars": args.context_max_chars,
         "expansion_fair": getattr(args, "expansion_fair", DEFAULT_EXPANSION_FAIR),
         "top_docs": getattr(args, "top_docs", 0),
