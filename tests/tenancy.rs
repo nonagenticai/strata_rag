@@ -774,6 +774,7 @@ async fn search_helpers_return_nothing_for_another_tenants_ids() {
     let f = ChunkFilter::default();
     let filtered = ChunkFilter {
         source_ids: None,
+        sources: None,
         metadata: Some(json!({})),
         exclude_chunks: Vec::new(),
     };

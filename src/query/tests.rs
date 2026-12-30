@@ -69,11 +69,13 @@ fn query_request_defaults() {
     assert!((r.min_score - 0.35).abs() < 1e-6);
     assert_eq!(r.route_mode, RouteMode::Hybrid);
     assert_eq!(r.root_id, None);
+    assert_eq!(r.sources, None);
     assert!(!r.expand);
     assert!(!QueryRequest::new("x").expand);
     let n = QueryRequest::new("x");
     assert_eq!((n.top_k, n.beam, n.route_mode), (8, 3, RouteMode::Hybrid));
     assert!((n.min_score - 0.35).abs() < 1e-6);
+    assert_eq!(n.sources, None);
 }
 
 #[test]
@@ -126,16 +128,23 @@ fn beam_is_bounded_like_every_other_knob() {
 
 #[test]
 fn filters_parse_and_validate() {
-    let r: QueryRequest =
-        serde_json::from_str(r#"{"query":"x","source_ids":["a","b"],"metadata":{"lang":"en"}}"#)
-            .unwrap();
+    let r: QueryRequest = serde_json::from_str(
+        r#"{"query":"x","source_ids":["a","b"],"sources":["slack"," gmail ","slack"],"metadata":{"lang":"en"}}"#,
+    )
+    .unwrap();
     let f = chunk_filter(&r).unwrap();
     assert_eq!(f.source_ids, Some(vec!["a".to_string(), "b".to_string()]));
+    assert_eq!(
+        f.sources,
+        Some(vec!["slack".to_string(), "gmail".to_string()])
+    );
     assert_eq!(f.metadata, Some(serde_json::json!({"lang": "en"})));
     assert!(chunk_filter(&QueryRequest::new("x")).unwrap().is_empty());
     for bad in [
         r#"{"query":"x","source_ids":[]}"#,
         r#"{"query":"x","source_ids":[" "]}"#,
+        r#"{"query":"x","sources":[]}"#,
+        r#"{"query":"x","sources":[" "]}"#,
         r#"{"query":"x","metadata":[1]}"#,
         r#"{"query":"x","metadata":"a"}"#,
     ] {
@@ -144,6 +153,51 @@ fn filters_parse_and_validate() {
             matches!(chunk_filter(&r), Err(StrataError::InvalidInput(_))),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn sources_filter_is_case_sensitive_and_capped_at_distinct_labels() {
+    // Case-sensitive: "Gmail" and "gmail" are distinct labels.
+    let r: QueryRequest =
+        serde_json::from_str(r#"{"query":"x","sources":["Gmail","gmail","Gmail"]}"#).unwrap();
+    let f = chunk_filter(&r).unwrap();
+    assert_eq!(
+        f.sources,
+        Some(vec!["Gmail".to_string(), "gmail".to_string()])
+    );
+    assert!(!f.is_empty(), "a sources-only filter is still a filter");
+
+    // Duplicates collapse before the distinct-label cap.
+    let at_cap: Vec<String> = (0..MAX_FILTER_SOURCES).map(|i| format!("s{i}")).collect();
+    let dup = QueryRequest {
+        sources: Some(
+            at_cap
+                .iter()
+                .cloned()
+                .chain(at_cap.iter().cloned())
+                .collect(),
+        ),
+        ..QueryRequest::new("x")
+    };
+    assert_eq!(
+        chunk_filter(&dup).unwrap().sources.unwrap().len(),
+        MAX_FILTER_SOURCES
+    );
+
+    let over: Vec<String> = (0..=MAX_FILTER_SOURCES).map(|i| format!("s{i}")).collect();
+    let bad = QueryRequest {
+        sources: Some(over),
+        ..QueryRequest::new("x")
+    };
+    match chunk_filter(&bad) {
+        Err(StrataError::InvalidInput(m)) => {
+            assert!(
+                m.contains("sources") && m.contains(&MAX_FILTER_SOURCES.to_string()),
+                "{m}"
+            )
+        }
+        other => panic!("over the cap must be rejected, got {other:?}"),
     }
 }
 

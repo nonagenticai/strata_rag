@@ -49,52 +49,55 @@ const LEXICAL_SQL: &str = "SELECT id, ts_rank_cd(tsv, q) AS r FROM chunks, (SELE
 // chunks instead of returning the unfiltered top rows minus the ones that do not match. $5: the
 // accepted `documents.source_id`s (NULL = any), $6: a JSON object `documents.metadata` must contain
 // (NULL = any), $7: chunk ids to exclude (an empty array excludes nothing; the fill loop of
-// `search::search_groups_ef` binds the chunks it has already returned). Separate statements, so an
-// unfiltered query keeps its join-free plan.
-pub const DENSE_FILTERED_SQL: &str = "WITH r AS MATERIALIZED (SELECT c.id, c.embedding <=> $1 AS dist FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY c.embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
-const LEXICAL_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+// `search::search_groups_ef` binds the chunks it has already returned), $8: the accepted
+// `documents.source` labels (NULL = any). Separate statements, so an unfiltered query keeps its
+// join-free plan.
+pub const DENSE_FILTERED_SQL: &str = "WITH r AS MATERIALIZED (SELECT c.id, c.embedding <=> $1 AS dist FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) AND ($8::text[] IS NULL OR d.source = ANY($8)) ORDER BY c.embedding <=> $1 LIMIT $3) SELECT id, 1 - dist AS sim FROM r ORDER BY dist, id";
+const LEXICAL_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) AND ($8::text[] IS NULL OR d.source = ANY($8)) ORDER BY r DESC LIMIT $3";
 // The English-stemmed variant (`STRATA_LEXICAL_STEM`, default off; migration 0027): the same
 // OR-of-terms construction as `LEXICAL_SQL`, but over `chunks.tsv_english` and with the QUERY
 // stemmed by the 'english' config, so "cranes" matches "crane". The 'english' config also drops
 // its own stopwords, so unlike `LEXICAL_SQL` there is no separate stopword filter. The unstemmed
 // `tsv` list still runs and is fused alongside, so a stemmed match only ADDS candidates.
 const LEXICAL_STEM_SQL: &str = "SELECT id, ts_rank_cd(tsv_english, q) AS r FROM chunks, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' | '), '')::tsquery) AS t(q) WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv_english @@ q ORDER BY r DESC LIMIT $3";
-const LEXICAL_STEM_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' | '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' | '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) AND ($8::text[] IS NULL OR d.source = ANY($8)) ORDER BY r DESC LIMIT $3";
 
 // AND-of-terms variants for large corpora: an OR tsquery over a natural-language question matches a
 // large share of a multi-million-chunk table, and `ts_rank_cd` must rank every match (measured
 // >120 s on the 2.5M-chunk ERB corpus). Requiring every content lexeme is index-fast and precise;
 // it is the lexical leg of a full-corpus search, while small leaf sets keep the OR list.
 const LEXICAL_AND_SQL: &str = "SELECT id, ts_rank_cd(tsv, q) AS r FROM chunks, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' & '), '')::tsquery) AS t(q) WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv @@ q ORDER BY r DESC LIMIT $3";
-const LEXICAL_FILTERED_AND_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' & '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+const LEXICAL_FILTERED_AND_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' & '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) AND ($8::text[] IS NULL OR d.source = ANY($8)) ORDER BY r DESC LIMIT $3";
 const LEXICAL_STEM_AND_SQL: &str = "SELECT id, ts_rank_cd(tsv_english, q) AS r FROM chunks, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' & '), '')::tsquery) AS t(q) WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv_english @@ q ORDER BY r DESC LIMIT $3";
-const LEXICAL_STEM_FILTERED_AND_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' & '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_FILTERED_AND_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, q) AS r FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) l), ' & '), '')::tsquery) AS t(q) WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) AND ($8::text[] IS NULL OR d.source = ANY($8)) ORDER BY r DESC LIMIT $3";
 
 // AND-cascade lexical statements: `$1` is a caller-built `'lexeme' & 'lexeme'` tsquery string.
 // Large corpora use the cascade (see `lexical_cascade_search`) because an OR tsquery matches a
 // large share of the table and ranking every match takes minutes.
 const LEXICAL_CASCADE_SQL: &str = "SELECT id, ts_rank_cd(tsv, to_tsquery('simple', $1)) AS r FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv @@ to_tsquery('simple', $1) ORDER BY r DESC LIMIT $3";
-const LEXICAL_CASCADE_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, to_tsquery('simple', $1)) AS r FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ to_tsquery('simple', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+const LEXICAL_CASCADE_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv, to_tsquery('simple', $1)) AS r FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv @@ to_tsquery('simple', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) AND ($8::text[] IS NULL OR d.source = ANY($8)) ORDER BY r DESC LIMIT $3";
 const LEXICAL_STEM_CASCADE_SQL: &str = "SELECT id, ts_rank_cd(tsv_english, to_tsquery('english', $1)) AS r FROM chunks WHERE store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND tsv_english @@ to_tsquery('english', $1) ORDER BY r DESC LIMIT $3";
-const LEXICAL_STEM_CASCADE_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, to_tsquery('english', $1)) AS r FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ to_tsquery('english', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) ORDER BY r DESC LIMIT $3";
+const LEXICAL_STEM_CASCADE_FILTERED_SQL: &str = "SELECT c.id, ts_rank_cd(c.tsv_english, to_tsquery('english', $1)) AS r FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND c.tsv_english @@ to_tsquery('english', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.id IN (SELECT id FROM documents WHERE metadata @> $6)) AND NOT (c.id = ANY($7)) AND ($8::text[] IS NULL OR d.source = ANY($8)) ORDER BY r DESC LIMIT $3";
 
 // Document-title lexical statements: the same search over `documents.title || documents.source`
 // (expression GIN index, migration 0033), returning document ids; the caller maps each hit to its
 // lowest-ord chunk. `TITLE_CASCADE_*` takes a caller-built AND tsquery, `TITLE_OR_*` builds the
 // OR tsquery from the raw question.
 const TITLE_OR_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), q) AS r FROM documents d, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ q ORDER BY r DESC LIMIT $3";
-const TITLE_OR_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), q) AS r FROM documents d, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY r DESC LIMIT $3";
+const TITLE_OR_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), q) AS r FROM documents d, (SELECT NULLIF(array_to_string(ARRAY(SELECT quote_literal(l) FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) l WHERE to_tsvector('english', l) <> ''::tsvector), ' | '), '')::tsquery) AS t(q) WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ q AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) AND ($7::text[] IS NULL OR d.source = ANY($7)) ORDER BY r DESC LIMIT $3";
 const TITLE_CASCADE_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', $1)) AS r FROM documents d WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', $1) ORDER BY r DESC LIMIT $3";
-const TITLE_CASCADE_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', $1)) AS r FROM documents d WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY r DESC LIMIT $3";
+const TITLE_CASCADE_FILTERED_SQL: &str = "SELECT d.id, ts_rank_cd(to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source), to_tsquery('simple', $1)) AS r FROM documents d WHERE d.store_id = ANY(ARRAY(SELECT s.id FROM stores s WHERE s.id = ANY($2) AND s.tenant = ANY($4))) AND to_tsvector('simple', coalesce(d.title, '') || ' ' || d.source) @@ to_tsquery('simple', $1) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) AND ($7::text[] IS NULL OR d.source = ANY($7)) ORDER BY r DESC LIMIT $3";
 
 // Document-title dense statements (migration 0036): nearest `documents.title_embedding` vectors,
 // mapped to each document's lowest-`ord` chunk. `$1` query vector, `$2` leaves, `$3` limit (the
 // global statement's is the inner overfetch), `$4` owners, `$5`/`$6` optional source_id / metadata
-// filters. The direct statement is for a small leaf set (the planner can exact-scan it); the global
-// statement is the unfiltered ANN inner scan + outer leaf/owner/filter scoping pattern of
-// `DENSE_GLOBAL_SQL`, for a corpus-wide leaf set. `NULL` title embeddings are skipped.
-const TITLE_DENSE_DIRECT_SQL: &str = "WITH t AS MATERIALIZED (SELECT d.id, d.title_embedding <=> $1 AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.title_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY d.title_embedding <=> $1 LIMIT $3), p AS MATERIALIZED (SELECT d.id, d.profile_embedding <=> $1::halfvec AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.profile_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) ORDER BY d.profile_embedding <=> $1::halfvec LIMIT $3), r AS MATERIALIZED (SELECT id, min(dist) AS dist FROM (SELECT id, dist FROM t UNION ALL SELECT id, dist FROM p) u GROUP BY id ORDER BY min(dist) LIMIT $3) SELECT c.id, 1 - r.dist AS sim FROM r JOIN LATERAL (SELECT id FROM chunks WHERE document_id = r.id ORDER BY embedding <=> $1, ord, id LIMIT 1) c ON true ORDER BY r.dist, c.id";
-const TITLE_DENSE_GLOBAL_SQL: &str = "WITH tc AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.metadata, d.title_embedding <=> $1 AS dist FROM documents d WHERE d.title_embedding IS NOT NULL ORDER BY d.title_embedding <=> $1 LIMIT $3), pc AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.metadata, d.profile_embedding <=> $1::halfvec AS dist FROM documents d WHERE d.profile_embedding IS NOT NULL ORDER BY d.profile_embedding <=> $1::halfvec LIMIT $3), cand AS MATERIALIZED (SELECT id, store_id, source_id, metadata, min(dist) AS dist FROM (SELECT id, store_id, source_id, metadata, dist FROM tc UNION ALL SELECT id, store_id, source_id, metadata, dist FROM pc) u GROUP BY id, store_id, source_id, metadata ORDER BY min(dist) LIMIT $3) SELECT c.id, 1 - cand.dist AS sim FROM cand JOIN stores s ON s.id = cand.store_id JOIN LATERAL (SELECT id FROM chunks WHERE document_id = cand.id ORDER BY embedding <=> $1, ord, id LIMIT 1) c ON true WHERE cand.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR cand.source_id = ANY($5)) AND ($6::jsonb IS NULL OR cand.metadata @> $6) ORDER BY cand.dist, c.id LIMIT $7";
+// filters and `$7` the source filter (the global statement also has `$7` as its outer limit and
+// takes the source filter as `$8`). The direct statement is for a small leaf set (the planner can
+// exact-scan it); the global statement is the unfiltered ANN inner scan + outer leaf/owner/filter
+// scoping pattern of `DENSE_GLOBAL_SQL`, for a corpus-wide leaf set. `NULL` title embeddings are
+// skipped.
+const TITLE_DENSE_DIRECT_SQL: &str = "WITH t AS MATERIALIZED (SELECT d.id, d.title_embedding <=> $1 AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.title_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) AND ($7::text[] IS NULL OR d.source = ANY($7)) ORDER BY d.title_embedding <=> $1 LIMIT $3), p AS MATERIALIZED (SELECT d.id, d.profile_embedding <=> $1::halfvec AS dist FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.profile_embedding IS NOT NULL AND d.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR d.source_id = ANY($5)) AND ($6::jsonb IS NULL OR d.metadata @> $6) AND ($7::text[] IS NULL OR d.source = ANY($7)) ORDER BY d.profile_embedding <=> $1::halfvec LIMIT $3), r AS MATERIALIZED (SELECT id, min(dist) AS dist FROM (SELECT id, dist FROM t UNION ALL SELECT id, dist FROM p) u GROUP BY id ORDER BY min(dist) LIMIT $3) SELECT c.id, 1 - r.dist AS sim FROM r JOIN LATERAL (SELECT id FROM chunks WHERE document_id = r.id ORDER BY embedding <=> $1, ord, id LIMIT 1) c ON true ORDER BY r.dist, c.id";
+const TITLE_DENSE_GLOBAL_SQL: &str = "WITH tc AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.source, d.metadata, d.title_embedding <=> $1 AS dist FROM documents d WHERE d.title_embedding IS NOT NULL ORDER BY d.title_embedding <=> $1 LIMIT $3), pc AS MATERIALIZED (SELECT d.id, d.store_id, d.source_id, d.source, d.metadata, d.profile_embedding <=> $1::halfvec AS dist FROM documents d WHERE d.profile_embedding IS NOT NULL ORDER BY d.profile_embedding <=> $1::halfvec LIMIT $3), cand AS MATERIALIZED (SELECT id, store_id, source_id, source, metadata, min(dist) AS dist FROM (SELECT id, store_id, source_id, source, metadata, dist FROM tc UNION ALL SELECT id, store_id, source_id, source, metadata, dist FROM pc) u GROUP BY id, store_id, source_id, source, metadata ORDER BY min(dist) LIMIT $3) SELECT c.id, 1 - cand.dist AS sim FROM cand JOIN stores s ON s.id = cand.store_id JOIN LATERAL (SELECT id FROM chunks WHERE document_id = cand.id ORDER BY embedding <=> $1, ord, id LIMIT 1) c ON true WHERE cand.store_id = ANY($2) AND s.tenant = ANY($4) AND ($5::text[] IS NULL OR cand.source_id = ANY($5)) AND ($6::jsonb IS NULL OR cand.metadata @> $6) AND ($8::text[] IS NULL OR cand.source = ANY($8)) ORDER BY cand.dist, c.id LIMIT $7";
 
 // The chunk's document-level provenance rides along in the same query (no per-hit lookup), with
 // its store's owner and the document's `topic_keys` for precedence (`crate::precedence`).
@@ -165,12 +168,14 @@ impl From<Tenant> for Owners {
     }
 }
 
-/// Restricts a search to chunks whose DOCUMENT matches (`QueryRequest::source_ids` / `metadata`).
-/// Validated by the caller (`crate::query`): `metadata` is a JSON object.
+/// Restricts a search to chunks whose DOCUMENT matches (`QueryRequest::source_ids` / `sources` /
+/// `metadata`). Validated by the caller (`crate::query`): `metadata` is a JSON object.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChunkFilter {
     /// The document's `source_id` is one of these.
     pub source_ids: Option<Vec<String>>,
+    /// The document's `source` label is one of these.
+    pub sources: Option<Vec<String>>,
     /// The document's `metadata` contains this object (`@>`).
     pub metadata: Option<Value>,
     /// Chunk ids to leave out (`NOT (c.id = ANY($7))`). Empty = exclude nothing. The
@@ -181,7 +186,10 @@ pub struct ChunkFilter {
 
 impl ChunkFilter {
     pub fn is_empty(&self) -> bool {
-        self.source_ids.is_none() && self.metadata.is_none() && self.exclude_chunks.is_empty()
+        self.source_ids.is_none()
+            && self.sources.is_none()
+            && self.metadata.is_none()
+            && self.exclude_chunks.is_empty()
     }
 }
 
@@ -499,7 +507,8 @@ pub async fn dense_search_path(
         query = query
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
-            .bind(filter.exclude_chunks.as_slice());
+            .bind(filter.exclude_chunks.as_slice())
+            .bind(filter.sources.as_deref());
     }
     let rows: Vec<(Uuid, f64)> = query.fetch_all(&mut *tx).await?;
     tx.commit().await?;
@@ -533,7 +542,8 @@ pub async fn lexical_search(
         query = query
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
-            .bind(filter.exclude_chunks.as_slice());
+            .bind(filter.exclude_chunks.as_slice())
+            .bind(filter.sources.as_deref());
     }
     let rows: Vec<(Uuid, f32)> = query.fetch_all(pool).await?;
     Ok(rows)
@@ -567,7 +577,8 @@ pub async fn lexical_all_search(
         query = query
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
-            .bind(filter.exclude_chunks.as_slice());
+            .bind(filter.exclude_chunks.as_slice())
+            .bind(filter.sources.as_deref());
     }
     let rows: Vec<(Uuid, f32)> = query.fetch_all(pool).await?;
     Ok(rows)
@@ -603,7 +614,8 @@ pub async fn lexical_stem_search(
         query = query
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
-            .bind(filter.exclude_chunks.as_slice());
+            .bind(filter.exclude_chunks.as_slice())
+            .bind(filter.sources.as_deref());
     }
     let rows: Vec<(Uuid, f32)> = query.fetch_all(pool).await?;
     Ok(rows)
@@ -736,7 +748,8 @@ pub async fn lexical_stem_all_search(
         query = query
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
-            .bind(filter.exclude_chunks.as_slice());
+            .bind(filter.exclude_chunks.as_slice())
+            .bind(filter.sources.as_deref());
     }
     let rows: Vec<(Uuid, f32)> = query.fetch_all(pool).await?;
     Ok(rows)
@@ -829,7 +842,8 @@ pub async fn lexical_cascade_search(
             q = q
                 .bind(filter.source_ids.as_deref())
                 .bind(filter.metadata.as_ref().map(Json))
-                .bind(filter.exclude_chunks.as_slice());
+                .bind(filter.exclude_chunks.as_slice())
+                .bind(filter.sources.as_deref());
         }
         let rows: Vec<(Uuid, f32)> = q.fetch_all(pool).await?;
         let weight = 1.0 / (level as f32 + 1.0);
@@ -946,8 +960,9 @@ pub fn title_dense_sql(leaf_count: usize) -> &'static str {
 
 /// (chunk_id, cosine similarity), best first, at most `limit`, for the lowest-`ord` chunk of each
 /// `owners`' document in `leaves` whose `title_embedding` is closest to the original query vector
-/// `q_vec` (migration 0036). Applies `filter.source_ids` / `filter.metadata`; documents with a
-/// NULL title embedding are skipped. Only positive similarities are returned: an orthogonal or
+/// `q_vec` (migration 0036). Applies `filter.source_ids` / `filter.sources` /
+/// `filter.metadata`; documents with a NULL title embedding are skipped. Only positive
+/// similarities are returned: an orthogonal or
 /// opposite title vector is not a match and must not inject an arbitrary row into the RRF fusion.
 /// The scope is chosen by `title_dense_scope(leaves.len())`; the global path overfetches the inner
 /// ANN scan by 2x before the outer scope/filter cut, like `dense_global_search`.
@@ -1009,6 +1024,7 @@ pub async fn title_dense_search_ef(
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
             .bind(limit)
+            .bind(filter.sources.as_deref())
             .fetch_all(&mut *tx)
             .await?
     } else {
@@ -1019,6 +1035,7 @@ pub async fn title_dense_search_ef(
             .bind(&owners)
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
+            .bind(filter.sources.as_deref())
             .fetch_all(&mut *tx)
             .await?
     };
@@ -1206,7 +1223,8 @@ pub async fn title_lexical_search(
         if !filter.is_empty() {
             q = q
                 .bind(filter.source_ids.as_deref())
-                .bind(filter.metadata.as_ref().map(Json));
+                .bind(filter.metadata.as_ref().map(Json))
+                .bind(filter.sources.as_deref());
         }
         docs = q.fetch_all(pool).await?;
     } else {
@@ -1254,7 +1272,8 @@ pub async fn title_lexical_search(
             if !filter.is_empty() {
                 q = q
                     .bind(filter.source_ids.as_deref())
-                    .bind(filter.metadata.as_ref().map(Json));
+                    .bind(filter.metadata.as_ref().map(Json))
+                    .bind(filter.sources.as_deref());
             }
             docs = q.fetch_all(pool).await?;
             if !docs.is_empty() {
@@ -1431,5 +1450,71 @@ mod tests {
         assert!(CHUNK_DOCUMENTS_SQL.contains("JOIN stores"));
         assert!(CHUNK_DOCUMENTS_SQL.contains("s.tenant = ANY($2)"));
         assert!(CHUNK_DOCUMENTS_SQL.contains("c.id = ANY($1)"));
+    }
+
+    #[test]
+    fn chunk_filter_is_empty_accounts_for_sources() {
+        assert!(ChunkFilter::default().is_empty());
+        let sources_only = ChunkFilter {
+            sources: Some(vec!["slack".to_string()]),
+            ..ChunkFilter::default()
+        };
+        assert!(!sources_only.is_empty());
+    }
+
+    #[test]
+    fn every_filtered_statement_applies_the_source_facet() {
+        for (name, sql, param) in [
+            ("DENSE_FILTERED_SQL", DENSE_FILTERED_SQL, "$8"),
+            ("LEXICAL_FILTERED_SQL", LEXICAL_FILTERED_SQL, "$8"),
+            ("LEXICAL_STEM_FILTERED_SQL", LEXICAL_STEM_FILTERED_SQL, "$8"),
+            ("LEXICAL_FILTERED_AND_SQL", LEXICAL_FILTERED_AND_SQL, "$8"),
+            (
+                "LEXICAL_STEM_FILTERED_AND_SQL",
+                LEXICAL_STEM_FILTERED_AND_SQL,
+                "$8",
+            ),
+            (
+                "LEXICAL_CASCADE_FILTERED_SQL",
+                LEXICAL_CASCADE_FILTERED_SQL,
+                "$8",
+            ),
+            (
+                "LEXICAL_STEM_CASCADE_FILTERED_SQL",
+                LEXICAL_STEM_CASCADE_FILTERED_SQL,
+                "$8",
+            ),
+            ("TITLE_OR_FILTERED_SQL", TITLE_OR_FILTERED_SQL, "$7"),
+            (
+                "TITLE_CASCADE_FILTERED_SQL",
+                TITLE_CASCADE_FILTERED_SQL,
+                "$7",
+            ),
+            ("TITLE_DENSE_DIRECT_SQL", TITLE_DENSE_DIRECT_SQL, "$7"),
+            ("TITLE_DENSE_GLOBAL_SQL", TITLE_DENSE_GLOBAL_SQL, "$8"),
+        ] {
+            assert!(
+                sql.contains("source_id = ANY($5)"),
+                "{name}: expected the source_ids facet"
+            );
+            let alias = if name == "TITLE_DENSE_GLOBAL_SQL" {
+                "cand"
+            } else {
+                "d"
+            };
+            assert!(
+                sql.contains(&format!(
+                    "({param}::text[] IS NULL OR {alias}.source = ANY({param}))"
+                )),
+                "{name}: expected the sources facet {param}"
+            );
+        }
+        // TITLE_DENSE_DIRECT_SQL applies the source facet in both the title and profile CTEs.
+        assert_eq!(
+            TITLE_DENSE_DIRECT_SQL
+                .matches("($7::text[] IS NULL OR d.source = ANY($7))")
+                .count(),
+            2
+        );
     }
 }

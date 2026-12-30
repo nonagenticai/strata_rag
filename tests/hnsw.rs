@@ -239,6 +239,7 @@ async fn a_selective_store_filter_still_fills_the_candidate_list() {
             // the documents-join variant of the statement
             ChunkFilter {
                 source_ids: None,
+                sources: None,
                 metadata: Some(json!({})),
                 exclude_chunks: Vec::new(),
             },
@@ -387,6 +388,7 @@ async fn a_small_leaf_set_takes_the_exact_path_and_returns_the_true_top_k() {
             ChunkFilter::default(),
             ChunkFilter {
                 source_ids: None,
+                sources: None,
                 metadata: Some(json!({})),
                 exclude_chunks: Vec::new(),
             },
