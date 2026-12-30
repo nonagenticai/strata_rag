@@ -179,6 +179,39 @@ def test_source_block_fair_mode_marks_partial_documents_and_strips_overlap() -> 
     )
 
 
+def test_fair_small_budget_uses_equal_share_before_the_floor() -> None:
+    # Mirrors allocate_extra_chunks_fair_small_budget_shares_before_rank_one in src/ask.rs:
+    # 3 documents, 5 chunks of 400 chars each, ranked ord 0, cap 2,800 (ranked 1,200, remaining
+    # 1,600 < 3 * 1,000 floor). With the floor the share would be 1,000 and rank 3 would starve;
+    # the equal share (533) gives every document one extra chunk, then rank 1 takes the surplus.
+    docs = [
+        _doc(
+            f"dsid_{di}",
+            tuple(Chunk(ord_, "x" * 400) for ord_ in range(5)),
+            ranked_ords=(0,),
+        )
+        for di in range(3)
+    ]
+    included = snapshot.included_chunks_for_documents(docs, context_max_chars=2_800, fair=True)
+    assert [[c.ord for c in chunks] for chunks in included] == [
+        [0, 1, 2],
+        [0, 1],
+        [0, 1],
+    ]
+    added = [sum(1 for c in chunks if c.ord != 0) for chunks in included]
+    assert added == [2, 1, 1]
+    assert sum(len(c.text) for chunks in included for c in chunks) == 2_800
+
+
+def test_strip_markers_requires_a_non_empty_numeric_inner() -> None:
+    assert "".join(snapshot._strip_markers("a [1] b [2, 3] c [G1] d")) == "a  b  c  d"
+    # An empty bracket or a blank part is not a citation marker and stays in the span.
+    assert "".join(snapshot._strip_markers("[] [1, ] [,] [x] [1a]")) == ("[] [1, ] [,] [x] [1a]")
+    body, span = snapshot.split_short_answer("Answer [1].\nShort answer: [] item [2]")
+    assert body == "Answer [1]."
+    assert span == "[] item"
+
+
 def test_source_block_keeps_ranked_chunks_even_when_they_exceed_the_cap() -> None:
     docs = [
         _doc("dsid_a", _chunks(["a" * 10, "b" * 10])),

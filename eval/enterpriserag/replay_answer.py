@@ -235,9 +235,12 @@ def postprocess_answer(
 
     ``document_ids`` are the cited documents' dsids in first-mention order; when the answer cites
     nothing, every snapshot document is recorded (the server's ``cited_docs_only`` fallback).
+    Citations are parsed from the full raw reply BEFORE ``split_short_answer`` removes the
+    trailing ``Short answer:`` line (mirrors ``finish_ask`` in src/ask.rs: a citation written
+    only in that line still counts).
     """
+    numbers = extract_citations(raw_reply, len(documents))
     body, span = split_short_answer(raw_reply)
-    numbers = extract_citations(body, len(documents))
     cited: list[str] = []
     for n in numbers:
         dsid = documents[n - 1].dsid
@@ -246,6 +249,11 @@ def postprocess_answer(
     if not cited:
         cited = list(dict.fromkeys(d.dsid for d in documents))
     return body, span, cited
+
+
+def _with_short_answer(text: str, span: str | None) -> str:
+    """Re-attach the draft's ``Short answer:`` line after a verify pass (src/ask.rs)."""
+    return f"{text}\nShort answer: {span}" if span is not None else text
 
 
 def _is_bullet_line(line: str) -> bool:
@@ -409,7 +417,9 @@ def citation_numbers(text: str) -> list[int]:
         ok = True
         for part in inner.split(","):
             part = part.strip()
-            if not part.isdigit():
+            # Rust parses each part with usize::from_str (ASCII digits only); str.isdigit()
+            # accepts Unicode digits such as superscripts that int() then rejects.
+            if not (part and part.isascii() and part.isdigit()):
                 ok = False
                 break
             nums.append(int(part))
@@ -2094,7 +2104,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                     errors += 1
                     meta["error"] = f"{type(e).__name__}: {e}"[:500]
                     return {"answer": answer_row, "replay": meta}
-                draft_body, _draft_span, _draft_docs = postprocess_answer(res.text, documents)
+                draft_body, draft_span, _draft_docs = postprocess_answer(res.text, documents)
                 raw_final = res.text
                 latency_ms = res.latency_ms
                 attempts = res.attempts
@@ -2145,19 +2155,38 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             # Mirrors verify_chat in src/ask.rs: a truncated verify reply is
                             # corrupt and is never applied; keep the draft.
                             meta["verify_truncated"] = True
+                        elif not vres.text.strip():
+                            # A blank verify reply keeps the draft (verify_chat in src/ask.rs).
+                            raw_final = res.text
                         elif args.verify == "supplement":
-                            raw_final = merge_supplement(draft_body, vres.text)
+                            merged = merge_supplement(draft_body, vres.text)
+                            # An unchanged draft keeps the original text verbatim (including its
+                            # Short answer line); an applied supplement re-attaches the cleaned
+                            # draft span (refine_supplement_answer in src/ask.rs).
+                            raw_final = (
+                                res.text
+                                if merged == draft_body
+                                else _with_short_answer(merged, draft_span)
+                            )
                         elif args.verify == "aggregate":
-                            raw_final = merge_aggregate(draft_body, vres.text)
-                            if reply_has_aggregate_correction(vres.text):
-                                # A correction replaces the draft; keep the draft's [n] citations
-                                # the correction does not repeat (mirrors src/ask.rs
+                            merged = merge_aggregate(draft_body, vres.text)
+                            if merged == draft_body:
+                                raw_final = res.text
+                            elif reply_has_aggregate_correction(vres.text):
+                                # A correction replaces the draft and drops its stale Short
+                                # answer span; keep the draft's [n] citations the correction
+                                # does not repeat (mirrors src/ask.rs
                                 # refine_aggregate_answer_with_timeout).
-                                raw_final = preserve_draft_citations(draft_body, raw_final)
+                                raw_final = preserve_draft_citations(draft_body, merged)
+                            else:
+                                raw_final = _with_short_answer(merged, draft_span)
                         else:
                             # additive / strict rewrite the draft: keep the draft's [n] citations
-                            # the rewrite dropped (mirrors src/ask.rs refine_additive_answer).
-                            raw_final = preserve_draft_citations(draft_body, vres.text)
+                            # the rewrite dropped and re-attach the draft's Short answer span
+                            # (mirrors src/ask.rs refine_additive_answer).
+                            raw_final = _with_short_answer(
+                                preserve_draft_citations(draft_body, vres.text), draft_span
+                            )
                     except Exception as e:
                         meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
                 if checklist_mode is not None:
@@ -2227,7 +2256,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                     {
                         "answer_chars": len(body),
                         "short_answer": span,
-                        "n_citations": len(extract_citations(body, len(documents))),
+                        "n_citations": len(extract_citations(raw_final, len(documents))),
                         "document_ids": doc_ids,
                         "raw_chars": len(raw_final),
                         "finish_reason": finish,

@@ -14,6 +14,8 @@ each question through ``POST /api/ask`` (or ``POST /api/query`` with ``--retriev
 * ``meta.json``     — configuration, ingest statistics, store id, counts, score summary
 * ``ingest_checkpoint.jsonl`` — ``{dsid, document_id, status}`` for resumable ingest
 * ``score.json``    — ERB scorer summary (unless ``--no-score``; requires ``--erb-repo``)
+* ``--snapshot-out PATH`` — answer-prompt ``SnapshotRow`` JSONL (same shape as
+  ``replay_retrieval.py --snapshot-out``) from each successful ask response's top-k results
 
 The store is DELETED at the end — also on error and Ctrl-C — unless ``--keep-store``: a leftover
 leaf under the root changes routing for every other strata query.
@@ -44,6 +46,8 @@ from corpus import (
     iter_corpus_specs,
 )
 from questions import Question, load_questions
+from replay_retrieval import snapshot_from_results
+from snapshot import PgCorpus, SnapshotRow, write_snapshot
 from strata_client import (
     ASK_STRATEGIES,
     ROUTE_MODES,
@@ -146,6 +150,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--graph",
         action="store_true",
         help="query-time graph augmentation (QueryRequest.graph) on /api/query and /api/ask",
+    )
+    ap.add_argument(
+        "--sources-filter",
+        action="store_true",
+        help="send the question's source_types as QueryRequest.sources (document source facet)",
     )
     ap.add_argument(
         "--beam",
@@ -260,6 +269,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="POST /api/query instead of /api/ask (no generated answer)",
     )
     ap.add_argument("--no-score", action="store_true", help="skip the ERB scorer subprocess")
+    ap.add_argument(
+        "--snapshot-out",
+        type=Path,
+        default=None,
+        help="write the answer-prompt snapshot JSONL (SnapshotRow, from each successful ask "
+        "response's top-k results) for replay_answer.py; chunks come from the bench corpus "
+        "Postgres (--pg-*)",
+    )
+    ap.add_argument("--pg-host", default=os.environ.get("PGHOST", "127.0.0.1"))
+    ap.add_argument("--pg-port", type=int, default=int(os.environ.get("PGPORT", "15432")))
+    ap.add_argument("--pg-user", default=os.environ.get("PGUSER", "postgres"))
+    ap.add_argument("--pg-db", default=os.environ.get("PGDATABASE", "postgres"))
+    ap.add_argument("--psql", default="psql")
     ap.add_argument(
         "--erb-args",
         default="",
@@ -737,6 +759,8 @@ async def answer_one(
     args: argparse.Namespace,
     store_id: str,
     index: DocIndex,
+    snapshot_corpus: PgCorpus | None = None,
+    snapshots: dict[str, SnapshotRow] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     row: dict[str, Any] = {
         "question_id": question.question_id,
@@ -772,6 +796,11 @@ async def answer_one(
                 "research": args.research,
                 "graph": args.graph,
                 "max_leaves": args.max_leaves,
+                "sources": (
+                    list(question.source_types)
+                    if args.sources_filter and question.source_types
+                    else None
+                ),
             }
             if args.retrieval_only:
                 resp = await client.query(
@@ -818,7 +847,12 @@ async def answer_one(
 
     results = list(resp.get("results") or [])
     gold = list(question.expected_doc_ids)
-    doc_ids = map_results_to_dsids(results, index, gold)
+    doc_dsids: dict[str, str] = {}
+    doc_ids = map_results_to_dsids(results, index, gold, doc_dsids=doc_dsids)
+    if snapshot_corpus is not None and snapshots is not None and not args.retrieval_only:
+        snap = snapshot_from_results(question, results, doc_ids, snapshot_corpus, doc_dsids)
+        if snap is not None:
+            snapshots[question.question_id] = snap
     gold_set = set(gold)
     retrieved_set = set(doc_ids)
     # Pre-citation-filter recall: whether the gold document was in the retrieved results at all,
@@ -1049,6 +1083,7 @@ async def run_async(
         "research": args.research,
         "graph": args.graph,
         "max_leaves": args.max_leaves,
+        "sources_filter": args.sources_filter,
         # The strategy the request named (None = the server's configured default). The effective
         # strategy is read from every AskResponse.strategy and recorded below.
         "strategy_requested": args.strategy,
@@ -1069,6 +1104,17 @@ async def run_async(
     }
 
     selected_gold_ids = {d for q in selected for d in q.expected_doc_ids}
+    snapshot_corpus: PgCorpus | None = None
+    snapshots: dict[str, SnapshotRow] = {}
+    if args.snapshot_out is not None:
+        snapshot_corpus = PgCorpus(
+            host=args.pg_host,
+            port=args.pg_port,
+            user=args.pg_user,
+            database=args.pg_db,
+            psql=args.psql,
+        )
+        meta["snapshot_out"] = str(args.snapshot_out)
     try:
         async with StrataClient(args.base_url, token=args.token, tenant=args.tenant) as client:
             meta["health"] = await client.health()
@@ -1213,7 +1259,13 @@ async def run_async(
             async def one(q: Question) -> tuple[dict[str, Any], dict[str, Any]]:
                 async with sem:
                     return await answer_one(
-                        client, q, args=args, store_id=state.store_id or "", index=state.index
+                        client,
+                        q,
+                        args=args,
+                        store_id=state.store_id or "",
+                        index=state.index,
+                        snapshot_corpus=snapshot_corpus,
+                        snapshots=snapshots,
                     )
 
             with (
@@ -1278,6 +1330,13 @@ async def run_async(
             meta["n_rows"] = len(selected)
             meta["n_errors"] = n_errors
             meta["n_resumed_questions"] = len(resume_ok)
+            if args.snapshot_out is not None:
+                n_snap = write_snapshot(
+                    args.snapshot_out,
+                    [snapshots[q.question_id] for q in selected if q.question_id in snapshots],
+                )
+                meta["n_snapshot_rows"] = n_snap
+                log(f"wrote {n_snap} snapshot rows -> {args.snapshot_out}")
             seen = sorted(strategies_seen)
             if len(seen) == 1:
                 meta["strategy"] = seen[0]

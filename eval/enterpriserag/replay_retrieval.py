@@ -2,10 +2,17 @@
 
 Retrieval experiments need to know *where* a gold document is lost: the returned top-k (from the
 response itself), and — when the server runs with ``RUST_LOG=strata::selector=debug`` — the
-documents handed to the LLM selector (``shortlist``) and the documents it chose (``chosen``).
-``--server-log`` parses those debug lines (ANSI stripped) and maps the logged document uuids to
-ERB dsids through the bench corpus Postgres, giving each question's gold position at every stage
-the server logs.
+documents handed to the LLM selector (``shortlist``) and the documents it chose (``chosen``),
+plus the full per-part cross-encoder screen ranking (``cross-encoder screen ranked``) and final
+cross-encoder ranking (``cross-encoder final ranked``) with scores. ``--server-log`` parses
+those debug lines (ANSI stripped) and maps the logged document uuids to ERB dsids through the
+bench corpus Postgres, giving each question's gold position (and cross-encoder score) at every
+stage the server logs.
+
+Capture the pod log by streaming (``kubectl logs -f <pod> > podlog.txt``): the 50-row debug log
+is ~10.5 MB for a full run and exceeds kubelet's 10 MiB log rotation, so a post-hoc
+``kubectl logs`` can be truncated or rotated away (the ``parts``/``parts_seen`` funnel fields
+show whether every ranked part line of a question was captured).
 
     uv run python replay_retrieval.py --ids zero50.json --out runs/retrieval \\
         --server-log podlog.txt --snapshot-out runs/retrieval/snapshot.jsonl
@@ -14,8 +21,10 @@ the server logs.
 retrieval returned, in result order, with every chunk of each document (from the bench corpus
 Postgres) — what the server's answer prompt would carry for this retrieval.
 
-The response's ``results[]`` map to ERB dsids through ``results[].source_id`` (the ``dsid`` set
-at ingest); text-dedup collisions (0.06 % of the corpus) resolve to the first ingest's dsid.
+The response's ``results[]`` map to ERB dsids through the collision-aware
+``document_id -> dsids`` index + ``results[].source_id`` (the ``dsid`` set at ingest); text-dedup
+collisions (0.06 % of the corpus) resolve through that mapping, and the snapshot attributes each
+result's chunks by the same chosen dsid.
 """
 
 from __future__ import annotations
@@ -28,7 +37,7 @@ import re
 import sys
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -66,6 +75,17 @@ _SCREEN_RE = re.compile(
     r"strata::selector: cross-encoder screen question=(?P<q>.*?) "
     r"screened=(?P<n>\d+) top=\[(?P<top>[^\]]*)\]"
 )
+# The full per-part rankings emitted by src/search.rs (parts of up to 100 documents each):
+#   strata::selector: cross-encoder screen ranked question=... part=i parts=N ranked=uuid:score,...
+#   strata::selector: cross-encoder final ranked question=... part=i parts=N ranked=uuid:score,...
+_SCREEN_RANKED_RE = re.compile(
+    r"strata::selector: cross-encoder screen ranked "
+    r"question=(?P<q>.*?) part=(?P<part>\d+) parts=(?P<parts>\d+) ranked=(?P<ranked>\S+)\s*$"
+)
+_FINAL_RANKED_RE = re.compile(
+    r"strata::selector: cross-encoder final ranked "
+    r"question=(?P<q>.*?) part=(?P<part>\d+) parts=(?P<parts>\d+) ranked=(?P<ranked>\S+)\s*$"
+)
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -79,42 +99,135 @@ class ReplayError(RuntimeError):
 
 @dataclass
 class SelectorTrace:
-    """The last selector debug record seen for one question text."""
+    """The selector debug records seen for one question text.
 
-    shortlist: list[str]
-    chosen: list[str]
+    ``shortlist`` / ``chosen`` come from the ``llm selector shortlist`` line; ``screened`` /
+    ``screen_top`` from the legacy single-line ``cross-encoder screen`` summary. ``screen_ranked``
+    / ``screen_scores`` concatenate the per-part ``cross-encoder screen ranked`` lines in part
+    order, and ``final_ce_ranked`` / ``final_ce_scores`` the ``cross-encoder final ranked`` lines;
+    ``*_parts`` is the declared part count and ``*_parts_seen`` the distinct part lines observed
+    (a mismatch means the captured log was truncated/rotated).
+    """
+
+    shortlist: list[str] = field(default_factory=list)
+    chosen: list[str] = field(default_factory=list)
     screened: int | None = None
     screen_top: list[str] | None = None
+    screen_ranked: list[str] = field(default_factory=list)
+    screen_scores: dict[str, float] = field(default_factory=dict)
+    screen_parts: int | None = None
+    screen_parts_seen: int = 0
+    final_ce_ranked: list[str] = field(default_factory=list)
+    final_ce_scores: dict[str, float] = field(default_factory=dict)
+    final_ce_parts: int | None = None
+    final_ce_parts_seen: int = 0
+
+
+def _parse_ranked(raw: str) -> list[tuple[str, float]]:
+    """Parse ``uuid:score,uuid:score,...`` (skipping malformed tokens)."""
+    out: list[tuple[str, float]] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        uid, sep, score = item.rpartition(":")
+        if not sep or not _UUID_RE.fullmatch(uid):
+            continue
+        try:
+            value = float(score)
+        except ValueError:
+            continue
+        out.append((uid, value))
+    return out
+
+
+def _apply_ranked_parts(
+    trace: SelectorTrace,
+    parts: Mapping[int, list[tuple[str, float]]],
+    total: int | None,
+    *,
+    final_ce: bool,
+) -> None:
+    ordered = [item for part in sorted(parts) for item in parts[part]]
+    ranked = [u for u, _ in ordered]
+    scores = {u: s for u, s in ordered}
+    if final_ce:
+        trace.final_ce_ranked = ranked
+        trace.final_ce_scores = scores
+        trace.final_ce_parts = total
+        trace.final_ce_parts_seen = len(parts)
+    else:
+        trace.screen_ranked = ranked
+        trace.screen_scores = scores
+        trace.screen_parts = total
+        trace.screen_parts_seen = len(parts)
 
 
 def parse_selector_log(path: Path) -> dict[str, SelectorTrace]:
-    """Question text -> last ``strata::selector`` debug record in a server log."""
+    """Question text -> last ``strata::selector`` debug records in a server log."""
     text = _ANSI.sub("", path.read_text(encoding="utf-8", errors="replace"))
     traces: dict[str, SelectorTrace] = {}
+    screen_parts: dict[str, dict[int, list[tuple[str, float]]]] = {}
+    screen_totals: dict[str, int] = {}
+    final_parts: dict[str, dict[int, list[tuple[str, float]]]] = {}
+    final_totals: dict[str, int] = {}
     for line in text.splitlines():
         if "strata::selector" not in line:
             continue
         m = _SHORTLIST_RE.search(line)
         if m:
             q = m.group("q").strip()
-            traces.setdefault(q, SelectorTrace(shortlist=[], chosen=[]))
-            traces[q].shortlist = _UUID_RE.findall(m.group("sl"))
-            traces[q].chosen = _UUID_RE.findall(m.group("ch"))
+            trace = traces.setdefault(q, SelectorTrace())
+            trace.shortlist = _UUID_RE.findall(m.group("sl"))
+            trace.chosen = _UUID_RE.findall(m.group("ch"))
+            continue
+        m = _SCREEN_RANKED_RE.search(line)
+        if m:
+            q = m.group("q").strip()
+            traces.setdefault(q, SelectorTrace())
+            part = int(m.group("part"))
+            screen_totals[q] = int(m.group("parts"))
+            screen_parts.setdefault(q, {})[part] = _parse_ranked(m.group("ranked"))
+            continue
+        m = _FINAL_RANKED_RE.search(line)
+        if m:
+            q = m.group("q").strip()
+            traces.setdefault(q, SelectorTrace())
+            part = int(m.group("part"))
+            final_totals[q] = int(m.group("parts"))
+            final_parts.setdefault(q, {})[part] = _parse_ranked(m.group("ranked"))
             continue
         m = _SCREEN_RE.search(line)
         if m:
             q = m.group("q").strip()
-            traces.setdefault(q, SelectorTrace(shortlist=[], chosen=[]))
-            traces[q].screened = int(m.group("n"))
-            traces[q].screen_top = _UUID_RE.findall(m.group("top"))
+            trace = traces.setdefault(q, SelectorTrace())
+            trace.screened = int(m.group("n"))
+            trace.screen_top = _UUID_RE.findall(m.group("top"))
+    for q, parts in screen_parts.items():
+        _apply_ranked_parts(traces[q], parts, screen_totals.get(q), final_ce=False)
+    for q, parts in final_parts.items():
+        _apply_ranked_parts(traces[q], parts, final_totals.get(q), final_ce=True)
     return traces
 
 
-def _first_pos(ids: Sequence[str], wanted: set[str]) -> int | None:
+def _first_pos(ids: Sequence[str | None], wanted: set[str]) -> int | None:
     for i, x in enumerate(ids):
-        if x in wanted:
+        if x is not None and x in wanted:
             return i
     return None
+
+
+def _first_gold_ranked(
+    ranked: Sequence[str],
+    scores: Mapping[str, float],
+    uuid_to_dsid: Mapping[str, str],
+    gold: set[str],
+) -> tuple[int | None, float | None]:
+    """(position, score) of the first gold document in a uuid ranking (unmapped ids keep slots)."""
+    for i, uid in enumerate(ranked):
+        if uuid_to_dsid.get(uid) in gold:
+            return i, scores.get(uid)
+    return None, None
 
 
 def _gold_positions(doc_ids: Sequence[str], gold: Sequence[str]) -> dict[str, int | None]:
@@ -173,21 +286,28 @@ def snapshot_from_results(
     results: Sequence[Mapping[str, Any]],
     doc_ids: Sequence[str],
     corpus: PgCorpus | None,
+    doc_dsids: Mapping[str, str] | None = None,
 ) -> SnapshotRow | None:
     """The answer-prompt snapshot for one question's retrieval results.
 
     Documents in result order; each document's chunks are all its chunks from the corpus, with
-    ``ranked_ords`` set to the ords the retrieval returned for it.
+    ``ranked_ords`` set to the ords the retrieval returned for it. ``doc_dsids`` is the
+    collision-aware ``document_id -> dsid`` chosen by ``map_results_to_dsids``; when given, a
+    result's chunks are attributed to the chosen dsid rather than its raw ``source_id`` (a
+    collided alias otherwise loses its order and ranked ords).
     """
     if corpus is None:
         return None
     by_dsid: dict[str, list[int]] = {}
     for r in results:
         src = r.get("source_id")
-        if isinstance(src, str) and src:
+        doc = r.get("document_id")
+        chosen = doc_dsids.get(doc) if doc_dsids is not None and isinstance(doc, str) else None
+        dsid = chosen or (src if isinstance(src, str) and src else None)
+        if dsid:
             ord_ = r.get("ord")
             if isinstance(ord_, int):
-                by_dsid.setdefault(src, []).append(ord_)
+                by_dsid.setdefault(dsid, []).append(ord_)
     ordered = [d for d in doc_ids if d in by_dsid] or list(doc_ids)
     fetched = corpus.documents_by_source_id(ordered)
     docs: list[Doc] = []
@@ -227,6 +347,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--llm-rerank", action="store_true")
     ap.add_argument("--research", action="store_true")
     ap.add_argument("--graph", action="store_true")
+    ap.add_argument(
+        "--sources-filter",
+        action="store_true",
+        help="send each question's source_types as QueryRequest.sources (document source facet)",
+    )
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--retries", type=int, default=3)
     ap.add_argument("--retry-backoff", default=",".join(str(int(s)) for s in DEFAULT_RETRY_BACKOFF))
@@ -348,6 +473,11 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             top_k=args.top_k,
                             route_mode=args.route_mode,
                             root_id=store_id,
+                            sources=(
+                                list(q.source_types)
+                                if args.sources_filter and q.source_types
+                                else None
+                            ),
                             **knobs,
                         )
                         break
@@ -370,7 +500,8 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 row["attempts"] = attempts
                 results = list(resp.get("results") or [])
                 gold = list(q.expected_doc_ids)
-                doc_ids = map_results_to_dsids(results, index, gold)
+                doc_dsids: dict[str, str] = {}
+                doc_ids = map_results_to_dsids(results, index, gold, doc_dsids=doc_dsids)
                 gold_set = set(gold)
                 matched = len(gold_set & set(doc_ids))
                 timings = resp.get("timings_ms") or {}
@@ -397,7 +528,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                     }
                 )
                 if corpus is not None:
-                    snap = snapshot_from_results(q, results, doc_ids, corpus)
+                    snap = snapshot_from_results(q, results, doc_ids, corpus, doc_dsids)
                     if snap is not None:
                         snapshots[q.question_id] = snap
                 return row
@@ -446,6 +577,8 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                 all_uuids.extend(t.shortlist)
                 all_uuids.extend(t.chosen)
                 all_uuids.extend(t.screen_top or [])
+                all_uuids.extend(t.screen_ranked)
+                all_uuids.extend(t.final_ce_ranked)
             all_uuids = sorted(set(all_uuids))
             for start in range(0, len(all_uuids), 2000):
                 chunk = all_uuids[start : start + 2000]
@@ -462,16 +595,36 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             sl = [uuid_to_dsid.get(u) for u in t.shortlist]
             ch = [uuid_to_dsid.get(u) for u in t.chosen]
             top = [uuid_to_dsid.get(u) for u in (t.screen_top or [])]
+            gold_screen_pos, gold_screen_score = _first_gold_ranked(
+                t.screen_ranked, t.screen_scores, uuid_to_dsid, gold
+            )
+            gold_final_pos, gold_final_score = _first_gold_ranked(
+                t.final_ce_ranked, t.final_ce_scores, uuid_to_dsid, gold
+            )
             funnel_rows.append(
                 {
                     "question_id": q.question_id,
                     "traced": True,
                     "shortlist_size": len(t.shortlist),
-                    "gold_shortlist_pos": _first_pos([x for x in sl if x is not None], gold),
+                    "gold_shortlist_pos": _first_pos(sl, gold),
                     "chosen_size": len(t.chosen),
-                    "gold_chosen_pos": _first_pos([x for x in ch if x is not None], gold),
+                    "gold_chosen_pos": _first_pos(ch, gold),
                     "screened": t.screened,
-                    "gold_screen_top10_pos": _first_pos([x for x in top if x is not None], gold),
+                    "gold_screen_top10_pos": _first_pos(top, gold),
+                    # Full per-part cross-encoder rankings (screen + final) with scores; the
+                    # positions are indices into the full logged order (unmapped uuids keep their
+                    # slot). parts/parts_seen is the screen ranking's declared part count vs the
+                    # distinct part lines actually captured.
+                    "gold_screen_pos": gold_screen_pos,
+                    "gold_screen_score": gold_screen_score,
+                    "gold_final_ce_pos": gold_final_pos,
+                    "gold_final_ce_score": gold_final_score,
+                    "parts": t.screen_parts,
+                    "parts_seen": t.screen_parts_seen,
+                    "screen_parts": t.screen_parts,
+                    "screen_parts_seen": t.screen_parts_seen,
+                    "final_ce_parts": t.final_ce_parts,
+                    "final_ce_parts_seen": t.final_ce_parts_seen,
                 }
             )
         with funnel_path.open("w", encoding="utf-8") as fh:
@@ -505,6 +658,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             "llm_rerank": args.llm_rerank,
             "research": args.research,
             "graph": args.graph,
+            "sources_filter": args.sources_filter,
             "concurrency": args.concurrency,
             "retries": args.retries,
         },

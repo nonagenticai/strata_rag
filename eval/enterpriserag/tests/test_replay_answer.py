@@ -409,6 +409,29 @@ def test_postprocess_answer_maps_citations_to_dsids_with_fallback() -> None:
     assert doc_ids == ["dsid_a", "dsid_b"]
 
 
+def test_postprocess_answer_extracts_citations_from_the_span_line_too() -> None:
+    # Mirrors src/ask.rs finish_ask: citations are parsed from the raw reply BEFORE
+    # split_short_answer removes the trailing Short answer line.
+    docs = [_doc("dsid_a"), _doc("dsid_b")]
+    body, span, doc_ids = replay_answer.postprocess_answer(
+        "The limit is 10 MB [1].\nShort answer: 10 MB [2]", docs
+    )
+    assert body == "The limit is 10 MB [1]."
+    assert span == "10 MB"
+    assert doc_ids == ["dsid_a", "dsid_b"]
+    _body, _span, only_span = replay_answer.postprocess_answer(
+        "No marker in the body.\nShort answer: value [2]", docs
+    )
+    assert only_span == ["dsid_b"]
+
+
+def test_citation_numbers_rejects_non_ascii_digits() -> None:
+    # Rust parses each part with usize::from_str (ASCII only); str.isdigit() accepts Unicode
+    # digits such as superscript 2 that int() then rejects.
+    assert replay_answer.citation_numbers("[²] and [1] and [٢]") == [1]
+    assert replay_answer.citation_numbers("[] [1, ]") == []
+
+
 def test_tenant_level_project_id_is_the_reversed_uuid() -> None:
     import judge_shim
 
@@ -820,6 +843,110 @@ def test_replay_with_additive_verify_replaces_the_draft(tmp_path: Path) -> None:
     meta = json.loads((out / "meta.json").read_text())
     assert meta["verify"] is True
     assert meta["verify_mode"] == "additive"
+
+
+def _run_verify_span_case(
+    tmp_path: Path, verify: str, draft: str, reply: str, question: str = "What is the limit?"
+) -> tuple[dict[str, object], dict[str, object]]:
+    questions = _single_question(tmp_path, question)
+    snap_path = tmp_path / "snapshot.jsonl"
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (_doc("dsid_a"), _doc("dsid_b")))])
+    out = tmp_path / "out"
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json=_chat_response(draft))
+        return httpx.Response(200, json=_chat_response(reply))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--verify",
+                verify,
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "test-token",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert calls["n"] == 2
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    return answer, replay
+
+
+def test_replay_supplement_verify_reattaches_the_short_answer_span(tmp_path: Path) -> None:
+    answer, replay = _run_verify_span_case(
+        tmp_path,
+        "supplement",
+        "The limit is 10 MiB [1].\nShort answer: 10 MiB [1]",
+        "- The total limit is 50 MiB [2].",
+    )
+    assert answer["answer"] == (
+        "The limit is 10 MiB [1].\n\nAdditional details from the sources:\n"
+        "- The total limit is 50 MiB [2]."
+    )
+    assert replay["short_answer"] == "10 MiB"
+
+
+def test_replay_additive_verify_reattaches_the_short_answer_span(tmp_path: Path) -> None:
+    answer, replay = _run_verify_span_case(
+        tmp_path,
+        "additive",
+        "The limit is 10 MiB [1] and the cap is 50 MiB [2].\nShort answer: 10 MiB",
+        "The limit is 10 MiB [1].",
+    )
+    assert answer["answer"] == "The limit is 10 MiB [1].\n\nAlso cited: [2]"
+    assert replay["short_answer"] == "10 MiB"
+
+
+def test_replay_aggregate_correction_drops_the_stale_short_answer_span(tmp_path: Path) -> None:
+    question = (
+        "Across all incident postmortems, which Redwood team was assigned "
+        "the most follow-up action items?"
+    )
+    answer, replay = _run_verify_span_case(
+        tmp_path,
+        "aggregate",
+        "The Platform team has 15 items [1].\nShort answer: Platform",
+        "Aggregate: 16 items for Platform [1].",
+        question,
+    )
+    assert answer["answer"] == "16 items for Platform [1]."
+    assert replay["short_answer"] is None
+
+
+def test_replay_aggregate_bullets_reattach_the_short_answer_span(tmp_path: Path) -> None:
+    question = (
+        "Across all incident postmortems, which Redwood team was assigned "
+        "the most follow-up action items?"
+    )
+    answer, replay = _run_verify_span_case(
+        tmp_path,
+        "aggregate",
+        "The Platform team has 15 items [1].\nShort answer: Platform",
+        "- One more item [2].",
+        question,
+    )
+    assert answer["answer"] == (
+        "The Platform team has 15 items [1].\n\nAdditional items from the sources:\n"
+        "- One more item [2]."
+    )
+    assert replay["short_answer"] == "Platform"
 
 
 def test_preserve_draft_citations_mirrors_the_server() -> None:

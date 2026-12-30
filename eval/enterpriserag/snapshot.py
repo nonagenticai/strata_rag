@@ -227,9 +227,12 @@ def included_chunks_for_documents(
       chunks in ``ord`` order, while the running total fits ``context_max_chars``; the first
       chunk that does not fit ends that document's expansion;
     * with ``fair`` (``STRATA_ASK_EXPANSION_FAIR``), pass 1 gives every document in rank order up
-      to ``max(remaining / n_docs, EXPANSION_FAIR_MIN_CHARS)`` added characters (``remaining``
-      is the budget left after the ranked chunks); pass 2 distributes the remaining global
-      budget in rank order for the remaining chunks. The global cap is never exceeded.
+      to the equal share ``remaining / n_docs`` of added characters (``remaining`` is the budget
+      left after the ranked chunks), floored at ``EXPANSION_FAIR_MIN_CHARS`` only when
+      ``remaining >= n_docs * EXPANSION_FAIR_MIN_CHARS``: below that the floor would hand an
+      early document more than the equal share and starve the later ones; pass 2 distributes the
+      remaining global budget in rank order for the remaining chunks. The global cap is never
+      exceeded.
 
     Returned chunks per document are in ``ord`` order (as ``group_documents`` renders them).
     """
@@ -267,7 +270,13 @@ def included_chunks_for_documents(
     else:
         n_docs = max(len(documents), 1)
         remaining = max(context_max_chars - chars, 0)
-        share = max(remaining // n_docs, EXPANSION_FAIR_MIN_CHARS)
+        equal_share = remaining // n_docs
+        # Mirrors allocate_extra_chunks in src/ask.rs: below n_docs * floor the floor would hand
+        # an early document more than the equal share and starve the later ones.
+        if remaining < n_docs * EXPANSION_FAIR_MIN_CHARS:
+            share = equal_share
+        else:
+            share = max(equal_share, EXPANSION_FAIR_MIN_CHARS)
         cursors: list[int] = []
         for included, candidates in zip(included_lists, candidate_lists, strict=True):
             idx = 0
@@ -492,7 +501,12 @@ def _is_ascii_uint(text: str) -> bool:
 
 
 def _strip_markers(text: str) -> list[str]:
-    """Drop ``[n]`` / ``[n, m]`` citation markers (keeping every other character)."""
+    """Drop ``[n]`` / ``[n, m]`` / ``[G1]`` citation markers (keeping every other character).
+
+    Mirrors ``strip_citation_markers_for_span`` in src/ask.rs: the bracket's inner text must be
+    non-empty and every comma-part (after trimming, with an optional G/g prefix) must be a
+    non-empty ASCII unsigned integer; an empty ``[]`` or a blank part stays in the span.
+    """
     out: list[str] = []
     i = 0
     while i < len(text):
@@ -501,9 +515,18 @@ def _strip_markers(text: str) -> list[str]:
             close = text.find("]", i + 1)
             if close != -1:
                 inner = text[i + 1 : close]
-                if all(_is_ascii_uint(p.strip()) for p in inner.split(",") if p.strip()):
-                    i = close + 1
-                    continue
+                if inner:
+                    parts = [p.strip() for p in inner.split(",")]
+                    numeric = True
+                    for part in parts:
+                        if part[:1] in ("G", "g"):
+                            part = part[1:]
+                        if not _is_ascii_uint(part):
+                            numeric = False
+                            break
+                    if numeric:
+                        i = close + 1
+                        continue
         out.append(ch)
         i += 1
     return out

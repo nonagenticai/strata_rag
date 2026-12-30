@@ -182,6 +182,7 @@ class StrataClient:
         instructions: str | None = None,
         strategy: str | None = None,
         answer_mode: str | None = None,
+        sources: list[str] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "query": question,
@@ -190,6 +191,8 @@ class StrataClient:
             "root_id": root_id,
             "max_tokens": max_tokens,
         }
+        if sources:
+            body["sources"] = list(sources)
         _retrieval_knobs(
             body,
             beam,
@@ -235,6 +238,7 @@ class StrataClient:
         research: bool = False,
         graph: bool = False,
         max_leaves: int | None = None,
+        sources: list[str] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "query": question,
@@ -242,6 +246,8 @@ class StrataClient:
             "route_mode": route_mode,
             "root_id": root_id,
         }
+        if sources:
+            body["sources"] = list(sources)
         _retrieval_knobs(
             body,
             beam,
@@ -379,7 +385,11 @@ class DocIndex:
 
 
 def map_results_to_dsids(
-    results: Sequence[Mapping[str, Any]], index: DocIndex, gold: Iterable[str]
+    results: Sequence[Mapping[str, Any]],
+    index: DocIndex,
+    gold: Iterable[str],
+    *,
+    doc_dsids: dict[str, str] | None = None,
 ) -> list[str]:
     """Map retrieved ``results[]`` (rank order) to unique ERB dsids.
 
@@ -389,6 +399,10 @@ def map_results_to_dsids(
     document; otherwise keep the server's ``source_id`` when it belongs to the document, then the
     first uncredited dsid. Results without a mapped document fall back to ``source_id``. One
     document fills at most one slot; chunks of the same document are deduplicated.
+
+    When ``doc_dsids`` is given, it is filled with the chosen ``document_id -> dsid`` for every
+    credited document, so callers (the snapshot builder) can attribute collided aliases by the
+    same mapping instead of the raw ``source_id``.
     """
     gold_set = set(gold)
     out: list[str] = []
@@ -421,4 +435,6 @@ def map_results_to_dsids(
             continue
         credited.add(dsid)
         out.append(dsid)
+        if doc_dsids is not None and doc:
+            doc_dsids[doc] = dsid
     return out
