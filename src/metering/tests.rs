@@ -205,6 +205,42 @@ fn a_tenant_registered_provider_is_byo_and_caller_headers_win() {
     );
 }
 
+/// The inference-router bills a call to the licence it carries, so a tenant that registers it gets
+/// no second event for the same tokens, whatever the capability. Every other endpoint, the
+/// gateway's other services included, keeps its event.
+#[tokio::test]
+async fn a_tenant_registered_inference_router_is_not_metered_twice() {
+    let attr = Attribution {
+        tenant: tenant(),
+        caller: Caller::default(),
+    };
+    for (url, events) in [
+        ("https://api.nonagentic.ai/inference-router/v1", 0),
+        ("https://api.nonagentic.ai/inference-router", 0),
+        ("https://api.nonagentic.ai/vllm/v1", 1),
+        ("https://api.nonagentic.ai/inference-router-x/v1", 1),
+        ("https://api.nonagentic.ai.evil.com/inference-router/v1", 1),
+        ("https://xapi.nonagentic.ai/inference-router/v1", 1),
+        ("http://api.nonagentic.ai/inference-router/v1", 1),
+        ("https://api.nonagentic.ai:8443/inference-router/v1", 1),
+        ("https://api.voyageai.com/v1", 1),
+    ] {
+        let meta = ProviderMeta::tenant_registered(url, "m");
+        for kind in [CallKind::Embed, CallKind::Rerank, CallKind::Chat] {
+            let (m, mut rx) = Metering::capture(Arc::new(crate::text::WhitespaceCounter));
+            m.emit(&attr, &meta, usage(kind));
+            m.emit(&attr, &meta.platform_funded(), usage(kind));
+            let mut n = 0;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            assert_eq!(n, 2 * events, "{url} {kind:?}");
+        }
+        // an operator default says so itself (`routed`), so its events do not change
+        assert!(!ProviderMeta::deployment_default(url, "m").metered_upstream);
+    }
+}
+
 #[test]
 fn funding_and_provider_names_from_the_endpoint() {
     for (url, name, local) in [

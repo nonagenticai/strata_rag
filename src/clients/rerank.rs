@@ -15,6 +15,7 @@ use super::provider::{ErrorClass, ProviderHttp};
 use crate::config::Secret;
 use crate::error::Result;
 use crate::inference::RerankProvider;
+use crate::providers::ssrf::HostGuard;
 use crate::routing::BoxFut;
 
 /// Largest accepted rerank response.
@@ -52,16 +53,16 @@ impl RerankClient {
         model: &str,
         timeout_ms: u64,
     ) -> Result<Self> {
-        Self::with_guard(base_url, api_key, model, timeout_ms, false)
+        Self::with_guard(base_url, api_key, model, timeout_ms, &HostGuard::Off)
     }
 
-    /// `guarded`: see `ProviderHttp::build` (tenant-registered providers).
+    /// `guard`: see `ProviderHttp::build` (tenant-registered providers).
     pub fn with_guard(
         base_url: &str,
         api_key: Option<Secret>,
         model: &str,
         timeout_ms: u64,
-        guarded: bool,
+        guard: &HostGuard,
     ) -> Result<Self> {
         Ok(Self {
             http: ProviderHttp::build(
@@ -70,7 +71,7 @@ impl RerankClient {
                 api_key,
                 "the rerank api_key",
                 timeout_ms,
-                guarded,
+                guard,
             )?,
             model: model.to_string(),
         })

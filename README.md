@@ -121,6 +121,7 @@ mode = "dev"                  # "dev" | "production" (production: no [default.*]
 [policy]
 allowed_dialects = ["openai", "cohere"]   # embed = openai, rerank = cohere (the only implemented ones)
 allow_internal_provider_hosts = false     # dev only (true in production = startup error)
+trusted_provider_hosts = []               # dev and production, e.g. ["api.example.com"]; see the SSRF guard below
 
 [default.embed]               # dev only
 base_url = "http://127.0.0.1:9131/v1"
@@ -228,6 +229,14 @@ existing stores 409 until they are re-embedded.
   resolves to must be public — else `422 provider_host_not_allowed`. Tenant clients also resolve
   through a filtering resolver (no proxy, no redirects), so a name that later re-resolves to an
   internal address fails to connect. `providers.toml` defaults are operator-set and exempt.
+- `policy.trusted_provider_hosts` (default empty) lists hosts, such as the platform's own API
+  gateway, that a tenant may register although they resolve to a private (10/8, 172.16/12,
+  192.168/16, fc00::/7) or CGNAT (100.64/10) address. It lifts only that one rule, only for `https`
+  on the default port, and only for the exact name: a subdomain, a trailing dot, another port or
+  another name with the same address is refused, at registration and at connect time. Loopback,
+  link-local, metadata and unspecified addresses stay refused. An entry is one lowercase DNS name;
+  a scheme, port, path, wildcard, uppercase letter, IP address, single label or internal name is a
+  startup error.
 
 `DELETE /api/tenant` with `{"confirm":"<your tenant uuid>"}` erases everything the caller's tenant
 owns: its stores (and with them documents, chunks and store providers), tenant providers, eval
@@ -913,6 +922,11 @@ ingest; the actor is recorded as asserted.
 | `actor_id`, `license_id` | `X-Actor-Id`, `X-License-Id` when sent (uuids), else empty |
 | `input_tokens`, `output_tokens`, `quantity_unit` | `tokens` for embed and chat (counted with strata's bge-m3 tokenizer; `usage_extra.tokens_counted_by` says so), `passages` for rerank (`usage_extra.tokens` adds the token count) |
 | `event_key`, `latency_ms`, `timestamp` | a uuid v7 made when the call is recorded (kept in the outbox row, so every re-delivery carries it), the provider call's wall time, RFC 3339 UTC |
+
+A call that is metered where it is served gets no strata event, or its tokens would count twice: a
+deployment default with `routed = true`, and a tenant's registration of the platform's
+inference-router (`https://api.nonagentic.ai/inference-router/...`), which bills the licence token
+the call carries. Every other registration, the gateway's other services included, keeps its event.
 
 Platform stores: their ingest and re-embed run under the platform owner's token, so the platform
 pays. At query time the question embed for platform leaves uses the platform owner's provider for

@@ -614,6 +614,7 @@ async fn a_row_postgres_refuses_is_dropped_without_blocking_the_writer() {
         model: "bad\u{0}model".into(),
         funding: Funding::LocalGpu,
         local: true,
+        metered_upstream: false,
     };
     m.emit(&attr, &bad, usage.clone());
     m.emit(&attr, &meta, usage.clone());

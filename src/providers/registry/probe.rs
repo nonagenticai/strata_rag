@@ -6,6 +6,7 @@ use crate::clients::rerank::RerankClient;
 use crate::db::providers::ProviderRow;
 use crate::error::{Result, StrataError};
 use crate::providers::crypto::Sealed;
+use crate::providers::ssrf::HostGuard;
 use crate::providers::{Capability, ProviderSpec};
 
 use super::engine::chat_client;
@@ -37,8 +38,8 @@ pub(super) fn kept_sealed<'a>(
 /// The registration probe: a fresh client (never the cache), one minimal call through the same
 /// client code requests use. Failure → 422 `probe_failed` naming the provider error class
 /// (`auth`, `retryable`, `invalid_request`, `invalid_response`, `timeout`), never the key or URL.
-pub(super) async fn probe(cap: Capability, spec: &ProviderSpec, guarded: bool) -> Result<()> {
-    match probe_outcome(cap, spec, guarded).await? {
+pub(super) async fn probe(cap: Capability, spec: &ProviderSpec, guard: &HostGuard) -> Result<()> {
+    match probe_outcome(cap, spec, guard).await? {
         Ok(()) => Ok(()),
         Err(class) => Err(StrataError::ProviderRejected {
             code: "probe_failed",
@@ -57,7 +58,7 @@ pub(super) fn probe_failed_message(cap: Capability, class: &str) -> String {
 pub(super) async fn probe_outcome(
     cap: Capability,
     spec: &ProviderSpec,
-    guarded: bool,
+    guard: &HostGuard,
 ) -> Result<std::result::Result<(), &'static str>> {
     let call = async {
         match cap {
@@ -67,7 +68,7 @@ pub(super) async fn probe_outcome(
                     spec.api_key.clone(),
                     &spec.model,
                     spec.timeout_ms,
-                    guarded,
+                    guard,
                 )
                 .map_err(invalid_client)?
                 .probe()
@@ -79,14 +80,14 @@ pub(super) async fn probe_outcome(
                     spec.api_key.clone(),
                     &spec.model,
                     spec.timeout_ms,
-                    guarded,
+                    guard,
                 )
                 .map_err(invalid_client)?
                 .probe()
                 .await
             }
             Capability::Chat => {
-                chat_client(spec, guarded)
+                chat_client(spec, guard)
                     .map_err(invalid_client)?
                     .probe()
                     .await

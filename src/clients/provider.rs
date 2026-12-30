@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::config::{Secret, redact_url};
 use crate::error::{Result, StrataError};
+use crate::providers::ssrf::{GuardedResolver, HostGuard};
 
 /// Retries after the first attempt, for `retryable` statuses and connection failures only.
 pub const MAX_RETRIES: usize = 2;
@@ -108,29 +109,37 @@ impl ProviderHttp {
         key_var: &str,
         timeout_ms: u64,
     ) -> Result<Self> {
-        Self::build(service, base_url, api_key, key_var, timeout_ms, false)
+        Self::build(
+            service,
+            base_url,
+            api_key,
+            key_var,
+            timeout_ms,
+            &HostGuard::Off,
+        )
     }
 
-    /// `guarded`: resolve through `crate::providers::ssrf::GuardedResolver` (no internal address
-    /// is ever connected to, also after a DNS change) and ignore proxy env vars. For tenant
-    /// registrations; deployment defaults are operator-set and unguarded.
+    /// `HostGuard::On`: resolve through `crate::providers::ssrf::GuardedResolver` (no internal
+    /// address is ever connected to, also after a DNS change, except a trusted host's own) and
+    /// ignore proxy env vars. For tenant registrations; deployment defaults are operator-set and
+    /// unguarded.
     pub fn build(
         service: &'static str,
         base_url: &str,
         api_key: Option<Secret>,
         key_var: &str,
         timeout_ms: u64,
-        guarded: bool,
+        guard: &HostGuard,
     ) -> Result<Self> {
         // no redirects: a 3xx is a misconfigured base URL (`invalid_response`), and following it
         // could carry the bearer key to another host
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_millis(timeout_ms))
             .redirect(reqwest::redirect::Policy::none());
-        if guarded {
+        if let HostGuard::On(trusted) = guard {
             builder = builder
                 .no_proxy()
-                .dns_resolver(crate::providers::ssrf::GuardedResolver);
+                .dns_resolver(GuardedResolver::for_url(base_url, trusted));
         }
         let http = builder.build().map_err(|e| {
             StrataError::Config(format!("{service} http client: {}", e.without_url()))

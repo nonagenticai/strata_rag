@@ -40,6 +40,9 @@
 //!   platform-knowledge leaves runs on the platform owner's provider and is funded by the platform
 //!   ([`ProviderMeta::platform_funded`]: never `tenant_byo`, even for a provider the platform owner
 //!   registered as a tenant), while `tenant_id` stays the calling tenant.
+//! - No event at all when the call is metered where it is served: a deployment default with
+//!   `routed = true`, or a tenant's registration of the platform's inference-router
+//!   ([`ProviderMeta::metered_upstream`]).
 //! - `tenant_id` = the request's tenant; `project_id` = `X-Project-Id` when the caller sent one,
 //!   else the tenant-level project id ([`tenant_level_project_id`], billing's owner ruling
 //!   2026-10-07 for project-less callers); `actor_id` from `X-Actor-Id`; `license_id` from the

@@ -9,6 +9,7 @@
 //! [policy]
 //! allowed_dialects = ["openai", "cohere"]
 //! allow_internal_provider_hosts = false  # dev only: let tenants register http / internal hosts
+//! trusted_provider_hosts = []            # exact names that may resolve to a private address
 //!
 //! # dev only: a production deployment with a [default.*] section does not start
 //! [default.embed]
@@ -54,6 +55,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use super::ssrf::TrustedHosts;
 use super::{Capability, DEFAULT_CONCURRENCY, IMPLEMENTED_DIALECTS, ProviderSpec, validate};
 use crate::config::Secret;
 use crate::error::{Result, StrataError};
@@ -109,6 +111,12 @@ pub struct Policy {
     /// the SSRF guard (`super::ssrf`) applies to every tenant registration.
     #[serde(default)]
     pub allow_internal_provider_hosts: bool,
+    /// Dev and production: exact lowercase DNS names (e.g. the platform's API gateway) that a
+    /// tenant may register although they resolve to a private or CGNAT address; https on the
+    /// default port only, every other guard rule kept. Default empty. An entry that is not a
+    /// plain public DNS name is a startup error.
+    #[serde(default)]
+    pub trusted_provider_hosts: TrustedHosts,
 }
 
 /// The validated deployment layer.
@@ -397,6 +405,35 @@ concurrency = 3
         // an empty [default] table counts too
         let empty = format!("{prod}[default]\n");
         assert!(err(&empty).contains("production"));
+    }
+
+    #[test]
+    fn trusted_provider_hosts_are_empty_by_default_and_checked_at_startup() {
+        for mode in ["dev", "production"] {
+            let file = |hosts: &str| {
+                format!(
+                    "region = \"eu\"\nmode = \"{mode}\"\n[policy]\n\
+                     allowed_dialects = [\"openai\"]\n{hosts}"
+                )
+            };
+            let d = Deployment::parse(&file(""), &env()).unwrap();
+            assert_eq!(d.policy.trusted_provider_hosts, TrustedHosts::default());
+            let on = file("trusted_provider_hosts = [\"api.nonagentic.ai\"]\n");
+            let d = Deployment::parse(&on, &env()).unwrap();
+            assert_ne!(d.policy.trusted_provider_hosts, TrustedHosts::default());
+            for bad in [
+                "https://api.nonagentic.ai",
+                "*.nonagentic.ai",
+                "10.0.0.1",
+                "localhost",
+            ] {
+                let m = err(&file(&format!("trusted_provider_hosts = [\"{bad}\"]\n")));
+                assert!(
+                    m.contains("policy.trusted_provider_hosts: entry 1"),
+                    "{bad}: {m}"
+                );
+            }
+        }
     }
 
     #[test]
