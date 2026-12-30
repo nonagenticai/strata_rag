@@ -1126,6 +1126,27 @@ fn ce_max_chunks_and_graph_bridge_cap_defaults_and_validation() {
 }
 
 #[test]
+fn document_grading_defaults_off_and_is_bounded() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.llm_rerank_grade_docs, 0);
+    assert_eq!(c.llm_rerank_grade_concurrency, 4);
+    let c = Config::from_map(&map(&[
+        ("STRATA_LLM_RERANK_GRADE_DOCS", "200"),
+        ("STRATA_LLM_RERANK_GRADE_CONCURRENCY", "16"),
+    ]))
+    .unwrap();
+    assert_eq!(c.llm_rerank_grade_docs, 200);
+    assert_eq!(c.llm_rerank_grade_concurrency, 16);
+    for bad in [
+        map(&[("STRATA_LLM_RERANK_GRADE_DOCS", "201")]),
+        map(&[("STRATA_LLM_RERANK_GRADE_CONCURRENCY", "0")]),
+        map(&[("STRATA_LLM_RERANK_GRADE_CONCURRENCY", "17")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn specificity_weight_and_rare_chunk_defaults_and_validation() {
     let c = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(c.llm_rerank_specificity_weight, 0.0);

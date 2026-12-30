@@ -450,6 +450,14 @@ pub struct Config {
     /// and all-caps words), then question-term overlap, dense similarity, chunk order and id.
     /// Off keeps the pre-existing question-term-overlap representative byte-identical.
     pub llm_rerank_rare_chunk: bool,
+    /// `STRATA_LLM_RERANK_GRADE_DOCS` (default 0 = off, 0..=200): after the cross-encoder final
+    /// selection (`STRATA_LLM_RERANK_FINAL_CE`), the chat model grades this many top documents one
+    /// at a time against the question and the ranking is stably re-ordered by grade
+    /// (`crate::grade`). Costs one chat call per document.
+    pub llm_rerank_grade_docs: usize,
+    /// `STRATA_LLM_RERANK_GRADE_CONCURRENCY` (default 4, 1..=16): grading calls one search keeps
+    /// in flight.
+    pub llm_rerank_grade_concurrency: usize,
     /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
     /// order right after the CE screen window and pre-screened with a short passage
     /// (`crate::search::ScreenOpts::screen_deep_docs`).
@@ -594,6 +602,11 @@ impl fmt::Debug for Config {
                 &self.llm_rerank_specificity_weight,
             )
             .field("llm_rerank_rare_chunk", &self.llm_rerank_rare_chunk)
+            .field("llm_rerank_grade_docs", &self.llm_rerank_grade_docs)
+            .field(
+                "llm_rerank_grade_concurrency",
+                &self.llm_rerank_grade_concurrency,
+            )
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -859,6 +872,8 @@ impl Config {
                 "0.0",
             )?,
             llm_rerank_rare_chunk: parse(env, "STRATA_LLM_RERANK_RARE_CHUNK", "false")?,
+            llm_rerank_grade_docs: parse(env, "STRATA_LLM_RERANK_GRADE_DOCS", "0")?,
+            llm_rerank_grade_concurrency: parse(env, "STRATA_LLM_RERANK_GRADE_CONCURRENCY", "4")?,
             llm_rerank_screen_deep_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "0")?,
             llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
             llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
@@ -1037,6 +1052,20 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_LLM_RERANK_SPECIFICITY_WEIGHT must be within [0, 1], got {}",
                 self.llm_rerank_specificity_weight
+            )));
+        }
+        if self.llm_rerank_grade_docs > crate::grade::MAX_GRADE_DOCS {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_GRADE_DOCS must be within [0, {}], got {}",
+                crate::grade::MAX_GRADE_DOCS,
+                self.llm_rerank_grade_docs
+            )));
+        }
+        if !(1..=crate::grade::MAX_GRADE_CONCURRENCY).contains(&self.llm_rerank_grade_concurrency) {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_GRADE_CONCURRENCY must be within [1, {}], got {}",
+                crate::grade::MAX_GRADE_CONCURRENCY,
+                self.llm_rerank_grade_concurrency
             )));
         }
         if self.graph_max_bridge_docs == 0

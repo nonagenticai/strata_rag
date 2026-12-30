@@ -415,6 +415,22 @@ pub struct ScreenOpts {
     /// terms first, then question-term overlap, dense similarity, chunk order and id. Off keeps
     /// the pre-existing question-term-overlap representative byte-identical.
     pub rare_chunk: bool,
+    /// `STRATA_LLM_RERANK_GRADE_DOCS` (default 0 = off): after the cross-encoder final selection
+    /// (`llm_final_ce`, not `llm_skip_final`), the chat model grades this many top documents one
+    /// at a time and the ranking is stably re-ordered by grade (`crate::grade`).
+    pub grade_docs: usize,
+    /// `STRATA_LLM_RERANK_GRADE_CONCURRENCY`: grading calls one search keeps in flight.
+    pub grade_concurrency: usize,
+}
+
+/// How many documents the grading stage reads: `grade_docs` when the cross-encoder makes the
+/// final selection, else 0 (the LLM selector's own order is not re-graded).
+fn grading_docs(screen: &ScreenOpts) -> usize {
+    if screen.llm_final_ce && !screen.llm_skip_final {
+        screen.grade_docs
+    } else {
+        0
+    }
 }
 
 impl ScreenOpts {
@@ -451,6 +467,8 @@ impl ScreenOpts {
         min_rank_weighted: false,
         specificity_weight: 0.0,
         rare_chunk: false,
+        grade_docs: 0,
+        grade_concurrency: 0,
     };
 }
 
@@ -2233,6 +2251,7 @@ pub async fn search_groups_ef_with_pool(
             .find_map(|g| g.q_vecs.first())
             .map(|v| v.as_slice());
         let strict_prompt = llm_rerank_strict_prompt(max_pick);
+        let grade_docs = grading_docs(&screen);
         let selection = llm_select_shortlist(
             inf,
             pool,
@@ -2240,7 +2259,8 @@ pub async fn search_groups_ef_with_pool(
             qvec,
             q_text,
             &llm_shortlist,
-            top_k,
+            // the grading stage needs the candidates ranked below top_k to promote from
+            top_k.max(grade_docs),
             &final_prompt,
             &strict_prompt,
             screen,
@@ -2252,6 +2272,20 @@ pub async fn search_groups_ef_with_pool(
         .await;
         match selection {
             Ok(selected) if !selected.is_empty() => {
+                let selected = if grade_docs > 0 {
+                    crate::grade::regrade(
+                        inf,
+                        pool,
+                        owners,
+                        q_text,
+                        &selected,
+                        grade_docs,
+                        screen.grade_concurrency,
+                    )
+                    .await
+                } else {
+                    selected
+                };
                 // Diagnostic (RUST_LOG=strata::selector=debug): the shortlist handed to the
                 // selector and the documents it chose, so a missed document can be traced to the
                 // shortlist or to the selector's pick.
@@ -8004,6 +8038,31 @@ mod llm_snippet_tests {
         fn health(&self) -> crate::routing::BoxFut<'_, Result<()>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[test]
+    fn grading_runs_only_on_a_cross_encoder_final_selection() {
+        let on = ScreenOpts {
+            grade_docs: 80,
+            llm_final_ce: true,
+            ..ScreenOpts::OFF
+        };
+        assert_eq!(grading_docs(&ScreenOpts::OFF), 0);
+        assert_eq!(grading_docs(&on), 80);
+        assert_eq!(
+            grading_docs(&ScreenOpts {
+                llm_final_ce: false,
+                ..on
+            }),
+            0
+        );
+        assert_eq!(
+            grading_docs(&ScreenOpts {
+                llm_skip_final: true,
+                ..on
+            }),
+            0
+        );
     }
 
     #[test]

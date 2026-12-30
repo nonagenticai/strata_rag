@@ -1229,6 +1229,8 @@ impl Engine {
                     min_rank_weighted: self.cfg.candidate_min_rank_weighted,
                     specificity_weight: self.cfg.llm_rerank_specificity_weight,
                     rare_chunk: self.cfg.llm_rerank_rare_chunk,
+                    grade_docs: self.cfg.llm_rerank_grade_docs,
+                    grade_concurrency: self.cfg.llm_rerank_grade_concurrency,
                 },
                 // The HyDE passage's terms anchor the evidence snippets alongside the question's
                 // terms (the answer sentence often uses the hypothetical answer's vocabulary).

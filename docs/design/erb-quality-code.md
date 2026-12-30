@@ -166,3 +166,32 @@ uv run python replay_answer.py --snapshot runs/zero50_snapshot.jsonl --prompt v1
 uv run python replay_retrieval.py --ids data/zero50.txt --llm-rerank --expand --research --graph \
   --server-log podlog.txt --out runs/zero50_v13
 ```
+
+## Addendum 2026-12-30: document grading and measured dead ends
+
+`STRATA_LLM_RERANK_GRADE_DOCS` (default 0 = off, max 200) and `STRATA_LLM_RERANK_GRADE_CONCURRENCY`
+(default 4): `src/grade.rs`. After the cross-encoder final selection the chat model grades each top
+document 0-3 on its whole text and the ranking is stably re-ordered by grade. One chat call per
+document, 120 s budget, fail-soft.
+
+Offline evidence, run outside the service on recorded rankings of previously zero-recall rows. It
+is not a benchmark score, and there were no easy-row controls:
+
+- 21 rows with gold in the returned 50: gold graded 3 on 21 of 21; its position improved on 9,
+  never worsened. Grade 3 is given freely (3 to 44 of the 50), so it only separates part of the list.
+- Gold ranked below 50 (6 of 48 rows): one row was graded before the probe was stopped to take load
+  off the shared chat provider; gold moved from position 52 to 25. The other five are unmeasured.
+
+Tried and not built:
+
+- Blind per-source candidate quotas: 37 -> 38 of 54 rows at +200 documents per source.
+- IDF-weighted document lexical search: adds 1 row in 40 to the dense top 2,500.
+- Source-styled hypothetical excerpts (9 per question): +3 rows in 47 at 300 per source over the
+  dense top 2,500, at ~2,700 extra documents to screen.
+- A source prior predicted from the question: top-1 accuracy 0.40; about +2 rows in 48.
+
+Ceiling: with only the gold documents as context the same answer model scored 96.6 to 97.4, so 0.99
+is not reachable by retrieval changes alone.
+
+Grading adds up to `GRADE_DOCS` chat calls per question on a provider production also uses. Agree
+an isolated provider or a quiet window before any replay.
