@@ -189,7 +189,7 @@ def test_replay_writes_results_with_gold_positions(tmp_path: Path) -> None:
     assert meta["config"]["expand"] is True and meta["config"]["llm_rerank"] is True
 
 
-def test_replay_sources_filter_sends_question_source_types(tmp_path: Path) -> None:
+def test_replay_oracle_sources_sends_gold_source_types_and_is_recorded(tmp_path: Path) -> None:
     questions = _questions(tmp_path, [_q("qst_0001", "What is X?")])
     out = tmp_path / "out"
     bodies: list[dict[str, Any]] = []
@@ -232,14 +232,14 @@ def test_replay_sources_filter_sends_question_source_types(tmp_path: Path) -> No
                 str(out),
                 "--retry-backoff",
                 "0,0,0",
-                "--sources-filter",
+                "--oracle-sources",
             ]
         )
     assert rc == 0
     (body,) = bodies
     assert body["sources"] == ["slack"]
     meta = json.loads((out / "meta.json").read_text())
-    assert meta["config"]["sources_filter"] is True
+    assert meta["config"]["oracle_sources"] is True
 
 
 def test_replay_records_errors_and_retries(tmp_path: Path) -> None:

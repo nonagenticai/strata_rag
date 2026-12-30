@@ -152,11 +152,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="query-time graph augmentation (QueryRequest.graph) on /api/query and /api/ask",
     )
     ap.add_argument(
-        "--sources-filter",
-        action="store_true",
-        help="send the question's source_types as QueryRequest.sources (document source facet)",
-    )
-    ap.add_argument(
         "--beam",
         type=int,
         default=None,
@@ -796,11 +791,6 @@ async def answer_one(
                 "research": args.research,
                 "graph": args.graph,
                 "max_leaves": args.max_leaves,
-                "sources": (
-                    list(question.source_types)
-                    if args.sources_filter and question.source_types
-                    else None
-                ),
             }
             if args.retrieval_only:
                 resp = await client.query(
@@ -1083,7 +1073,6 @@ async def run_async(
         "research": args.research,
         "graph": args.graph,
         "max_leaves": args.max_leaves,
-        "sources_filter": args.sources_filter,
         # The strategy the request named (None = the server's configured default). The effective
         # strategy is read from every AskResponse.strategy and recorded below.
         "strategy_requested": args.strategy,

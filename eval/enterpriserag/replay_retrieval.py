@@ -348,9 +348,12 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--research", action="store_true")
     ap.add_argument("--graph", action="store_true")
     ap.add_argument(
-        "--sources-filter",
+        "--oracle-sources",
         action="store_true",
-        help="send each question's source_types as QueryRequest.sources (document source facet)",
+        help=(
+            "DIAGNOSTIC UPPER BOUND ONLY: filter by the question's source_types, a gold label "
+            "describing the expected documents. Results are not a retrieval score."
+        ),
     )
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--retries", type=int, default=3)
@@ -475,7 +478,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                             root_id=store_id,
                             sources=(
                                 list(q.source_types)
-                                if args.sources_filter and q.source_types
+                                if args.oracle_sources and q.source_types
                                 else None
                             ),
                             **knobs,
@@ -658,7 +661,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
             "llm_rerank": args.llm_rerank,
             "research": args.research,
             "graph": args.graph,
-            "sources_filter": args.sources_filter,
+            "oracle_sources": args.oracle_sources,
             "concurrency": args.concurrency,
             "retries": args.retries,
         },

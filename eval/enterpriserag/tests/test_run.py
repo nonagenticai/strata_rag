@@ -903,7 +903,8 @@ def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -
     )
 
 
-def test_sources_filter_sends_question_source_types_and_is_recorded(tmp_path: Path) -> None:
+def test_scored_run_never_sends_gold_labels(tmp_path: Path) -> None:
+    """`source_types` describes the gold documents: a scored run must not leak it to the server."""
     rows = _first_rows(1)
     data = _subset_questions(tmp_path, rows)
     corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
@@ -912,64 +913,12 @@ def test_sources_filter_sends_question_source_types_and_is_recorded(tmp_path: Pa
         _ingest_recorder(mock)
         ask_handler, bodies = _ask_responder(rows)
         mock.post("/api/ask").mock(side_effect=ask_handler)
-        assert (
-            run.main(
-                _args(
-                    data,
-                    corpus,
-                    tmp_path / "with",
-                    "--ingest",
-                    "gold",
-                    "--sources-filter",
-                )
-            )
-            == 0
-        )
+        assert run.main(_args(data, corpus, tmp_path / "out", "--ingest", "gold")) == 0
     (body,) = bodies
-    assert body["sources"] == rows[0]["source_types"]
-    meta = json.loads((tmp_path / "with" / "meta.json").read_text())
-    assert meta["sources_filter"] is True
-
-    # Absent flag sends no sources key and records sources_filter false.
-    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
-        _mock_tree(mock)
-        _ingest_recorder(mock)
-        ask_handler, bodies = _ask_responder(rows)
-        mock.post("/api/ask").mock(side_effect=ask_handler)
-        assert run.main(_args(data, corpus, tmp_path / "without", "--ingest", "gold")) == 0
-    (body,) = bodies
-    assert "sources" not in body
-    meta = json.loads((tmp_path / "without" / "meta.json").read_text())
-    assert meta["sources_filter"] is False
-
-
-def test_sources_filter_with_empty_source_types_sends_no_sources_key(tmp_path: Path) -> None:
-    rows = _first_rows(1)
-    rows[0]["source_types"] = []
-    data = _subset_questions(tmp_path, rows)
-    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
-    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
-        _mock_tree(mock)
-        _ingest_recorder(mock)
-        ask_handler, bodies = _ask_responder(rows)
-        mock.post("/api/ask").mock(side_effect=ask_handler)
-        assert (
-            run.main(
-                _args(
-                    data,
-                    corpus,
-                    tmp_path / "empty",
-                    "--ingest",
-                    "gold",
-                    "--sources-filter",
-                )
-            )
-            == 0
-        )
-    (body,) = bodies
-    assert "sources" not in body
-    meta = json.loads((tmp_path / "empty" / "meta.json").read_text())
-    assert meta["sources_filter"] is True
+    gold_keys = {"sources", "source_ids", "source_types", "question_type", "expected_doc_ids"}
+    assert not gold_keys & body.keys()
+    with pytest.raises(SystemExit):
+        run.main(_args(data, corpus, tmp_path / "leak", "--sources-filter"))
 
 
 def test_hierarchical_route_mode_and_max_leaves_are_sent_and_recorded(

@@ -32,7 +32,7 @@ code fixes, the measurement corrections, and the configuration to measure next.
 
 | commit | scope | what |
 |---|---|---|
-| `95e9777` | eval | harness parity fixes (fair-share floor fallback, citations before short-answer split, verify span re-attachment, ASCII citation digits, non-empty marker stripping, collision-aware doc mapping), ranked funnel tracing, `run.py --snapshot-out`, `--sources-filter`; 190 tests |
+| `95e9777` | eval | harness parity fixes (fair-share floor fallback, citations before short-answer split, verify span re-attachment, ASCII citation digits, non-empty marker stripping, collision-aware doc mapping), ranked funnel tracing, `run.py --snapshot-out`; 190 tests |
 | `e38d6e6` | `src/search.rs` | retrieval funnel fixes F1–F5, F7 (see §3) |
 | `304b5a4` | `src/ask.rs`, `ask_checklist.rs`, settings | verify/merge hardening, checklist evidence rules, aggregation detector, source-match candidates/select, new `STRATA_ASK_FACT_QUOTES` pass |
 | `28f2d12` | `src/query/*`, `src/db/search.rs`, `src/query/graph.rs` | `QueryRequest.sources` facet filter across all 12 filtered SQL statements + binds; validation (non-empty, trimmed, deduped, max 32) |
@@ -120,10 +120,9 @@ New default-off flags:
 ## 6. Configuration to measure next (NOT yet measured)
 
 Retrieval (bench pod):
-- enable `sources` filter: the harness `--sources-filter` sends `question.source_types` as
-  `QueryRequest.sources` (469/470 gold rows have gold source ∈ `source_types`; 39–45 % of
-  returned docs in the zero50 replay were of an allowed type). Declare `sources_filter: true`
-  in results/meta.
+- **no gold-label source filter.** `question.source_types` describes the expected documents, so
+  sending it as `QueryRequest.sources` leaks the answer key. `run.py` no longer has the flag;
+  `replay_retrieval.py --oracle-sources` keeps it as a declared diagnostic upper bound only.
 - `STRATA_LLM_RERANK_SCREEN_DOCS=2500–3000`, `SHORTLIST_DOCS=SCREEN_DOCS`,
   `ORIG_DENSE_DOCS=2200`, `HEAD_DOCS=200`, `LLM_SCREEN_DOCS=0` (or 3000 union — measured 26/50
   earlier), `SCREEN_DENSE_CHUNK=true`, `CE_MAX_CHUNKS=2`, `CE_RICH_FLOOR=true`,
@@ -153,8 +152,7 @@ scorer + judge controls; record `results/<date>-vN/full-500/` + `RESULTS.md`; th
   governs" restriction (9/16 full-recall-wrong rows hedge; 3 over-apply the newer rule);
   multi-gold completeness beyond the fact-quote pass; DB-backed integration test for the
   `sources` filter (unit tests assert SQL text and binds only).
-- `sources` is an opt-in request facet; whether to pass `question.source_types` in a
-  leaderboard-comparable run is an owner/benchmark-convention decision.
+- `sources` stays a product request facet for callers; no scored benchmark run may set it.
 
 ## 8. Reproduce
 
@@ -164,7 +162,7 @@ cd eval/enterpriserag && uv run pytest -q && uv run ruff check . && uv run based
 # preflight (compile + clippy) is GitHub-hosted on a lane/** push
 # same-draft answer ablation (needs a replay with draft_reply, e.g. a new run)
 uv run python replay_answer.py --snapshot runs/zero50_snapshot.jsonl --prompt v11 --draft-from runs/prev --verify supplement --out runs/new
-# retrieval replay with source filter and streaming log
+# retrieval replay with streaming log
 uv run python replay_retrieval.py --ids data/zero50.txt --llm-rerank --expand --research --graph \
-  --sources-filter --server-log podlog.txt --out runs/zero50_v13
+  --server-log podlog.txt --out runs/zero50_v13
 ```
