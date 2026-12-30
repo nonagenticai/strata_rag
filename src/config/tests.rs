@@ -787,6 +787,33 @@ fn ask_fact_quotes_defaults_off_and_parses() {
 }
 
 #[test]
+fn ask_tally_grounding_abstain_guard_default_off_and_parse() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.ask_tally);
+    assert!(!cfg.ask_grounding);
+    assert!(!cfg.ask_abstain_guard);
+    for key in [
+        "STRATA_ASK_TALLY",
+        "STRATA_ASK_GROUNDING",
+        "STRATA_ASK_ABSTAIN_GUARD",
+    ] {
+        let on = Config::from_map(&map(&[(key, "true")])).unwrap();
+        let off = Config::from_map(&map(&[(key, "false")])).unwrap();
+        let (on_value, off_value) = match key {
+            "STRATA_ASK_TALLY" => (on.ask_tally, off.ask_tally),
+            "STRATA_ASK_GROUNDING" => (on.ask_grounding, off.ask_grounding),
+            _ => (on.ask_abstain_guard, off.ask_abstain_guard),
+        };
+        assert!(on_value, "{key}=true");
+        assert!(!off_value, "{key}=false");
+        assert!(
+            Config::from_map(&map(&[(key, "maybe")])).is_err(),
+            "{key}=maybe must be rejected"
+        );
+    }
+}
+
+#[test]
 fn ask_agg_retrieval_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Off);

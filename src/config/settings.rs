@@ -243,6 +243,28 @@ pub struct Config {
     /// truncated, timed-out or `NONE` replies keep the draft. Off keeps the answer
     /// byte-identical.
     pub ask_fact_quotes: bool,
+    /// `STRATA_ASK_TALLY` (default false): the deterministic tally pass for counting,
+    /// superlative and enumeration questions (`crate::ask::is_tally_question`). One bounded chat
+    /// call returns JSON candidate items with a verbatim quote and `qualifies` flag; the code
+    /// validates every quote against the cited source's included text, drops near-misses, dedupes
+    /// the normalised item and computes the count or winner deterministically, replacing the
+    /// draft with the grounded verdict only when the tally is non-empty. Fail-soft: malformed,
+    /// truncated, timed-out or empty replies keep the draft. Off keeps the answer byte-identical.
+    pub ask_tally: bool,
+    /// `STRATA_ASK_GROUNDING` (default false): numeric and identifier claim grounding. Extracts
+    /// numbers/units/dates/versions/identifiers from the draft (`extract_claim_tokens`), flags
+    /// claims absent from the cited sources' included text (`unsupported_claims`), and makes one
+    /// bounded repair chat call that corrects or removes them while keeping citations; the repair
+    /// is applied only when non-empty, non-truncated, non-refusal, citing a source and still
+    /// answering. Fail-soft keeps the draft. Off keeps the answer byte-identical.
+    pub ask_grounding: bool,
+    /// `STRATA_ASK_ABSTAIN_GUARD` (default false): false-abstention rescue. When the draft says
+    /// the sources do not contain the answer but the cited sources match a question rare term or
+    /// an identifier variant (suffix/prefix/component, `_`/`-` variants), one bounded chat call
+    /// answers from the matched evidence lines; the rescue reply is kept only when non-empty,
+    /// non-truncated, non-refusal, non-abstention, citing a source and still answering. Fail-soft
+    /// keeps the original abstention. Off keeps the answer byte-identical.
+    pub ask_abstain_guard: bool,
     /// `STRATA_ASK_AGG_RETRIEVAL` (default `off`): the aggregation-coverage retrieval pass —
     /// `off` keeps retrieval, prompt and response byte-identical; `topics` runs up to 4 focused
     /// sub-query retrieval steps for an aggregation question (`is_aggregation_question`), merges
@@ -502,6 +524,9 @@ impl fmt::Debug for Config {
             .field("ask_verify", &self.ask_verify)
             .field("ask_checklist", &self.ask_checklist)
             .field("ask_fact_quotes", &self.ask_fact_quotes)
+            .field("ask_tally", &self.ask_tally)
+            .field("ask_grounding", &self.ask_grounding)
+            .field("ask_abstain_guard", &self.ask_abstain_guard)
             .field("ask_agg_retrieval", &self.ask_agg_retrieval)
             .field("ask_agg_max_documents", &self.ask_agg_max_documents)
             .field("ask_agg_step_top_k", &self.ask_agg_step_top_k)
@@ -707,6 +732,9 @@ impl Config {
             ask_checklist: crate::ask::AskChecklist::parse(get(env, "STRATA_ASK_CHECKLIST"))
                 .map_err(|e| config_err(format!("STRATA_ASK_CHECKLIST is invalid: {e}")))?,
             ask_fact_quotes: parse(env, "STRATA_ASK_FACT_QUOTES", "false")?,
+            ask_tally: parse(env, "STRATA_ASK_TALLY", "false")?,
+            ask_grounding: parse(env, "STRATA_ASK_GROUNDING", "false")?,
+            ask_abstain_guard: parse(env, "STRATA_ASK_ABSTAIN_GUARD", "false")?,
             ask_agg_retrieval: crate::ask::AskAggRetrieval::parse(get(
                 env,
                 "STRATA_ASK_AGG_RETRIEVAL",
