@@ -952,13 +952,6 @@ impl SourceMatchCandidate {
     }
 }
 
-fn source_excerpt(text: &str) -> String {
-    collapse_whitespace(text)
-        .chars()
-        .take(SOURCE_MATCH_EXCERPT_CHARS)
-        .collect()
-}
-
 /// First char index of `term` in `chars` (case-insensitive, word-boundary at alphanumeric ends of
 /// the term, same rule as [`contains_rare_term`]).
 fn find_term_char_index(chars: &[char], term: &str) -> Option<usize> {
@@ -2711,7 +2704,6 @@ fn is_kv_stopword(w: &str) -> bool {
             | "who"
             | "where"
             | "how"
-            | "there"
     )
 }
 
@@ -2793,8 +2785,8 @@ struct KeyValue {
 fn extract_key_values(line: &str) -> Vec<KeyValue> {
     let stripped = strip_citation_markers_for_span(line);
     let mut out = Vec::new();
-    for clause in stripped.split(|c| matches!(c, '.' | ',' | ';' | '\n')) {
-        let clause = clause.replace(':', " is ").replace('=', " is ");
+    for clause in stripped.split(['.', ',', ';', '\n']) {
+        let clause = clause.replace([':', '='], " is ");
         let tokens = merge_tokens(&clause);
         let Some(idx) = tokens.iter().position(|t| is_value_token(t)) else {
             continue;
@@ -3252,7 +3244,7 @@ fn is_refusal_like_reply(reply: &str) -> bool {
     if text.is_empty() {
         return true;
     }
-    if text.lines().all(|l| is_none_line(l)) {
+    if text.lines().all(is_none_line) {
         return true;
     }
     let lower = collapse_whitespace(text).to_lowercase();
