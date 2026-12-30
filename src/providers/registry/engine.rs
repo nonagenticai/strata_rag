@@ -213,6 +213,35 @@ fn spec_of(row: &ProviderRow) -> ProviderSpec {
     }
 }
 
+/// Equal in every field but `api_key`. Destructured, so a new field cannot be left out.
+fn same_settings(a: &ProviderSpec, b: &ProviderSpec) -> bool {
+    let ProviderSpec {
+        base_url,
+        dialect,
+        model,
+        model_id,
+        dims,
+        regions,
+        zdr,
+        timeout_ms,
+        concurrency,
+        api_key: _,
+        thinking,
+        temperature,
+    } = a;
+    *base_url == b.base_url
+        && *dialect == b.dialect
+        && *model == b.model
+        && *model_id == b.model_id
+        && *dims == b.dims
+        && *regions == b.regions
+        && *zdr == b.zdr
+        && *timeout_ms == b.timeout_ms
+        && *concurrency == b.concurrency
+        && *thinking == b.thinking
+        && *temperature == b.temperature
+}
+
 fn rejected(r: Rejection) -> StrataError {
     StrataError::ProviderRejected {
         code: r.code,
@@ -600,22 +629,32 @@ impl Registry {
         let cipher = self.cipher()?;
         let stored = rows::list(&self.pool, tenant).await?;
         let mut set: Vec<(Capability, ProviderSpec)> = Vec::new();
+        let mut unchanged: Vec<Capability> = Vec::new();
         for (cap, input) in [
             (Capability::Embed, body.embed),
             (Capability::Rerank, body.rerank),
             (Capability::Chat, body.chat),
         ] {
             let Some(input) = input else { continue };
+            // the policy and SSRF rules hold for an unchanged registration too
             let mut spec = self.checked_spec(cap, input).await?;
             if spec.api_key.is_none() {
                 spec.api_key = self.kept_key(tenant, cap, &spec, &stored)?;
             }
+            if self.is_stored(tenant, cap, &spec, &stored) {
+                unchanged.push(cap);
+            }
             set.push((cap, spec));
         }
-        // live probes, concurrently, each bounded by PROBE_TIMEOUT
+        // live probes of the new and changed registrations, concurrently, each bounded by
+        // PROBE_TIMEOUT; an unchanged one whose provider is down must not block the others
         let guard = self.guard();
-        futures_util::future::try_join_all(set.iter().map(|(cap, spec)| probe(*cap, spec, &guard)))
-            .await?;
+        futures_util::future::try_join_all(
+            set.iter()
+                .filter(|(cap, _)| !unchanged.contains(cap))
+                .map(|(cap, spec)| probe(*cap, spec, &guard)),
+        )
+        .await?;
 
         let sealed: Vec<(Capability, &ProviderSpec, Option<Sealed>)> = set
             .iter()
@@ -650,6 +689,7 @@ impl Registry {
             embed = set.iter().any(|(c, _)| *c == Capability::Embed),
             rerank = set.iter().any(|(c, _)| *c == Capability::Rerank),
             chat = set.iter().any(|(c, _)| *c == Capability::Chat),
+            ?unchanged,
             "tenant providers replaced"
         );
         self.view(tenant).await
@@ -669,6 +709,29 @@ impl Registry {
             Some(sealed) => self.open_key(tenant, cap, Some(sealed)),
             None => Ok(None),
         }
+    }
+
+    /// Whether `spec` (its kept key attached) is exactly `tenant`'s stored `cap` registration:
+    /// every setting and the key. A stored key that does not open counts as changed, so a PUT
+    /// with a new key can still repair the row.
+    fn is_stored(
+        &self,
+        tenant: Tenant,
+        cap: Capability,
+        spec: &ProviderSpec,
+        stored: &[ProviderRow],
+    ) -> bool {
+        let Some(row) = stored.iter().find(|r| r.capability == cap.as_str()) else {
+            return false;
+        };
+        let same_key = match (&spec.api_key, &row.sealed_key) {
+            (None, None) => true,
+            (Some(key), Some(sealed)) => self
+                .open_key(tenant, cap, Some(sealed))
+                .is_ok_and(|k| k.is_some_and(|k| k.expose() == key.expose())),
+            _ => false,
+        };
+        same_key && same_settings(spec, &spec_of(row))
     }
 
     /// A registration's input as a spec, under every registration rule: the shared validation,

@@ -1298,8 +1298,8 @@ pub async fn get_tenant_providers(
 }
 
 /// `PUT /api/tenant/providers`: replaces the tenant's provider set (a capability left out or `null`
-/// is removed). Validated against the deployment policy and probed live; 422 with a specific code
-/// otherwise. Answers the stored view.
+/// is removed). Validated against the deployment policy and, when new or changed, probed live; 422
+/// with a specific code otherwise. Answers the stored view.
 #[utoipa::path(
     put,
     path = "/api/tenant/providers",
@@ -1392,9 +1392,10 @@ pub async fn get_store_providers(
 }
 
 /// `PUT /api/stores/{id}/providers`: replaces the store's own registrations (left out or `null`
-/// = removed, inherited again). Same body, validation and live probe as `PUT
-/// /api/tenant/providers` minus `chat` (tenant-wide); an embed model other than the store's
-/// `embed_model` is 409 `embed_model_mismatch` unless the store is empty (it is then re-tagged).
+/// = removed, inherited again). Same body and validation as `PUT /api/tenant/providers` (minus
+/// `chat`, tenant-wide), with every registration probed live, changed or not; an embed model other
+/// than the store's `embed_model` is 409 `embed_model_mismatch` unless the store is empty (it is
+/// then re-tagged).
 #[utoipa::path(
     put,
     path = "/api/stores/{id}/providers",

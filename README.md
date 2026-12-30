@@ -217,6 +217,10 @@ existing stores 409 until they are re-embedded.
   `invalid_provider` (URL, model, numbers), `probe_failed` (a live call: one 1-text embed that must
   come back 1024-d and already normalised; one 2-document rerank with valid indices and scores in
   [0, 1]; ≤ 10 s; the message names the provider error class only, never the key or URL).
+- A registration identical to the stored one (every setting, and `api_key` omitted or the same key)
+  is kept without the live call, so a provider that is down or whose key expired does not block a
+  change to, or the removal of, another capability. All other rules, the SSRF guard included, still
+  apply to it.
 - Needs `STRATA_PROVIDER_KEY`; without it the PUT is `503 provider_key_unconfigured`.
 - `base_url` is parsed with `url::Url` (reqwest's parser) and accepted only in canonical form:
   no backslash, whitespace or control characters, no userinfo, query or fragment, and
@@ -285,10 +289,10 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
 - `GET /api/stores/{id}/providers`: `{store_id, embed_model, embed, rerank, chat}`, each capability with
   `source` (`store` | `ancestor` + `from_store` | `tenant` | `default` | `unconfigured`) and the
   settings as in the tenant view. Never a key.
-- `PUT /api/stores/{id}/providers` `{embed?, rerank?, chat?}`: the same body, validation, live
-  probe, SSRF guard and key rules as the tenant PUT (chat with its optional `thinking` /
-  `temperature`; any other field is `422 invalid_input`); a capability left
-  out is removed (inherited again). An `embed` whose model identity differs from the store's
+- `PUT /api/stores/{id}/providers` `{embed?, rerank?, chat?}`: the same body, validation, SSRF
+  guard and key rules as the tenant PUT, and a live probe of every registration, changed or not
+  (chat with its optional `thinking` / `temperature`; any other field is `422 invalid_input`); a
+  capability left out is removed (inherited again). An `embed` whose model identity differs from the store's
   `embed_model` is `409 embed_model_mismatch`, unless the store is empty (no documents, no child
   stores) and its ancestors already hold that model: the store is then re-tagged with the new
   model and its description embedded again by the new provider.
