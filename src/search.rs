@@ -2728,11 +2728,11 @@ fn question_rare_terms(question: &str) -> HashSet<String> {
         let first_upper = w.chars().next().is_some_and(|c| c.is_uppercase());
         let all_upper = w.chars().any(|c| c.is_alphabetic())
             && w.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-        if has_digit || has_ident {
-            rares.insert(wl);
-        } else if i > 0 && first_upper && !is_question_stopword(&wl) {
-            rares.insert(wl);
-        } else if all_upper && wl.chars().count() >= 2 {
+        if has_digit
+            || has_ident
+            || (i > 0 && first_upper && !is_question_stopword(&wl))
+            || (all_upper && wl.chars().count() >= 2)
+        {
             rares.insert(wl);
         }
     }

@@ -2579,7 +2579,7 @@ fn is_reaction_payload(rest: &str) -> bool {
         .split_whitespace()
         .next()
         .unwrap_or("")
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'));
+        .trim_end_matches(['.', ',', '!', '?']);
     first == "+1" || first == "-1"
 }
 
@@ -4285,16 +4285,12 @@ pub fn render_tally_answer(question: &str, items: &[TallyItem]) -> Option<String
                 "{display} (appears {winner_count} times) {}.",
                 format_tally_sources(&sources)
             );
-            let mut quotes = 0usize;
             for item in items
                 .iter()
                 .filter(|i| normalize_tally_item_key(&i.item) == winner_key)
+                .take(TALLY_MAX_EVIDENCE_QUOTES)
             {
-                if quotes >= TALLY_MAX_EVIDENCE_QUOTES {
-                    break;
-                }
                 out.push_str(&format!("\n- {} [{}]", item.quote, item.source));
-                quotes += 1;
             }
             Some(out)
         }
@@ -5273,13 +5269,12 @@ fn rescue_evidence_lines(
             if matched
                 .iter()
                 .any(|t| rescue_term_in_source(t.as_str(), &line_lower, &line_ids))
+                && seen.insert((source.number, line.to_string()))
             {
-                if seen.insert((source.number, line.to_string())) {
-                    out.push((source.number, line.to_string()));
-                    added_any = true;
-                    if out.len() >= ABSTAIN_RESCUE_MAX_LINES {
-                        return out;
-                    }
+                out.push((source.number, line.to_string()));
+                added_any = true;
+                if out.len() >= ABSTAIN_RESCUE_MAX_LINES {
+                    return out;
                 }
             }
         }

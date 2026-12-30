@@ -710,7 +710,7 @@ fn is_reaction_payload(rest: &str) -> bool {
         .split_whitespace()
         .next()
         .unwrap_or("")
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'));
+        .trim_end_matches(['.', ',', '!', '?']);
     first == "+1" || first == "-1"
 }
 
