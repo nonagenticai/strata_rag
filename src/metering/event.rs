@@ -80,6 +80,9 @@ pub struct ProviderMeta {
     /// The endpoint is self-hosted ([`is_local_endpoint`]); decides the funding a platform-funded
     /// call of a tenant-registered provider takes ([`Self::platform_funded`]).
     pub local: bool,
+    /// The endpoint meters the call itself (`meters_itself`): strata records no cost event,
+    /// a second one would count the same tokens twice.
+    pub metered_upstream: bool,
 }
 
 impl ProviderMeta {
@@ -90,6 +93,7 @@ impl ProviderMeta {
             model: model.to_string(),
             funding: Funding::TenantByo,
             local: is_local_endpoint(base_url),
+            metered_upstream: meters_itself(base_url),
         }
     }
 
@@ -122,6 +126,7 @@ impl ProviderMeta {
                 Funding::PlatformExternal
             },
             local,
+            metered_upstream: false,
         }
     }
 
@@ -132,6 +137,7 @@ impl ProviderMeta {
             model: model.to_string(),
             funding: Funding::LocalGpu,
             local: true,
+            metered_upstream: false,
         }
     }
 
@@ -142,6 +148,7 @@ impl ProviderMeta {
             model: model.to_string(),
             funding: Funding::LocalGpu,
             local: true,
+            metered_upstream: false,
         }
     }
 }
@@ -180,6 +187,23 @@ const PLATFORM_DOMAIN: &str = "nonagentic.ai";
 
 fn is_platform_domain(host: &str) -> bool {
     host == PLATFORM_DOMAIN || host.ends_with(&format!(".{PLATFORM_DOMAIN}"))
+}
+
+/// The inference-router behind the platform's API gateway. It bills every completion, from the
+/// provider's own usage, to the tenant of the licence token the call carries.
+const ROUTER_HOST: &str = "api.nonagentic.ai";
+const ROUTER_SEGMENT: &str = "inference-router";
+
+/// `true` for a tenant registration of the platform's inference-router
+/// (`https://api.nonagentic.ai/inference-router/...`), the one endpoint that records the call's
+/// tokens itself. The gateway's other services are not: it counts their requests, not their tokens.
+fn meters_itself(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.port().is_none()
+            && u.host_str() == Some(ROUTER_HOST)
+            && u.path_segments().and_then(|mut s| s.next()) == Some(ROUTER_SEGMENT)
+    })
 }
 
 /// `true` for an endpoint on our own hosts: a cluster-internal / private-network / `.local` name, a

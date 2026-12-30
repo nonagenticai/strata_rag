@@ -13,6 +13,7 @@ use crate::inference::{ChatLane, EmbedLane, InferenceHandle, LaneFault, Limits, 
 use crate::metering::ProviderMeta;
 use crate::providers::crypto::{KeyCipher, Sealed};
 use crate::providers::deployment::{Deployment, Mode};
+use crate::providers::ssrf::HostGuard;
 use crate::providers::{Capability, ProviderSpec, Rejection, validate};
 use crate::tenant::Tenant;
 use crate::vecmath::DIM;
@@ -103,11 +104,11 @@ fn meta(owner: Owner, spec: &ProviderSpec) -> ProviderMeta {
     }
 }
 
-/// `guarded`: a tenant registration under the SSRF guard (`crate::providers::ssrf::GuardedResolver`).
+/// `guard`: on for a tenant registration under the SSRF guard (`crate::providers::ssrf`).
 fn build_embed(
     spec: &ProviderSpec,
     limits: LaneLimits,
-    guarded: bool,
+    guard: &HostGuard,
     owner: Owner,
 ) -> Result<Arc<EmbedLane>> {
     let client = EmbedClient::with_guard(
@@ -115,7 +116,7 @@ fn build_embed(
         spec.api_key.clone(),
         &spec.model,
         spec.timeout_ms,
-        guarded,
+        guard,
     )?;
     Ok(Arc::new(
         EmbedLane::new(
@@ -131,20 +132,20 @@ fn build_embed(
     ))
 }
 
-fn build_rerank(spec: &ProviderSpec, guarded: bool, owner: Owner) -> Result<Arc<RerankLane>> {
+fn build_rerank(spec: &ProviderSpec, guard: &HostGuard, owner: Owner) -> Result<Arc<RerankLane>> {
     let client = RerankClient::with_guard(
         &spec.base_url,
         spec.api_key.clone(),
         &spec.model,
         spec.timeout_ms,
-        guarded,
+        guard,
     )?;
     Ok(Arc::new(
         RerankLane::new(Arc::new(client), spec.concurrency).with_meta(meta(owner, spec)),
     ))
 }
 
-pub(super) fn chat_client(spec: &ProviderSpec, guarded: bool) -> Result<ChatClient> {
+pub(super) fn chat_client(spec: &ProviderSpec, guard: &HostGuard) -> Result<ChatClient> {
     ChatClient::with_guard(
         &spec.base_url,
         spec.api_key.clone(),
@@ -154,20 +155,20 @@ pub(super) fn chat_client(spec: &ProviderSpec, guarded: bool) -> Result<ChatClie
             thinking: spec.thinking,
             temperature: spec.temperature,
         },
-        guarded,
+        guard,
     )
 }
 
 /// `routed`: the deployment default's `[default.chat] routed` (always `false` for a tenant lane).
 fn build_chat(
     spec: &ProviderSpec,
-    guarded: bool,
+    guard: &HostGuard,
     owner: Owner,
     routed: bool,
 ) -> Result<Arc<ChatLane>> {
     Ok(Arc::new(
         ChatLane::new(
-            Arc::new(chat_client(spec, guarded)?.with_routed(routed)),
+            Arc::new(chat_client(spec, guard)?.with_routed(routed)),
             spec.concurrency,
         )
         .with_meta(meta(owner, spec))
@@ -180,13 +181,13 @@ pub(super) fn build(
     cap: Capability,
     spec: &ProviderSpec,
     limits: LaneLimits,
-    guarded: bool,
+    guard: &HostGuard,
 ) -> Result<Lane> {
     Ok(match cap {
-        Capability::Embed => Lane::Embed(build_embed(spec, limits, guarded, Owner::Tenant)?),
-        Capability::Rerank => Lane::Rerank(build_rerank(spec, guarded, Owner::Tenant)?),
+        Capability::Embed => Lane::Embed(build_embed(spec, limits, guard, Owner::Tenant)?),
+        Capability::Rerank => Lane::Rerank(build_rerank(spec, guard, Owner::Tenant)?),
         // a tenant's own provider is never the inference-router lane
-        Capability::Chat => Lane::Chat(build_chat(spec, guarded, Owner::Tenant, false)?),
+        Capability::Chat => Lane::Chat(build_chat(spec, guard, Owner::Tenant, false)?),
     })
 }
 
@@ -234,17 +235,24 @@ pub(super) fn default_lanes(deployment: &Deployment, limits: LaneLimits) -> Resu
             .default_embed
             .as_ref()
             // operator-set defaults are exempt from the SSRF guard
-            .map(|s| build_embed(s, limits, false, Owner::Deployment))
+            .map(|s| build_embed(s, limits, &HostGuard::Off, Owner::Deployment))
             .transpose()?,
         deployment
             .default_rerank
             .as_ref()
-            .map(|s| build_rerank(s, false, Owner::Deployment))
+            .map(|s| build_rerank(s, &HostGuard::Off, Owner::Deployment))
             .transpose()?,
         deployment
             .default_chat
             .as_ref()
-            .map(|s| build_chat(s, false, Owner::Deployment, deployment.default_chat_routed))
+            .map(|s| {
+                build_chat(
+                    s,
+                    &HostGuard::Off,
+                    Owner::Deployment,
+                    deployment.default_chat_routed,
+                )
+            })
             .transpose()?,
     ))
 }
@@ -490,7 +498,7 @@ impl Registry {
             Scope::Tenant(_) => self.open_key(tenant, cap, row.sealed_key.as_ref())?,
             Scope::Store(id) => self.open_store_key(tenant, id, cap, row.sealed_key.as_ref())?,
         };
-        let lane = build(cap, &spec, self.limits, self.guarded())?;
+        let lane = build(cap, &spec, self.limits, &self.guard())?;
         let mut cache = lock(&self.cache);
         // a newer version cached by a concurrent request wins
         match cache.get(&(scope, cap)) {
@@ -511,6 +519,15 @@ impl Registry {
     /// Tenant registrations are under the SSRF guard unless the dev-only policy flag lifts it.
     fn guarded(&self) -> bool {
         !self.deployment.policy.allow_internal_provider_hosts
+    }
+
+    /// [`Self::guarded`] as the clients take it, with the policy's trusted hosts.
+    fn guard(&self) -> HostGuard {
+        if self.guarded() {
+            HostGuard::On(self.deployment.policy.trusted_provider_hosts.clone())
+        } else {
+            HostGuard::Off
+        }
     }
 
     fn cipher(&self) -> Result<&KeyCipher> {
@@ -596,11 +613,9 @@ impl Registry {
             set.push((cap, spec));
         }
         // live probes, concurrently, each bounded by PROBE_TIMEOUT
-        futures_util::future::try_join_all(
-            set.iter()
-                .map(|(cap, spec)| probe(*cap, spec, self.guarded())),
-        )
-        .await?;
+        let guard = self.guard();
+        futures_util::future::try_join_all(set.iter().map(|(cap, spec)| probe(*cap, spec, &guard)))
+            .await?;
 
         let sealed: Vec<(Capability, &ProviderSpec, Option<Sealed>)> = set
             .iter()
@@ -672,8 +687,8 @@ impl Registry {
                 message: format!("{cap}: timeout_ms must be at most {max_timeout}"),
             });
         }
-        if self.guarded() {
-            crate::providers::ssrf::check_registration(cap, &spec.base_url)
+        if let HostGuard::On(trusted) = self.guard() {
+            crate::providers::ssrf::check_registration(cap, &spec.base_url, &trusted)
                 .await
                 .map_err(rejected)?;
         }
@@ -739,8 +754,9 @@ impl Registry {
                 Err(e) => return Err(e),
             };
         }
+        let guard = self.guard();
         let started = std::time::Instant::now();
-        let outcome = match probe_outcome(cap, &spec, self.guarded()).await {
+        let outcome = match probe_outcome(cap, &spec, &guard).await {
             Ok(outcome) => outcome,
             Err(e) if Self::probe_internal(&e) => {
                 return Ok(Self::probe_unavailable(cap, &model, &e));
@@ -928,15 +944,13 @@ impl Registry {
             }
             set.push((cap, spec));
         }
-        futures_util::future::try_join_all(
-            set.iter()
-                .map(|(cap, spec)| probe(*cap, spec, self.guarded())),
-        )
-        .await?;
+        let guard = self.guard();
+        futures_util::future::try_join_all(set.iter().map(|(cap, spec)| probe(*cap, spec, &guard)))
+            .await?;
         let embed_lane = set
             .iter()
             .find(|(c, _)| *c == Capability::Embed)
-            .map(|(_, spec)| build_embed(spec, self.limits, self.guarded(), Owner::Tenant))
+            .map(|(_, spec)| build_embed(spec, self.limits, &self.guard(), Owner::Tenant))
             .transpose()?;
         let set: Vec<(Capability, ProviderSpec, Option<Sealed>)> = set
             .into_iter()

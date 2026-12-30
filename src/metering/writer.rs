@@ -201,6 +201,9 @@ impl Metering {
 
     /// Records the event for `usage` as the call returns; never waits, never fails the caller.
     pub fn emit(&self, attr: &Attribution, meta: &ProviderMeta, usage: Usage) {
+        if meta.metered_upstream {
+            return;
+        }
         self.enqueue(record(attr, meta, &usage));
     }
 

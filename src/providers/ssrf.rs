@@ -12,9 +12,18 @@
 //!   blocked address, so a host that re-resolves to an internal IP later (DNS rebinding) fails to
 //!   connect. Redirects stay disabled and no proxy is used.
 //!
+//! One exception, set by the operator: a host listed in `policy.trusted_provider_hosts`
+//! ([`TrustedHosts`]) may resolve to a private or CGNAT address, over https on the default port
+//! only. Both layers grant it by exact host name, never by address, so another name pointing at
+//! the same address stays refused; loopback, link-local, metadata and unspecified addresses stay
+//! refused for a trusted host too.
+//!
 //! Messages name the rule, never a resolved address or a resolver error (no network mapping).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+
+use serde::Deserialize;
 
 use super::{Capability, Rejection};
 
@@ -83,9 +92,117 @@ pub fn ip_blocked(ip: IpAddr) -> bool {
     }
 }
 
-/// `addrs` without the blocked ones (the connect-time filter).
-pub fn public_only(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    addrs.into_iter().filter(|a| !ip_blocked(a.ip())).collect()
+/// Cloud metadata services that live inside the ranges a trusted host may use.
+const METADATA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+const METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+
+/// True for an address a trusted host must never reach. On top of the public addresses it may use
+/// 10/8, 172.16/12, 192.168/16, 100.64/10 and fc00::/7; every other blocked range (loopback,
+/// link-local, unspecified, multicast, reserved, ...) and the metadata services stay blocked.
+fn trusted_ip_blocked(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let private = v4.is_private() || (a == 100 && (64..128).contains(&b));
+            v4 == METADATA_V4 || (v4_blocked(v4) && !private)
+        }
+        IpAddr::V6(v6) => {
+            let private = (v6.segments()[0] & 0xfe00) == 0xfc00;
+            v6 == METADATA_V6 || (v6_blocked(v6) && !private)
+        }
+    }
+}
+
+/// `policy.trusted_provider_hosts`: the hosts whose tenant registrations may resolve to a private
+/// or CGNAT address. Exact lowercase DNS names, checked when the config is read; empty by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct TrustedHosts(Arc<[String]>);
+
+impl TryFrom<Vec<String>> for TrustedHosts {
+    type Error = String;
+
+    fn try_from(hosts: Vec<String>) -> Result<Self, String> {
+        for (i, h) in hosts.iter().enumerate() {
+            if let Err(why) = trusted_name(h) {
+                // by position, not by value: a pasted URL could carry credentials
+                return Err(format!(
+                    "policy.trusted_provider_hosts: entry {} {why}; an entry is one exact \
+                     lowercase DNS name, e.g. \"api.example.com\"",
+                    i + 1
+                ));
+            }
+        }
+        Ok(TrustedHosts(hosts.into()))
+    }
+}
+
+/// Why `h` cannot be a trusted host name.
+fn trusted_name(h: &str) -> Result<(), &'static str> {
+    if h.is_empty() {
+        return Err("is empty");
+    }
+    if h.contains("://") {
+        return Err("has a scheme");
+    }
+    if h.contains('*') {
+        return Err("has a wildcard");
+    }
+    if h.contains('/') {
+        return Err("has a path");
+    }
+    if h.starts_with('[') || h.parse::<IpAddr>().is_ok() {
+        return Err("is an IP address");
+    }
+    if h.contains(':') {
+        return Err("has a port");
+    }
+    if h.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err("has uppercase letters");
+    }
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    if h.len() > 253 || !h.split('.').all(label_ok) {
+        return Err("is not a DNS name");
+    }
+    if internal_name(h) {
+        return Err("is an internal host name");
+    }
+    // the parser reqwest uses must read it back as this same name (no numeric IPv4 spelling)
+    match url::Host::parse(h) {
+        Ok(url::Host::Domain(d)) if d == h && !numeric_spelling(h) => Ok(()),
+        _ => Err("is not a DNS name"),
+    }
+}
+
+impl TrustedHosts {
+    /// The host of `base_url` when it is trusted: https, the default port, and a name equal to an
+    /// entry (no trailing dot, no subdomain).
+    fn host_of(&self, base_url: &str) -> Option<String> {
+        let url = parse_base_url(base_url).ok()?;
+        if url.scheme() != "https" || url.port().is_some() {
+            return None;
+        }
+        match url.host()? {
+            url::Host::Domain(d) => self.0.iter().find(|h| *h == d).cloned(),
+            _ => None,
+        }
+    }
+}
+
+/// How a provider client resolves its host.
+#[derive(Debug, Clone, Default)]
+pub enum HostGuard {
+    /// Operator-set providers, and tenants' under the dev-only `allow_internal_provider_hosts`.
+    #[default]
+    Off,
+    /// Tenant registrations: [`GuardedResolver`] with these trusted hosts.
+    On(TrustedHosts),
 }
 
 fn reject(cap: Capability, why: &str) -> Rejection {
@@ -165,6 +282,21 @@ pub fn parse_base_url(raw: &str) -> Result<url::Url, UrlError> {
     Ok(url)
 }
 
+/// Decimal / hex / short IPv4 spellings some resolvers accept ("2130706433").
+fn numeric_spelling(d: &str) -> bool {
+    d.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || d.split('.').any(|label| {
+            label
+                .strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+}
+
+/// A lowercase name that only resolves inside our networks: single label or internal suffix.
+fn internal_name(d: &str) -> bool {
+    !d.contains('.') || d.ends_with(".localhost") || BLOCKED_SUFFIXES.iter().any(|s| d.ends_with(s))
+}
+
 /// The static checks (no DNS) on the host reqwest will connect to: https, a parsed IP in no blocked
 /// range, or a domain that is not internal-looking (suffixes, single label, numeric spellings).
 /// Returns that host.
@@ -186,21 +318,10 @@ pub fn check_static(cap: Capability, base_url: &str) -> Result<url::Host<String>
         url::Host::Ipv4(_) | url::Host::Ipv6(_) => Ok(host),
         url::Host::Domain(d) => {
             let d = d.trim_end_matches('.').to_ascii_lowercase();
-            // decimal / hex / short IPv4 spellings some resolvers accept ("2130706433")
-            if d.chars().all(|c| c.is_ascii_digit() || c == '.')
-                || d.split('.').any(|label| {
-                    label.strip_prefix("0x").is_some_and(|hex| {
-                        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
-                    })
-                })
-            {
+            if numeric_spelling(&d) {
                 return Err(reject(cap, "host must be a DNS name or a dotted public IP"));
             }
-            if d == "localhost"
-                || d.ends_with(".localhost")
-                || BLOCKED_SUFFIXES.iter().any(|s| d.ends_with(s))
-                || !d.contains('.')
-            {
+            if internal_name(&d) {
                 return Err(reject(cap, "is an internal host name"));
             }
             Ok(host)
@@ -209,8 +330,13 @@ pub fn check_static(cap: Capability, base_url: &str) -> Result<url::Host<String>
 }
 
 /// The PUT-time check: [`check_static`], then every address the (same) host resolves to must be
-/// public. A host that does not resolve is refused too (it could not be probed anyway).
-pub async fn check_registration(cap: Capability, base_url: &str) -> Result<(), Rejection> {
+/// public (for a trusted host: public, private or CGNAT). A host that does not resolve is refused
+/// too (it could not be probed anyway).
+pub async fn check_registration(
+    cap: Capability,
+    base_url: &str,
+    trusted: &TrustedHosts,
+) -> Result<(), Rejection> {
     let url::Host::Domain(host) = check_static(cap, base_url)? else {
         return Ok(());
     };
@@ -223,19 +349,51 @@ pub async fn check_registration(cap: Capability, base_url: &str) -> Result<(), R
         Ok(Ok(a)) => a.collect(),
         _ => return Err(reject(cap, "host does not resolve")),
     };
+    check_addrs(cap, &addrs, trusted.host_of(base_url).is_some())
+}
+
+/// The address half of [`check_registration`]: one refused address refuses the host.
+fn check_addrs(cap: Capability, addrs: &[SocketAddr], trusted: bool) -> Result<(), Rejection> {
     if addrs.is_empty() {
         return Err(reject(cap, "host does not resolve"));
     }
-    if addrs.iter().any(|a| ip_blocked(a.ip())) {
+    let blocked = if trusted {
+        trusted_ip_blocked
+    } else {
+        ip_blocked
+    };
+    if addrs.iter().any(|a| blocked(a.ip())) {
         return Err(reject(cap, "resolves to a non-public address"));
     }
     Ok(())
 }
 
 /// reqwest resolver for tenant clients: the system resolver, minus every blocked address. All
-/// blocked (or nothing resolved) is a connect error with a fixed message.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GuardedResolver;
+/// blocked (or nothing resolved) is a connect error with a fixed message. Built per client, so the
+/// trusted-host exception holds for that client's own `base_url` host and no other name.
+#[derive(Debug, Default, Clone)]
+pub struct GuardedResolver {
+    /// The client's host, when it is trusted.
+    trusted: Option<String>,
+}
+
+impl GuardedResolver {
+    pub fn for_url(base_url: &str, trusted: &TrustedHosts) -> Self {
+        GuardedResolver {
+            trusted: trusted.host_of(base_url),
+        }
+    }
+
+    /// The addresses of `addrs` a connection to `host` may use.
+    fn admit(&self, host: &str, addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+        let blocked = if self.trusted.as_deref() == Some(host) {
+            trusted_ip_blocked
+        } else {
+            ip_blocked
+        };
+        addrs.into_iter().filter(|a| !blocked(a.ip())).collect()
+    }
+}
 
 #[derive(Debug)]
 struct NotAllowed;
@@ -251,11 +409,12 @@ impl std::error::Error for NotAllowed {}
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
+        let guard = self.clone();
         Box::pin(async move {
             let addrs = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|_| Box::new(NotAllowed) as Box<dyn std::error::Error + Send + Sync>)?;
-            let ok = public_only(addrs);
+            let ok = guard.admit(&host, addrs);
             if ok.is_empty() {
                 return Err(Box::new(NotAllowed) as Box<dyn std::error::Error + Send + Sync>);
             }
@@ -267,6 +426,11 @@ impl reqwest::dns::Resolve for GuardedResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The connect-time filter of a client with no trusted host.
+    fn public_only(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+        GuardedResolver::default().admit("api.example.com", addrs)
+    }
 
     #[test]
     fn blocked_ranges() {
@@ -505,7 +669,7 @@ mod tests {
     async fn the_guarded_resolver_refuses_a_name_that_resolves_only_internally() {
         use reqwest::dns::Resolve;
         let name: reqwest::dns::Name = "localhost".parse().unwrap();
-        let err = match GuardedResolver.resolve(name).await {
+        let err = match GuardedResolver::default().resolve(name).await {
             Ok(addrs) => panic!("resolved to {:?}", addrs.collect::<Vec<_>>()),
             Err(e) => e.to_string(),
         };
@@ -517,13 +681,185 @@ mod tests {
         // a public IP literal needs no DNS; a name that resolves only to blocked addresses is
         // refused (the resolution filter itself is `public_only`, tested above)
         assert!(
-            check_registration(Capability::Rerank, "https://1.1.1.1/v2")
-                .await
-                .is_ok()
-        );
-        let r = check_registration(Capability::Rerank, "https://localhost/v2")
+            check_registration(
+                Capability::Rerank,
+                "https://1.1.1.1/v2",
+                &TrustedHosts::default()
+            )
             .await
-            .unwrap_err();
+            .is_ok()
+        );
+        let r = check_registration(
+            Capability::Rerank,
+            "https://localhost/v2",
+            &TrustedHosts::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(r.code, HOST_NOT_ALLOWED);
+    }
+
+    const GATEWAY: &str = "https://api.nonagentic.ai/inference-router/v1";
+
+    fn trusted(hosts: &[&str]) -> Result<TrustedHosts, String> {
+        TrustedHosts::try_from(hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>())
+    }
+
+    fn gateway() -> TrustedHosts {
+        trusted(&["api.nonagentic.ai"]).unwrap()
+    }
+
+    fn sock(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 443)
+    }
+
+    /// The registration check with `ips` as the DNS answer.
+    fn register(url: &str, hosts: &TrustedHosts, ips: &[&str]) -> Result<(), &'static str> {
+        let c = Capability::Chat;
+        check_static(c, url).map_err(|r| r.code)?;
+        let addrs: Vec<SocketAddr> = ips.iter().map(|ip| sock(ip)).collect();
+        check_addrs(c, &addrs, hosts.host_of(url).is_some()).map_err(|r| r.code)
+    }
+
+    /// What the client built for `url` may connect to when `name` resolves to `ips`.
+    fn connect(url: &str, hosts: &TrustedHosts, name: &str, ips: &[&str]) -> usize {
+        GuardedResolver::for_url(url, hosts)
+            .admit(name, ips.iter().map(|ip| sock(ip)))
+            .len()
+    }
+
+    #[test]
+    fn a_trusted_host_may_resolve_to_a_private_or_cgnat_address() {
+        for ip in [
+            "100.64.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.1",
+            "fd12:3456::1",
+            "::ffff:10.0.0.1",
+            "1.1.1.1",
+        ] {
+            assert_eq!(register(GATEWAY, &gateway(), &[ip]), Ok(()), "{ip}");
+            assert_eq!(
+                connect(GATEWAY, &gateway(), "api.nonagentic.ai", &[ip]),
+                1,
+                "{ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trusted_host_never_reaches_loopback_link_local_or_metadata() {
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "fe80::1",
+            "fd00:ec2::254",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert_eq!(
+                register(GATEWAY, &gateway(), &[ip]),
+                Err(HOST_NOT_ALLOWED),
+                "{ip}"
+            );
+            // one bad address among good ones refuses the registration
+            assert_eq!(
+                register(GATEWAY, &gateway(), &["100.64.0.1", ip]),
+                Err(HOST_NOT_ALLOWED),
+                "{ip}"
+            );
+            assert_eq!(
+                connect(GATEWAY, &gateway(), "api.nonagentic.ai", &[ip]),
+                0,
+                "{ip}"
+            );
+        }
+        assert!(trusted_ip_blocked(IpAddr::V4(METADATA_V4)));
+    }
+
+    #[test]
+    fn lookalikes_of_a_trusted_host_stay_refused() {
+        for url in [
+            "https://api.nonagentic.ai.evil.com/v1",
+            "https://xapi.nonagentic.ai/v1",
+            "https://x.api.nonagentic.ai/v1",
+            "https://nonagentic.ai/v1",
+            "https://api.nonagentic.ai./v1",
+            "https://api.nonagentic.ai:8443/v1",
+            "https://API.nonagentic.ai/v1",
+            "https://u:p@api.nonagentic.ai/v1",
+            "http://api.nonagentic.ai/v1",
+            // same address, another name
+            "https://rebind.example.com/v1",
+        ] {
+            assert_eq!(
+                register(url, &gateway(), &["100.64.0.1"]),
+                Err(HOST_NOT_ALLOWED),
+                "{url}"
+            );
+            let name = url::Url::parse(url).unwrap();
+            let name = name.host_str().unwrap();
+            assert_eq!(connect(url, &gateway(), name, &["100.64.0.1"]), 0, "{url}");
+        }
+    }
+
+    /// The exception is by name: the trusted client's resolver grants it to no other name.
+    #[test]
+    fn a_trusted_client_grants_no_other_name() {
+        for name in ["rebind.example.com", "api.nonagentic.ai."] {
+            assert_eq!(connect(GATEWAY, &gateway(), name, &["100.64.0.1"]), 0);
+        }
+    }
+
+    #[test]
+    fn no_trusted_host_is_the_default() {
+        let none = TrustedHosts::default();
+        assert_eq!(
+            register(GATEWAY, &none, &["100.64.0.1"]),
+            Err(HOST_NOT_ALLOWED)
+        );
+        assert_eq!(
+            connect(GATEWAY, &none, "api.nonagentic.ai", &["100.64.0.1"]),
+            0
+        );
+        assert_eq!(register(GATEWAY, &none, &["1.1.1.1"]), Ok(()));
+    }
+
+    #[test]
+    fn a_trusted_entry_is_one_exact_dns_name() {
+        for (entry, why) in [
+            ("", "is empty"),
+            ("https://api.example.com", "has a scheme"),
+            ("api.example.com:443", "has a port"),
+            ("api.example.com/v1", "has a path"),
+            ("*.example.com", "has a wildcard"),
+            ("API.example.com", "has uppercase letters"),
+            ("10.0.0.1", "is an IP address"),
+            ("::1", "is an IP address"),
+            ("[::1]", "is an IP address"),
+            ("2130706433.1", "is not a DNS name"),
+            ("0x7f.0x1", "is not a DNS name"),
+            ("api.example.com.", "is not a DNS name"),
+            (" api.example.com", "is not a DNS name"),
+            ("b\u{fc}cher.example", "is not a DNS name"),
+            ("gateway", "is an internal host name"),
+            ("localhost", "is an internal host name"),
+            ("api.localhost", "is an internal host name"),
+            ("provider.example.internal", "is an internal host name"),
+            ("printer.local", "is an internal host name"),
+            ("db.example.svc.cluster.local", "is an internal host name"),
+        ] {
+            let e = trusted(&["api.example.com", entry]).unwrap_err();
+            assert!(e.contains("policy.trusted_provider_hosts"), "{e}");
+            assert!(e.contains(&format!("entry 2 {why}")), "{entry:?}: {e}");
+        }
+        assert!(trusted(&["api.nonagentic.ai", "xn--bcher-kva.example"]).is_ok());
     }
 }

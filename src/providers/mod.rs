@@ -298,6 +298,7 @@ mod tests {
         Policy {
             allowed_dialects: vec!["openai".into(), "cohere".into()],
             allow_internal_provider_hosts: false,
+            trusted_provider_hosts: Default::default(),
         }
     }
 
@@ -447,6 +448,7 @@ mod tests {
         let only_openai = Policy {
             allowed_dialects: vec!["openai".into()],
             allow_internal_provider_hosts: false,
+            trusted_provider_hosts: Default::default(),
         };
         assert_eq!(
             code(Capability::Rerank, &rerank_spec(), eu, &only_openai),
