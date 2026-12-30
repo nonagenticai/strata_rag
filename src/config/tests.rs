@@ -776,6 +776,17 @@ fn ask_checklist_defaults_off_and_parses() {
 }
 
 #[test]
+fn ask_fact_quotes_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.ask_fact_quotes);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_FACT_QUOTES", "true")])).unwrap();
+    assert!(cfg.ask_fact_quotes);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_FACT_QUOTES", "false")])).unwrap();
+    assert!(!cfg.ask_fact_quotes);
+    assert!(Config::from_map(&map(&[("STRATA_ASK_FACT_QUOTES", "maybe")])).is_err());
+}
+
+#[test]
 fn ask_agg_retrieval_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Off);
@@ -863,7 +874,7 @@ fn ask_source_match_and_max_documents_default_off_and_parse() {
     for bad in [
         map(&[("STRATA_ASK_SOURCE_MATCH", "maybe")]),
         map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "0")]),
-        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "201")]),
+        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "51")]),
         map(&[("STRATA_ASK_MAX_DOCUMENTS", "51")]),
     ] {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");

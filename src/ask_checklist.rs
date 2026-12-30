@@ -29,10 +29,13 @@ pub struct Evidence {
 /// `merge_supplement` writes).
 pub const CHECKLIST_HEADER: &str = "Additional details from the sources:";
 
-/// Most sentences kept per `(source, subpart)` pair.
-const EVIDENCE_PER_SOURCE_SUBPART: usize = 3;
+/// Most sentences kept per source (across all its subparts).
+const EVIDENCE_PER_SOURCE: usize = 2;
 /// Most evidence sentences kept for one answer.
-const EVIDENCE_MAX: usize = 24;
+const EVIDENCE_MAX: usize = 6;
+/// Minimum share of a subpart's content terms a sentence must match when it has no rare term.
+const EVIDENCE_CONTENT_SHARE_DEN: usize = 5;
+const EVIDENCE_CONTENT_SHARE_NUM: usize = 3;
 
 /// Sentence length bounds (characters, after trimming) for evidence candidates.
 const SENTENCE_MIN_CHARS: usize = 40;
@@ -639,9 +642,78 @@ fn is_abbreviation_dot(text: &str, dot_pos: usize) -> bool {
     word.chars().count() == 1 && word.chars().next().is_some_and(|c| c.is_uppercase())
 }
 
+fn is_slack_emoji_only(s: &str) -> bool {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    !tokens.is_empty()
+        && tokens.iter().all(|t| {
+            t.len() >= 3
+                && t.starts_with(':')
+                && t.ends_with(':')
+                && t[1..t.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        })
+}
+
+fn starts_with_clock(s: &str) -> bool {
+    let t = s.trim_start_matches('[').trim_start();
+    let chars: Vec<char> = t.chars().take(5).collect();
+    chars.len() == 5
+        && chars[0].is_ascii_digit()
+        && chars[1].is_ascii_digit()
+        && chars[2] == ':'
+        && chars[3].is_ascii_digit()
+        && chars[4].is_ascii_digit()
+}
+
+/// Chat/system noise rather than source prose: horizontal rules (`---`), table fragments,
+/// emoji-only or Slack-emoji-code lines, timestamp-led lines, and chat speaker reactions
+/// (`mike: +1 ...`).
+fn is_chat_noise(sentence: &str) -> bool {
+    let s = sentence.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let rule_chars = s
+        .chars()
+        .filter(|c| matches!(c, '-' | '*' | '_' | '='))
+        .count();
+    if rule_chars >= 3
+        && s.chars()
+            .all(|c| matches!(c, '-' | '*' | '_' | '=') || c.is_whitespace())
+    {
+        return true;
+    }
+    if s.matches('|').count() >= 2 || s.starts_with('|') || s.ends_with('|') {
+        return true;
+    }
+    if !s.chars().any(|c| c.is_alphanumeric()) || is_slack_emoji_only(s) {
+        return true;
+    }
+    if starts_with_clock(s) {
+        return true;
+    }
+    if let Some((speaker, rest)) = s.split_once(':') {
+        let speaker = speaker.trim();
+        let rest = rest.trim();
+        let handle_like = !speaker.is_empty()
+            && speaker.len() <= 32
+            && speaker.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
+            });
+        if handle_like && (rest.starts_with('+') || rest.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_checklist_noise(sentence: &str) -> bool {
     let s = sentence.trim();
     if s.ends_with('✓') || s.ends_with('✔') {
+        return true;
+    }
+    if is_chat_noise(s) {
         return true;
     }
     let s = s.trim_start_matches(['-', '*', '•', ' ']);
@@ -730,9 +802,10 @@ fn content_terms(text: &str) -> Vec<Term> {
 /// Pick the source sentences that answer the question's subparts. For every `(source, subpart)`
 /// each candidate sentence is scored by the distinct content terms of the subpart it shares:
 /// rare terms ×3, other content terms ×1, and terms also in the source title ×2. A sentence is
-/// eligible only with ≥2 distinct content terms or ≥1 rare term. The top 3 per
-/// `(source, subpart)` are kept, deduplicated by `(source number, sentence)` and capped at 24,
-/// in deterministic source/subpart/rank order.
+/// eligible only with ≥1 rare/numeric term or with ≥60% of the subpart's content terms; chat or
+/// markdown noise is excluded. At most [`EVIDENCE_PER_SOURCE`] sentences per source and
+/// [`EVIDENCE_MAX`] in total are kept, deduplicated by `(source number, sentence)` and ordered
+/// deterministically by source, subpart and score.
 pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> Vec<Evidence> {
     let mut out: Vec<Evidence> = Vec::new();
     let mut seen: HashSet<(usize, String)> = HashSet::new();
@@ -752,8 +825,9 @@ pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> V
             .map(|s| canonical_tokens(s).into_iter().collect())
             .collect();
         let mut chosen_in_source: HashSet<usize> = HashSet::new();
+        let mut taken_in_source = 0usize;
         for terms in &subpart_terms {
-            if out.len() >= EVIDENCE_MAX {
+            if out.len() >= EVIDENCE_MAX || taken_in_source >= EVIDENCE_PER_SOURCE {
                 break;
             }
             if terms.is_empty() {
@@ -781,15 +855,16 @@ pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> V
                         score += weight;
                     }
                 }
-                if !(matched_content >= 2 || (matched_rare >= 1 && matched_content >= 1)) {
+                let share_ok = matched_content * EVIDENCE_CONTENT_SHARE_DEN
+                    >= terms.len() * EVIDENCE_CONTENT_SHARE_NUM;
+                if !(matched_rare >= 1 || share_ok) {
                     continue;
                 }
                 scored.push((score, idx));
             }
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            let mut taken = 0usize;
             for &(_, idx) in &scored {
-                if taken >= EVIDENCE_PER_SOURCE_SUBPART || out.len() >= EVIDENCE_MAX {
+                if taken_in_source >= EVIDENCE_PER_SOURCE || out.len() >= EVIDENCE_MAX {
                     break;
                 }
                 if chosen_in_source.contains(&idx) {
@@ -804,7 +879,7 @@ pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> V
                     number: source.number,
                     sentence,
                 });
-                taken += 1;
+                taken_in_source += 1;
             }
         }
     }
@@ -812,9 +887,10 @@ pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> V
 }
 
 /// Keep the evidence sentences the draft does not already cover. A sentence is covered when
-/// every salient token of the sentence appears among the draft's canonical tokens (or the draft
-/// contains the sentence verbatim); ticked/checkbox lines and sentences with no salient token
-/// (nothing exact to check) are dropped.
+/// every salient token of the sentence appears among the draft's canonical tokens, when the
+/// draft contains the sentence verbatim, or when at least 80% of the sentence's content terms
+/// already appear in the draft (semantic paraphrase coverage); ticked/checkbox and chat-noise
+/// lines and sentences with no salient token (nothing exact to check) are dropped.
 pub fn uncovered_evidence(draft: &str, evidence: &[Evidence]) -> Vec<Evidence> {
     let draft_tokens: HashSet<String> = canonical_tokens(draft).into_iter().collect();
     let mut out = Vec::new();
@@ -833,6 +909,19 @@ pub fn uncovered_evidence(draft: &str, evidence: &[Evidence]) -> Vec<Evidence> {
         }
         if salient.iter().all(|t| draft_tokens.contains(t)) {
             continue;
+        }
+        let content: Vec<String> = canonical_tokens(sentence)
+            .into_iter()
+            .filter(|t| {
+                !is_stopword(t)
+                    && !(t.chars().count() == 1 && !t.chars().all(|c| c.is_ascii_digit()))
+            })
+            .collect();
+        if !content.is_empty() {
+            let covered = content.iter().filter(|t| draft_tokens.contains(*t)).count();
+            if covered * 5 >= content.len() * 4 {
+                continue;
+            }
         }
         if !seen.insert(sentence.to_string()) {
             continue;
@@ -1239,8 +1328,8 @@ The backoff policy starts at 250 ms and doubles after each failure in the retry 
 
     #[test]
     fn evidence_sentences_requires_overlap_dedupes_and_caps() {
-        // One source, two subparts: each gets up to 3 top sentences; eligibility requires
-        // >= 2 content terms (or a rare term), so a sentence matching only one plain word is out.
+        // One source, two subparts: each source yields at most 2 sentences; eligibility requires
+        // >= 1 rare/numeric term or >= 60% of the subpart's content terms.
         let text = "The scheduler timeout is 45 seconds for the queue. \
 The scheduler retry limit is 3 attempts per job. \
 The scheduler timeout also applies to the 30-second background sweep. \
@@ -1256,9 +1345,8 @@ Nothing here matches the subpart at all and it is just filler text.";
         ];
         let ev = evidence_sentences(&sources, &subparts);
         assert!(!ev.is_empty(), "{ev:?}");
-        assert!(ev.len() <= 6, "{ev:?}");
+        assert!(ev.len() <= EVIDENCE_PER_SOURCE, "{ev:?}");
         assert!(ev.iter().any(|e| e.sentence.contains("45 seconds")));
-        assert!(ev.iter().any(|e| e.sentence.contains("retry limit is 3")));
         assert!(ev.iter().any(|e| e.sentence.contains("30-second")));
         assert!(!ev.iter().any(|e| e.sentence.contains("metrics endpoint")));
         assert!(!ev.iter().any(|e| e.sentence.contains("Nothing here")));
@@ -1267,9 +1355,9 @@ Nothing here matches the subpart at all and it is just filler text.";
         for e in &ev {
             assert!(seen.insert(e.sentence.clone()), "duplicate {}", e.sentence);
         }
-        // No source/subpart pair yields more than 3 sentences.
+        // At most 2 sentences per source even with two subparts.
         let one_subpart = evidence_sentences(&sources, &subparts[..1]);
-        assert_eq!(one_subpart.len(), 3, "{one_subpart:?}");
+        assert_eq!(one_subpart.len(), 2, "{one_subpart:?}");
         assert!(
             one_subpart[0].sentence.contains("45 seconds"),
             "{one_subpart:?}"
@@ -1278,12 +1366,8 @@ Nothing here matches the subpart at all and it is just filler text.";
             one_subpart[1].sentence.contains("30-second"),
             "{one_subpart:?}"
         );
-        assert!(
-            one_subpart[2].sentence.contains("90 seconds"),
-            "{one_subpart:?}"
-        );
 
-        // Cap at 24 across 30 distinct sources.
+        // Cap at 6 across 30 distinct sources.
         let many: Vec<ChecklistSource> = (1..=30)
             .map(|n| {
                 source(
@@ -1296,9 +1380,66 @@ Nothing here matches the subpart at all and it is just filler text.";
             })
             .collect();
         let ev = evidence_sentences(&many, &["What is the service quota?".to_string()]);
-        assert_eq!(ev.len(), 24, "{ev:?}");
+        assert_eq!(ev.len(), EVIDENCE_MAX, "{ev:?}");
         assert_eq!(ev[0].number, 1);
-        assert_eq!(ev[23].number, 24);
+        assert_eq!(ev[EVIDENCE_MAX - 1].number, EVIDENCE_MAX);
+    }
+
+    #[test]
+    fn evidence_sentences_requires_a_rare_term_or_sixty_percent_share() {
+        // Subpart terms: alpha, beta, gamma, delta, 42 (rare). A sentence matching only one
+        // plain content term (20%) is ineligible; one matching three plain terms (60%) is
+        // eligible; a sentence matching only the rare numeric term is eligible.
+        let text = "The alpha process runs every morning before the team review. \
+The alpha and beta stages happen before the gamma check. \
+The alpha limit is 42 requests for every tenant.";
+        let sources = vec![source(1, None, text)];
+        let subparts = vec!["alpha beta gamma delta 42".to_string()];
+        let ev = evidence_sentences(&sources, &subparts);
+        assert!(
+            !ev.iter().any(|e| e.sentence.contains("runs every morning")),
+            "one plain term is 33% and has no rare term: {ev:?}"
+        );
+        assert!(
+            ev.iter().any(|e| e.sentence.contains("42 requests")),
+            "numeric term qualifies: {ev:?}"
+        );
+        assert!(ev.len() <= EVIDENCE_PER_SOURCE, "per-source cap: {ev:?}");
+    }
+
+    #[test]
+    fn evidence_sentences_skips_chat_and_markdown_noise() {
+        let text = "---\n\
+mike: +1 to pushing full SSO to v1 for the storage quota rollout.\n\
+:hourglass_flowing_sand:\n\
+[09:30] The storage quota is 45 GiB per workspace for every production tenant.\n\
+| quota | 45 GiB | workspace |\n\
+The storage quota is 45 GiB per workspace for every production tenant.\n";
+        let sources = vec![source(1, None, text)];
+        let ev = evidence_sentences(&sources, &["storage quota".to_string()]);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(ev[0].sentence.contains("45 GiB"), "{ev:?}");
+        assert!(!ev[0].sentence.contains("mike"), "{ev:?}");
+        assert!(!ev[0].sentence.contains("hourglass"), "{ev:?}");
+    }
+
+    #[test]
+    fn uncovered_evidence_skips_semantically_covered_sentences() {
+        let evidence = vec![Evidence {
+            number: 1,
+            sentence: "The export timeout is 45 seconds for the shared staging workspace and the \
+shared staging workspace logs are kept for 30 days in the export bucket."
+                .to_string(),
+        }];
+        // The draft covers >= 80% of the sentence's content terms (the 30-day value is the only
+        // salient gap): already covered semantically, not re-appended.
+        let draft = "The export timeout is 45 seconds for the shared staging workspace and the \
+logs are kept in the export bucket.";
+        assert!(uncovered_evidence(draft, &evidence).is_empty());
+        // Fewer terms covered: the sentence is still appended.
+        let draft = "The export timeout is 45 seconds.";
+        let out = uncovered_evidence(draft, &evidence);
+        assert_eq!(out.len(), 1, "{out:?}");
     }
 
     #[test]
@@ -1334,7 +1475,7 @@ is purged after 180 days in the primary region.",
         assert!(!fired);
         assert_eq!(out, uncited);
         // Aggregation questions use every source (both sources' uncovered days appear).
-        let agg = "What is the retention window for all plans?";
+        let agg = "How many days is the retention window?";
         let draft_agg = "The retention window is 30 days [1].";
         let (out, fired) = apply_checklist_quotes(agg, draft_agg, &sources);
         assert!(fired, "{out}");

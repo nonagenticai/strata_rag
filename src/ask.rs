@@ -508,7 +508,7 @@ fn apply_rerank_scores(mut results: Vec<QueryResult>, scores: &[f32]) -> Vec<Que
 // (STRATA_ASK_MAX_DOCUMENTS) ---
 
 pub const SOURCE_MATCH_DEFAULT_DOCS: usize = 20;
-pub const SOURCE_MATCH_MAX_DOCS: usize = 200;
+pub const SOURCE_MATCH_MAX_DOCS: usize = 50;
 pub const ASK_MAX_DOCUMENTS_MAX: usize = 50;
 
 /// `STRATA_ASK_SOURCE_MATCH` (default `off`): the answer-stage source-match commitment.
@@ -517,7 +517,7 @@ pub const ASK_MAX_DOCUMENTS_MAX: usize = 50;
 ///   extra chat call, no document reordering or capping from this flag).
 /// - `rank` adds a deterministic match line to the label of each of the top
 ///   `STRATA_ASK_SOURCE_MATCH_DOCS` sources (`source_match_line`), then makes one bounded chat
-///   call (`SOURCE_MATCH_PROMPT`, max_tokens 120, timeout 60 s) asking which sources match the
+///   call (`SOURCE_MATCH_PROMPT`, max_tokens 200, timeout 60 s) asking which sources match the
 ///   question. Matched sources move to the front of the prompt (stable; every source remains and
 ///   is renumbered `[1..]` in prompt order, so citations stay valid). Fail-soft: an error,
 ///   timeout or invalid JSON keeps the original order.
@@ -559,12 +559,13 @@ impl AskSourceMatch {
 }
 
 /// The source-match chat contract: input is the question and a compact numbered list of the top
-/// `STRATA_ASK_SOURCE_MATCH_DOCS` sources (`[k] source · title · first 160 chars of its best
-/// chunk`); output is strict JSON `{"match":[k,...],"reason":"..."}` (empty `match` when no
-/// source matches). Mirrors `SOURCE_MATCH_PROMPT` in `eval/enterpriserag/prompts.py`.
+/// `STRATA_ASK_SOURCE_MATCH_DOCS` sources (`[k] source · title · deterministic match line ·
+/// question-term-centered excerpt of its best chunk`); output is strict JSON
+/// `{"match":[k,...],"reason":"..."}` (empty `match` when no source matches). Mirrors
+/// `SOURCE_MATCH_PROMPT` in `eval/enterpriserag/prompts.py`.
 const SOURCE_MATCH_PROMPT: &str = "You are given a question and a numbered list of candidate sources. Each source line has the form [k] source · title · excerpt. Identify which source numbers describe the same entity, period, product and figures the question names, and pick none if no source matches. Output strict JSON only, in exactly this form: {\"match\":[k,...],\"reason\":\"...\"} where match lists the matching source numbers from the list (an empty list when none match) and reason is one short sentence. Do not output any other text.";
 
-const SOURCE_MATCH_MAX_TOKENS: u32 = 120;
+const SOURCE_MATCH_MAX_TOKENS: u32 = 200;
 const SOURCE_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const SOURCE_MATCH_EXCERPT_CHARS: usize = 160;
 
@@ -958,10 +959,69 @@ fn source_excerpt(text: &str) -> String {
         .collect()
 }
 
+/// First char index of `term` in `chars` (case-insensitive, word-boundary at alphanumeric ends of
+/// the term, same rule as [`contains_rare_term`]).
+fn find_term_char_index(chars: &[char], term: &str) -> Option<usize> {
+    let term_chars: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+    if term_chars.is_empty() || term_chars.len() > chars.len() {
+        return None;
+    }
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let is_boundary = |c: char| c.is_alphanumeric() || c == '_';
+    let first_bound = term.chars().next().is_some_and(is_boundary);
+    let last_bound = term.chars().last().is_some_and(is_boundary);
+    for start in 0..=(lower.len() - term_chars.len()) {
+        if lower[start..start + term_chars.len()] != term_chars[..] {
+            continue;
+        }
+        let before_ok = !first_bound || start == 0 || !is_boundary(lower[start - 1]);
+        let end = start + term_chars.len();
+        let after_ok = !last_bound || end >= lower.len() || !is_boundary(lower[end]);
+        if before_ok && after_ok {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// A bounded excerpt of `text` (whitespace collapsed, at most [`SOURCE_MATCH_EXCERPT_CHARS`]
+/// chars) centred on the first occurrence of a rare question term; falls back to the leading
+/// chars when the question has no rare term in the text.
+fn question_centered_excerpt(text: &str, terms: &QuestionTerms) -> String {
+    let flat = collapse_whitespace(text);
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= SOURCE_MATCH_EXCERPT_CHARS {
+        return flat;
+    }
+    let hit = terms
+        .terms
+        .iter()
+        .filter_map(|term| find_term_char_index(&chars, term))
+        .min();
+    let Some(pos) = hit else {
+        return chars.into_iter().take(SOURCE_MATCH_EXCERPT_CHARS).collect();
+    };
+    let max = SOURCE_MATCH_EXCERPT_CHARS;
+    let mut start = pos.saturating_sub(max / 3);
+    if start + max > chars.len() {
+        start = chars.len().saturating_sub(max);
+    }
+    let end = (start + max).min(chars.len());
+    chars[start..end].iter().collect()
+}
+
 /// The compact top-`top_n` source list for the source-match chat call: `[k] source · title ·
-/// first 160 chars of its best (best-ranked) chunk`, keyed by the original selector/CE document
-/// order.
-fn source_match_candidates(results: &[QueryResult], top_n: usize) -> Vec<SourceMatchCandidate> {
+/// deterministic match line (when the question has terms or phrases) · question-term-centered
+/// excerpt (at most 160 chars) of its best (best-ranked) chunk`, keyed by the original
+/// selector/CE document order.
+fn source_match_candidates(
+    terms: &QuestionTerms,
+    results: &[QueryResult],
+    top_n: usize,
+) -> Vec<SourceMatchCandidate> {
     let mut out = Vec::new();
     for (n, idx) in group_documents(results).iter().take(top_n).enumerate() {
         let first = &results[idx[0]];
@@ -972,6 +1032,13 @@ fn source_match_candidates(results: &[QueryResult], top_n: usize) -> Vec<SourceM
             .min()
             .map(|i| &results[i])
             .unwrap_or(first);
+        let mut combined = String::new();
+        for &i in idx {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&results[i].text);
+        }
         let mut parts: Vec<String> = Vec::new();
         let source = first.source.trim();
         if !source.is_empty() {
@@ -985,7 +1052,11 @@ fn source_match_candidates(results: &[QueryResult], top_n: usize) -> Vec<SourceM
         {
             parts.push(title.to_string());
         }
-        let excerpt = source_excerpt(&best.text);
+        let match_line = source_match_line(terms, first.title.as_deref(), &combined);
+        if !match_line.is_empty() {
+            parts.push(match_line);
+        }
+        let excerpt = question_centered_excerpt(&best.text, terms);
         if !excerpt.is_empty() {
             parts.push(excerpt);
         }
@@ -1457,7 +1528,7 @@ async fn apply_source_match_and_limit_with_timeout(
     if mode != AskSourceMatch::Off {
         let terms = question_terms(question);
         match_lines = match_lines_for_results(&terms, &results, source_match_docs);
-        let candidates = source_match_candidates(&results, source_match_docs);
+        let candidates = source_match_candidates(&terms, &results, source_match_docs);
         let matched = match_sources_with_timeout(inf, question, &candidates, timeout).await;
         let matched_numbers = matched.clone().unwrap_or_default();
         if let Some(indices) = matched.as_deref()
@@ -1470,7 +1541,13 @@ async fn apply_source_match_and_limit_with_timeout(
             matched: matched_numbers,
         });
     }
-    results = cap_documents_for_question(&results, question, max_documents);
+    // `select` caps only when the source-match model named at least one matching source; when it
+    // matched none (empty list or failed/invalid reply) every source is kept.
+    let select_caps =
+        mode != AskSourceMatch::Select || info.as_ref().is_some_and(|i| !i.matched.is_empty());
+    if select_caps {
+        results = cap_documents_for_question(&results, question, max_documents);
+    }
     (results, match_lines, info)
 }
 
@@ -2044,13 +2121,20 @@ fn question_clause_count(question: &str) -> usize {
         .count()
 }
 
-/// True when the question asks for several items spread across the sources: a count or
-/// superlative over all sources ("how many", "which ... the most"), an explicit enumeration
-/// ("list every", "across all", "all"/"every"/"each"), a complete procedure ("complete SOP",
-/// "end-to-end process", "procedure", "workflow"), "which <plural noun>", or a multi-part
-/// question (two or more interrogative-led question clauses: "what caused X and what exception
-/// did we apply"). Gates the `STRATA_ASK_VERIFY=aggregate` checklist pass: a single-fact
-/// question keeps the draft.
+/// True when the question asks for several items spread across the sources. The rule fires on:
+/// - a count or superlative ("how many", "how much", "the most/fewest/least", "highest/largest/
+///   greatest number");
+/// - an explicit enumeration phrase ("list all/every/the", "name all/every", "across all",
+///   "enumerate all/every");
+/// - a complete-procedure phrase ("the complete ...", "complete SOP/procedure/list",
+///   "end-to-end process", "procedure for");
+/// - a multi-part question (two or more interrogative-led question clauses: "what caused X and
+///   what exception did we apply").
+///
+/// Bare `all`/`each`/`every` words ("the all-hands", "each entry"), generic `which <plural>`
+/// ("which items") and bare `complete`/`procedure`/`workflow` words are deliberately NOT cues:
+/// they produced 19 weak-only false positives in the dev120 audit. Gates the
+/// `STRATA_ASK_VERIFY=aggregate` checklist pass: a single-fact question keeps the draft.
 pub fn is_aggregation_question(question: &str) -> bool {
     let lower = question.to_lowercase();
     let words: Vec<&str> = lower
@@ -2058,7 +2142,6 @@ pub fn is_aggregation_question(question: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
-    let has_word = |w: &str| words.contains(&w);
     if has_pair("how", "many")
         || has_pair("how", "much")
         || has_pair("the", "most")
@@ -2073,33 +2156,19 @@ pub fn is_aggregation_question(question: &str) -> bool {
         || has_pair("name", "all")
         || has_pair("name", "every")
         || has_pair("across", "all")
+        || has_pair("enumerate", "all")
+        || has_pair("enumerate", "every")
     {
         return true;
     }
-    if ["all", "every", "each", "everything", "enumerate"]
-        .iter()
-        .any(|w| has_word(w))
+    // Complete-procedure phrases (phrase patterns, not bare words).
+    if lower.contains("the complete ")
+        || lower.contains("complete sop")
+        || lower.contains("complete procedure")
+        || lower.contains("complete list")
+        || lower.contains("end-to-end process")
+        || lower.contains("procedure for")
     {
-        return true;
-    }
-    if lower.contains("end-to-end")
-        || ["complete", "procedure", "workflow"]
-            .iter()
-            .any(|w| has_word(w))
-    {
-        return true;
-    }
-    // "which <plural noun>" asks for the set of matching items ("which customers", "which teams").
-    if words.windows(2).any(|w| {
-        w[0] == "which"
-            && w[1].len() > 3
-            && w[1].ends_with('s')
-            && !w[1].ends_with("ss")
-            && !matches!(
-                w[1],
-                "status" | "process" | "access" | "address" | "analysis" | "basis"
-            )
-    }) {
         return true;
     }
     question_clause_count(question) >= 2
@@ -2387,13 +2456,10 @@ pub async fn refine_span_answer(
     }
 }
 
-/// True when `line` is a bullet line (`- ...`, `* ...`, `• ...`).
+/// True when `line` is a bullet line (`- ...`, `* ...`, `• ...` or an exact `-`). A markdown
+/// horizontal rule (`---`, `--`) or a negative number (`-5`) is not a bullet line.
 fn is_bullet_line(line: &str) -> bool {
-    line.starts_with("- ")
-        || line.starts_with("* ")
-        || line.starts_with("• ")
-        || line.starts_with('-')
-        || line.starts_with('•')
+    line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ") || line.trim() == "-"
 }
 
 /// True when a bullet line is a ticked check item (`… ✓` / `… ✔`) rather than a fact: the
@@ -2402,13 +2468,465 @@ fn is_ticked_bullet(line: &str) -> bool {
     line.trim_end().ends_with('✓') || line.trim_end().ends_with('✔')
 }
 
+/// Hardening caps for the verify/merge passes (`merge_supplement`, `merge_aggregate`): at most 6
+/// appended lines, each at most 240 chars, at most 1500 chars added in total; a raw line longer
+/// than 400 chars is rejected outright.
+const MERGE_MAX_LINES: usize = 6;
+const MERGE_MAX_LINE_CHARS: usize = 240;
+const MERGE_REJECT_LINE_CHARS: usize = 400;
+const MERGE_MAX_ADDED_CHARS: usize = 1500;
+
+fn strip_bullet_marker(line: &str) -> &str {
+    for marker in ["- ", "* ", "• "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return rest.trim_start();
+        }
+    }
+    line
+}
+
+fn starts_with_numbering(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    if b.first() == Some(&b'(') {
+        i = 1;
+    }
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start || i >= b.len() || !matches!(b[i], b'.' | b')') {
+        return false;
+    }
+    let after = &s[i + 1..];
+    after.chars().next().is_none_or(|c| c.is_whitespace())
+}
+
+fn starts_with_timestamp(s: &str) -> bool {
+    let t = s.trim_start_matches('[').trim_start();
+    let chars: Vec<char> = t.chars().take(5).collect();
+    chars.len() == 5
+        && chars[0].is_ascii_digit()
+        && chars[1].is_ascii_digit()
+        && chars[2] == ':'
+        && chars[3].is_ascii_digit()
+        && chars[4].is_ascii_digit()
+}
+
+fn is_slack_emoji_only(s: &str) -> bool {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    !tokens.is_empty()
+        && tokens.iter().all(|t| {
+            t.len() >= 3
+                && t.starts_with(':')
+                && t.ends_with(':')
+                && t[1..t.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        })
+}
+
+/// True when `line` is a markdown/table/numbering/chat-noise artifact rather than a fact: a
+/// horizontal rule (`---`, `***`), a table fragment, a numbered-list artifact (`1. ...`,
+/// `(2) ...`), an emoji-only or Slack-emoji-code line, a timestamp-led line, or a chat speaker
+/// reaction (`mike: +1 ...`).
+fn is_noise_line(line: &str) -> bool {
+    let s = line.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let rule_chars = s
+        .chars()
+        .filter(|c| matches!(c, '-' | '*' | '_' | '='))
+        .count();
+    if rule_chars >= 3
+        && s.chars()
+            .all(|c| matches!(c, '-' | '*' | '_' | '=') || c.is_whitespace())
+    {
+        return true;
+    }
+    if s.matches('|').count() >= 2 || s.starts_with('|') || s.ends_with('|') {
+        return true;
+    }
+    if starts_with_numbering(s) {
+        return true;
+    }
+    if !s.chars().any(|c| c.is_alphanumeric()) || is_slack_emoji_only(s) {
+        return true;
+    }
+    if starts_with_timestamp(s) {
+        return true;
+    }
+    if let Some((speaker, rest)) = s.split_once(':') {
+        let speaker = speaker.trim();
+        let rest = rest.trim();
+        let handle_like = !speaker.is_empty()
+            && speaker.len() <= 32
+            && speaker.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
+            });
+        if handle_like && (rest.starts_with('+') || rest.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The trailing `[n]` / `[n, m]` citation suffix of `line` (a trailing period included), if any.
+fn trailing_citation_suffix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_end();
+    let body = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if !body.ends_with(']') {
+        return None;
+    }
+    let open = body.rfind('[')?;
+    let inner = &body[open + 1..body.len() - 1];
+    let numeric = !inner.is_empty()
+        && inner.split(',').all(|part| {
+            let part = part.trim();
+            !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+        });
+    numeric.then_some(&trimmed[open..])
+}
+
+/// Truncate `line` to at most `max` chars, keeping a trailing `[n]` citation when it fits.
+fn truncate_merge_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let citation = trailing_citation_suffix(line);
+    let body_limit = match citation {
+        Some(marker) => max.saturating_sub(marker.chars().count() + 1),
+        None => max,
+    };
+    let body: String = line
+        .chars()
+        .take(body_limit)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
+    match citation {
+        Some(marker) if !body.is_empty() => format!("{body} {marker}"),
+        _ => body,
+    }
+}
+
+/// Sanitize one merge candidate line: drop blank lines, lines over
+/// [`MERGE_REJECT_LINE_CHARS`], empty bullet markers and noise artifacts; truncate lines longer
+/// than [`MERGE_MAX_LINE_CHARS`]. Keeps the original bullet marker (or prose text) otherwise.
+fn sanitize_merge_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > MERGE_REJECT_LINE_CHARS {
+        return None;
+    }
+    let body = strip_bullet_marker(trimmed).trim();
+    if body.is_empty() || is_noise_line(body) || is_noise_line(trimmed) {
+        return None;
+    }
+    let text = truncate_merge_line(trimmed, MERGE_MAX_LINE_CHARS);
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
+fn is_kv_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "the"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "of"
+            | "to"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "and"
+            | "or"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "has"
+            | "have"
+            | "had"
+            | "set"
+            | "equals"
+            | "equal"
+            | "using"
+            | "per"
+            | "over"
+            | "under"
+            | "about"
+            | "into"
+            | "than"
+            | "then"
+            | "there"
+            | "their"
+            | "they"
+            | "we"
+            | "you"
+            | "can"
+            | "should"
+            | "must"
+            | "will"
+            | "would"
+            | "may"
+            | "might"
+            | "also"
+            | "not"
+            | "no"
+            | "only"
+            | "all"
+            | "each"
+            | "every"
+            | "more"
+            | "most"
+            | "one"
+            | "two"
+            | "other"
+            | "another"
+            | "such"
+            | "so"
+            | "if"
+            | "when"
+            | "which"
+            | "what"
+            | "who"
+            | "where"
+            | "how"
+            | "there"
+    )
+}
+
+/// Tokenize a merge line for key/value and near-duplicate comparison (lowercased, commas between
+/// digits removed, punctuation dropped except identifier punctuation).
+fn merge_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == ','
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        if c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '$' | '%' | '/') {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            let tok = cur
+                .trim_matches(|c: char| matches!(c, '.' | '-' | '/' | '$' | '%'))
+                .to_lowercase();
+            cur.clear();
+            if !tok.is_empty() {
+                out.push(tok);
+            }
+        }
+    }
+    let tok = cur
+        .trim_matches(|c: char| matches!(c, '.' | '-' | '/' | '$' | '%'))
+        .to_lowercase();
+    if !tok.is_empty() {
+        out.push(tok);
+    }
+    out
+}
+
+fn normalize_kv_value(token: &str) -> String {
+    let mut v = token
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | ')' | '('))
+        .trim_start_matches('$')
+        .trim_end_matches('%')
+        .to_lowercase();
+    let core = v
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .to_string();
+    if core != v && !core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        v = core;
+    }
+    if v.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && v.matches('.').count() == 1
+        && let Some((int_part, frac)) = v.split_once('.')
+    {
+        let frac = frac.trim_end_matches('0');
+        v = if frac.is_empty() {
+            int_part.to_string()
+        } else {
+            format!("{int_part}.{frac}")
+        };
+    }
+    v
+}
+
+fn is_value_token(token: &str) -> bool {
+    token.chars().any(|c| c.is_ascii_digit())
+        || (token.contains('_') && token.chars().any(|c| c.is_alphabetic()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyValue {
+    key: String,
+    value: String,
+}
+
+/// Extract `<key> <copula/colon> <numeric-or-identifier value>` pairs from a line. Used to reject
+/// a verify bullet that states a different value for a key the draft already states.
+fn extract_key_values(line: &str) -> Vec<KeyValue> {
+    let stripped = strip_citation_markers_for_span(line);
+    let mut out = Vec::new();
+    for clause in stripped.split(|c| matches!(c, '.' | ',' | ';' | '\n')) {
+        let clause = clause.replace(':', " is ").replace('=', " is ");
+        let tokens = merge_tokens(&clause);
+        let Some(idx) = tokens.iter().position(|t| is_value_token(t)) else {
+            continue;
+        };
+        let value = normalize_kv_value(&tokens[idx]);
+        if value.is_empty() {
+            continue;
+        }
+        let key_tokens: Vec<String> = tokens[..idx]
+            .iter()
+            .filter(|t| !is_kv_stopword(t) && t.chars().count() >= 2)
+            .cloned()
+            .collect();
+        if key_tokens.is_empty() {
+            continue;
+        }
+        let start = key_tokens.len().saturating_sub(3);
+        out.push(KeyValue {
+            key: key_tokens[start..].join(" "),
+            value,
+        });
+    }
+    out
+}
+
+/// True when `line` states a different numeric/identifier value for a key the draft already
+/// states (`The limit is 10 MiB` vs `The limit is 50 MiB`).
+fn conflicts_with_draft(line: &str, draft_kvs: &[KeyValue]) -> bool {
+    extract_key_values(line).into_iter().any(|b| {
+        draft_kvs
+            .iter()
+            .any(|d| d.key == b.key && d.value != b.value)
+    })
+}
+
+fn near_identical_key(text: &str) -> Vec<String> {
+    let stripped = strip_citation_markers_for_span(text);
+    let body = strip_bullet_marker(stripped.trim());
+    merge_tokens(body)
+}
+
+fn near_identical(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let shared = a.iter().filter(|w| b.contains(w)).count();
+    let mut union = a.to_vec();
+    for w in b {
+        if !union.contains(w) {
+            union.push(w.clone());
+        }
+    }
+    if shared >= 4 && shared * 5 >= union.len() * 4 {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short.len() >= 2 && short.iter().all(|w| long.contains(w))
+}
+
+fn normalized_line_key(text: &str) -> String {
+    let stripped = strip_citation_markers_for_span(text);
+    collapse_whitespace(strip_bullet_marker(stripped.trim())).to_lowercase()
+}
+
+/// Filter and cap merge candidate lines: sanitize each line, dedupe near-identical bullets (and
+/// lines already in the draft), reject a line stating a conflicting value for a draft key when
+/// `check_draft_conflict`, and enforce [`MERGE_MAX_LINES`], [`MERGE_MAX_LINE_CHARS`] and
+/// [`MERGE_MAX_ADDED_CHARS`].
+fn collect_merge_lines(lines: &[&str], draft: &str, check_draft_conflict: bool) -> Vec<String> {
+    let draft_kvs: Vec<KeyValue> = if check_draft_conflict {
+        draft.lines().flat_map(extract_key_values).collect()
+    } else {
+        Vec::new()
+    };
+    let draft_keys: Vec<Vec<String>> = draft
+        .lines()
+        .map(near_identical_key)
+        .filter(|k| !k.is_empty())
+        .collect();
+    let draft_flat = normalized_line_key(draft);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    let mut added_chars = 0usize;
+    for raw in lines {
+        if out.len() >= MERGE_MAX_LINES {
+            break;
+        }
+        let Some(line) = sanitize_merge_line(raw) else {
+            continue;
+        };
+        let key = near_identical_key(&line);
+        if key.is_empty() {
+            continue;
+        }
+        let flat = normalized_line_key(&line);
+        if flat.chars().count() >= 12 && draft_flat.contains(flat.as_str()) {
+            continue;
+        }
+        if draft_keys.iter().any(|k| near_identical(k, &key)) {
+            continue;
+        }
+        if seen.iter().any(|k| near_identical(k, &key)) {
+            continue;
+        }
+        if check_draft_conflict && conflicts_with_draft(&line, &draft_kvs) {
+            continue;
+        }
+        let cost = line.chars().count() + 1;
+        if added_chars + cost > MERGE_MAX_ADDED_CHARS {
+            break;
+        }
+        added_chars += cost;
+        seen.push(key);
+        out.push(line);
+    }
+    out
+}
+
 /// Merge a supplement reply into the draft answer: keep the draft verbatim and append only the
 /// bullet lines of the reply (so any preamble, checklist or reasoning the model emitted is
 /// dropped); a prose-only reply is appended whole. Ticked checklist bullets (`… ✓` / `… ✔`) are
 /// dropped, and when the reply had bullet lines but every one was ticked nothing is appended.
 /// An empty or `NONE`-only reply returns the draft unchanged; a `NONE` first line does not
 /// discard bullets or prose that follow it (`NONE\n- fact [1]` appends the fact, mirroring
-/// `merge_aggregate`), and `NONE` lines are skipped. Mirrors `merge_supplement` in
+/// `merge_aggregate`), and `NONE` lines are skipped. Hardened by [`collect_merge_lines`]: at
+/// most [`MERGE_MAX_LINES`] appended lines each at most [`MERGE_MAX_LINE_CHARS`] chars and at
+/// most [`MERGE_MAX_ADDED_CHARS`] added chars; lines over [`MERGE_REJECT_LINE_CHARS`], markdown
+/// rules/tables/numbering/chat noise, near-duplicate bullets and bullets stating a different
+/// value for a key the draft states are rejected. Mirrors `merge_supplement` in
 /// `eval/enterpriserag/replay_answer.py`.
 pub fn merge_supplement(draft: &str, reply: &str) -> String {
     let text = reply.trim();
@@ -2434,18 +2952,15 @@ pub fn merge_supplement(draft: &str, reply: &str) -> String {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !is_none_line(line))
         .collect();
-    let body = if bullets.is_empty() {
-        prose.join("\n")
-    } else {
-        bullets.join("\n")
-    };
-    if body.trim().is_empty() {
+    let raw: Vec<&str> = if bullets.is_empty() { prose } else { bullets };
+    let kept = collect_merge_lines(&raw, draft, true);
+    if kept.is_empty() {
         return draft.to_string();
     }
     format!(
         "{}\n\nAdditional details from the sources:\n{}",
         draft.trim_end(),
-        body.trim()
+        kept.join("\n")
     )
 }
 
@@ -2473,7 +2988,7 @@ fn classify_aggregate_line(line: &str) -> AggregateLine {
         return AggregateLine::Other;
     }
     let mut s = trimmed.trim_start_matches('#').trim_start();
-    for marker in ["- ", "* ", "• ", "-", "•"] {
+    for marker in ["- ", "* ", "• "] {
         if let Some(rest) = s.strip_prefix(marker) {
             s = rest.trim_start();
             break;
@@ -2535,6 +3050,8 @@ fn is_none_line(line: &str) -> bool {
 /// A `NONE` line leaves the draft unchanged unless the reply also carries bullets or a special
 /// line (`NONE\nAggregate: …` is a correction). An empty reply or a `NONE`-only reply returns the
 /// draft unchanged; a prose-only reply with neither bullets nor special lines is appended whole.
+/// Bullets and prose go through [`collect_merge_lines`] (caps, noise, dedupe, conflicting-value
+/// rejection); an explicit `Aggregate:` correction is exempt from the conflict rule.
 /// Mirrors `merge_aggregate` in `eval/enterpriserag/replay_answer.py`.
 pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     let text = reply.trim();
@@ -2575,9 +3092,13 @@ pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     // 1. A correction replaces the draft: the corrected sentence first, then the items.
     if let Some(agg) = aggregate {
         let mut out = agg;
-        if !bullets.is_empty() {
+        let bullet_refs: Vec<&str> = bullets.iter().map(String::as_str).collect();
+        // The corrected reply replaces the draft, so its items are not checked against the
+        // draft's old values.
+        let kept = collect_merge_lines(&bullet_refs, draft, false);
+        if !kept.is_empty() {
             out.push_str("\n\n");
-            out.push_str(&bullets.join("\n"));
+            out.push_str(&kept.join("\n"));
         }
         if let Some(un) = unavailable {
             out.push_str("\n\n");
@@ -2588,18 +3109,25 @@ pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     // 2. An unavailability note leads the answer; the draft follows.
     if let Some(un) = unavailable {
         let mut out = format!("{un}\n\n{}", draft.trim_end());
-        if !bullets.is_empty() {
+        let bullet_refs: Vec<&str> = bullets.iter().map(String::as_str).collect();
+        let kept = collect_merge_lines(&bullet_refs, draft, true);
+        if !kept.is_empty() {
             out.push_str("\n\nAdditional items from the sources:\n");
-            out.push_str(&bullets.join("\n"));
+            out.push_str(&kept.join("\n"));
         }
         return out;
     }
     // 3. Bullets only: append them to the draft.
     if !bullets.is_empty() {
+        let bullet_refs: Vec<&str> = bullets.iter().map(String::as_str).collect();
+        let kept = collect_merge_lines(&bullet_refs, draft, true);
+        if kept.is_empty() {
+            return draft.to_string();
+        }
         return format!(
             "{}\n\nAdditional items from the sources:\n{}",
             draft.trim_end(),
-            bullets.join("\n")
+            kept.join("\n")
         );
     }
     // 4. A bulleted checklist whose every line was ticked: nothing to add.
@@ -2611,7 +3139,12 @@ pub fn merge_aggregate(draft: &str, reply: &str) -> String {
         return draft.to_string();
     }
     // 6. A prose-only reply is appended whole (same rule as merge_supplement).
-    format!("{}\n\n{}", draft.trim_end(), prose.join("\n"))
+    let prose_refs: Vec<&str> = prose.iter().map(String::as_str).collect();
+    let kept = collect_merge_lines(&prose_refs, draft, true);
+    if kept.is_empty() {
+        return draft.to_string();
+    }
+    format!("{}\n\n{}", draft.trim_end(), kept.join("\n"))
 }
 
 /// The `[n]` / `[n, m]` citation numbers in `text`, in first-mention order — the same marker
@@ -2710,6 +3243,37 @@ async fn verify_chat(
             None
         }
     }
+}
+
+/// True when a verify reply is a `NONE` sentinel or a refusal rather than a rewritten answer.
+/// The additive rewrite replaces the draft, so a refusal must never replace it.
+fn is_refusal_like_reply(reply: &str) -> bool {
+    let text = reply.trim();
+    if text.is_empty() {
+        return true;
+    }
+    if text.lines().all(|l| is_none_line(l)) {
+        return true;
+    }
+    let lower = collapse_whitespace(text).to_lowercase();
+    const REFUSAL_PREFIXES: &[&str] = &[
+        "i'm sorry",
+        "i am sorry",
+        "sorry",
+        "i apologize",
+        "apologies",
+        "i cannot",
+        "i can't",
+        "i am unable",
+        "i'm unable",
+        "i am not able",
+        "i don't know",
+        "i do not know",
+        "as an ai",
+        "unable to answer",
+        "cannot answer",
+    ];
+    REFUSAL_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 /// Aggregation checklist (`STRATA_ASK_VERIFY=aggregate`): one bounded chat call over the same
@@ -2887,6 +3451,13 @@ pub(crate) async fn refine_additive_answer_with_timeout(
     else {
         return raw_answer.to_string();
     };
+    // A `NONE` or refusal reply must not replace the draft.
+    if is_refusal_like_reply(&reply) {
+        tracing::warn!(
+            "additive verification reply was NONE or a refusal; keeping the draft answer"
+        );
+        return raw_answer.to_string();
+    }
     let text = preserve_draft_citations(&body, &reply);
     match span {
         Some(span) => format!("{text}\nShort answer: {span}"),
@@ -3010,6 +3581,272 @@ pub(crate) async fn refine_checklist_answer_with_timeout(
     if merged == body {
         return (raw_answer.to_string(), false);
     }
+    let out = match span {
+        Some(span) => format!("{merged}\nShort answer: {span}"),
+        None => merged,
+    };
+    (out, true)
+}
+
+/// `STRATA_ASK_FACT_QUOTES` (default false): the validated fact-quote completeness pass. One
+/// bounded chat call asks for up to 8 missing facts tied to the question's subparts as JSON
+/// `{"subpart", "source", "quote", "attribute"}`; the code validates every quote as a
+/// whitespace-normalised verbatim substring of the cited source, requires a value/rare term not
+/// already in the draft, dedupes, and appends deterministic `- <quote> [n]` bullets. The prompt
+/// is synthetic (not mirrored by the Python eval prompts).
+const FACT_QUOTES_PROMPT: &str = "You are given a question, its numbered subparts, a draft answer and numbered sources. Find facts that answer the question's subparts and are missing from the draft. Each fact must be supported by a sentence quoted verbatim from exactly one numbered source. Output strict JSON only, in exactly this form: {\"facts\":[{\"subpart\":1,\"source\":2,\"quote\":\"verbatim sentence from source 2\",\"attribute\":\"field the question asks for\"}]} where subpart is the 1-based subpart number the fact answers, source is the 1-based source number the quote comes from, quote is an exact sentence from that source, and attribute names the field asked for. Output at most 8 facts. If no fact is missing, output {\"facts\":[]}. Do not output any other text.";
+
+const FACT_QUOTES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+const FACT_QUOTES_MAX: usize = 8;
+const FACT_QUOTES_MAX_ADDED_CHARS: usize = 1500;
+const FACT_QUOTE_MAX_CHARS: usize = 400;
+
+/// One validated fact-quote candidate tied to a question subpart and a numbered source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactQuote {
+    pub subpart: usize,
+    pub source: usize,
+    pub quote: String,
+    pub attribute: String,
+}
+
+/// Parse a fact-quotes reply into candidates. Accepts a JSON object `{"facts":[...]}` (optionally
+/// inside one markdown code fence) or a bare JSON array of fact objects. Each fact object must
+/// carry integer `subpart` and `source`, string `quote` and string `attribute`; any malformed
+/// shape returns `None`. Range, verbatim, novelty and cap checks live in
+/// [`validate_fact_quotes`].
+pub fn parse_fact_quotes(reply: &str) -> Option<Vec<FactQuote>> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_none_line(trimmed) {
+        return Some(Vec::new());
+    }
+    let body = strip_json_fence(trimmed)?;
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let list = match &value {
+        serde_json::Value::Object(map) => map.get("facts")?.as_array()?,
+        serde_json::Value::Array(list) => list,
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    for item in list {
+        let obj = item.as_object()?;
+        let subpart = json_number_to_index(obj.get("subpart")?)?;
+        let source = json_number_to_index(obj.get("source")?)?;
+        let quote = obj.get("quote")?.as_str()?.to_string();
+        let attribute = obj.get("attribute")?.as_str()?.to_string();
+        out.push(FactQuote {
+            subpart,
+            source,
+            quote,
+            attribute,
+        });
+    }
+    Some(out)
+}
+
+/// Validate parsed fact quotes against the draft and the numbered sources: the source and subpart
+/// numbers must be in range, the quote (whitespace-normalised) must be a verbatim substring of
+/// the cited source's included text, it must be non-empty, non-noise, at most
+/// [`FACT_QUOTE_MAX_CHARS`] chars, not already in the draft, carry at least one salient
+/// (value/numeric/identifier/quoted/proper) token absent from the draft, and be unique. At most
+/// [`FACT_QUOTES_MAX`] quotes and [`FACT_QUOTES_MAX_ADDED_CHARS`] rendered chars are kept.
+pub fn validate_fact_quotes(
+    parsed: &[FactQuote],
+    draft_body: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    n_subparts: usize,
+) -> Vec<FactQuote> {
+    let draft_tokens: HashSet<String> = crate::ask_checklist::canonical_tokens(draft_body)
+        .into_iter()
+        .collect();
+    let draft_flat = collapse_whitespace(draft_body).to_lowercase();
+    let normalized_sources: HashMap<usize, String> = sources
+        .iter()
+        .map(|s| (s.number, collapse_whitespace(&s.text)))
+        .collect();
+    let mut out: Vec<FactQuote> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut added_chars = 0usize;
+    for fact in parsed {
+        if out.len() >= FACT_QUOTES_MAX {
+            break;
+        }
+        if fact.subpart == 0 || fact.subpart > n_subparts {
+            continue;
+        }
+        let Some(source_text) = normalized_sources.get(&fact.source) else {
+            continue;
+        };
+        let quote = collapse_whitespace(fact.quote.trim());
+        let quote_chars = quote.chars().count();
+        if quote.is_empty() || quote_chars > FACT_QUOTE_MAX_CHARS || is_noise_line(&quote) {
+            continue;
+        }
+        if !source_text.contains(quote.as_str()) {
+            continue;
+        }
+        if draft_flat.contains(quote.to_lowercase().as_str()) {
+            continue;
+        }
+        let salient = crate::ask_checklist::salient_tokens(&quote);
+        if salient.is_empty() || !salient.iter().any(|token| !draft_tokens.contains(token)) {
+            continue;
+        }
+        let key = quote.to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let rendered_len = quote.chars().count() + fact.source.to_string().len() + 5;
+        if added_chars + rendered_len > FACT_QUOTES_MAX_ADDED_CHARS {
+            break;
+        }
+        added_chars += rendered_len;
+        out.push(FactQuote {
+            quote,
+            ..fact.clone()
+        });
+    }
+    out
+}
+
+/// Render validated fact quotes as deterministic bullets with `[n]` citations under the shared
+/// checklist header; empty when there is nothing to append.
+pub fn render_fact_quotes(quotes: &[FactQuote]) -> String {
+    if quotes.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = quotes
+        .iter()
+        .map(|q| format!("- {} [{}]", q.quote, q.source))
+        .collect();
+    format!(
+        "{}\n{}",
+        crate::ask_checklist::CHECKLIST_HEADER,
+        lines.join("\n")
+    )
+}
+
+/// Pure merge step: parse, validate and append the fact-quote bullets to `draft_body`. Returns
+/// `None` when the reply is malformed or nothing validates.
+pub fn merge_fact_quotes(
+    draft_body: &str,
+    reply: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    n_subparts: usize,
+) -> Option<String> {
+    let parsed = parse_fact_quotes(reply)?;
+    let validated = validate_fact_quotes(&parsed, draft_body, sources, n_subparts);
+    if validated.is_empty() {
+        return None;
+    }
+    let rendered = render_fact_quotes(&validated);
+    Some(format!("{}\n\n{}", draft_body.trim_end(), rendered))
+}
+
+fn fact_quotes_user_message(
+    question: &str,
+    subparts: &[String],
+    draft_body: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+) -> String {
+    let mut out = format!("Question: {question}\n\nSubparts:\n");
+    for (i, subpart) in subparts.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", i + 1, subpart.trim()));
+    }
+    out.push_str(&format!("\nDraft answer:\n{draft_body}\n\nSources:\n"));
+    for source in sources {
+        out.push_str(&format!("[{}]", source.number));
+        if let Some(title) = source
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            out.push(' ');
+            out.push_str(title);
+        }
+        out.push('\n');
+        out.push_str(source.text.trim());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// Fact-quote completeness pass (`STRATA_ASK_FACT_QUOTES`): one bounded chat call over the
+/// question, its subparts, the draft body and the numbered sources; the reply is parsed,
+/// validated and appended as deterministic `- <quote> [n]` bullets. Fail-soft: an error,
+/// timeout, truncated reply (`finish_reason == "length"`), `NONE`, malformed JSON or reply where
+/// nothing validates keeps `raw_answer` unchanged and returns `false`.
+pub async fn refine_fact_quotes_answer(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    max_tokens: u32,
+) -> (String, bool) {
+    refine_fact_quotes_answer_with_timeout(
+        inf,
+        question,
+        raw_answer,
+        sources,
+        max_tokens,
+        FACT_QUOTES_TIMEOUT,
+    )
+    .await
+}
+
+/// [`refine_fact_quotes_answer`] with an explicit wall-clock bound (tests use a short one).
+pub(crate) async fn refine_fact_quotes_answer_with_timeout(
+    inf: &InferenceHandle,
+    question: &str,
+    raw_answer: &str,
+    sources: &[crate::ask_checklist::ChecklistSource],
+    max_tokens: u32,
+    timeout: std::time::Duration,
+) -> (String, bool) {
+    let (body, span) = split_short_answer(raw_answer);
+    if body.trim().is_empty() || sources.is_empty() {
+        return (raw_answer.to_string(), false);
+    }
+    let subparts = crate::ask_checklist::question_subparts(question);
+    if subparts.is_empty() {
+        return (raw_answer.to_string(), false);
+    }
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: FACT_QUOTES_PROMPT.to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: fact_quotes_user_message(question, &subparts, &body, sources),
+        },
+    ];
+    let reply = match tokio::time::timeout(timeout, inf.chat_outcome(&messages, max_tokens)).await {
+        Ok(Ok(reply)) => {
+            if reply.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    "fact-quote reply was truncated (finish_reason=length); keeping the draft answer"
+                );
+                return (raw_answer.to_string(), false);
+            }
+            reply.text
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "fact-quote pass failed; keeping the draft answer");
+            return (raw_answer.to_string(), false);
+        }
+        Err(_) => {
+            tracing::warn!("fact-quote pass timed out; keeping the draft answer");
+            return (raw_answer.to_string(), false);
+        }
+    };
+    let Some(merged) = merge_fact_quotes(&body, &reply, sources, subparts.len()) else {
+        return (raw_answer.to_string(), false);
+    };
     let out = match span {
         Some(span) => format!("{merged}\nShort answer: {span}"),
         None => merged,
@@ -3888,6 +4725,22 @@ impl Engine {
         } else {
             (answer, None)
         };
+        // `STRATA_ASK_FACT_QUOTES` (default false): validated fact-quote completeness pass on
+        // synthesis answers after verify and checklist, non-streaming path only (like verify).
+        let (answer, _fact_quotes_fired) =
+            if prepared.answer_mode == AnswerMode::Synthesis && self.cfg.ask_fact_quotes {
+                let sources = checklist_sources(&prepared.resp.results);
+                refine_fact_quotes_answer(
+                    &prepared.inf,
+                    &prepared.question,
+                    &answer,
+                    &sources,
+                    verify_budget,
+                )
+                .await
+            } else {
+                (answer, false)
+            };
         Ok(Self::finish_ask(
             prepared,
             answer,
@@ -4825,7 +5678,7 @@ mod tests {
             "What is the complete SOP for enabling customer-managed audit log export?",
             "What is Redwood Inference's end-to-end process for making a production change?",
             "For the Proxima Bank 429 spike, what caused the throttling and what temporary policy exception did we apply?",
-            "Which customers have been granted an exception to the default retention policy?",
+            "What is the procedure for rotating a tenant signing key across regions?",
         ] {
             assert!(is_aggregation_question(q), "expected aggregation: {q}");
         }
@@ -4839,6 +5692,11 @@ mod tests {
             // Bare process / sop / steps words are not aggregation cues.
             "What is the expected turnaround time for security to approve access to a high risk internal tool role in Redwood's tool access governance process?",
             "What is the recommended liability cap language in the procurement legal triage SOP for vendor contracts?",
+            // Weak-only cues removed: bare all/each/every, generic which <plural>, bare workflow.
+            "What happened at the all-hands meeting for the engineering team?",
+            "What does each entry in the contract conformance results ledger contain?",
+            "Which items are listed in the hiring workflow document for managers?",
+            "Which customers have been granted an exception to the default retention policy?",
         ] {
             assert!(!is_aggregation_question(q), "expected single-fact: {q}");
         }
@@ -4941,6 +5799,301 @@ mod tests {
         assert!(kept.starts_with(draft));
         assert!(kept.contains("- Real item [4]."));
         assert!(!kept.contains('✓'));
+    }
+
+    #[test]
+    fn is_bullet_line_requires_a_real_bullet_marker() {
+        assert!(is_bullet_line("- a fact"));
+        assert!(is_bullet_line("* a fact"));
+        assert!(is_bullet_line("• a fact"));
+        assert!(is_bullet_line("-"));
+        assert!(!is_bullet_line("---"));
+        assert!(!is_bullet_line("-5"));
+        assert!(!is_bullet_line("-- note"));
+        assert!(!is_bullet_line("•fact"));
+        // merge classification does not treat a horizontal rule as a bullet.
+        let draft = "The limit is 10 MiB [1].";
+        assert_eq!(merge_supplement(draft, "---"), draft);
+        assert_eq!(merge_aggregate(draft, "---"), draft);
+    }
+
+    #[test]
+    fn merge_supplement_hardens_noise_conflicts_dedupe_and_caps() {
+        let draft = "The limit is 10 MiB [1].";
+        // Noise artifacts are rejected: HR, table row, numbered artifact, emoji, chat reaction,
+        // timestamp.
+        let noise = "---\n| key | value |\n3. [4] - age: 2 business days.\n\
+:hourglass_flowing_sand:\nmike: +1 to pushing full SSO to v1.\n\
+[09:30] A stray line about the quota for the production workspace.\n\
+- 1. numbered bullet item [1].";
+        assert_eq!(merge_supplement(draft, noise), draft);
+        // A bullet > 400 chars is rejected outright.
+        let huge = format!("- {} [1].", "word ".repeat(100));
+        assert_eq!(merge_supplement(draft, &huge), draft);
+        // A 300-char bullet is capped at 240 chars (citation kept when it fits).
+        let long = format!("- {} [2].", "detail ".repeat(45));
+        let merged = merge_supplement(draft, &long);
+        let appended = merged
+            .split("Additional details from the sources:\n")
+            .nth(1)
+            .unwrap();
+        assert!(
+            appended.chars().count() <= MERGE_MAX_LINE_CHARS,
+            "{appended}"
+        );
+        assert!(appended.trim().ends_with("[2]."), "{appended}");
+        // More than 6 bullets: capped at 6.
+        let many: String = (1..=9)
+            .map(|n| format!("- Extra fact number {n} about the tenant {n}0 units [2].\n"))
+            .collect();
+        let merged = merge_supplement(draft, &many);
+        assert_eq!(merged.matches("\n- ").count(), MERGE_MAX_LINES, "{merged}");
+        // Near-identical bullets are deduped.
+        let dup = "- The retry window is 45 seconds for the queue [2].\n\
+- The retry window is 45 seconds for the queue [3].";
+        let merged = merge_supplement(draft, dup);
+        assert_eq!(
+            merged.matches("retry window is 45 seconds").count(),
+            1,
+            "{merged}"
+        );
+        // A bullet stating a different value for a key the draft states is rejected.
+        let conflict = "- The limit is 50 MiB [2].";
+        assert_eq!(merge_supplement(draft, conflict), draft);
+        // A different key with the same number is not a conflict.
+        let other_key = "- The retry window is 30 seconds for the queue [2].";
+        assert!(merge_supplement(draft, other_key).contains("retry window is 30 seconds"));
+    }
+
+    #[test]
+    fn merge_aggregate_hardens_bullets_but_keeps_aggregate_corrections() {
+        let draft = "The Platform team has 15 items [1].";
+        // A conflicting bullet for a key the draft states is rejected (no correction line).
+        assert_eq!(
+            merge_aggregate(draft, "- The Platform team has 16 items [2]."),
+            draft
+        );
+        // An explicit Aggregate: correction is exempt from the numeric conflict rule and replaces
+        // the draft.
+        let corrected = merge_aggregate(draft, "Aggregate: 16 items for Platform [1][4].");
+        assert_eq!(corrected, "16 items for Platform [1][4].");
+        // Bullets following a correction are capped at 6 and noise is dropped.
+        let many: String = std::iter::once("Aggregate: 16 items for Platform [1].".to_string())
+            .chain((1..=9).map(|n| format!("- Extra item number {n} for Platform [2].")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let merged = merge_aggregate(draft, &many);
+        assert_eq!(merged.matches("\n- ").count(), MERGE_MAX_LINES, "{merged}");
+        assert_eq!(merge_aggregate(draft, "---\n- | x | y |"), draft);
+    }
+
+    #[tokio::test]
+    async fn refine_additive_answer_rejects_none_and_refusal_replies() {
+        let draft = "The limit is 10 MiB [1].";
+        for reply in [
+            "NONE",
+            " none. ",
+            "I'm sorry, but I cannot answer that from the provided sources.",
+            "As an AI language model, I cannot verify this.",
+            "I cannot find that information in the sources.",
+        ] {
+            let inf = fake_chat(Ok(reply), false);
+            assert_eq!(
+                refine_additive_answer(&inf, "q", draft, "[1] doc", 512).await,
+                draft,
+                "reply {reply:?} must keep the draft"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_fact_quotes_parses_json_and_rejects_malformed_replies() {
+        let reply = r#"{"facts":[{"subpart":1,"source":2,"quote":"The quota is 45 GiB.","attribute":"quota"}]}"#;
+        let parsed = parse_fact_quotes(reply).expect("valid json");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].subpart, 1);
+        assert_eq!(parsed[0].source, 2);
+        assert_eq!(parsed[0].quote, "The quota is 45 GiB.");
+        assert_eq!(parsed[0].attribute, "quota");
+        // Fenced JSON and a bare array are accepted; NONE is an empty list.
+        let fenced = format!("```json\n{reply}\n```");
+        assert_eq!(parse_fact_quotes(&fenced).unwrap().len(), 1);
+        let bare = r#"[{"subpart":1,"source":1,"quote":"Q.","attribute":"a"}]"#;
+        assert_eq!(parse_fact_quotes(bare).unwrap()[0].source, 1);
+        assert_eq!(parse_fact_quotes("NONE").unwrap(), Vec::<FactQuote>::new());
+        // Malformed shapes are rejected.
+        for bad in [
+            "",
+            "not json",
+            r#"{"facts":"nope"}"#,
+            r#"{"facts":[{"subpart":"1","source":1,"quote":"Q.","attribute":"a"}]}"#,
+            r#"{"facts":[{"subpart":1,"source":1,"quote":"Q."}]}"#,
+            r#"{"facts":[{"subpart":1,"source":1,"attribute":"a"}]}"#,
+            r#"{"facts":[1,2]}"#,
+        ] {
+            assert!(parse_fact_quotes(bad).is_none(), "bad reply {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_fact_quotes_requires_verbatim_novel_and_dedupes() {
+        let sources = vec![crate::ask_checklist::ChecklistSource {
+            number: 1,
+            title: Some("Guide A".to_string()),
+            text: "The retention window is 30 days for the primary region. \
+The export limit is 45 GiB per workspace. \
+The retry ceiling is 7 attempts per job."
+                .to_string(),
+        }];
+        let draft = "The retention window is 30 days [1].";
+        let q = |subpart, source, quote: &str| FactQuote {
+            subpart,
+            source,
+            quote: quote.to_string(),
+            attribute: "quota".to_string(),
+        };
+        let parsed = vec![
+            // Valid: verbatim, novel numeric value.
+            q(1, 1, "The export limit is 45 GiB per workspace."),
+            // Rejected: not a verbatim substring (altered value).
+            q(1, 1, "The export limit is 50 GiB per workspace."),
+            // Rejected: value already stated in the draft.
+            q(
+                1,
+                1,
+                "The retention window is 30 days for the primary region.",
+            ),
+            // Rejected: out-of-range source and subpart.
+            q(1, 2, "The retry ceiling is 7 attempts per job."),
+            q(2, 1, "The retry ceiling is 7 attempts per job."),
+            q(0, 1, "The retry ceiling is 7 attempts per job."),
+            // Valid, then an exact duplicate.
+            q(1, 1, "The retry ceiling is 7 attempts per job."),
+            q(1, 1, "The retry ceiling is 7 attempts per job."),
+        ];
+        let kept = validate_fact_quotes(&parsed, draft, &sources, 1);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0].quote, "The export limit is 45 GiB per workspace.");
+        assert_eq!(kept[1].quote, "The retry ceiling is 7 attempts per job.");
+        let rendered = render_fact_quotes(&kept);
+        assert!(rendered.starts_with("Additional details from the sources:\n"));
+        assert!(rendered.contains("- The export limit is 45 GiB per workspace. [1]"));
+        assert!(rendered.contains("- The retry ceiling is 7 attempts per job. [1]"));
+    }
+
+    #[test]
+    fn validate_fact_quotes_caps_count_and_added_chars() {
+        let text: String = (1..=10)
+            .map(|i| format!("The metric{i} ceiling is {i}0 units per node."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sources = vec![crate::ask_checklist::ChecklistSource {
+            number: 1,
+            title: None,
+            text,
+        }];
+        let parsed: Vec<FactQuote> = (1..=10)
+            .map(|i| FactQuote {
+                subpart: 1,
+                source: 1,
+                quote: format!("The metric{i} ceiling is {i}0 units per node."),
+                attribute: "ceiling".to_string(),
+            })
+            .collect();
+        let kept = validate_fact_quotes(&parsed, "A short draft.", &sources, 1);
+        assert_eq!(kept.len(), FACT_QUOTES_MAX, "{kept:?}");
+        // Added chars cap: long valid sentences stop once the next would exceed 1500 chars.
+        let filler = "alpha ".repeat(45);
+        let long_text: String = (1..=5)
+            .map(|i| {
+                format!(
+                    "The configured {filler}limit value is {i}0 requests per minute for production tenants."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_sources = vec![crate::ask_checklist::ChecklistSource {
+            number: 1,
+            title: None,
+            text: long_text,
+        }];
+        let long_parsed: Vec<FactQuote> = (1..=5)
+            .map(|i| FactQuote {
+                subpart: 1,
+                source: 1,
+                quote: format!(
+                    "The configured {filler}limit value is {i}0 requests per minute for production tenants."
+                ),
+                attribute: "limit".to_string(),
+            })
+            .collect();
+        let kept = validate_fact_quotes(&long_parsed, "A short draft.", &long_sources, 1);
+        assert!(
+            (1..5).contains(&kept.len()),
+            "added-chars cap limits the kept quotes: {}",
+            kept.len()
+        );
+        let rendered = render_fact_quotes(&kept);
+        assert!(
+            rendered.len() <= FACT_QUOTES_MAX_ADDED_CHARS + 80,
+            "rendered length {}",
+            rendered.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn refine_fact_quotes_appends_validated_bullets_and_keeps_draft_otherwise() {
+        let sources = vec![crate::ask_checklist::ChecklistSource {
+            number: 1,
+            title: Some("Guide A".to_string()),
+            text: "The retention window is 30 days for the primary region. \
+The export limit is 45 GiB per workspace."
+                .to_string(),
+        }];
+        let draft = "The retention window is 30 days [1].\nShort answer: 30 days";
+        let reply = r#"{"facts":[{"subpart":1,"source":1,"quote":"The export limit is 45 GiB per workspace.","attribute":"limit"}]}"#;
+        let inf = fake_chat(Ok(reply), false);
+        let (out, fired) =
+            refine_fact_quotes_answer(&inf, "What is the retention window?", draft, &sources, 512)
+                .await;
+        assert!(fired, "{out}");
+        assert!(out.starts_with("The retention window is 30 days [1]."));
+        assert!(out.contains("Additional details from the sources:"));
+        assert!(out.contains("- The export limit is 45 GiB per workspace. [1]"));
+        assert!(out.ends_with("Short answer: 30 days"));
+        // NONE, malformed, non-verbatim, truncated, error and timeout replies keep the draft.
+        let bad_replies = [
+            ("NONE", false, None),
+            ("not json", false, None),
+            (
+                r#"{"facts":[{"subpart":1,"source":1,"quote":"The export limit is 99 GiB per workspace.","attribute":"limit"}]}"#,
+                false,
+                None,
+            ),
+            (reply, false, Some("length")),
+        ];
+        for (text, hang, finish) in bad_replies {
+            let inf = fake_chat_with_finish(Ok(text), hang, finish);
+            let (out, fired) = refine_fact_quotes_answer(
+                &inf,
+                "What is the retention window?",
+                draft,
+                &sources,
+                512,
+            )
+            .await;
+            assert_eq!(out, draft, "reply {text:?}");
+            assert!(!fired, "reply {text:?}");
+        }
+        let err = fake_chat(Err("provider down"), false);
+        let (out, fired) = refine_fact_quotes_answer(&err, "q?", draft, &sources, 512).await;
+        assert_eq!(out, draft);
+        assert!(!fired);
+        let hang = fake_chat(Ok(reply), true);
+        let (out, fired) =
+            refine_fact_quotes_answer_with_timeout(&hang, "q?", draft, &sources, 512, SHORT).await;
+        assert_eq!(out, draft);
+        assert!(!fired);
     }
 
     #[test]
@@ -5202,6 +6355,12 @@ mod tests {
         let blank = fake_chat(Ok("   "), false);
         assert_eq!(
             refine_additive_answer(&blank, "q", draft, "[1] doc", 512).await,
+            draft
+        );
+        // A truncated reply (finish_reason == "length") keeps the draft.
+        let trunc = fake_chat_with_finish(Ok("The limit is 10 MiB [1]."), false, Some("length"));
+        assert_eq!(
+            refine_additive_answer(&trunc, "q", draft, "[1] doc", 512).await,
             draft
         );
     }
@@ -5848,7 +7007,8 @@ mod tests {
         other.document_id = b;
         other.title = Some("Title B".to_string());
         let rs = vec![first, other, second];
-        let candidates = source_match_candidates(&rs, 1);
+        let terms = question_terms("What is X?");
+        let candidates = source_match_candidates(&terms, &rs, 1);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].number, 1);
         assert_eq!(
@@ -5858,7 +7018,7 @@ mod tests {
         let long = "word ".repeat(80);
         let mut big = result(&long, &["leaf"]);
         big.title = None;
-        let excerpt = source_match_candidates(&[big], 20);
+        let excerpt = source_match_candidates(&terms, &[big], 20);
         let line = excerpt[0].line();
         let body = line.strip_prefix("[1] src · ").unwrap_or(&line);
         assert_eq!(body.chars().count(), SOURCE_MATCH_EXCERPT_CHARS);
@@ -5869,6 +7029,19 @@ mod tests {
             source_match_user_message("q?", &[]),
             "Question: q?\n\nSources:\n(no sources found)\n"
         );
+        // With question terms, the candidate line carries the deterministic match line and the
+        // excerpt is centred on the first occurrence of a rare question term.
+        let prefix = "general filler text about the platform and its services ".repeat(8);
+        let centred = format!("{prefix}the retention policy for Project Orion applies. {prefix}");
+        let mut doc = result(&centred, &["leaf"]);
+        doc.title = Some("Thread Orion".to_string());
+        let terms = question_terms("What is the retention policy for Project Orion?");
+        let cands = source_match_candidates(&terms, &[doc], 20);
+        let line = cands[0].line();
+        assert!(line.contains("question terms"), "{line}");
+        let body = line.rsplit(" · ").next().unwrap_or(&line);
+        assert!(body.chars().count() <= SOURCE_MATCH_EXCERPT_CHARS, "{body}");
+        assert!(body.contains("Project Orion"), "{body}");
     }
 
     #[test]
@@ -6011,13 +7184,14 @@ mod tests {
             result("alpha chunk", &["leaf"]),
             result("beta chunk", &["leaf"]),
         ];
-        let candidates = source_match_candidates(&rs, 20);
+        let terms = question_terms("q?");
+        let candidates = source_match_candidates(&terms, &rs, 20);
         let (inf, chat) = scripted_chat(&[("{\"match\":[2],\"reason\":\"same\"}", None)]);
         assert_eq!(
             match_sources_with_timeout(&inf, "q?", &candidates, SHORT).await,
             Some(vec![2])
         );
-        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![120]);
+        assert_eq!(*chat.seen_max_tokens.lock().unwrap(), vec![200]);
         // Invalid / prose reply keeps the original order.
         let bad = fake_chat(Ok("Source 2 is the match."), false);
         assert_eq!(
@@ -6134,7 +7308,7 @@ mod tests {
         assert_eq!(doc_order(&out), vec![d[1], d[0], d[2], d[3]]);
         assert_eq!(out.len(), 4);
 
-        // No matches: no reorder, plain cap in selector order.
+        // No matches: no reorder and no cap — select keeps every source when matched is empty.
         let (rs, d) = source_match_results_fixture().await;
         let (inf, _) = scripted_chat(&[("{\"match\":[],\"reason\":\"none\"}", None)]);
         let (out, _, info) = apply_source_match_and_limit_with_timeout(
@@ -6147,10 +7321,27 @@ mod tests {
             SHORT,
         )
         .await;
-        assert_eq!(doc_order(&out), vec![d[0], d[1]]);
+        assert_eq!(doc_order(&out), vec![d[0], d[1], d[2], d[3]]);
+        assert_eq!(out.len(), 4);
         assert!(info.unwrap().matched.is_empty());
 
-        // Invalid reply: fail-soft to plain cap in original order.
+        // Invalid select reply: fail-soft, matched is empty, so every source is kept too.
+        let (rs, d) = source_match_results_fixture().await;
+        let (inf, _) = scripted_chat(&[("I think source 2 matches.", None)]);
+        let (out, _, info) = apply_source_match_and_limit_with_timeout(
+            &inf,
+            single,
+            rs,
+            AskSourceMatch::Select,
+            20,
+            2,
+            SHORT,
+        )
+        .await;
+        assert_eq!(doc_order(&out), vec![d[0], d[1], d[2], d[3]]);
+        assert!(info.unwrap().matched.is_empty());
+
+        // Invalid reply in rank: fail-soft to plain cap in original order.
         let (rs, d) = source_match_results_fixture().await;
         let (inf, _) = scripted_chat(&[("I think source 2 matches.", None)]);
         let (out, _, info) = apply_source_match_and_limit_with_timeout(
@@ -6513,8 +7704,7 @@ local-only telemetry mode and how can you verify the mode afterward?";
         assert!(subs.iter().all(|s| !s.eq_ignore_ascii_case(agg)));
         // An aggregation question that does not split falls back to the whole question, which
         // the step pass skips (the base retrieval already ran it): no extra query.
-        let no_split = "What are the required fields that each entry in the contract conformance \
-results ledger must include?";
+        let no_split = "How many required fields must the contract conformance ledger include?";
         assert!(is_aggregation_question(no_split));
         assert!(aggregation_step_subqueries(no_split, AskAggRetrieval::Topics).is_empty());
     }

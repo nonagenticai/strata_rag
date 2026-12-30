@@ -233,6 +233,16 @@ pub struct Config {
     /// appended append-only (`crate::ask::refine_checklist_answer`). Off keeps the answer
     /// byte-identical.
     pub ask_checklist: crate::ask::AskChecklist,
+    /// `STRATA_ASK_FACT_QUOTES` (default false): the validated fact-quote completeness pass run
+    /// after synthesis (and after any verify/checklist stage) on the non-streaming `POST /api/ask`
+    /// path — one bounded chat call asks for up to 8 missing facts tied to the question's
+    /// subparts as JSON `{"subpart", "source", "quote", "attribute"}`; each quote is validated as
+    /// a whitespace-normalised verbatim substring of the cited source's included text, must add
+    /// a value/rare term not already in the draft, and is appended deterministically as a
+    /// `- <quote> [n]` bullet (at most 8, at most 1500 chars added). Fail-soft: malformed,
+    /// truncated, timed-out or `NONE` replies keep the draft. Off keeps the answer
+    /// byte-identical.
+    pub ask_fact_quotes: bool,
     /// `STRATA_ASK_AGG_RETRIEVAL` (default `off`): the aggregation-coverage retrieval pass —
     /// `off` keeps retrieval, prompt and response byte-identical; `topics` runs up to 4 focused
     /// sub-query retrieval steps for an aggregation question (`is_aggregation_question`), merges
@@ -260,7 +270,7 @@ pub struct Config {
     /// `select` additionally drops documents beyond `ask_max_documents` on single-fact questions
     /// (`!is_aggregation_question`) — risk: it can drop the gold document.
     pub ask_source_match: crate::ask::AskSourceMatch,
-    /// `STRATA_ASK_SOURCE_MATCH_DOCS` (default 20, 1..=200): how many top sources by selector/CE
+    /// `STRATA_ASK_SOURCE_MATCH_DOCS` (default 20, 1..=50): how many top sources by selector/CE
     /// order get a deterministic match line and enter the source-match chat call.
     pub ask_source_match_docs: usize,
     /// `STRATA_ASK_MAX_DOCUMENTS` (default 0 = off, 0..=50): when above 0, a single-fact
@@ -491,6 +501,7 @@ impl fmt::Debug for Config {
             .field("short_answer_extract", &self.short_answer_extract)
             .field("ask_verify", &self.ask_verify)
             .field("ask_checklist", &self.ask_checklist)
+            .field("ask_fact_quotes", &self.ask_fact_quotes)
             .field("ask_agg_retrieval", &self.ask_agg_retrieval)
             .field("ask_agg_max_documents", &self.ask_agg_max_documents)
             .field("ask_agg_step_top_k", &self.ask_agg_step_top_k)
@@ -695,6 +706,7 @@ impl Config {
                 .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
             ask_checklist: crate::ask::AskChecklist::parse(get(env, "STRATA_ASK_CHECKLIST"))
                 .map_err(|e| config_err(format!("STRATA_ASK_CHECKLIST is invalid: {e}")))?,
+            ask_fact_quotes: parse(env, "STRATA_ASK_FACT_QUOTES", "false")?,
             ask_agg_retrieval: crate::ask::AskAggRetrieval::parse(get(
                 env,
                 "STRATA_ASK_AGG_RETRIEVAL",
