@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::config::Secret;
 use crate::inference::InferenceHandle;
+use crate::providers::ssrf::HostGuard;
 use crate::providers::{Capability, DEFAULT_CONCURRENCY, Deployment, ProviderSpec};
 use crate::tenant::Tenant;
 
@@ -157,12 +158,30 @@ async fn only_the_default_chat_lane_is_routed_and_a_tenant_lane_never_names_the_
     assert!(!chat.unwrap().is_routed(), "routed defaults to false");
 
     let spec = routed.default_chat.as_ref().unwrap();
-    let Lane::Chat(tenant_lane) =
-        build(Capability::Chat, spec, LaneLimits::default(), false).unwrap()
-    else {
+    let Lane::Chat(tenant_lane) = build(
+        Capability::Chat,
+        spec,
+        LaneLimits::default(),
+        &HostGuard::Off,
+    )
+    .unwrap() else {
         panic!("a chat registration builds a chat lane");
     };
     assert!(!tenant_lane.is_routed());
+    // the platform's inference-router behind its gateway bills the call itself: still a plain
+    // lane, marked so that strata records no second cost event
+    let router = ProviderSpec {
+        base_url: "https://api.nonagentic.ai/inference-router/v1".to_string(),
+        ..spec.clone()
+    };
+    let guard = HostGuard::On(Default::default());
+    let Lane::Chat(router_lane) =
+        build(Capability::Chat, &router, LaneLimits::default(), &guard).unwrap()
+    else {
+        panic!("a chat registration builds a chat lane");
+    };
+    assert!(!router_lane.is_routed() && router_lane.meta().metered_upstream);
+    assert!(!tenant_lane.meta().metered_upstream);
     let tenant = Tenant::parse("0195f48b-d000-7000-8000-000000000188").unwrap();
     let (m, _rx) = crate::metering::Metering::capture(Arc::new(crate::text::WhitespaceCounter));
     let h = InferenceHandle::from_lanes(None, None, Some(tenant_lane)).metered(
