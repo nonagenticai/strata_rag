@@ -72,6 +72,9 @@ pub struct QueryRequest {
     /// Only chunks of documents whose `source_id` is one of these (non-empty list).
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
+    /// Only chunks of documents whose `source` is one of these (non-empty list).
+    #[serde(default)]
+    pub sources: Option<Vec<String>>,
     /// Only chunks of documents whose `metadata` contains this JSON object (`@>`).
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
@@ -133,6 +136,7 @@ impl QueryRequest {
             llm_rerank: false,
             research: false,
             source_ids: None,
+            sources: None,
             metadata: None,
             supersedes: None,
             platform_penalty: None,

@@ -233,6 +233,38 @@ pub struct Config {
     /// appended append-only (`crate::ask::refine_checklist_answer`). Off keeps the answer
     /// byte-identical.
     pub ask_checklist: crate::ask::AskChecklist,
+    /// `STRATA_ASK_FACT_QUOTES` (default false): the validated fact-quote completeness pass run
+    /// after synthesis (and after any verify/checklist stage) on the non-streaming `POST /api/ask`
+    /// path — one bounded chat call asks for up to 8 missing facts tied to the question's
+    /// subparts as JSON `{"subpart", "source", "quote", "attribute"}`; each quote is validated as
+    /// a whitespace-normalised verbatim substring of the cited source's included text, must add
+    /// a value/rare term not already in the draft, and is appended deterministically as a
+    /// `- <quote> [n]` bullet (at most 8, at most 1500 chars added). Fail-soft: malformed,
+    /// truncated, timed-out or `NONE` replies keep the draft. Off keeps the answer
+    /// byte-identical.
+    pub ask_fact_quotes: bool,
+    /// `STRATA_ASK_TALLY` (default false): the deterministic tally pass for counting,
+    /// superlative and enumeration questions (`crate::ask::is_tally_question`). One bounded chat
+    /// call returns JSON candidate items with a verbatim quote and `qualifies` flag; the code
+    /// validates every quote against the cited source's included text, drops near-misses, dedupes
+    /// the normalised item and computes the count or winner deterministically, replacing the
+    /// draft with the grounded verdict only when the tally is non-empty. Fail-soft: malformed,
+    /// truncated, timed-out or empty replies keep the draft. Off keeps the answer byte-identical.
+    pub ask_tally: bool,
+    /// `STRATA_ASK_GROUNDING` (default false): numeric and identifier claim grounding. Extracts
+    /// numbers/units/dates/versions/identifiers from the draft (`extract_claim_tokens`), flags
+    /// claims absent from the cited sources' included text (`unsupported_claims`), and makes one
+    /// bounded repair chat call that corrects or removes them while keeping citations; the repair
+    /// is applied only when non-empty, non-truncated, non-refusal, citing a source and still
+    /// answering. Fail-soft keeps the draft. Off keeps the answer byte-identical.
+    pub ask_grounding: bool,
+    /// `STRATA_ASK_ABSTAIN_GUARD` (default false): false-abstention rescue. When the draft says
+    /// the sources do not contain the answer but the cited sources match a question rare term or
+    /// an identifier variant (suffix/prefix/component, `_`/`-` variants), one bounded chat call
+    /// answers from the matched evidence lines; the rescue reply is kept only when non-empty,
+    /// non-truncated, non-refusal, non-abstention, citing a source and still answering. Fail-soft
+    /// keeps the original abstention. Off keeps the answer byte-identical.
+    pub ask_abstain_guard: bool,
     /// `STRATA_ASK_AGG_RETRIEVAL` (default `off`): the aggregation-coverage retrieval pass —
     /// `off` keeps retrieval, prompt and response byte-identical; `topics` runs up to 4 focused
     /// sub-query retrieval steps for an aggregation question (`is_aggregation_question`), merges
@@ -260,7 +292,7 @@ pub struct Config {
     /// `select` additionally drops documents beyond `ask_max_documents` on single-fact questions
     /// (`!is_aggregation_question`) — risk: it can drop the gold document.
     pub ask_source_match: crate::ask::AskSourceMatch,
-    /// `STRATA_ASK_SOURCE_MATCH_DOCS` (default 20, 1..=200): how many top sources by selector/CE
+    /// `STRATA_ASK_SOURCE_MATCH_DOCS` (default 20, 1..=50): how many top sources by selector/CE
     /// order get a deterministic match line and enter the source-match chat call.
     pub ask_source_match_docs: usize,
     /// `STRATA_ASK_MAX_DOCUMENTS` (default 0 = off, 0..=50): when above 0, a single-fact
@@ -403,6 +435,29 @@ pub struct Config {
     /// confluence, etc.) can be told apart by the model. Off keeps the pre-existing `title\ntext`
     /// passage byte-identical (`crate::search::ScreenOpts::doc_prefix`).
     pub llm_rerank_doc_prefix: bool,
+    /// `STRATA_LLM_RERANK_SPECIFICITY_WEIGHT` (default 0.0 = off, 0.0..=1.0): after the final
+    /// cross-encoder ranks the shortlist (`STRATA_LLM_RERANK_FINAL_CE`), blend an IDF-weighted
+    /// content-specificity score computed over the shortlist's documents into each document's
+    /// CE score (`ce + weight * normalised_specificity`, specificity divided by the shortlist
+    /// maximum). The score rewards question content terms present in the document (IDF), the
+    /// best chunk's IDF coverage, bigram IDF, distinctive terms present in at most
+    /// `max(5, 0.12 * n)` documents and rare question terms in the title. 0.0 skips the
+    /// computation and keeps the cross-encoder order byte-identical.
+    pub llm_rerank_specificity_weight: f32,
+    /// `STRATA_LLM_RERANK_RARE_CHUNK` (default false): pick each document's representative chunk
+    /// for the CE screen/final passage and the max-over-k passage list by the question's rare
+    /// terms first (quoted spans, digit/underscore/hyphen identifiers, capitalised mid-sentence
+    /// and all-caps words), then question-term overlap, dense similarity, chunk order and id.
+    /// Off keeps the pre-existing question-term-overlap representative byte-identical.
+    pub llm_rerank_rare_chunk: bool,
+    /// `STRATA_LLM_RERANK_GRADE_DOCS` (default 0 = off, 0..=200): after the cross-encoder final
+    /// selection (`STRATA_LLM_RERANK_FINAL_CE`), the chat model grades this many top documents one
+    /// at a time against the question and the ranking is stably re-ordered by grade
+    /// (`crate::grade`). Costs one chat call per document.
+    pub llm_rerank_grade_docs: usize,
+    /// `STRATA_LLM_RERANK_GRADE_CONCURRENCY` (default 4, 1..=16): grading calls one search keeps
+    /// in flight.
+    pub llm_rerank_grade_concurrency: usize,
     /// `STRATA_LLM_RERANK_SCREEN_DEEP_DOCS` (default 0 = off): documents taken from the screen
     /// order right after the CE screen window and pre-screened with a short passage
     /// (`crate::search::ScreenOpts::screen_deep_docs`).
@@ -491,6 +546,10 @@ impl fmt::Debug for Config {
             .field("short_answer_extract", &self.short_answer_extract)
             .field("ask_verify", &self.ask_verify)
             .field("ask_checklist", &self.ask_checklist)
+            .field("ask_fact_quotes", &self.ask_fact_quotes)
+            .field("ask_tally", &self.ask_tally)
+            .field("ask_grounding", &self.ask_grounding)
+            .field("ask_abstain_guard", &self.ask_abstain_guard)
             .field("ask_agg_retrieval", &self.ask_agg_retrieval)
             .field("ask_agg_max_documents", &self.ask_agg_max_documents)
             .field("ask_agg_step_top_k", &self.ask_agg_step_top_k)
@@ -538,6 +597,16 @@ impl fmt::Debug for Config {
             )
             .field("llm_rerank_ce_max_chunks", &self.llm_rerank_ce_max_chunks)
             .field("llm_rerank_doc_prefix", &self.llm_rerank_doc_prefix)
+            .field(
+                "llm_rerank_specificity_weight",
+                &self.llm_rerank_specificity_weight,
+            )
+            .field("llm_rerank_rare_chunk", &self.llm_rerank_rare_chunk)
+            .field("llm_rerank_grade_docs", &self.llm_rerank_grade_docs)
+            .field(
+                "llm_rerank_grade_concurrency",
+                &self.llm_rerank_grade_concurrency,
+            )
             .field("rerank_batch_concurrency", &self.rerank_batch_concurrency)
             .finish()
     }
@@ -695,6 +764,10 @@ impl Config {
                 .map_err(|e| config_err(format!("STRATA_ASK_VERIFY is invalid: {e}")))?,
             ask_checklist: crate::ask::AskChecklist::parse(get(env, "STRATA_ASK_CHECKLIST"))
                 .map_err(|e| config_err(format!("STRATA_ASK_CHECKLIST is invalid: {e}")))?,
+            ask_fact_quotes: parse(env, "STRATA_ASK_FACT_QUOTES", "false")?,
+            ask_tally: parse(env, "STRATA_ASK_TALLY", "false")?,
+            ask_grounding: parse(env, "STRATA_ASK_GROUNDING", "false")?,
+            ask_abstain_guard: parse(env, "STRATA_ASK_ABSTAIN_GUARD", "false")?,
             ask_agg_retrieval: crate::ask::AskAggRetrieval::parse(get(
                 env,
                 "STRATA_ASK_AGG_RETRIEVAL",
@@ -793,6 +866,14 @@ impl Config {
             llm_rerank_ce_rich_floor: parse(env, "STRATA_LLM_RERANK_CE_RICH_FLOOR", "false")?,
             llm_rerank_ce_max_chunks: parse(env, "STRATA_LLM_RERANK_CE_MAX_CHUNKS", "0")?,
             llm_rerank_doc_prefix: parse(env, "STRATA_LLM_RERANK_DOC_PREFIX", "false")?,
+            llm_rerank_specificity_weight: parse(
+                env,
+                "STRATA_LLM_RERANK_SPECIFICITY_WEIGHT",
+                "0.0",
+            )?,
+            llm_rerank_rare_chunk: parse(env, "STRATA_LLM_RERANK_RARE_CHUNK", "false")?,
+            llm_rerank_grade_docs: parse(env, "STRATA_LLM_RERANK_GRADE_DOCS", "0")?,
+            llm_rerank_grade_concurrency: parse(env, "STRATA_LLM_RERANK_GRADE_CONCURRENCY", "4")?,
             llm_rerank_screen_deep_docs: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_DOCS", "0")?,
             llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
             llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
@@ -963,6 +1044,28 @@ impl Config {
                 "STRATA_LLM_RERANK_CE_MAX_CHUNKS must be within [0, {}], got {}",
                 crate::search::CE_MAX_CHUNKS_MAX,
                 self.llm_rerank_ce_max_chunks
+            )));
+        }
+        if !self.llm_rerank_specificity_weight.is_finite()
+            || !(0.0..=1.0).contains(&self.llm_rerank_specificity_weight)
+        {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_SPECIFICITY_WEIGHT must be within [0, 1], got {}",
+                self.llm_rerank_specificity_weight
+            )));
+        }
+        if self.llm_rerank_grade_docs > crate::grade::MAX_GRADE_DOCS {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_GRADE_DOCS must be within [0, {}], got {}",
+                crate::grade::MAX_GRADE_DOCS,
+                self.llm_rerank_grade_docs
+            )));
+        }
+        if !(1..=crate::grade::MAX_GRADE_CONCURRENCY).contains(&self.llm_rerank_grade_concurrency) {
+            return Err(config_err(format!(
+                "STRATA_LLM_RERANK_GRADE_CONCURRENCY must be within [1, {}], got {}",
+                crate::grade::MAX_GRADE_CONCURRENCY,
+                self.llm_rerank_grade_concurrency
             )));
         }
         if self.graph_max_bridge_docs == 0

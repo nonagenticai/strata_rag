@@ -32,6 +32,9 @@ pub const MAX_QUERY_CHARS: usize = 4096;
 /// Most `source_ids` one query may filter on.
 pub const MAX_FILTER_SOURCE_IDS: usize = 1000;
 
+/// Most distinct document `source` labels one query may filter on.
+pub const MAX_FILTER_SOURCES: usize = 32;
+
 /// Most stores one query may name in `root_ids` or `leaf_ids`.
 pub const MAX_QUERY_STORES: usize = 256;
 

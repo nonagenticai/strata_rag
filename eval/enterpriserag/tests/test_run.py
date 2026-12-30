@@ -14,6 +14,7 @@ import respx
 import run
 from constants import QUESTIONS_FILE
 from questions import load_questions
+from snapshot import Chunk, Doc, load_snapshot
 
 BASE = "http://strata.test"
 ROOT = "00000000-0000-7000-8000-000000000001"
@@ -239,6 +240,59 @@ def test_full_run_writes_erb_schema_text_free_results_meta_and_deletes_store(
     assert len(ckpt) == 2
     assert all(set(c) == {"dsid", "document_id", "status"} for c in ckpt)
     assert {c["dsid"] for c in ckpt} == set(gold)
+
+
+def test_run_snapshot_out_writes_answer_prompt_snapshot_rows(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    gold = [d for r in rows for d in r["expected_doc_ids"]]
+    corpus = _make_corpus(tmp_path, gold)
+    out = tmp_path / "out"
+    snap_path = tmp_path / "snapshot.jsonl"
+
+    def fake_docs(self: Any, ids: list[str]) -> dict[str, Doc]:
+        return {
+            dsid: Doc(
+                dsid=dsid,
+                source="slack",
+                title="Doc",
+                store_path=("library", "enterpriserag-questions"),
+                chunks=(Chunk(0, "first"), Chunk(1, "second")),
+                ranked_ords=(0,),
+            )
+            for dsid in ids
+        }
+
+    monkeypatch.setattr(run.PgCorpus, "documents_by_source_id", fake_docs)
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, _ = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        rc = run.main(
+            _args(
+                data,
+                corpus,
+                out,
+                "--ingest",
+                "gold",
+                "--snapshot-out",
+                str(snap_path),
+            )
+        )
+    assert rc == 0
+    snapshot = load_snapshot(snap_path)
+    assert set(snapshot) == {r["question_id"] for r in rows}
+    for r in rows:
+        snap = snapshot[r["question_id"]]
+        assert [d.dsid for d in snap.documents] == r["expected_doc_ids"]
+        assert snap.documents[0].ranked_ords == (0,)
+        assert [c.text for c in snap.documents[0].chunks] == ["first", "second"]
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["snapshot_out"] == str(snap_path)
+    assert meta["n_snapshot_rows"] == 2
 
 
 def test_no_gold_questions_have_null_recall(tmp_path: Path) -> None:
@@ -847,6 +901,24 @@ def test_retrieval_knobs_are_sent_only_when_given_and_recorded(tmp_path: Path) -
         }
         & body.keys()
     )
+
+
+def test_scored_run_never_sends_gold_labels(tmp_path: Path) -> None:
+    """`source_types` describes the gold documents: a scored run must not leak it to the server."""
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        ask_handler, bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=ask_handler)
+        assert run.main(_args(data, corpus, tmp_path / "out", "--ingest", "gold")) == 0
+    (body,) = bodies
+    gold_keys = {"sources", "source_ids", "source_types", "question_type", "expected_doc_ids"}
+    assert not gold_keys & body.keys()
+    with pytest.raises(SystemExit):
+        run.main(_args(data, corpus, tmp_path / "leak", "--sources-filter"))
 
 
 def test_hierarchical_route_mode_and_max_leaves_are_sent_and_recorded(

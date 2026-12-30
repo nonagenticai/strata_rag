@@ -54,6 +54,7 @@ WHERE de.entity_id = ANY($1) \
   AND s.tenant = ANY($5) \
   AND ($7::text[] IS NULL OR d.source_id = ANY($7)) \
   AND ($8::jsonb IS NULL OR d.metadata @> $8) \
+  AND ($9::text[] IS NULL OR d.source = ANY($9)) \
 GROUP BY d.id \
 ORDER BY sum(e.idf) DESC, count(*) DESC, d.id ASC \
 LIMIT $6";
@@ -284,6 +285,7 @@ pub(super) async fn augment(
         .bind(bridge_cap.min(MAX_BRIDGE_DOCS as usize) as i64)
         .bind(filter.source_ids.as_deref())
         .bind(filter.metadata.as_ref().map(sqlx::types::Json))
+        .bind(filter.sources.as_deref())
         .fetch_all(&engine.pool)
         .await?
         .into_iter()

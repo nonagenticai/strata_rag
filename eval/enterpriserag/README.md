@@ -267,15 +267,24 @@ dev set with cheap replays first; a full run is the final proof only
   real top-50 prompt (`top_k=50`, `max_chunks_per_document=1`), so it understates prompt clutter
   and truncation. When the bench stack is up, build a representative 50-doc snapshot from the
   pre-filter retrieval results with `replay_retrieval.py --snapshot-out FILE` (same request
-  knobs; default `--top-k 50`) and pass it to `replay_answer.py --snapshot FILE`. `--top-docs N`
+  knobs; default `--top-k 50`) or `run.py --snapshot-out FILE` (from each successful ask
+  response's top-k results; chunks from the bench corpus Postgres) and pass it to
+  `replay_answer.py --snapshot FILE`. `--top-docs N`
   trims a larger snapshot to its first N ranked documents per row (it cannot pad a small
   cited-docs-only snapshot).
 - **Retrieval-only replay** — `replay_retrieval.py` runs `POST /api/query` with the benchmark's
   request knobs and records the gold document's position in the returned top-k
   (`gold_positions`). With `--server-log FILE` (the bench server's stdout captured while the
   replay ran, `RUST_LOG=strata::selector=debug`) it parses the selector debug lines and records
-  the gold position in the LLM selector's `shortlist` and `chosen` lists (`funnel.jsonl`), and
-  `--snapshot-out FILE` writes the answer-prompt snapshot for `replay_answer.py`.
+  the gold position in the LLM selector's `shortlist` and `chosen` lists, the full per-part
+  cross-encoder screen ranking (`gold_screen_pos`/`gold_screen_score`) and final ranking
+  (`gold_final_ce_pos`/`gold_final_ce_score`), and the screen ranking's `parts`/`parts_seen`
+  (`final_ce_parts`/`final_ce_parts_seen` for the final ranking) in `funnel.jsonl`; positions
+  are indices into the full logged order, and unmapped uuids keep their slot. Capture the pod log
+  by streaming (`kubectl logs -f <pod> > podlog.txt`): the 50-row debug log is ~10.5 MB and
+  exceeds kubelet's 10 MiB log rotation, so a post-hoc `kubectl logs` can be truncated (a
+  `parts_seen < parts` mismatch shows it). `--snapshot-out FILE` writes the answer-prompt
+  snapshot for `replay_answer.py`.
 
 ## Scoring without an external provider key
 

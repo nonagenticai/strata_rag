@@ -776,6 +776,44 @@ fn ask_checklist_defaults_off_and_parses() {
 }
 
 #[test]
+fn ask_fact_quotes_defaults_off_and_parses() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.ask_fact_quotes);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_FACT_QUOTES", "true")])).unwrap();
+    assert!(cfg.ask_fact_quotes);
+    let cfg = Config::from_map(&map(&[("STRATA_ASK_FACT_QUOTES", "false")])).unwrap();
+    assert!(!cfg.ask_fact_quotes);
+    assert!(Config::from_map(&map(&[("STRATA_ASK_FACT_QUOTES", "maybe")])).is_err());
+}
+
+#[test]
+fn ask_tally_grounding_abstain_guard_default_off_and_parse() {
+    let cfg = Config::from_map(&HashMap::new()).unwrap();
+    assert!(!cfg.ask_tally);
+    assert!(!cfg.ask_grounding);
+    assert!(!cfg.ask_abstain_guard);
+    for key in [
+        "STRATA_ASK_TALLY",
+        "STRATA_ASK_GROUNDING",
+        "STRATA_ASK_ABSTAIN_GUARD",
+    ] {
+        let on = Config::from_map(&map(&[(key, "true")])).unwrap();
+        let off = Config::from_map(&map(&[(key, "false")])).unwrap();
+        let (on_value, off_value) = match key {
+            "STRATA_ASK_TALLY" => (on.ask_tally, off.ask_tally),
+            "STRATA_ASK_GROUNDING" => (on.ask_grounding, off.ask_grounding),
+            _ => (on.ask_abstain_guard, off.ask_abstain_guard),
+        };
+        assert!(on_value, "{key}=true");
+        assert!(!off_value, "{key}=false");
+        assert!(
+            Config::from_map(&map(&[(key, "maybe")])).is_err(),
+            "{key}=maybe must be rejected"
+        );
+    }
+}
+
+#[test]
 fn ask_agg_retrieval_defaults_off_and_parses() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert_eq!(cfg.ask_agg_retrieval, crate::ask::AskAggRetrieval::Off);
@@ -863,7 +901,7 @@ fn ask_source_match_and_max_documents_default_off_and_parse() {
     for bad in [
         map(&[("STRATA_ASK_SOURCE_MATCH", "maybe")]),
         map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "0")]),
-        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "201")]),
+        map(&[("STRATA_ASK_SOURCE_MATCH_DOCS", "51")]),
         map(&[("STRATA_ASK_MAX_DOCUMENTS", "51")]),
     ] {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
@@ -1082,6 +1120,61 @@ fn ce_max_chunks_and_graph_bridge_cap_defaults_and_validation() {
         map(&[("STRATA_LLM_RERANK_CE_MAX_CHUNKS", "5")]),
         map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "0")]),
         map(&[("STRATA_GRAPH_MAX_BRIDGE_DOCS", "33")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn document_grading_defaults_off_and_is_bounded() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.llm_rerank_grade_docs, 0);
+    assert_eq!(c.llm_rerank_grade_concurrency, 4);
+    let c = Config::from_map(&map(&[
+        ("STRATA_LLM_RERANK_GRADE_DOCS", "200"),
+        ("STRATA_LLM_RERANK_GRADE_CONCURRENCY", "16"),
+    ]))
+    .unwrap();
+    assert_eq!(c.llm_rerank_grade_docs, 200);
+    assert_eq!(c.llm_rerank_grade_concurrency, 16);
+    for bad in [
+        map(&[("STRATA_LLM_RERANK_GRADE_DOCS", "201")]),
+        map(&[("STRATA_LLM_RERANK_GRADE_CONCURRENCY", "0")]),
+        map(&[("STRATA_LLM_RERANK_GRADE_CONCURRENCY", "17")]),
+    ] {
+        assert!(Config::from_map(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn specificity_weight_and_rare_chunk_defaults_and_validation() {
+    let c = Config::from_map(&HashMap::new()).unwrap();
+    assert_eq!(c.llm_rerank_specificity_weight, 0.0);
+    assert!(!c.llm_rerank_rare_chunk);
+    let c = Config::from_map(&map(&[
+        ("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "0.35"),
+        ("STRATA_LLM_RERANK_RARE_CHUNK", "true"),
+    ]))
+    .unwrap();
+    assert!((c.llm_rerank_specificity_weight - 0.35).abs() < 1e-6);
+    assert!(c.llm_rerank_rare_chunk);
+    assert_eq!(
+        Config::from_map(&map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "1.0")]))
+            .unwrap()
+            .llm_rerank_specificity_weight,
+        1.0
+    );
+    assert!(
+        !Config::from_map(&map(&[("STRATA_LLM_RERANK_RARE_CHUNK", "false")]))
+            .unwrap()
+            .llm_rerank_rare_chunk
+    );
+    for bad in [
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "-0.01")]),
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "1.01")]),
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "NaN")]),
+        map(&[("STRATA_LLM_RERANK_SPECIFICITY_WEIGHT", "many")]),
+        map(&[("STRATA_LLM_RERANK_RARE_CHUNK", "maybe")]),
     ] {
         assert!(Config::from_map(&bad).is_err(), "{bad:?}");
     }

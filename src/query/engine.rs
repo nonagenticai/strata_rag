@@ -25,8 +25,8 @@ use super::types::{
     StageProviders, Timings,
 };
 use super::{
-    MAX_BEAM, MAX_FILTER_SOURCE_IDS, MAX_QUERY_CHARS, MAX_QUERY_STORES, MAX_QUERY_SUPERSEDES,
-    MAX_TOP_K, RESOLVE_CONCURRENCY,
+    MAX_BEAM, MAX_FILTER_SOURCE_IDS, MAX_FILTER_SOURCES, MAX_QUERY_CHARS, MAX_QUERY_STORES,
+    MAX_QUERY_SUPERSEDES, MAX_TOP_K, RESOLVE_CONCURRENCY,
 };
 
 /// Default maximum leaves selected by `route_mode: "hierarchical"` when the request does not set
@@ -256,7 +256,8 @@ pub(super) fn effective_rerank_candidates(
 }
 
 /// The request's document filters, validated: `source_ids` a non-empty list (at most
-/// `MAX_FILTER_SOURCE_IDS`) of valid source ids, `metadata` a JSON object.
+/// `MAX_FILTER_SOURCE_IDS`) of valid source ids, `sources` a non-empty list (trimmed, deduplicated,
+/// at most `MAX_FILTER_SOURCES` distinct case-sensitive labels), `metadata` a JSON object.
 pub(super) fn chunk_filter(req: &QueryRequest) -> Result<ChunkFilter> {
     let source_ids = match &req.source_ids {
         None => None,
@@ -282,6 +283,33 @@ pub(super) fn chunk_filter(req: &QueryRequest) -> Result<ChunkFilter> {
                 .collect::<Result<Vec<String>>>()?,
         ),
     };
+    let sources = match &req.sources {
+        None => None,
+        Some(labels) if labels.is_empty() => {
+            return Err(StrataError::InvalidInput(
+                "sources must name at least one source (omit it to search every source)"
+                    .to_string(),
+            ));
+        }
+        Some(labels) => {
+            let mut distinct: Vec<String> = Vec::new();
+            for label in labels {
+                let label = source_field("sources[]", Some(label.clone()))?.ok_or_else(|| {
+                    StrataError::InvalidInput("sources[] must not be empty".to_string())
+                })?;
+                if !distinct.contains(&label) {
+                    distinct.push(label);
+                }
+            }
+            if distinct.len() > MAX_FILTER_SOURCES {
+                return Err(StrataError::InvalidInput(format!(
+                    "sources may name at most {MAX_FILTER_SOURCES} distinct sources, got {}",
+                    distinct.len()
+                )));
+            }
+            Some(distinct)
+        }
+    };
     let metadata = match &req.metadata {
         None => None,
         Some(v @ serde_json::Value::Object(_)) => Some(v.clone()),
@@ -293,6 +321,7 @@ pub(super) fn chunk_filter(req: &QueryRequest) -> Result<ChunkFilter> {
     };
     Ok(ChunkFilter {
         source_ids,
+        sources,
         metadata,
         // The fill loop fills this per extra pass; a request never excludes chunks itself.
         exclude_chunks: Vec::new(),
@@ -1198,6 +1227,10 @@ impl Engine {
                     screen_deep_chars: self.cfg.llm_rerank_screen_deep_chars,
                     screen_direct: self.cfg.llm_rerank_screen_direct,
                     min_rank_weighted: self.cfg.candidate_min_rank_weighted,
+                    specificity_weight: self.cfg.llm_rerank_specificity_weight,
+                    rare_chunk: self.cfg.llm_rerank_rare_chunk,
+                    grade_docs: self.cfg.llm_rerank_grade_docs,
+                    grade_concurrency: self.cfg.llm_rerank_grade_concurrency,
                 },
                 // The HyDE passage's terms anchor the evidence snippets alongside the question's
                 // terms (the answer sentence often uses the hypothetical answer's vocabulary).
