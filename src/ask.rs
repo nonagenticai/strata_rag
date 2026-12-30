@@ -2118,7 +2118,8 @@ fn question_clause_count(question: &str) -> usize {
 /// - a count or superlative ("how many", "how much", "the most/fewest/least", "highest/largest/
 ///   greatest number");
 /// - an explicit enumeration phrase ("list all/every/the", "name all/every", "across all",
-///   "enumerate all/every");
+///   "enumerate all/every", "what are all ", "list all/every ", "summarize all/every ");
+/// - a plural-customer exception question ("which customers/accounts/clients/users were");
 /// - a complete-procedure phrase ("the complete ...", "complete SOP/procedure/list",
 ///   "end-to-end process", "procedure for");
 /// - a multi-part question (two or more interrogative-led question clauses: "what caused X and
@@ -2154,13 +2155,22 @@ pub fn is_aggregation_question(question: &str) -> bool {
     {
         return true;
     }
-    // Complete-procedure phrases (phrase patterns, not bare words).
+    // Complete-procedure and enumeration phrases (phrase patterns, not bare words).
     if lower.contains("the complete ")
         || lower.contains("complete sop")
         || lower.contains("complete procedure")
         || lower.contains("complete list")
         || lower.contains("end-to-end process")
         || lower.contains("procedure for")
+        || lower.contains("what are all ")
+        || lower.contains("summarize every ")
+        || lower.contains("summarize all ")
+        || lower.contains("list all ")
+        || lower.contains("list every ")
+        || lower.contains("which customers were")
+        || lower.contains("which accounts were")
+        || lower.contains("which clients were")
+        || lower.contains("which users were")
     {
         return true;
     }
@@ -2478,6 +2488,8 @@ fn strip_bullet_marker(line: &str) -> &str {
     line
 }
 
+/// True when `s` starts with a short numbered-list ordinal (`1. ...`, `2) ...`, `(2) ...`).
+/// Longer leading numbers (years such as `2024. ...` and `(2024) ...`) are not ordinals.
 fn starts_with_numbering(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0usize;
@@ -2488,22 +2500,44 @@ fn starts_with_numbering(s: &str) -> bool {
     while i < b.len() && b[i].is_ascii_digit() {
         i += 1;
     }
-    if i == start || i >= b.len() || !matches!(b[i], b'.' | b')') {
+    let digits = i - start;
+    if digits == 0 || digits > 3 || i >= b.len() || !matches!(b[i], b'.' | b')') {
         return false;
     }
     let after = &s[i + 1..];
     after.chars().next().is_none_or(|c| c.is_whitespace())
 }
 
+/// True when `s` starts with a chat timestamp: a bracketed clock (`[09:00]`, `(09:00)`) or a
+/// dash-led clock (`09:00 -`). A fact sentence beginning with a bare clock (`09:00 UTC is the
+/// backup window`) is prose, not a timestamp artifact.
 fn starts_with_timestamp(s: &str) -> bool {
-    let t = s.trim_start_matches('[').trim_start();
-    let chars: Vec<char> = t.chars().take(5).collect();
-    chars.len() == 5
-        && chars[0].is_ascii_digit()
-        && chars[1].is_ascii_digit()
-        && chars[2] == ':'
-        && chars[3].is_ascii_digit()
-        && chars[4].is_ascii_digit()
+    fn is_clock(candidate: &str) -> bool {
+        let chars: Vec<char> = candidate.chars().take(5).collect();
+        chars.len() == 5
+            && chars[0].is_ascii_digit()
+            && chars[1].is_ascii_digit()
+            && chars[2] == ':'
+            && chars[3].is_ascii_digit()
+            && chars[4].is_ascii_digit()
+    }
+    let t = s.trim_start();
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        if let Some(rest) = t.strip_prefix(open)
+            && is_clock(rest)
+            && rest.chars().nth(5) == Some(close)
+        {
+            return true;
+        }
+    }
+    if is_clock(t) {
+        let after: String = t.chars().skip(5).collect();
+        let after = after.trim_start();
+        if after.starts_with('-') || after.starts_with('–') || after.starts_with('—') {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_slack_emoji_only(s: &str) -> bool {
@@ -2519,10 +2553,42 @@ fn is_slack_emoji_only(s: &str) -> bool {
         })
 }
 
+/// True when `s` is a pipe-delimited table row: two or more non-empty cells separated by `|`,
+/// with no backticks (a shell pipeline such as ``Run `psql | grep x | sort` `` is prose) and
+/// short cell widths.
+fn is_table_row(s: &str) -> bool {
+    if s.contains('`') {
+        return false;
+    }
+    let cells: Vec<&str> = s
+        .split('|')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    cells.len() >= 2 && cells.iter().all(|c| c.chars().count() <= 40)
+}
+
+/// True when the text after a chat speaker is a non-word reaction payload: empty, `+1`/`-1`,
+/// or emoji-only (no alphanumeric characters).
+fn is_reaction_payload(rest: &str) -> bool {
+    let r = rest.trim();
+    if r.is_empty() || is_slack_emoji_only(r) || !r.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    let first = r
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'));
+    first == "+1" || first == "-1"
+}
+
 /// True when `line` is a markdown/table/numbering/chat-noise artifact rather than a fact: a
-/// horizontal rule (`---`, `***`), a table fragment, a numbered-list artifact (`1. ...`,
-/// `(2) ...`), an emoji-only or Slack-emoji-code line, a timestamp-led line, or a chat speaker
-/// reaction (`mike: +1 ...`).
+/// horizontal rule (`---`, `***`), a pipe-delimited table row, a short numbered-list ordinal
+/// (`1. ...`, `2) ...`), an emoji-only or Slack-emoji-code line, a bracketed/dash-led chat
+/// timestamp, or a chat speaker reaction (`mike: +1 ...`). A backticked shell pipeline, a
+/// clock-led fact (`09:00 UTC is ...`), a year-led sentence (`(2024) ...`, `2024. ...`) and a
+/// lowercase speaker with a word payload (`total: +12% ...`) are facts and kept.
 fn is_noise_line(line: &str) -> bool {
     let s = line.trim();
     if s.is_empty() {
@@ -2538,7 +2604,7 @@ fn is_noise_line(line: &str) -> bool {
     {
         return true;
     }
-    if s.matches('|').count() >= 2 || s.starts_with('|') || s.ends_with('|') {
+    if is_table_row(s) {
         return true;
     }
     if starts_with_numbering(s) {
@@ -2552,13 +2618,12 @@ fn is_noise_line(line: &str) -> bool {
     }
     if let Some((speaker, rest)) = s.split_once(':') {
         let speaker = speaker.trim();
-        let rest = rest.trim();
         let handle_like = !speaker.is_empty()
             && speaker.len() <= 32
             && speaker.chars().all(|c| {
                 c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
             });
-        if handle_like && (rest.starts_with('+') || rest.is_empty()) {
+        if handle_like && is_reaction_payload(rest) {
             return true;
         }
     }
@@ -2778,10 +2843,16 @@ fn is_value_token(token: &str) -> bool {
 struct KeyValue {
     key: String,
     value: String,
+    scope: String,
 }
 
-/// Extract `<key> <copula/colon> <numeric-or-identifier value>` pairs from a line. Used to reject
-/// a verify bullet that states a different value for a key the draft already states.
+/// Extract `<key> <copula/colon> <numeric-or-identifier value>` triples from a line: the key
+/// (the last 3 content tokens before the value), the normalised value, and the trailing scope
+/// (the immediate unit token and any trailing scope words after the value). Used to reject a
+/// verify bullet that states a different value for the same key and unit/scope the draft
+/// already states; e.g. `The limit is 10 MiB` vs `The limit is 50 MiB` conflicts, while
+/// `The limit is 10 MiB` vs `The limit is 50 uploads per minute` or `code 2 on failure` vs
+/// `code 0 on success` do not.
 fn extract_key_values(line: &str) -> Vec<KeyValue> {
     let stripped = strip_citation_markers_for_span(line);
     let mut out = Vec::new();
@@ -2804,21 +2875,23 @@ fn extract_key_values(line: &str) -> Vec<KeyValue> {
             continue;
         }
         let start = key_tokens.len().saturating_sub(3);
+        let scope = tokens[idx + 1..].join(" ");
         out.push(KeyValue {
             key: key_tokens[start..].join(" "),
             value,
+            scope,
         });
     }
     out
 }
 
-/// True when `line` states a different numeric/identifier value for a key the draft already
-/// states (`The limit is 10 MiB` vs `The limit is 50 MiB`).
+/// True when `line` states a different numeric/identifier value for a key and unit/scope the
+/// draft already states (`The limit is 10 MiB` vs `The limit is 50 MiB`).
 fn conflicts_with_draft(line: &str, draft_kvs: &[KeyValue]) -> bool {
     extract_key_values(line).into_iter().any(|b| {
         draft_kvs
             .iter()
-            .any(|d| d.key == b.key && d.value != b.value)
+            .any(|d| d.key == b.key && d.scope == b.scope && d.value != b.value)
     })
 }
 
@@ -2854,22 +2927,36 @@ fn normalized_line_key(text: &str) -> String {
     collapse_whitespace(strip_bullet_marker(stripped.trim())).to_lowercase()
 }
 
-/// Filter and cap merge candidate lines: sanitize each line, dedupe near-identical bullets (and
-/// lines already in the draft), reject a line stating a conflicting value for a draft key when
-/// `check_draft_conflict`, and enforce [`MERGE_MAX_LINES`], [`MERGE_MAX_LINE_CHARS`] and
-/// [`MERGE_MAX_ADDED_CHARS`].
-fn collect_merge_lines(lines: &[&str], draft: &str, check_draft_conflict: bool) -> Vec<String> {
+/// Filter and cap merge candidate lines: sanitize each line, dedupe near-identical bullets (and,
+/// when `dedupe_against_draft`, lines already in the draft), reject a line stating a conflicting
+/// value for a draft key when `check_draft_conflict`, and enforce [`MERGE_MAX_LINES`],
+/// [`MERGE_MAX_LINE_CHARS`] and [`MERGE_MAX_ADDED_CHARS`]. The `Aggregate:` correction branch
+/// passes `dedupe_against_draft = false` because its items replace the old draft.
+fn collect_merge_lines(
+    lines: &[&str],
+    draft: &str,
+    check_draft_conflict: bool,
+    dedupe_against_draft: bool,
+) -> Vec<String> {
     let draft_kvs: Vec<KeyValue> = if check_draft_conflict {
         draft.lines().flat_map(extract_key_values).collect()
     } else {
         Vec::new()
     };
-    let draft_keys: Vec<Vec<String>> = draft
-        .lines()
-        .map(near_identical_key)
-        .filter(|k| !k.is_empty())
-        .collect();
-    let draft_flat = normalized_line_key(draft);
+    let draft_keys: Vec<Vec<String>> = if dedupe_against_draft {
+        draft
+            .lines()
+            .map(near_identical_key)
+            .filter(|k| !k.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let draft_flat = if dedupe_against_draft {
+        normalized_line_key(draft)
+    } else {
+        String::new()
+    };
     let mut out: Vec<String> = Vec::new();
     let mut seen: Vec<Vec<String>> = Vec::new();
     let mut added_chars = 0usize;
@@ -2884,12 +2971,14 @@ fn collect_merge_lines(lines: &[&str], draft: &str, check_draft_conflict: bool) 
         if key.is_empty() {
             continue;
         }
-        let flat = normalized_line_key(&line);
-        if flat.chars().count() >= 12 && draft_flat.contains(flat.as_str()) {
-            continue;
-        }
-        if draft_keys.iter().any(|k| near_identical(k, &key)) {
-            continue;
+        if dedupe_against_draft {
+            let flat = normalized_line_key(&line);
+            if flat.chars().count() >= 12 && draft_flat.contains(flat.as_str()) {
+                continue;
+            }
+            if draft_keys.iter().any(|k| near_identical(k, &key)) {
+                continue;
+            }
         }
         if seen.iter().any(|k| near_identical(k, &key)) {
             continue;
@@ -2945,7 +3034,7 @@ pub fn merge_supplement(draft: &str, reply: &str) -> String {
         .filter(|line| !line.is_empty() && !is_none_line(line))
         .collect();
     let raw: Vec<&str> = if bullets.is_empty() { prose } else { bullets };
-    let kept = collect_merge_lines(&raw, draft, true);
+    let kept = collect_merge_lines(&raw, draft, true, true);
     if kept.is_empty() {
         return draft.to_string();
     }
@@ -3085,9 +3174,9 @@ pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     if let Some(agg) = aggregate {
         let mut out = agg;
         let bullet_refs: Vec<&str> = bullets.iter().map(String::as_str).collect();
-        // The corrected reply replaces the draft, so its items are not checked against the
-        // draft's old values.
-        let kept = collect_merge_lines(&bullet_refs, draft, false);
+        // The corrected reply replaces the draft, so its items are neither checked against the
+        // draft's old values nor deduped against the old draft's lines.
+        let kept = collect_merge_lines(&bullet_refs, draft, false, false);
         if !kept.is_empty() {
             out.push_str("\n\n");
             out.push_str(&kept.join("\n"));
@@ -3102,7 +3191,7 @@ pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     if let Some(un) = unavailable {
         let mut out = format!("{un}\n\n{}", draft.trim_end());
         let bullet_refs: Vec<&str> = bullets.iter().map(String::as_str).collect();
-        let kept = collect_merge_lines(&bullet_refs, draft, true);
+        let kept = collect_merge_lines(&bullet_refs, draft, true, true);
         if !kept.is_empty() {
             out.push_str("\n\nAdditional items from the sources:\n");
             out.push_str(&kept.join("\n"));
@@ -3112,7 +3201,7 @@ pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     // 3. Bullets only: append them to the draft.
     if !bullets.is_empty() {
         let bullet_refs: Vec<&str> = bullets.iter().map(String::as_str).collect();
-        let kept = collect_merge_lines(&bullet_refs, draft, true);
+        let kept = collect_merge_lines(&bullet_refs, draft, true, true);
         if kept.is_empty() {
             return draft.to_string();
         }
@@ -3132,7 +3221,7 @@ pub fn merge_aggregate(draft: &str, reply: &str) -> String {
     }
     // 6. A prose-only reply is appended whole (same rule as merge_supplement).
     let prose_refs: Vec<&str> = prose.iter().map(String::as_str).collect();
-    let kept = collect_merge_lines(&prose_refs, draft, true);
+    let kept = collect_merge_lines(&prose_refs, draft, true, true);
     if kept.is_empty() {
         return draft.to_string();
     }
@@ -3644,7 +3733,8 @@ pub fn parse_fact_quotes(reply: &str) -> Option<Vec<FactQuote>> {
 /// the cited source's included text, it must be non-empty, non-noise, at most
 /// [`FACT_QUOTE_MAX_CHARS`] chars, not already in the draft, carry at least one salient
 /// (value/numeric/identifier/quoted/proper) token absent from the draft, and be unique. At most
-/// [`FACT_QUOTES_MAX`] quotes and [`FACT_QUOTES_MAX_ADDED_CHARS`] rendered chars are kept.
+/// [`FACT_QUOTES_MAX`] quotes and [`FACT_QUOTES_MAX_ADDED_CHARS`] rendered chars (header,
+/// bullet prefixes and newlines included) are kept.
 pub fn validate_fact_quotes(
     parsed: &[FactQuote],
     draft_body: &str,
@@ -3659,6 +3749,7 @@ pub fn validate_fact_quotes(
         .iter()
         .map(|s| (s.number, collapse_whitespace(&s.text)))
         .collect();
+    let header_chars = crate::ask_checklist::CHECKLIST_HEADER.chars().count();
     let mut out: Vec<FactQuote> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut added_chars = 0usize;
@@ -3691,7 +3782,12 @@ pub fn validate_fact_quotes(
         if !seen.insert(key) {
             continue;
         }
-        let rendered_len = quote.chars().count() + fact.source.to_string().len() + 5;
+        let bullet_len = quote.chars().count() + fact.source.to_string().len() + 5;
+        let rendered_len = if out.is_empty() {
+            header_chars + 1 + bullet_len
+        } else {
+            1 + bullet_len
+        };
         if added_chars + rendered_len > FACT_QUOTES_MAX_ADDED_CHARS {
             break;
         }
@@ -7211,6 +7307,13 @@ mod tests {
             "What is Redwood Inference's end-to-end process for making a production change?",
             "For the Proxima Bank 429 spike, what caused the throttling and what temporary policy exception did we apply?",
             "What is the procedure for rotating a tenant signing key across regions?",
+            "What are all the retention periods?",
+            "Summarize every incident in RMT.",
+            "Summarize all incidents in RMT.",
+            "List all retention policies.",
+            "List every customer exception.",
+            "Which customers were granted an exception to the default retention policy?",
+            "Which users were granted an exception?",
         ] {
             assert!(is_aggregation_question(q), "expected aggregation: {q}");
         }
@@ -7389,12 +7492,68 @@ mod tests {
             1,
             "{merged}"
         );
-        // A bullet stating a different value for a key the draft states is rejected.
+        // A bullet stating a different value for a key, unit and scope the draft states is
+        // rejected.
         let conflict = "- The limit is 50 MiB [2].";
         assert_eq!(merge_supplement(draft, conflict), draft);
         // A different key with the same number is not a conflict.
         let other_key = "- The retry window is 30 seconds for the queue [2].";
         assert!(merge_supplement(draft, other_key).contains("retry window is 30 seconds"));
+        // Different unit/scope with the same key is not a conflict.
+        let diff_unit = "- The limit is 50 uploads per minute [2].";
+        assert!(
+            merge_supplement(draft, diff_unit)
+                .contains("- The limit is 50 uploads per minute [2].")
+        );
+        let code_draft = "The CLI exits with code 2 on failure [1].";
+        let diff_scope = "- The CLI exits with code 0 on success [2].";
+        assert!(merge_supplement(code_draft, diff_scope).contains(diff_scope));
+        // Same key, unit and scope with a different value is still a conflict.
+        let timeout_draft = "The default timeout is 30 seconds [1].";
+        let timeout_conflict = "- The default timeout is 60 seconds [2].";
+        assert_eq!(
+            merge_supplement(timeout_draft, timeout_conflict),
+            timeout_draft
+        );
+        // Valid fact lines that resemble noise artifacts are kept.
+        for valid in [
+            "- Run `psql | grep x | sort` to inspect the queue [2].",
+            "- 09:00 UTC is the backup window [2].",
+            "- (2024) The retention review runs in March [2].",
+            "- 2024. The retention review runs in March [2].",
+            "- total: +12% increase in traffic this quarter [2].",
+        ] {
+            assert!(merge_supplement(draft, valid).contains(valid), "{valid}");
+        }
+    }
+
+    #[test]
+    fn noise_line_keeps_valid_facts_and_rejects_chat_junk() {
+        for valid in [
+            "Run `psql | grep x | sort` to inspect the queue.",
+            "09:00 UTC is the backup window.",
+            "(2024) The retention review runs in March.",
+            "2024. The retention review runs in March.",
+            "total: +12% increase in traffic this quarter.",
+        ] {
+            assert!(!is_noise_line(valid), "valid fact rejected: {valid}");
+        }
+        for junk in [
+            "---",
+            "| key | value |",
+            "| quota | 45 GiB | workspace |",
+            "1. A numbered list item.",
+            "2) A numbered list item.",
+            "(2) A parenthesized ordinal.",
+            "[09:00] The backup window starts.",
+            "(09:00) The backup window starts.",
+            "09:00 - The backup window starts.",
+            ":hourglass_flowing_sand:",
+            "mike: +1 to pushing full SSO to v1.",
+            "mike: 👍",
+        ] {
+            assert!(is_noise_line(junk), "junk accepted: {junk}");
+        }
     }
 
     #[test]
@@ -7417,6 +7576,16 @@ mod tests {
         let merged = merge_aggregate(draft, &many);
         assert_eq!(merged.matches("\n- ").count(), MERGE_MAX_LINES, "{merged}");
         assert_eq!(merge_aggregate(draft, "---\n- | x | y |"), draft);
+        // A correction bullet identical to an old-draft line is kept (the correction replaces
+        // the old draft, so it is not deduped against it).
+        let replaced = merge_aggregate(
+            draft,
+            "Aggregate: 16 items for Platform [1].\n- The Platform team has 15 items [1].",
+        );
+        assert!(
+            replaced.contains("- The Platform team has 15 items [1]."),
+            "{replaced}"
+        );
     }
 
     #[tokio::test]
@@ -7567,9 +7736,9 @@ The retry ceiling is 7 attempts per job."
         );
         let rendered = render_fact_quotes(&kept);
         assert!(
-            rendered.len() <= FACT_QUOTES_MAX_ADDED_CHARS + 80,
+            rendered.chars().count() <= FACT_QUOTES_MAX_ADDED_CHARS,
             "rendered length {}",
-            rendered.len()
+            rendered.chars().count()
         );
     }
 

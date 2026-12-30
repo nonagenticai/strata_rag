@@ -33,9 +33,6 @@ pub const CHECKLIST_HEADER: &str = "Additional details from the sources:";
 const EVIDENCE_PER_SOURCE: usize = 2;
 /// Most evidence sentences kept for one answer.
 const EVIDENCE_MAX: usize = 6;
-/// Minimum share of a subpart's content terms a sentence must match when it has no rare term.
-const EVIDENCE_CONTENT_SHARE_DEN: usize = 5;
-const EVIDENCE_CONTENT_SHARE_NUM: usize = 3;
 
 /// Sentence length bounds (characters, after trimming) for evidence candidates.
 const SENTENCE_MIN_CHARS: usize = 40;
@@ -655,20 +652,73 @@ fn is_slack_emoji_only(s: &str) -> bool {
         })
 }
 
-fn starts_with_clock(s: &str) -> bool {
-    let t = s.trim_start_matches('[').trim_start();
-    let chars: Vec<char> = t.chars().take(5).collect();
-    chars.len() == 5
-        && chars[0].is_ascii_digit()
-        && chars[1].is_ascii_digit()
-        && chars[2] == ':'
-        && chars[3].is_ascii_digit()
-        && chars[4].is_ascii_digit()
+/// True when `s` is a pipe-delimited table row: two or more non-empty cells separated by `|`,
+/// with no backticks (a shell pipeline such as ``Run `psql | grep x | sort` `` is prose) and
+/// short cell widths.
+fn is_table_row(s: &str) -> bool {
+    if s.contains('`') {
+        return false;
+    }
+    let cells: Vec<&str> = s
+        .split('|')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    cells.len() >= 2 && cells.iter().all(|c| c.chars().count() <= 40)
 }
 
-/// Chat/system noise rather than source prose: horizontal rules (`---`), table fragments,
-/// emoji-only or Slack-emoji-code lines, timestamp-led lines, and chat speaker reactions
-/// (`mike: +1 ...`).
+/// True when `s` starts with a chat timestamp: a bracketed clock (`[09:00]`, `(09:00)`) or a
+/// dash-led clock (`09:00 -`). A fact sentence beginning with a bare clock (`09:00 UTC is the
+/// backup window`) is prose, not a timestamp artifact.
+fn starts_with_timestamp(s: &str) -> bool {
+    fn is_clock(candidate: &str) -> bool {
+        let chars: Vec<char> = candidate.chars().take(5).collect();
+        chars.len() == 5
+            && chars[0].is_ascii_digit()
+            && chars[1].is_ascii_digit()
+            && chars[2] == ':'
+            && chars[3].is_ascii_digit()
+            && chars[4].is_ascii_digit()
+    }
+    let t = s.trim_start();
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        if let Some(rest) = t.strip_prefix(open)
+            && is_clock(rest)
+            && rest.chars().nth(5) == Some(close)
+        {
+            return true;
+        }
+    }
+    if is_clock(t) {
+        let after: String = t.chars().skip(5).collect();
+        let after = after.trim_start();
+        if after.starts_with('-') || after.starts_with('–') || after.starts_with('—') {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the text after a chat speaker is a non-word reaction payload: empty, `+1`/`-1`,
+/// or emoji-only (no alphanumeric characters).
+fn is_reaction_payload(rest: &str) -> bool {
+    let r = rest.trim();
+    if r.is_empty() || is_slack_emoji_only(r) || !r.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    let first = r
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'));
+    first == "+1" || first == "-1"
+}
+
+/// Chat/system noise rather than source prose: horizontal rules (`---`), table rows,
+/// emoji-only or Slack-emoji-code lines, bracketed/dash-led chat timestamps, and chat speaker
+/// reactions (`mike: +1 ...`, `mike: 👍`). A backticked shell pipeline, a sentence beginning
+/// with a clock (`09:00 UTC is ...`), a year-led sentence (`(2024) ...`) and a lowercase
+/// speaker with a word payload (`total: +12% ...`) are prose and kept.
 fn is_chat_noise(sentence: &str) -> bool {
     let s = sentence.trim();
     if s.is_empty() {
@@ -684,24 +734,23 @@ fn is_chat_noise(sentence: &str) -> bool {
     {
         return true;
     }
-    if s.matches('|').count() >= 2 || s.starts_with('|') || s.ends_with('|') {
+    if is_table_row(s) {
         return true;
     }
     if !s.chars().any(|c| c.is_alphanumeric()) || is_slack_emoji_only(s) {
         return true;
     }
-    if starts_with_clock(s) {
+    if starts_with_timestamp(s) {
         return true;
     }
     if let Some((speaker, rest)) = s.split_once(':') {
         let speaker = speaker.trim();
-        let rest = rest.trim();
         let handle_like = !speaker.is_empty()
             && speaker.len() <= 32
             && speaker.chars().all(|c| {
                 c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
             });
-        if handle_like && (rest.starts_with('+') || rest.is_empty()) {
+        if handle_like && is_reaction_payload(rest) {
             return true;
         }
     }
@@ -802,8 +851,8 @@ fn content_terms(text: &str) -> Vec<Term> {
 /// Pick the source sentences that answer the question's subparts. For every `(source, subpart)`
 /// each candidate sentence is scored by the distinct content terms of the subpart it shares:
 /// rare terms ×3, other content terms ×1, and terms also in the source title ×2. A sentence is
-/// eligible only with ≥1 rare/numeric term or with ≥60% of the subpart's content terms; chat or
-/// markdown noise is excluded. At most [`EVIDENCE_PER_SOURCE`] sentences per source and
+/// eligible only with ≥1 rare/numeric term or with at least 2 of the subpart's content terms;
+/// chat or markdown noise is excluded. At most [`EVIDENCE_PER_SOURCE`] sentences per source and
 /// [`EVIDENCE_MAX`] in total are kept, deduplicated by `(source number, sentence)` and ordered
 /// deterministically by source, subpart and score.
 pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> Vec<Evidence> {
@@ -855,9 +904,7 @@ pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> V
                         score += weight;
                     }
                 }
-                let share_ok = matched_content * EVIDENCE_CONTENT_SHARE_DEN
-                    >= terms.len() * EVIDENCE_CONTENT_SHARE_NUM;
-                if !(matched_rare >= 1 || share_ok) {
+                if !(matched_rare >= 1 || matched_content >= 2) {
                     continue;
                 }
                 scored.push((score, idx));
@@ -887,10 +934,9 @@ pub fn evidence_sentences(sources: &[ChecklistSource], subparts: &[String]) -> V
 }
 
 /// Keep the evidence sentences the draft does not already cover. A sentence is covered when
-/// every salient token of the sentence appears among the draft's canonical tokens, when the
-/// draft contains the sentence verbatim, or when at least 80% of the sentence's content terms
-/// already appear in the draft (semantic paraphrase coverage); ticked/checkbox and chat-noise
-/// lines and sentences with no salient token (nothing exact to check) are dropped.
+/// every salient token of the sentence appears among the draft's canonical tokens or when the
+/// draft contains the sentence verbatim; ticked/checkbox and chat-noise lines and sentences
+/// with no salient token (nothing exact to check) are dropped.
 pub fn uncovered_evidence(draft: &str, evidence: &[Evidence]) -> Vec<Evidence> {
     let draft_tokens: HashSet<String> = canonical_tokens(draft).into_iter().collect();
     let mut out = Vec::new();
@@ -909,19 +955,6 @@ pub fn uncovered_evidence(draft: &str, evidence: &[Evidence]) -> Vec<Evidence> {
         }
         if salient.iter().all(|t| draft_tokens.contains(t)) {
             continue;
-        }
-        let content: Vec<String> = canonical_tokens(sentence)
-            .into_iter()
-            .filter(|t| {
-                !is_stopword(t)
-                    && !(t.chars().count() == 1 && !t.chars().all(|c| c.is_ascii_digit()))
-            })
-            .collect();
-        if !content.is_empty() {
-            let covered = content.iter().filter(|t| draft_tokens.contains(*t)).count();
-            if covered * 5 >= content.len() * 4 {
-                continue;
-            }
         }
         if !seen.insert(sentence.to_string()) {
             continue;
@@ -1386,10 +1419,10 @@ Nothing here matches the subpart at all and it is just filler text.";
     }
 
     #[test]
-    fn evidence_sentences_requires_a_rare_term_or_sixty_percent_share() {
+    fn evidence_sentences_requires_a_rare_term_or_two_content_terms() {
         // Subpart terms: alpha, beta, gamma, delta, 42 (rare). A sentence matching only one
-        // plain content term (20%) is ineligible; one matching three plain terms (60%) is
-        // eligible; a sentence matching only the rare numeric term is eligible.
+        // plain content term is ineligible; one matching two plain terms is eligible; a sentence
+        // matching only the rare numeric term is eligible.
         let text = "The alpha process runs every morning before the team review. \
 The alpha and beta stages happen before the gamma check. \
 The alpha limit is 42 requests for every tenant.";
@@ -1398,13 +1431,52 @@ The alpha limit is 42 requests for every tenant.";
         let ev = evidence_sentences(&sources, &subparts);
         assert!(
             !ev.iter().any(|e| e.sentence.contains("runs every morning")),
-            "one plain term is 33% and has no rare term: {ev:?}"
+            "one plain term with no rare term is ineligible: {ev:?}"
         );
         assert!(
             ev.iter().any(|e| e.sentence.contains("42 requests")),
             "numeric term qualifies: {ev:?}"
         );
         assert!(ev.len() <= EVIDENCE_PER_SOURCE, "per-source cap: {ev:?}");
+        // An ordinary four-term subpart with no rare term accepts a sentence matching two of
+        // its content terms ("deleted", "workspaces").
+        let retention = vec![source(
+            1,
+            Some("Workspace Guide"),
+            "Deleted workspaces are retained for 30 days.",
+        )];
+        let ev = evidence_sentences(
+            &retention,
+            &["What is the retention policy for deleted workspaces?".to_string()],
+        );
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(ev[0].sentence.contains("30 days"), "{ev:?}");
+    }
+
+    #[test]
+    fn is_chat_noise_keeps_valid_facts_and_rejects_chat_junk() {
+        for valid in [
+            "Run `psql | grep x | sort` to inspect the queue.",
+            "09:00 UTC is the backup window.",
+            "(2024) The retention review runs in March.",
+            "2024. The retention review runs in March.",
+            "total: +12% increase in traffic this quarter.",
+        ] {
+            assert!(!is_chat_noise(valid), "valid prose rejected: {valid}");
+        }
+        for junk in [
+            "---",
+            "| key | value |",
+            "| quota | 45 GiB | workspace |",
+            "[09:00] The backup window starts.",
+            "(09:00) The backup window starts.",
+            "09:00 - The backup window starts.",
+            ":hourglass_flowing_sand:",
+            "mike: +1 to pushing full SSO to v1.",
+            "mike: 👍",
+        ] {
+            assert!(is_chat_noise(junk), "junk accepted: {junk}");
+        }
     }
 
     #[test]
@@ -1424,22 +1496,24 @@ The storage quota is 45 GiB per workspace for every production tenant.\n";
     }
 
     #[test]
-    fn uncovered_evidence_skips_semantically_covered_sentences() {
+    fn uncovered_evidence_keeps_a_sentence_missing_a_salient_value() {
         let evidence = vec![Evidence {
             number: 1,
             sentence: "The export timeout is 45 seconds for the shared staging workspace and the \
 shared staging workspace logs are kept for 30 days in the export bucket."
                 .to_string(),
         }];
-        // The draft covers >= 80% of the sentence's content terms (the 30-day value is the only
-        // salient gap): already covered semantically, not re-appended.
+        // The 30-day value is the only salient gap: the sentence is still uncovered, never
+        // skipped by a content-term share heuristic.
         let draft = "The export timeout is 45 seconds for the shared staging workspace and the \
 logs are kept in the export bucket.";
-        assert!(uncovered_evidence(draft, &evidence).is_empty());
-        // Fewer terms covered: the sentence is still appended.
-        let draft = "The export timeout is 45 seconds.";
         let out = uncovered_evidence(draft, &evidence);
         assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].sentence.contains("30 days"));
+        // Once the draft states the salient value, the sentence is covered.
+        let draft_with_value = "The export timeout is 45 seconds and the logs are kept for 30 \
+days in the export bucket.";
+        assert!(uncovered_evidence(draft_with_value, &evidence).is_empty());
     }
 
     #[test]

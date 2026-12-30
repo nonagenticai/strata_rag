@@ -257,19 +257,17 @@ def test_source_budget_stats_reports_truncation_and_over_budget() -> None:
     assert over.prompt_over_budget is True
 
 
-def test_checklist_sources_use_the_global_budget_and_fair_mode() -> None:
+def test_checklist_sources_include_all_document_chunks() -> None:
     docs = [
         _doc("dsid_a", _chunks(["a" * 10, "b" * 10, "c" * 10, "d" * 10])),
         _doc("dsid_b", _chunks(["e" * 10, "f" * 10, "g" * 10, "h" * 10])),
     ]
-    sources = replay_answer.checklist_sources(docs, context_max_chars=50)
+    # Mirrors Rust src/ask.rs checklist_sources: every chunk of each cited document (not only
+    # the chunks the prompt context budget kept), in ord order, joined by newlines.
+    sources = replay_answer.checklist_sources(docs)
     assert [s.number for s in sources] == [1, 2]
     assert sources[0].text == "\n".join(["a" * 10, "b" * 10, "c" * 10, "d" * 10])
-    assert sources[1].text == "e" * 10
-    # Precomputed included chunks (the server expands before source-match/cap) are honoured.
-    included = snapshot.included_chunks_for_documents(docs, context_max_chars=50)
-    precomputed = replay_answer.checklist_sources(docs, context_max_chars=50, included=included)
-    assert [s.text for s in precomputed] == [s.text for s in sources]
+    assert sources[1].text == "\n".join(["e" * 10, "f" * 10, "g" * 10, "h" * 10])
 
 
 def test_source_match_lines_scan_only_the_included_chunks() -> None:

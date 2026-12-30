@@ -293,9 +293,8 @@ def _is_slack_emoji_only(s: str) -> bool:
     )
 
 
-def _starts_with_timestamp(s: str) -> bool:
-    t = s.lstrip("[").lstrip()
-    chars = t[:5]
+def _is_clock(candidate: str) -> bool:
+    chars = candidate[:5]
     return (
         len(chars) == 5
         and chars[0].isascii()
@@ -310,12 +309,45 @@ def _starts_with_timestamp(s: str) -> bool:
     )
 
 
+def _starts_with_timestamp(s: str) -> bool:
+    """Chat timestamp: a bracketed clock (``[09:00]``, ``(09:00)``) or a dash-led clock
+    (``09:00 -``). A fact sentence beginning with a bare clock is prose, not a timestamp."""
+    t = s.lstrip()
+    for open_, close in (("[", "]"), ("(", ")")):
+        if t.startswith(open_):
+            rest = t[1:]
+            if _is_clock(rest) and len(rest) > 5 and rest[5] == close:
+                return True
+    if _is_clock(t):
+        after = t[5:].lstrip()
+        if after.startswith(("-", "\u2013", "\u2014")):
+            return True
+    return False
+
+
+def _is_table_row(s: str) -> bool:
+    """A pipe-delimited table row: two or more non-empty cells with no backticks and short cell
+    widths (a backticked shell pipeline is prose)."""
+    if "`" in s:
+        return False
+    cells = [cell.strip() for cell in s.split("|") if cell.strip()]
+    return len(cells) >= 2 and all(len(cell) <= 40 for cell in cells)
+
+
+def _is_reaction_payload(rest: str) -> bool:
+    """Non-word reaction payload after a chat speaker: empty, ``+1``/``-1`` or emoji-only."""
+    r = rest.strip()
+    if not r or _is_slack_emoji_only(r) or not any(c.isalnum() for c in r):
+        return True
+    first = r.split()[0].rstrip(".,!?")
+    return first in ("+1", "-1")
+
+
 def _is_speaker_reaction(s: str) -> bool:
     if ":" not in s:
         return False
     speaker, rest = s.split(":", 1)
     speaker = speaker.strip()
-    rest = rest.strip()
     handle_like = (
         bool(speaker)
         and len(speaker) <= 32
@@ -324,20 +356,21 @@ def _is_speaker_reaction(s: str) -> bool:
             for ch in speaker
         )
     )
-    return handle_like and (rest.startswith("+") or not rest)
+    return handle_like and _is_reaction_payload(rest)
 
 
 def _is_chat_noise(sentence: str) -> bool:
     """Chat/system noise rather than source prose (mirrors ``is_chat_noise`` in
-    ``src/ask_checklist.rs``): horizontal rules, tables, emoji/Slack-emoji, timestamps and chat
-    speaker reactions."""
+    ``src/ask_checklist.rs``): horizontal rules, pipe-delimited table rows, emoji/Slack-emoji,
+    bracketed/dash-led chat timestamps and chat speaker reactions. Backticked shell pipelines,
+    clock-led facts, year-led sentences and lowercase speakers with word payloads are kept."""
     s = sentence.strip()
     if not s:
         return True
     rule_chars = sum(1 for c in s if c in "-*_=")
     if rule_chars >= 3 and all(c in "-*_=" or c.isspace() for c in s):
         return True
-    if s.count("|") >= 2 or s.startswith("|") or s.endswith("|"):
+    if _is_table_row(s):
         return True
     if not any(c.isalnum() for c in s) or _is_slack_emoji_only(s):
         return True
@@ -347,11 +380,14 @@ def _is_chat_noise(sentence: str) -> bool:
 
 
 def _starts_with_numbering(s: str) -> bool:
+    """A short numbered-list ordinal (``1. ...``, ``2) ...``, ``(2) ...``); years such as
+    ``2024. ...`` and ``(2024) ...`` are not ordinals."""
     i = 1 if s.startswith("(") else 0
     start = i
     while i < len(s) and s[i].isascii() and s[i].isdigit():
         i += 1
-    if i == start or i >= len(s) or s[i] not in ".)":
+    digits = i - start
+    if digits == 0 or digits > 3 or i >= len(s) or s[i] not in ".)":
         return False
     after = s[i + 1 :]
     return not after or after[0].isspace()
@@ -584,9 +620,12 @@ def _strip_citation_markers_for_span(text: str) -> str:
     return "".join(out)
 
 
-def _extract_key_values(line: str) -> list[tuple[str, str]]:
+def _extract_key_values(line: str) -> list[tuple[str, str, str]]:
+    """``(key, value, scope)`` triples from a line (mirrors ``extract_key_values`` in
+    ``src/ask.rs``): the last 3 content tokens before the value, the normalised value and the
+    trailing scope (the immediate unit token and any trailing scope words after the value)."""
     stripped = _strip_citation_markers_for_span(line)
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, str]] = []
     for clause in re.split(r"[.,;\n]", stripped):
         clause = clause.replace(":", " is ").replace("=", " is ")
         tokens = _merge_tokens(clause)
@@ -600,15 +639,15 @@ def _extract_key_values(line: str) -> list[tuple[str, str]]:
         if not key_tokens:
             continue
         start = max(len(key_tokens) - 3, 0)
-        out.append((" ".join(key_tokens[start:]), value))
+        out.append((" ".join(key_tokens[start:]), value, " ".join(tokens[idx + 1 :])))
     return out
 
 
-def _conflicts_with_draft(line: str, draft_kvs: Sequence[tuple[str, str]]) -> bool:
+def _conflicts_with_draft(line: str, draft_kvs: Sequence[tuple[str, str, str]]) -> bool:
     return any(
-        d_key == b_key and d_value != b_value
-        for b_key, b_value in _extract_key_values(line)
-        for d_key, d_value in draft_kvs
+        d_key == b_key and d_scope == b_scope and d_value != b_value
+        for b_key, b_value, b_scope in _extract_key_values(line)
+        for d_key, d_value, d_scope in draft_kvs
     )
 
 
@@ -640,18 +679,27 @@ def _normalized_line_key(text: str) -> str:
     return _collapse_whitespace(body).lower()
 
 
-def _collect_merge_lines(lines: Sequence[str], draft: str, check_draft_conflict: bool) -> list[str]:
-    """Filter and cap merge candidate lines (mirrors ``collect_merge_lines`` in src/ask.rs)."""
-    draft_kvs: list[tuple[str, str]] = []
+def _collect_merge_lines(
+    lines: Sequence[str],
+    draft: str,
+    check_draft_conflict: bool,
+    dedupe_against_draft: bool = True,
+) -> list[str]:
+    """Filter and cap merge candidate lines (mirrors ``collect_merge_lines`` in src/ask.rs).
+    ``dedupe_against_draft=False`` is used by the ``Aggregate:`` correction branch, whose items
+    replace the old draft."""
+    draft_kvs: list[tuple[str, str, str]] = []
     if check_draft_conflict:
         for line in draft.splitlines():
             draft_kvs.extend(_extract_key_values(line))
     draft_keys: list[list[str]] = []
-    for line in draft.splitlines():
-        key = _near_identical_key(line)
-        if key:
-            draft_keys.append(key)
-    draft_flat = _normalized_line_key(draft)
+    draft_flat = ""
+    if dedupe_against_draft:
+        for line in draft.splitlines():
+            key = _near_identical_key(line)
+            if key:
+                draft_keys.append(key)
+        draft_flat = _normalized_line_key(draft)
     out: list[str] = []
     seen: list[list[str]] = []
     added_chars = 0
@@ -664,11 +712,12 @@ def _collect_merge_lines(lines: Sequence[str], draft: str, check_draft_conflict:
         key = _near_identical_key(line)
         if not key:
             continue
-        flat = _normalized_line_key(line)
-        if len(flat) >= 12 and flat in draft_flat:
-            continue
-        if any(_near_identical(k, key) for k in draft_keys):
-            continue
+        if dedupe_against_draft:
+            flat = _normalized_line_key(line)
+            if len(flat) >= 12 and flat in draft_flat:
+                continue
+            if any(_near_identical(k, key) for k in draft_keys):
+                continue
         if any(_near_identical(k, key) for k in seen):
             continue
         if check_draft_conflict and _conflicts_with_draft(line, draft_kvs):
@@ -805,9 +854,9 @@ def merge_aggregate(draft: str, reply: str) -> str:
                 prose.append(trimmed)
     if aggregate is not None:
         out = aggregate
-        # The corrected reply replaces the draft, so its items are not checked against the
-        # draft's old values.
-        kept = _collect_merge_lines(bullets, draft, False)
+        # The corrected reply replaces the draft, so its items are neither checked against the
+        # draft's old values nor deduped against the old draft's lines.
+        kept = _collect_merge_lines(bullets, draft, False, False)
         if kept:
             out += "\n\n" + "\n".join(kept)
         if unavailable is not None:
@@ -900,10 +949,12 @@ def is_aggregation_question(question: str) -> bool:
     True when the question asks for several items spread across the sources: a count or
     superlative ("how many", "how much", "the most/fewest/least", "highest/largest/greatest
     number"), an explicit enumeration phrase ("list all/every/the", "name all/every", "across
-    all", "enumerate all/every"), a complete-procedure phrase ("the complete ...", "complete
-    SOP/procedure/list", "end-to-end process", "procedure for"), or a multi-part question (two
-    or more interrogative-led question clauses). Bare ``all``/``each``/``every``, generic
-    ``which <plural>`` and bare ``complete``/``procedure``/``workflow`` are not cues.
+    all", "enumerate all/every", "what are all ", "list all/every ", "summarize all/every "), a
+    plural-customer exception question ("which customers/accounts/clients/users were"), a
+    complete-procedure phrase ("the complete ...", "complete SOP/procedure/list", "end-to-end
+    process", "procedure for"), or a multi-part question (two or more interrogative-led question
+    clauses). Bare ``all``/``each``/``every``, generic ``which <plural>`` and bare
+    ``complete``/``procedure``/``workflow`` are not cues.
     """
     lower = question.lower()
     words = re.findall(r"\w+", lower)
@@ -933,7 +984,7 @@ def is_aggregation_question(question: str) -> bool:
         )
     ):
         return True
-    # Complete-procedure phrases (phrase patterns, not bare words).
+    # Complete-procedure and enumeration phrases (phrase patterns, not bare words).
     if any(
         phrase in lower
         for phrase in (
@@ -943,6 +994,15 @@ def is_aggregation_question(question: str) -> bool:
             "complete list",
             "end-to-end process",
             "procedure for",
+            "what are all ",
+            "summarize every ",
+            "summarize all ",
+            "list all ",
+            "list every ",
+            "which customers were",
+            "which accounts were",
+            "which clients were",
+            "which users were",
         )
     ):
         return True
@@ -1473,8 +1533,6 @@ def source_match_chat_messages(
 CHECKLIST_HEADER = "Additional details from the sources:"
 EVIDENCE_PER_SOURCE = 2
 EVIDENCE_MAX = 6
-EVIDENCE_CONTENT_SHARE_DEN = 5
-EVIDENCE_CONTENT_SHARE_NUM = 3
 _SENTENCE_MIN_CHARS = 40
 _SENTENCE_MAX_CHARS = 400
 
@@ -2065,9 +2123,10 @@ def evidence_sentences(
     sources: Sequence[ChecklistSource], subparts: Sequence[str]
 ) -> list[Evidence]:
     """Covering source sentences per source (mirrors ``evidence_sentences`` in
-    ``src/ask_checklist.rs``): a sentence is eligible with >=1 rare/numeric term or >=60% of the
-    subpart's content terms; chat/markdown noise is excluded; at most ``EVIDENCE_PER_SOURCE``
-    sentences per source and ``EVIDENCE_MAX`` total, deduplicated by ``(source, sentence)``."""
+    ``src/ask_checklist.rs``): a sentence is eligible with >=1 rare/numeric term or at least 2
+    of the subpart's content terms; chat/markdown noise is excluded; at most
+    ``EVIDENCE_PER_SOURCE`` sentences per source and ``EVIDENCE_MAX`` total, deduplicated by
+    ``(source, sentence)``."""
     out: list[Evidence] = []
     seen: set[tuple[int, str]] = set()
     subpart_terms = [_content_terms(s) for s in subparts]
@@ -2097,11 +2156,7 @@ def evidence_sentences(
                         if is_rare:
                             matched_rare += 1
                         score += weight * 2 if token in title_tokens else weight
-                share_ok = (
-                    matched_content * EVIDENCE_CONTENT_SHARE_DEN
-                    >= len(terms) * EVIDENCE_CONTENT_SHARE_NUM
-                )
-                if not (matched_rare >= 1 or share_ok):
+                if not (matched_rare >= 1 or matched_content >= 2):
                     continue
                 scored.append((score, idx))
             scored.sort(key=lambda pair: (-pair[0], pair[1]))
@@ -2122,8 +2177,7 @@ def evidence_sentences(
 
 def uncovered_evidence(draft: str, evidence: Sequence[Evidence]) -> list[Evidence]:
     """Evidence sentences the draft does not cover (mirrors ``uncovered_evidence``): a sentence
-    is covered when every salient token is in the draft, the draft contains it verbatim, or at
-    least 80% of its content terms already appear in the draft (semantic paraphrase coverage)."""
+    is covered when every salient token is in the draft or the draft contains it verbatim."""
     draft_tokens = set(canonical_tokens(draft))
     out: list[Evidence] = []
     seen: set[str] = set()
@@ -2138,16 +2192,6 @@ def uncovered_evidence(draft: str, evidence: Sequence[Evidence]) -> list[Evidenc
             continue
         if all(token in draft_tokens for token in salient):
             continue
-        content = [
-            token
-            for token in canonical_tokens(sentence)
-            if token not in _STOPWORDS
-            and not (len(token) == 1 and not (token.isascii() and token.isdigit()))
-        ]
-        if content:
-            covered = sum(1 for token in content if token in draft_tokens)
-            if covered * 5 >= len(content) * 4:
-                continue
         if sentence in seen:
             continue
         seen.add(sentence)
@@ -2195,26 +2239,15 @@ def _cited_numbers(text: str) -> set[int]:
     return out
 
 
-def checklist_sources(
-    documents: Sequence[Doc],
-    *,
-    context_max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
-    fair: bool = DEFAULT_EXPANSION_FAIR,
-    included: Sequence[Sequence[Chunk]] | None = None,
-) -> list[ChecklistSource]:
-    """The numbered sources for the checklist stage from snapshot documents.
+def checklist_sources(documents: Sequence[Doc]) -> list[ChecklistSource]:
+    """The numbered sources for the checklist and fact-quotes stages from snapshot documents.
 
-    Mirrors ``checklist_sources`` in src/ask.rs: the chunks the global document-context budget
-    kept (same allocation as the prompt renderer), in ``ord`` order, joined by newlines.
+    Mirrors ``checklist_sources`` in src/ask.rs: every chunk of each document (not only the
+    chunks the prompt context budget kept), in ``ord`` order, joined by newlines.
     """
-    if included is None:
-        included = included_chunks_for_documents(
-            documents, context_max_chars=context_max_chars, fair=fair
-        )
-    elif len(included) != len(documents):
-        raise ValueError("included chunks must align with documents")
     out: list[ChecklistSource] = []
-    for n, (doc, chunks) in enumerate(zip(documents, included, strict=True), 1):
+    for n, doc in enumerate(documents, 1):
+        chunks = sorted(doc.chunks, key=lambda c: c.ord)
         text = "\n".join(c.text.strip() for c in chunks)
         out.append(ChecklistSource(number=n, title=doc.title, text=text))
     return out
@@ -2368,10 +2401,12 @@ def validate_fact_quotes(
     ``validate_fact_quotes`` in src/ask.rs): in-range source/subpart, whitespace-normalised
     verbatim substring of the cited source's text, non-noise and <=400 chars, not already in
     the draft, at least one salient token absent from the draft, deduped, and capped at
-    ``FACT_QUOTES_MAX`` quotes and ``FACT_QUOTES_MAX_ADDED_CHARS`` rendered chars."""
+    ``FACT_QUOTES_MAX`` quotes and ``FACT_QUOTES_MAX_ADDED_CHARS`` rendered chars (header,
+    bullet prefixes and newlines included)."""
     draft_tokens = set(canonical_tokens(draft_body))
     draft_flat = _collapse_whitespace(draft_body).lower()
     normalized_sources = {s.number: _collapse_whitespace(s.text) for s in sources}
+    header_chars = len(CHECKLIST_HEADER)
     out: list[FactQuote] = []
     seen: set[str] = set()
     added_chars = 0
@@ -2398,7 +2433,8 @@ def validate_fact_quotes(
         if key in seen:
             continue
         seen.add(key)
-        rendered_len = quote_chars + len(str(fact.source)) + 5
+        bullet_len = quote_chars + len(str(fact.source)) + 5
+        rendered_len = header_chars + 1 + bullet_len if not out else 1 + bullet_len
         if added_chars + rendered_len > FACT_QUOTES_MAX_ADDED_CHARS:
             break
         added_chars += rendered_len
@@ -2668,13 +2704,17 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
 def _load_draft_from(run_dir: Path) -> dict[str, dict[str, Any]]:
     """Question-id -> source replay row with a recorded ``draft_reply`` from a previous run.
 
-    Reads ``<run_dir>/replay.jsonl`` (falling back to ``answers.jsonl`` when needed); raises
-    ``ReplayError`` when no file exists or no row carries a non-empty ``draft_reply``.
+    Reads ``<run_dir>/replay.jsonl`` and ``<run_dir>/answers.jsonl``; per question the replay
+    row carrying a non-empty ``draft_reply`` wins, otherwise the answers row carrying one is
+    used. Raises ``ReplayError`` when no file exists or no row carries a non-empty
+    ``draft_reply``.
     """
-    candidates = [run_dir / "replay.jsonl", run_dir / "answers.jsonl"]
-    existing = [p for p in candidates if p.is_file()]
+    replay_path = run_dir / "replay.jsonl"
+    answers_path = run_dir / "answers.jsonl"
+    existing = [p for p in (replay_path, answers_path) if p.is_file()]
     if not existing:
         raise ReplayError(f"--draft-from {run_dir}: no replay.jsonl or answers.jsonl")
+    by_file: dict[Path, dict[str, dict[str, Any]]] = {}
     for path in existing:
         rows: dict[str, dict[str, Any]] = {}
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -2686,8 +2726,28 @@ def _load_draft_from(run_dir: Path) -> dict[str, dict[str, Any]]:
                 raise ReplayError(f"--draft-from {path}: invalid JSON line: {e}") from e
             if isinstance(row, dict) and isinstance(row.get("question_id"), str):
                 rows[row["question_id"]] = row
-        if any(isinstance(r.get("draft_reply"), str) and r["draft_reply"] for r in rows.values()):
-            return rows
+        by_file[path] = rows
+
+    def has_draft(row: dict[str, Any] | None) -> bool:
+        return bool(row) and isinstance(row.get("draft_reply"), str) and bool(row["draft_reply"])
+
+    replay_rows = by_file.get(replay_path, {})
+    answers_rows = by_file.get(answers_path, {})
+    merged: dict[str, dict[str, Any]] = {}
+    for qid in set(replay_rows) | set(answers_rows):
+        replay_row = replay_rows.get(qid)
+        answers_row = answers_rows.get(qid)
+        chosen: dict[str, Any] | None
+        if has_draft(replay_row):
+            chosen = replay_row
+        elif has_draft(answers_row):
+            chosen = answers_row
+        else:
+            chosen = replay_row if replay_row is not None else answers_row
+        if chosen is not None:
+            merged[qid] = chosen
+    if any(has_draft(row) for row in merged.values()):
+        return merged
     raise ReplayError(f"--draft-from {run_dir}: no row carries draft_reply")
 
 
@@ -2798,10 +2858,10 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         }
                     draft_reply = raw_draft
                     raw_finish = (
-                        draft_row.get("draft_finish_reason", draft_row.get("finish_reason"))
-                        if draft_row is not None
-                        else None
+                        draft_row.get("draft_finish_reason") if draft_row is not None else None
                     )
+                    if raw_finish is None and draft_row is not None:
+                        raw_finish = draft_row.get("finish_reason")
                     draft_finish_reason = str(raw_finish) if raw_finish is not None else None
                 match_lines: dict[str, str] = {}
                 matched: list[int] = []
@@ -3075,12 +3135,7 @@ async def run_async(args: argparse.Namespace) -> dict[str, Any]:
                         meta["verify_error"] = f"{type(e).__name__}: {e}"[:300]
                 cl_sources: list[ChecklistSource] = []
                 if checklist_mode is not None or args.fact_quotes:
-                    cl_sources = checklist_sources(
-                        documents,
-                        context_max_chars=args.context_max_chars,
-                        fair=args.expansion_fair,
-                        included=included,
-                    )
+                    cl_sources = checklist_sources(documents)
                 if checklist_mode is not None:
                     # Mirrors STRATA_ASK_CHECKLIST (src/ask.rs + src/ask_checklist.rs) run after
                     # the verify stage: quotes appends uncovered source sentences verbatim with

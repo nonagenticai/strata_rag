@@ -187,13 +187,20 @@ def test_is_aggregation_question_matches_the_server_cues() -> None:
         "What is the expected turnaround time for security to approve access to a high risk "
         "internal tool role in Redwood's tool access governance process?"
     )
-    # Complete-procedure phrases and enumerate pairs fire.
+    # Complete-procedure phrases, enumerate pairs and phrase cues fire.
     for q in (
         "What is the complete SOP for enabling customer-managed audit log export?",
         "What is Redwood Inference's end-to-end process for making a production change?",
         "What is the procedure for rotating a tenant signing key across regions?",
         "Enumerate every team that owns a deployment pipeline.",
         "List the regions that host the billing ledger.",
+        "What are all the retention periods?",
+        "Summarize every incident in RMT.",
+        "Summarize all incidents in RMT.",
+        "List all retention policies.",
+        "List every customer exception.",
+        "Which customers were granted an exception to the default retention policy?",
+        "Which users were granted an exception?",
     ):
         assert is_aggregation_question(q), q
     # Bare all/each/every and generic which-plural are not cues (the new rule).
@@ -2293,6 +2300,51 @@ def test_merge_supplement_hardens_noise_conflicts_dedupe_and_caps() -> None:
     assert "retry window is 30 seconds" in merge(
         draft, "- The retry window is 30 seconds for the queue [2]."
     )
+    # Different unit/scope with the same key is not a conflict.
+    diff_unit = "- The limit is 50 uploads per minute [2]."
+    assert diff_unit in merge(draft, diff_unit)
+    code_draft = "The CLI exits with code 2 on failure [1]."
+    diff_scope = "- The CLI exits with code 0 on success [2]."
+    assert diff_scope in merge(code_draft, diff_scope)
+    # Same key, unit and scope with a different value is still a conflict.
+    timeout_draft = "The default timeout is 30 seconds [1]."
+    assert merge(timeout_draft, "- The default timeout is 60 seconds [2].") == timeout_draft
+    # Valid fact lines that resemble noise artifacts are kept.
+    for valid in (
+        "- Run `psql | grep x | sort` to inspect the queue [2].",
+        "- 09:00 UTC is the backup window [2].",
+        "- (2024) The retention review runs in March [2].",
+        "- 2024. The retention review runs in March [2].",
+        "- total: +12% increase in traffic this quarter [2].",
+    ):
+        assert valid in merge(draft, valid), valid
+
+
+def test_noise_line_keeps_valid_facts_and_rejects_chat_junk() -> None:
+    is_noise_line = replay_answer._is_noise_line
+    for valid in (
+        "Run `psql | grep x | sort` to inspect the queue.",
+        "09:00 UTC is the backup window.",
+        "(2024) The retention review runs in March.",
+        "2024. The retention review runs in March.",
+        "total: +12% increase in traffic this quarter.",
+    ):
+        assert not is_noise_line(valid), valid
+    for junk in (
+        "---",
+        "| key | value |",
+        "| quota | 45 GiB | workspace |",
+        "1. A numbered list item.",
+        "2) A numbered list item.",
+        "(2) A parenthesized ordinal.",
+        "[09:00] The backup window starts.",
+        "(09:00) The backup window starts.",
+        "09:00 - The backup window starts.",
+        ":hourglass_flowing_sand:",
+        "mike: +1 to pushing full SSO to v1.",
+        "mike: \U0001f44d",
+    ):
+        assert is_noise_line(junk), junk
 
 
 def test_merge_aggregate_hardens_bullets_but_keeps_aggregate_corrections() -> None:
@@ -2307,6 +2359,12 @@ def test_merge_aggregate_hardens_bullets_but_keeps_aggregate_corrections() -> No
     merged = merge(draft, "\n".join(lines))
     assert merged.count("\n- ") == replay_answer.MERGE_MAX_LINES
     assert merge(draft, "---\n- | x | y |") == draft
+    # A correction bullet identical to an old-draft line is kept (the correction replaces the
+    # old draft, so it is not deduped against it).
+    replaced = merge(
+        draft, "Aggregate: 16 items for Platform [1].\n- The Platform team has 15 items [1]."
+    )
+    assert "- The Platform team has 15 items [1]." in replaced
 
 
 def test_is_refusal_like_reply_mirrors_the_server() -> None:
@@ -2345,7 +2403,7 @@ def test_replay_additive_verify_rejects_none_and_refusal_replies(
 # --- 304b5a4 mirror: checklist evidence, noise, semantic coverage ----------------------------
 
 
-def test_checklist_evidence_requires_a_rare_term_or_sixty_percent_share() -> None:
+def test_checklist_evidence_requires_a_rare_term_or_two_content_terms() -> None:
     text = (
         "The alpha process runs every morning before the team review. "
         "The alpha and beta stages happen before the gamma check. "
@@ -2356,6 +2414,18 @@ def test_checklist_evidence_requires_a_rare_term_or_sixty_percent_share() -> Non
     assert not ev or all("runs every morning" not in e.sentence for e in ev), ev
     assert any("42 requests" in e.sentence for e in ev), ev
     assert len(ev) <= replay_answer.EVIDENCE_PER_SOURCE, ev
+    # An ordinary four-term subpart with no rare term accepts a sentence matching two of its
+    # content terms ("deleted", "workspaces").
+    ev = replay_answer.evidence_sentences(
+        [
+            replay_answer.ChecklistSource(
+                1, "Workspace Guide", "Deleted workspaces are retained for 30 days."
+            )
+        ],
+        ["What is the retention policy for deleted workspaces?"],
+    )
+    assert len(ev) == 1, ev
+    assert "30 days" in ev[0].sentence
 
 
 def test_checklist_evidence_skips_chat_and_markdown_noise() -> None:
@@ -2375,7 +2445,7 @@ def test_checklist_evidence_skips_chat_and_markdown_noise() -> None:
     assert "hourglass" not in ev[0].sentence
 
 
-def test_checklist_uncovered_skips_semantically_covered_sentences() -> None:
+def test_checklist_uncovered_keeps_a_sentence_missing_a_salient_value() -> None:
     evidence = [
         replay_answer.Evidence(
             1,
@@ -2387,8 +2457,13 @@ def test_checklist_uncovered_skips_semantically_covered_sentences() -> None:
         "The export timeout is 45 seconds for the shared staging workspace and the logs are "
         "kept in the export bucket."
     )
-    assert replay_answer.uncovered_evidence(draft, evidence) == []
-    assert len(replay_answer.uncovered_evidence("The export timeout is 45 seconds.", evidence)) == 1
+    out = replay_answer.uncovered_evidence(draft, evidence)
+    assert len(out) == 1, out
+    assert "30 days" in out[0].sentence
+    draft_with_value = (
+        "The export timeout is 45 seconds and the logs are kept for 30 days in the export bucket."
+    )
+    assert replay_answer.uncovered_evidence(draft_with_value, evidence) == []
 
 
 # --- 304b5a4 mirror: source-match ------------------------------------------------------------
@@ -2546,7 +2621,74 @@ def test_validate_fact_quotes_caps_count_and_added_chars() -> None:
     kept_long = replay_answer.validate_fact_quotes(long_parsed, "A short draft.", long_sources, 1)
     assert 1 <= len(kept_long) < 5
     rendered = replay_answer.render_fact_quotes(kept_long)
-    assert len(rendered) <= replay_answer.FACT_QUOTES_MAX_ADDED_CHARS + 80
+    assert len(rendered) <= replay_answer.FACT_QUOTES_MAX_ADDED_CHARS
+
+
+def test_replay_fact_quotes_validates_quotes_from_chunks_beyond_context_budget(
+    tmp_path: Path,
+) -> None:
+    question = "What is the retention window?"
+    questions = _single_question(tmp_path, question)
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Guide",
+        chunks=(
+            Chunk(0, "The retention window is 30 days [1]."),
+            Chunk(1, "The export limit is 45 GiB per workspace for the primary region."),
+        ),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    out = tmp_path / "out"
+    synthesis_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == prompts.FACT_QUOTES_PROMPT:
+            return httpx.Response(
+                200,
+                json=_chat_response(
+                    '{"facts":[{"subpart":1,"source":1,'
+                    '"quote":"The export limit is 45 GiB per workspace for the primary region.",'
+                    '"attribute":"limit"}]}'
+                ),
+            )
+        synthesis_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(200, json=_chat_response("The retention window is 30 days [1]."))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(ASK_URL).mock(side_effect=handler)
+        rc = replay_answer.main(
+            [
+                "--questions",
+                str(questions),
+                "--snapshot",
+                str(snap_path),
+                "--prompt",
+                "v11",
+                "--fact-quotes",
+                "--context-max-chars",
+                "25",
+                "--chat-url",
+                CHAT_URL,
+                "--token",
+                "t",
+                "--out",
+                str(out),
+                "--concurrency",
+                "1",
+            ]
+        )
+    assert rc == 0
+    assert len(synthesis_prompts) == 1
+    assert "45 GiB" not in synthesis_prompts[0], "chunk 1 was excluded by the context budget"
+    answer = json.loads((out / "answers.jsonl").read_text().splitlines()[0])
+    assert (
+        "- The export limit is 45 GiB per workspace for the primary region. [1]" in answer["answer"]
+    )
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["fact_quotes_fired"] is True
 
 
 def _setup_one_doc_question(tmp_path: Path, question: str) -> tuple[Path, Path]:
@@ -3294,3 +3436,83 @@ def test_load_draft_from_falls_back_to_answers_jsonl(tmp_path: Path) -> None:
     )
     rows = replay_answer._load_draft_from(run_dir)
     assert rows["qst_0001"]["draft_reply"] == "The limit is 10 MiB [1]."
+
+
+def test_load_draft_from_falls_back_to_answers_jsonl_per_question(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "replay.jsonl").write_text(
+        json.dumps(
+            {
+                "question_id": "qst_0001",
+                "draft_reply": "Replay draft [1].",
+                "draft_finish_reason": None,
+                "finish_reason": "stop",
+            }
+        )
+        + "\n"
+        + json.dumps({"question_id": "qst_0002", "draft_reply": None, "finish_reason": "stop"})
+        + "\n",
+        encoding="utf-8",
+    )
+    (run_dir / "answers.jsonl").write_text(
+        json.dumps({"question_id": "qst_0001", "draft_reply": "Answers draft [1]."})
+        + "\n"
+        + json.dumps({"question_id": "qst_0002", "draft_reply": "Answers draft two [1]."})
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = replay_answer._load_draft_from(run_dir)
+    # The replay row with a draft wins; the null/missing replay row falls back per question.
+    assert rows["qst_0001"]["draft_reply"] == "Replay draft [1]."
+    assert rows["qst_0002"]["draft_reply"] == "Answers draft two [1]."
+
+
+def test_replay_draft_from_falls_back_when_draft_finish_reason_is_null(tmp_path: Path) -> None:
+    questions = _single_question(tmp_path, "What is the limit?")
+    snap_path = tmp_path / "snapshot.jsonl"
+    doc = _doc(
+        "dsid_a",
+        title="Guide",
+        chunks=(Chunk(0, "The limit is 10 MiB."),),
+        ranked_ords=(0,),
+    )
+    snapshot.write_snapshot(snap_path, [SnapshotRow("qst_0001", (doc,))])
+    source_dir = tmp_path / "src_run"
+    source_dir.mkdir()
+    (source_dir / "replay.jsonl").write_text(
+        json.dumps(
+            {
+                "question_id": "qst_0001",
+                "draft_reply": "The limit is 10 MiB [1].",
+                "draft_finish_reason": None,
+                "finish_reason": "stop",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    rc = replay_answer.main(
+        [
+            "--questions",
+            str(questions),
+            "--snapshot",
+            str(snap_path),
+            "--prompt",
+            "v11",
+            "--draft-from",
+            str(source_dir),
+            "--chat-url",
+            CHAT_URL,
+            "--token",
+            "t",
+            "--out",
+            str(out),
+            "--concurrency",
+            "1",
+        ]
+    )
+    assert rc == 0
+    replay = json.loads((out / "replay.jsonl").read_text().splitlines()[0])
+    assert replay["draft_finish_reason"] == "stop"
