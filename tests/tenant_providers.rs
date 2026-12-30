@@ -1588,3 +1588,178 @@ async fn test_probe_emits_no_cost_event() {
     tree(&engine, tn()).await;
     assert!(drain(&mut rx) > 0, "the capture sees real provider use");
 }
+
+/// Every call to `m` from now on is refused with 401, as after the tenant's token expired (401 is
+/// never retried, so one probe is one call).
+fn expire(m: &MockServer) {
+    m.m.fail_status.store(401, Ordering::SeqCst);
+}
+
+/// An unchanged registration is kept without a live call: its provider being down does not block
+/// a changed sibling, whether the body repeats the key or leaves it out.
+#[tokio::test]
+async fn an_unchanged_failing_provider_does_not_block_a_changed_sibling() {
+    const SECRET: &str = "sk-expires-soon";
+    let a = mock(Some(SECRET)).await;
+    let b = mock(None).await;
+    let (engine, app, db) = setup(LOCAL_EU).await;
+    let (s, v) = put(
+        &app,
+        TENANT,
+        json!({"embed": embed_reg(&a, "m", Some(SECRET)), "rerank": rerank_reg(&b, None)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let embed = v["embed"].clone();
+    expire(&a);
+    let calls = a.embeds();
+
+    for (key, model) in [(None, "rr-2"), (Some(SECRET), "rr-3")] {
+        let mut rerank = rerank_reg(&b, None);
+        rerank["model"] = json!(model);
+        let probes = b.reranks();
+        let (s, v) = put(
+            &app,
+            TENANT,
+            json!({"embed": embed_reg(&a, "m", key), "rerank": rerank}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["rerank"]["model"], model, "{v}");
+        assert_eq!(b.reranks(), probes + 1, "the changed one is probed");
+        for field in [
+            "base_url",
+            "model",
+            "timeout_ms",
+            "concurrency",
+            "has_api_key",
+        ] {
+            assert_eq!(v["embed"][field], embed[field], "{field}: {v}");
+        }
+    }
+    assert_eq!(a.embeds(), calls, "the unchanged provider is not called");
+    assert_eq!(tenant_rows(&db).await, 2);
+
+    // the kept row still holds the tenant's key
+    a.m.fail_status.store(0, Ordering::SeqCst);
+    engine
+        .create_store(tn(), store(None, StoreKind::Router, "root"))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.auth().last().cloned().flatten(),
+        Some(format!("Bearer {SECRET}"))
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_failing_provider_does_not_block_a_deleted_sibling() {
+    let a = mock(None).await;
+    let b = mock(None).await;
+    let (_engine, app, db) = setup(LOCAL_EU).await;
+    let mut chat = chat_reg(&a, Some("sk-chat"));
+    chat["temperature"] = json!(0.2);
+    chat["thinking"] = json!(false);
+    let (s, v) = put(
+        &app,
+        TENANT,
+        json!({"chat": chat, "rerank": rerank_reg(&b, None)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    expire(&a);
+    let calls = a.chats();
+
+    chat.as_object_mut().unwrap().remove("api_key");
+    let (s, v) = put(&app, TENANT, json!({ "chat": chat })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["rerank"]["source"], "unconfigured", "{v}");
+    assert_eq!(v["chat"]["source"], "tenant", "{v}");
+    assert_eq!(v["chat"]["has_api_key"], true, "{v}");
+    assert_eq!(a.chats(), calls, "the unchanged provider is not called");
+    assert_eq!(tenant_rows(&db).await, 1);
+}
+
+/// Any difference from the stored registration brings the probe back, and its failure still
+/// rejects the whole PUT.
+#[tokio::test]
+async fn a_changed_registration_is_probed_and_refused_on_failure() {
+    const SECRET: &str = "sk-first";
+    let a = mock(None).await;
+    let moved = mock(None).await;
+    let b = mock(None).await;
+    let (_engine, app, _db) = setup(LOCAL_EU).await;
+    let base = embed_reg(&a, "m", Some(SECRET));
+    let (s, v) = put(
+        &app,
+        TENANT,
+        json!({"embed": base, "rerank": rerank_reg(&b, None)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let before = get(&app, TENANT).await;
+    expire(&a);
+    expire(&moved);
+
+    for (field, value) in [
+        ("base_url", json!(moved.url)),
+        ("model", json!("m-2")),
+        ("api_key", json!("sk-second")),
+        ("model_id", json!("m@1024")),
+        ("regions", json!(["eu", "us"])),
+        ("timeout_ms", json!(4000)),
+        ("concurrency", json!(3)),
+    ] {
+        let mut embed = base.clone();
+        embed[field] = value;
+        let calls = a.embeds() + moved.embeds();
+        let (s, v) = put(&app, TENANT, json!({ "embed": embed })).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{field} -> {v}");
+        assert_eq!(v["error"]["code"], "probe_failed", "{field} -> {v}");
+        assert_eq!(a.embeds() + moved.embeds(), calls + 1, "{field}: one probe");
+        assert_eq!(get(&app, TENANT).await, before, "{field}: nothing stored");
+    }
+}
+
+/// The host rules are checked on every PUT, also for a registration that did not change: one on a
+/// host this deployment no longer allows is refused, and nothing is called or stored.
+#[tokio::test]
+async fn an_unchanged_registration_on_a_host_no_longer_allowed_is_refused() {
+    let a = mock(None).await;
+    let (_engine, app, db) = setup(LOCAL_EU).await;
+    let both = json!({"embed": embed_reg(&a, "m", None), "rerank": rerank_reg(&a, None)});
+    let (s, v) = put(&app, TENANT, both).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let calls = (a.embeds(), a.reranks());
+
+    let guarded = strata_rag::api::router(engine_on(&db, PROD_EU).await).expect("router");
+    let (s, v) = put(&guarded, TENANT, json!({"embed": embed_reg(&a, "m", None)})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "provider_host_not_allowed", "{v}");
+    assert_eq!((a.embeds(), a.reranks()), calls);
+    assert_eq!(tenant_rows(&db).await, 2, "the sibling is not removed");
+}
+
+/// A stored key that no longer decrypts is not "the same key": sending the key again is probed
+/// and repairs the row.
+#[tokio::test]
+async fn an_unreadable_stored_key_is_replaced_by_a_put_with_the_key() {
+    const SECRET: &str = "sk-again";
+    let a = mock(Some(SECRET)).await;
+    let (_engine, app, db) = setup(LOCAL_EU).await;
+    let body = json!({"embed": embed_reg(&a, "m", Some(SECRET))});
+    let (s, v) = put(&app, TENANT, body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    sqlx::query(
+        "UPDATE tenant_providers SET api_key_ct = '\\x00112233445566778899aabbccddeeff0011'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (s, v) = put(&app, TENANT, body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(a.embeds(), 2, "probed again");
+    let (s, v) = put(&app, TENANT, body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(a.embeds(), 2, "readable again, so unchanged");
+}
