@@ -359,6 +359,21 @@ async fn results_are_one_row_per_document_and_at_most_top_k() {
 }
 
 #[tokio::test]
+async fn the_cut_off_for_whole_chunks_removes_no_document() {
+    let (mut w, root, _, _) = valve_world(valve_script()).await;
+    let all = documents(&w.query(&request(VALVE_QUESTION, root)).await);
+    assert!(all.len() > 1);
+    let strict = QueryRequest {
+        min_rerank_score: Some(1.0),
+        ..request(VALVE_QUESTION, root)
+    };
+    assert_eq!(documents(&w.query(&strict).await), all);
+    w.engine.cfg.min_rerank_score = 1.0;
+    let by_setting = w.query(&request(VALVE_QUESTION, root)).await;
+    assert_eq!(documents(&by_setting), all);
+}
+
+#[tokio::test]
 async fn bm25_also_runs_when_a_platform_owner_is_configured() {
     let mut w = world(valve_script()).await;
     w.engine.cfg.platform_owner = Some(platform());
