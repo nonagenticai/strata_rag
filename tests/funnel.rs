@@ -1056,7 +1056,7 @@ async fn a_database_that_hangs_ends_in_an_error_and_not_in_a_timeout() {
             .expect("lock");
         let started = std::time::Instant::now();
         let request = request(VALVE_QUESTION, root);
-        let err = engine.query(tn(), &request).await.err().expect(table);
+        let err = engine.query(tn(), &request).await.expect_err(table);
         assert!(started.elapsed() < Duration::from_secs(6), "{table}");
         assert_eq!(err.status(), 502, "{table}: {err}");
         assert!(err.to_string().contains(what), "{table}: {err}");
