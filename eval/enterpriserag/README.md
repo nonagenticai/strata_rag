@@ -29,6 +29,7 @@ reimplemented here.
 | `paired.py` | paired per-question W/L/T + mean delta of two `score.json` runs, overall and per dev-set bucket |
 | `question_sets.py` | draws `data/sets/*.json`: hard questions, easy controls, development and held-out sets (ids only) |
 | `trace_store.py` | one `traces/<question_id>.json.gz` per question: document ids at every stage, no text |
+| `ann_recall.py` | whether the half-precision vector scan finds the same documents as float32 on a loaded database, and its time |
 | `funnel_report.py` | the stage that lost each gold document, recall at every cut, time per stage; paired comparison of two runs with confidence intervals |
 | `dry_run.py` | `run.py --dry-run`: rehearses a command against a small fake server |
 | `prompts.py` | the server's synthesis system prompt as fixed variants (`v11`, `v16`) for answer-only replays |
