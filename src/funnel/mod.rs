@@ -10,11 +10,15 @@
 //! - A stage that failed or stopped early says so in [`Degraded`]; it never passes as a full one.
 
 pub mod candidates;
+pub mod complete;
 pub mod context;
 pub mod judge;
 pub mod passages;
+pub mod retrieve;
+pub mod run;
 pub mod score;
 pub mod trace;
+pub mod understand;
 
 use uuid::Uuid;
 
@@ -89,7 +93,7 @@ pub struct Scored {
 }
 
 /// Whether one document answers the question or several must be combined.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Intent {
     #[default]

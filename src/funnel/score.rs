@@ -5,13 +5,14 @@
 //! does not throw out a document that retrieval put near the top.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::{Candidate, Degraded, Passage, Scored, Stage};
-use crate::error::Result;
 use crate::inference::InferenceHandle;
-use crate::search::rerank_batched;
 
 /// The constant of the reciprocal-rank fusion of the two orders. Far below the usual 60, because
 /// the judge reads only about 40 documents and the first few of either order must be among them.
@@ -19,8 +20,18 @@ use crate::search::rerank_batched;
 /// lands around place 20; with 60 it would land past place 50.
 const FUSION_K: f32 = 10.0;
 
+/// Passages in one provider call. Every call has a fixed cost, and a provider that serves one call
+/// at a time gains nothing from more of them. To be settled on the deployed reranker: passages a
+/// second at 20, 32, 64 and 128 passages of 60 tokens, with one call in flight.
+pub const BATCH: usize = 64;
+
+/// Passages sorted by length together. The blocks follow the retrieval order, so what the deadline
+/// cuts off are the documents retrieval put last.
+const BLOCK: usize = BATCH * 8;
+
 /// Scores every passage of `candidates` in one pass and orders the documents by [`order`].
-/// `concurrency` is the number of provider calls in flight.
+/// `concurrency` is the number of provider calls in flight. After `deadline` the scores that came in
+/// are used and the rest is given up.
 ///
 /// Never fails: without any score the documents come back in retrieval order. The second value
 /// names everything that went unscored.
@@ -30,12 +41,18 @@ pub async fn score(
     candidates: &[Candidate],
     passages: &[Passage],
     concurrency: usize,
+    deadline: Duration,
 ) -> (Vec<Scored>, Vec<Degraded>) {
-    let wanted: HashSet<Uuid> = candidates.iter().map(|c| c.document).collect();
-    let passages: Vec<&Passage> = passages
+    let wanted: HashMap<Uuid, usize> = candidates
         .iter()
-        .filter(|p| wanted.contains(&p.document))
+        .enumerate()
+        .map(|(rank, c)| (c.document, rank))
         .collect();
+    let mut passages: Vec<&Passage> = passages
+        .iter()
+        .filter(|p| wanted.contains_key(&p.document))
+        .collect();
+    passages.sort_by_key(|p| wanted.get(&p.document));
     let mut degraded = Vec::new();
     let mut degrade = |reason: String| {
         degraded.push(Degraded {
@@ -54,18 +71,16 @@ pub async fn score(
     }
 
     let texts: Vec<&str> = passages.iter().map(|p| p.text.as_str()).collect();
-    let scores = match score_texts(inf, question, &texts, concurrency).await {
-        Ok(scores) => scores,
-        Err(err) => {
-            // the provider's own message goes to the log only: `reason` reaches the client
-            tracing::warn!(error = %err, "no passage was scored; keeping the retrieval order");
-            vec![None; texts.len()]
-        }
-    };
+    let (scores, in_time) = score_texts(inf, question, &texts, concurrency, deadline).await;
     let unscored = scores.iter().filter(|s| s.is_none()).count();
     if unscored > 0 {
+        let limit = if in_time {
+            String::new()
+        } else {
+            format!(" in {} s", deadline.as_secs())
+        };
         degrade(format!(
-            "the cross-encoder scored {} of {} passages",
+            "the cross-encoder scored {} of {} passages{limit}",
             scores.len() - unscored,
             scores.len()
         ));
@@ -79,28 +94,58 @@ pub async fn score(
     (order(candidates, &scored), degraded)
 }
 
-/// One score per text, in input order. `None` for a text whose batch failed. An error when every
-/// batch failed.
+/// One score per text, in input order, and whether all calls ended before the deadline. `None` for
+/// a text whose batch failed or was not reached.
 async fn score_texts(
     inf: &InferenceHandle,
     question: &str,
     texts: &[&str],
     concurrency: usize,
-) -> Result<Vec<Option<f32>>> {
-    if texts.is_empty() {
-        return Ok(Vec::new());
-    }
+    deadline: Duration,
+) -> (Vec<Option<f32>>, bool) {
+    let until = Instant::now() + deadline;
     // A provider pads a batch to its longest text, so texts of similar length go together.
-    let mut by_length: Vec<usize> = (0..texts.len()).collect();
-    by_length.sort_by_key(|&i| texts[i].len());
-    let sorted: Vec<String> = by_length.iter().map(|&i| texts[i].to_string()).collect();
-    let scores = rerank_batched(inf, question, &sorted, concurrency).await?;
-    let mut out = vec![None; texts.len()];
-    for (i, score) in by_length.into_iter().zip(scores) {
-        // `f32::MIN` marks a batch the provider failed: unscored, not irrelevant
-        out[i] = (score.is_finite() && score > f32::MIN).then_some(score);
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    for block in order.chunks_mut(BLOCK) {
+        block.sort_by_key(|&i| texts[i].len());
     }
-    Ok(out)
+    let mut waiting = order.chunks(BATCH).map(<[usize]>::to_vec);
+    let mut calls = FuturesUnordered::new();
+    for batch in waiting.by_ref().take(concurrency.max(1)) {
+        calls.push(score_batch(inf, question, texts, batch));
+    }
+    let mut out = vec![None; texts.len()];
+    loop {
+        let (batch, scores) = match timeout_at(until, calls.next()).await {
+            Ok(Some(done)) => done,
+            Ok(None) => return (out, true),
+            Err(_) => return (out, false),
+        };
+        for (i, score) in batch.into_iter().zip(scores) {
+            out[i] = score.is_finite().then_some(score);
+        }
+        if let Some(batch) = waiting.next() {
+            calls.push(score_batch(inf, question, texts, batch));
+        }
+    }
+}
+
+/// The scores of one batch, tried twice; none when both calls failed.
+async fn score_batch(
+    inf: &InferenceHandle,
+    question: &str,
+    texts: &[&str],
+    batch: Vec<usize>,
+) -> (Vec<usize>, Vec<f32>) {
+    let passages: Vec<String> = batch.iter().map(|&i| texts[i].to_string()).collect();
+    for _ in 0..2 {
+        match inf.rerank(question.to_string(), passages.clone()).await {
+            Ok(scores) => return (batch, scores),
+            // the provider's own message goes to the log only: `reason` reaches the client
+            Err(err) => tracing::warn!(error = %err, "a batch of passages was not scored"),
+        }
+    }
+    (batch, Vec::new())
 }
 
 /// Orders `candidates` (best first) by the scores of their passages.
@@ -179,10 +224,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::error::StrataError;
+    use crate::error::{Result, StrataError};
     use crate::inference::{EmbedProvider, InputType, Limits, RerankProvider};
     use crate::routing::BoxFut;
-    use crate::search::RERANK_BATCH_SIZE;
 
     fn id(n: usize) -> Uuid {
         Uuid::from_u128(n as u128)
@@ -323,8 +367,12 @@ mod tests {
         assert!(got[0].fused > got[2].fused);
     }
 
+    /// Longer than any test takes.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
     /// A rerank provider that scores a passage by the number its text starts with, fails a batch
-    /// holding "FAIL", and records the batches and the calls in flight.
+    /// holding "FAIL", never answers one holding "HANG", and records the batches and the calls in
+    /// flight.
     #[derive(Default)]
     struct Server {
         batches: Mutex<Vec<Vec<String>>>,
@@ -350,6 +398,9 @@ mod tests {
                 self.max_in_flight.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if passages.iter().any(|p| p.contains("HANG")) {
+                    std::future::pending::<()>().await;
+                }
                 if passages.iter().any(|p| p.contains("FAIL")) {
                     return Err(StrataError::Upstream {
                         service: "rerank",
@@ -371,14 +422,16 @@ mod tests {
     #[tokio::test]
     async fn every_passage_is_sent_once_in_batches_of_similar_length() {
         // short and long texts alternate; each carries its own score
-        let texts: Vec<String> = (0..60)
+        let n = BATCH * 3;
+        let texts: Vec<String> = (0..n)
             .map(|i| format!("{} {}", i as f32 / 100.0, "x".repeat((i % 3) * 400)))
             .collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let server = Arc::new(Server::default());
-        let got = score_texts(&handle(&server), "q", &refs, 1).await.unwrap();
+        let (got, in_time) = score_texts(&handle(&server), "q", &refs, 1, PATIENCE).await;
+        assert!(in_time);
 
-        let expected: Vec<Option<f32>> = (0..60).map(|i| Some(i as f32 / 100.0)).collect();
+        let expected: Vec<Option<f32>> = (0..n).map(|i| Some(i as f32 / 100.0)).collect();
         assert_eq!(got, expected, "scores come back in input order");
         let batches = server.batches.lock().unwrap();
         let mut sent: Vec<String> = batches.concat();
@@ -397,12 +450,17 @@ mod tests {
     async fn the_concurrency_is_the_callers() {
         for concurrency in [1, 3] {
             let server = Arc::new(Server::default());
-            let passages: Vec<Passage> = (0..RERANK_BATCH_SIZE * 6)
-                .map(|d| passage(d, d, 0.5))
-                .collect();
+            let passages: Vec<Passage> = (0..BATCH * 6).map(|d| passage(d, d, 0.5)).collect();
             let candidates = candidates(passages.len());
-            let (_, degraded) =
-                score(&handle(&server), "q", &candidates, &passages, concurrency).await;
+            let (_, degraded) = score(
+                &handle(&server),
+                "q",
+                &candidates,
+                &passages,
+                concurrency,
+                PATIENCE,
+            )
+            .await;
             assert!(degraded.is_empty());
             assert_eq!(server.max_in_flight.load(Ordering::SeqCst), concurrency);
         }
@@ -411,25 +469,59 @@ mod tests {
     #[tokio::test]
     async fn a_failed_batch_leaves_its_documents_in_place_and_is_reported() {
         // the failing text is the longest, so it falls in the last batch with the 0.9 ones
-        let n = RERANK_BATCH_SIZE * 2;
+        let n = BATCH * 2;
         let mut passages: Vec<Passage> = (0..n).map(|d| passage(d, d, 0.5)).collect();
-        for p in &mut passages[..RERANK_BATCH_SIZE] {
+        for p in &mut passages[..BATCH] {
             p.text = "0.9 with a longer text".into();
         }
         passages[0].text = "FAIL with the very longest text".into();
         let server = Arc::new(Server::default());
-        let (got, degraded) = score(&handle(&server), "q", &candidates(n), &passages, 1).await;
-        for (d, scored) in got.iter().take(RERANK_BATCH_SIZE).enumerate() {
+        let (got, degraded) = score(
+            &handle(&server),
+            "q",
+            &candidates(n),
+            &passages,
+            1,
+            PATIENCE,
+        )
+        .await;
+        for (d, scored) in got.iter().take(BATCH).enumerate() {
             assert_eq!(scored.document, id(d));
             assert_eq!(scored.best, None);
         }
-        assert!(got[RERANK_BATCH_SIZE..].iter().all(|s| s.best.is_some()));
+        assert!(got[BATCH..].iter().all(|s| s.best.is_some()));
         assert_eq!(
             degraded,
             vec![Degraded {
                 stage: Stage::Score,
-                reason: "the cross-encoder scored 20 of 40 passages".into()
+                reason: "the cross-encoder scored 64 of 128 passages".into()
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_deadline_keeps_the_scores_that_came_in() {
+        // the text that hangs belongs to the last document, so its block is sent last
+        let n = BLOCK + 1;
+        let mut passages: Vec<Passage> = (0..n).map(|d| passage(d, d, 0.5)).collect();
+        passages[n - 1].text = "HANG".into();
+        passages.reverse();
+        let server = Arc::new(Server::default());
+        let deadline = Duration::from_secs(2);
+        let (got, degraded) = score(
+            &handle(&server),
+            "q",
+            &candidates(n),
+            &passages,
+            1,
+            deadline,
+        )
+        .await;
+        assert!(got[..BLOCK].iter().all(|s| s.best.is_some()));
+        assert_eq!(got[BLOCK].best, None);
+        assert_eq!(
+            degraded[0].reason,
+            "the cross-encoder scored 512 of 513 passages in 2 s"
         );
     }
 
@@ -438,7 +530,15 @@ mod tests {
         let mut passages: Vec<Passage> = (0..3).map(|d| passage(d, d, 0.5)).collect();
         passages[1].text = "FAIL".into();
         let server = Arc::new(Server::default());
-        let (got, degraded) = score(&handle(&server), "q", &candidates(3), &passages, 1).await;
+        let (got, degraded) = score(
+            &handle(&server),
+            "q",
+            &candidates(3),
+            &passages,
+            1,
+            PATIENCE,
+        )
+        .await;
         assert_eq!(documents(&got), vec![id(0), id(1), id(2)]);
         assert!(got.iter().all(|s| s.best.is_none()));
         assert_eq!(degraded.len(), 1);
@@ -456,7 +556,15 @@ mod tests {
             passage(2, 12, 0.9),
             passage(7, 17, 1.0),
         ];
-        let (got, degraded) = score(&handle(&server), "q", &candidates(3), &passages, 1).await;
+        let (got, degraded) = score(
+            &handle(&server),
+            "q",
+            &candidates(3),
+            &passages,
+            1,
+            PATIENCE,
+        )
+        .await;
         assert_eq!(got.len(), 3);
         assert_eq!(place(&got, 1), 1);
         assert_eq!(server.batches.lock().unwrap().concat().len(), 2);
@@ -470,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_to_score_calls_no_provider() {
         let server = Arc::new(Server::default());
-        let (got, degraded) = score(&handle(&server), "q", &[], &[], 1).await;
+        let (got, degraded) = score(&handle(&server), "q", &[], &[], 1, PATIENCE).await;
         assert!(got.is_empty() && degraded.is_empty());
         assert!(server.batches.lock().unwrap().is_empty());
     }

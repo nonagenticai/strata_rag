@@ -2,6 +2,8 @@ use uuid::Uuid;
 
 use crate::db::summaries::SummaryHit;
 use crate::expand::ExpansionInfo;
+use crate::funnel::Degraded;
+use crate::funnel::trace::QueryTrace;
 use crate::inference::InferenceHandle;
 use crate::metering::ProviderMeta;
 use crate::precedence::Layer;
@@ -116,6 +118,10 @@ pub struct QueryRequest {
     pub ef_search: Option<u32>,
     #[serde(default)]
     pub exact_scan_max_chunks: Option<u64>,
+    /// Return what each stage saw and kept, as ids, ranks and scores (`crate::funnel::trace`). Only
+    /// the funnel (`STRATA_FUNNEL`) makes a trace.
+    #[serde(default)]
+    pub trace: bool,
 }
 
 impl QueryRequest {
@@ -147,6 +153,7 @@ impl QueryRequest {
             candidate_pool: None,
             ef_search: None,
             exact_scan_max_chunks: None,
+            trace: false,
         }
     }
 }
@@ -282,4 +289,10 @@ pub struct QueryResponse {
     /// Present only when the request asked for `expand`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expansion: Option<ExpansionInfo>,
+    /// The funnel's stages that did less than they were asked to. Absent when all did their work.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<Degraded>,
+    /// Present only when the request asked for `trace` and the funnel answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<QueryTrace>,
 }

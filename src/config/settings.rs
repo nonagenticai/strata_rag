@@ -15,6 +15,15 @@ use super::{
     MAX_LICENSE_CACHE_S,
 };
 
+/// One prompt shows the judge all its documents, so more of them than this would not be read.
+const MAX_FUNNEL_JUDGE: usize = 100;
+/// Every list of every search may hold this many documents in memory.
+const MAX_FUNNEL_RETRIEVE: usize = 20_000;
+/// Characters of source text in an answer prompt: room for one short document, and what a chat
+/// model with a long context still reads when a question doubles it.
+const MIN_FUNNEL_CONTEXT: usize = 1_000;
+const MAX_FUNNEL_CONTEXT: usize = 1_000_000;
+
 /// `Debug` is hand-written so the database password never reaches a log line.
 #[derive(Clone)]
 pub struct Config {
@@ -479,6 +488,15 @@ pub struct Config {
     /// (measured 2026-12-23 at concurrency 5 queries x 8 batches); a deployment on such a service
     /// sets 1-2.
     pub rerank_batch_concurrency: usize,
+    /// `STRATA_FUNNEL` (default false): queries and answers go through the document funnel
+    /// (`crate::funnel`) instead of routing, leaf search and rerank. None of the
+    /// `STRATA_LLM_RERANK*` settings has an effect then.
+    pub funnel: bool,
+    /// How many documents each stage of the funnel lets through: `STRATA_FUNNEL_RETRIEVE_DOCS`
+    /// (default 4000), `STRATA_FUNNEL_SCORE_DOCS` (default 600), `STRATA_FUNNEL_JUDGE_DOCS`
+    /// (default 40), and `STRATA_FUNNEL_CONTEXT_CHARS` (default 60000) of source text in an answer
+    /// prompt; a question that needs several documents gets twice that.
+    pub funnel_limits: crate::funnel::Limits,
 }
 
 impl fmt::Debug for Config {
@@ -545,6 +563,8 @@ impl fmt::Debug for Config {
             .field("graph_augment", &self.graph_augment)
             .field("graph_max_bridge_docs", &self.graph_max_bridge_docs)
             .field("min_rerank_score", &self.min_rerank_score)
+            .field("funnel", &self.funnel)
+            .field("funnel_limits", &self.funnel_limits)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
@@ -884,12 +904,40 @@ impl Config {
             llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
             llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
+            funnel: parse(env, "STRATA_FUNNEL", "false")?,
+            funnel_limits: crate::funnel::Limits {
+                retrieve: parse(env, "STRATA_FUNNEL_RETRIEVE_DOCS", "4000")?,
+                score: parse(env, "STRATA_FUNNEL_SCORE_DOCS", "600")?,
+                judge: parse(env, "STRATA_FUNNEL_JUDGE_DOCS", "40")?,
+                context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "60000")?,
+            },
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     fn validate(&self) -> Result<()> {
+        let funnel = self.funnel_limits;
+        if funnel.judge == 0
+            || funnel.judge > MAX_FUNNEL_JUDGE
+            || funnel.score < funnel.judge
+            || funnel.retrieve < funnel.score
+            || funnel.retrieve > MAX_FUNNEL_RETRIEVE
+        {
+            return Err(config_err(format!(
+                "the funnel's cuts must narrow: 1 <= STRATA_FUNNEL_JUDGE_DOCS ({}, at most \
+                 {MAX_FUNNEL_JUDGE}) <= STRATA_FUNNEL_SCORE_DOCS ({}) <= \
+                 STRATA_FUNNEL_RETRIEVE_DOCS ({}, at most {MAX_FUNNEL_RETRIEVE})",
+                funnel.judge, funnel.score, funnel.retrieve
+            )));
+        }
+        if !(MIN_FUNNEL_CONTEXT..=MAX_FUNNEL_CONTEXT).contains(&funnel.context_chars) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_CONTEXT_CHARS must be within [{MIN_FUNNEL_CONTEXT}, \
+                 {MAX_FUNNEL_CONTEXT}], got {}",
+                funnel.context_chars
+            )));
+        }
         if !(0.0..=1.0).contains(&self.profile_alpha) {
             return Err(config_err(format!(
                 "STRATA_PROFILE_ALPHA must be within [0, 1], got {}",

@@ -696,6 +696,8 @@ fn render_query_prints_rerank_or_dash() {
         providers: crate::query::StageProviders::default(),
         timings_by_model: Vec::new(),
         expansion: None,
+        degraded: Vec::new(),
+        trace: None,
     };
     let doc = Uuid::from_u128(11);
     let expected = format!(

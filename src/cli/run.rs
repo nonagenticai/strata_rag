@@ -252,6 +252,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 candidate_pool: None,
                 ef_search: None,
                 exact_scan_max_chunks: None,
+                trace: false,
             };
             let resp = engine.query(tenant, &req).await?;
             if json {
