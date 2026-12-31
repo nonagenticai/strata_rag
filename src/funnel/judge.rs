@@ -484,6 +484,10 @@ mod tests {
                 }
             })
         }
+
+        fn health(&self) -> BoxFut<'_, crate::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     fn ids(positions: &[u128]) -> Vec<Uuid> {
