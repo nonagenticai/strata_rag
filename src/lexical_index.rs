@@ -8,7 +8,8 @@
 //!
 //! The index is a projection, never a source of truth: one directory per tenant (so document
 //! frequencies are the tenant's own and nothing of one tenant can influence another's ranking),
-//! built from `documents` / `chunks` and kept current from `document_changes` (migration 0038). It
+//! built from `documents` / `chunks` and kept current from `document_changes` (migration 0038). That
+//! log is bounded ([`trim_changes`]); an index behind its floor (migration 0051) is rebuilt. It
 //! can be deleted at any time; the next sync rebuilds it. A tenant whose index is not built yet
 //! gets `None` from [`LexicalIndexes::search`] and keeps the pre-existing ranking.
 
@@ -39,15 +40,16 @@ use crate::tenant::Tenant;
 
 /// How often a serving process applies new `document_changes`.
 pub const SYNC_EVERY: Duration = Duration::from_secs(5);
-/// Rows of `document_changes` older than this are deleted.
-const CHANGE_RETENTION_S: u64 = 7 * 24 * 3600;
-/// An index whose last commit is older than this is rebuilt: changes since then may be pruned. A
-/// day short of the retention, so a rebuild decision never races the prune.
-const MAX_INDEX_AGE_S: u64 = CHANGE_RETENTION_S - 24 * 3600;
-/// An idle index still commits its position this often, so it does not reach `MAX_INDEX_AGE_S`.
+/// Rows [`trim_changes`] lets `document_changes` grow to. An index that was away for longer than
+/// these changes is rebuilt, which a change of this many documents is worth anyway.
+pub const CHANGES_KEPT: i64 = 1_000_000;
+/// Rows one [`trim_changes`] deletes at most.
+const TRIM_BATCH: i64 = 50_000;
+/// An idle index still commits its position this often, so a restart does not find it below the
+/// change log's floor.
 const IDLE_COMMIT_S: u64 = 3600;
 /// Bump when the schema, the tokenizer or the indexed text changes: older directories rebuild.
-const FORMAT: &str = "1";
+const FORMAT: &str = "2";
 /// Documents read from Postgres per round trip.
 const READ_BATCH: i64 = 500;
 /// tantivy's arena for the one writer thread; its minimum is 15 MB.
@@ -137,12 +139,6 @@ impl Position {
             committed_at,
         })
     }
-
-    /// Whether the change log still covers everything since this position. A horizon ahead of the
-    /// database's own means the database was restored or replaced.
-    fn usable(self, db_horizon: u64, now: u64) -> bool {
-        self.horizon <= db_horizon && now.saturating_sub(self.committed_at) < MAX_INDEX_AGE_S
-    }
 }
 
 struct TenantIndex {
@@ -166,6 +162,13 @@ impl TenantIndex {
             fields,
             position,
         })
+    }
+
+    fn handle(&self) -> Handle {
+        Handle {
+            reader: self.reader.clone(),
+            fields: self.fields,
+        }
     }
 }
 
@@ -247,7 +250,6 @@ impl LexicalIndexes {
     /// tenant's failure does not stop the others; the first error is returned at the end.
     pub async fn sync(&self, pool: &sqlx::PgPool) -> Result<()> {
         let mut open = self.open.lock().await;
-        let horizon = db_horizon(pool).await?;
         let tenants: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT s.tenant FROM stores s \
              WHERE EXISTS (SELECT 1 FROM documents d WHERE d.store_id = s.id)",
@@ -263,17 +265,11 @@ impl LexicalIndexes {
         }
         let mut first_error = None;
         for tenant in tenants {
-            if let Err(e) = self.sync_tenant(pool, &mut open, tenant, horizon).await {
+            if let Err(e) = self.sync_tenant(pool, &mut open, tenant).await {
                 tracing::warn!(%tenant, error = %e, "lexical index: tenant sync failed");
                 first_error.get_or_insert(e);
             }
         }
-        sqlx::query(
-            "DELETE FROM document_changes WHERE changed_at < now() - make_interval(secs => $1)",
-        )
-        .bind(CHANGE_RETENTION_S as f64)
-        .execute(pool)
-        .await?;
         first_error.map_or(Ok(()), Err)
     }
 
@@ -282,31 +278,44 @@ impl LexicalIndexes {
         pool: &sqlx::PgPool,
         open: &mut HashMap<Uuid, TenantIndex>,
         tenant: Uuid,
-        horizon: u64,
     ) -> Result<()> {
         let path = self.dir.join(tenant.to_string());
         if let std::collections::hash_map::Entry::Vacant(slot) = open.entry(tenant) {
+            let horizon = db_horizon(pool).await?;
             let found = {
                 let path = path.clone();
                 blocking(move || Ok(open_existing(&path, horizon))).await?
             };
             let index = match found {
                 Some(index) => index,
-                None => build(pool, tenant, path, horizon).await?,
+                None => build(pool, tenant, path.clone()).await?,
             };
             slot.insert(index);
         }
         let Some(index) = open.get_mut(&tenant) else {
             return Ok(());
         };
-        let changed: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT document_id FROM document_changes \
-             WHERE xid >= $1::text::xid8 AND xid < $2::text::xid8",
+        let horizon = db_horizon(pool).await?;
+        // The floor and the changes are read in one snapshot: a trim commits its floor before it
+        // deletes, so a snapshot that misses a deleted row sees the floor above it.
+        let (floor, changed): (String, Vec<Uuid>) = sqlx::query_as(
+            "SELECT (SELECT xid::text FROM document_changes_floor), \
+                    ARRAY(SELECT DISTINCT document_id FROM document_changes \
+                          WHERE xid >= $1::text::xid8 AND xid < $2::text::xid8)",
         )
         .bind(index.position.horizon.to_string())
         .bind(horizon.to_string())
-        .fetch_all(pool)
+        .fetch_one(pool)
         .await?;
+        if index.position.horizon < floor.parse().map_err(index_error)? {
+            tracing::info!(%tenant, "lexical index: behind the change log; rebuilding");
+            // the published reader answers from the old files until the new index replaces it
+            open.remove(&tenant);
+            let index = build(pool, tenant, path).await?;
+            self.publish(tenant, index.handle());
+            open.insert(tenant, index);
+            return Ok(());
+        }
         let now = now_s();
         if !changed.is_empty() || now.saturating_sub(index.position.committed_at) >= IDLE_COMMIT_S {
             let position = Position {
@@ -318,13 +327,7 @@ impl LexicalIndexes {
         } else {
             index.position.horizon = horizon;
         }
-        self.publish(
-            tenant,
-            Handle {
-                reader: index.reader.clone(),
-                fields: index.fields,
-            },
-        );
+        self.publish(tenant, index.handle());
         Ok(())
     }
 
@@ -373,8 +376,49 @@ async fn db_horizon(pool: &sqlx::PgPool) -> Result<u64> {
     xmin.parse().map_err(index_error)
 }
 
-/// The index in `path` when it can be continued, else `None` (missing, damaged, another format,
-/// too old, or from another database state).
+/// Deletes the oldest `document_changes` once there are more than `keep`, down to nine tenths of it,
+/// at most `TRIM_BATCH` rows a call; returns how many went. Every serving process runs this,
+/// whether or not it has an index: the trigger writes the log either way.
+///
+/// No reader can miss a change: the floor rises first, in its own transaction, and stays at or
+/// below the horizon under which every transaction has ended. A reader that finds the floor above
+/// its position knows the log no longer covers it (`LexicalIndexes::sync`).
+pub async fn trim_changes(pool: &sqlx::PgPool, keep: i64) -> Result<u64> {
+    // An overestimate, since sequences have gaps, but it reads two index entries. The row at the
+    // offset decides below.
+    let over: bool = sqlx::query_scalar(
+        "SELECT coalesce(max(seq) - min(seq) >= $1, false) FROM document_changes",
+    )
+    .bind(keep)
+    .fetch_one(pool)
+    .await?;
+    if !over {
+        return Ok(0);
+    }
+    sqlx::query(
+        "UPDATE document_changes_floor f SET xid = c.xid FROM ( \
+           SELECT least(k.xid, pg_snapshot_xmin(pg_current_snapshot())) AS xid \
+           FROM (SELECT xid FROM document_changes ORDER BY xid DESC OFFSET $1 LIMIT 1) k) c \
+         WHERE f.xid < c.xid",
+    )
+    .bind(keep - keep / 10)
+    .execute(pool)
+    .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM document_changes WHERE seq IN ( \
+           SELECT seq FROM document_changes \
+           WHERE xid < (SELECT xid FROM document_changes_floor) \
+           ORDER BY xid LIMIT $1 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(TRIM_BATCH)
+    .execute(pool)
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
+/// The index in `path` when it can be continued, else `None` (missing, damaged, another format, or
+/// ahead of the database, which was then restored or replaced). Whether the change log still
+/// covers it is checked with the changes themselves.
 fn open_existing(path: &std::path::Path, horizon: u64) -> Option<TenantIndex> {
     let index = Index::open_in_dir(path).ok()?;
     let (expected, fields) = schema();
@@ -382,20 +426,16 @@ fn open_existing(path: &std::path::Path, horizon: u64) -> Option<TenantIndex> {
         return None;
     }
     let position = Position::parse(&index.load_metas().ok()?.payload?)?;
-    if !position.usable(horizon, now_s()) {
+    if position.horizon > horizon {
         return None;
     }
     TenantIndex::from_index(index, fields, position).ok()
 }
 
-/// A new index of all of `tenant`'s documents. `horizon` was read before the documents: a change
+/// A new index of all of `tenant`'s documents. The horizon is read before the documents: a change
 /// committed while this reads is at or above it and is applied again by the next round.
-async fn build(
-    pool: &sqlx::PgPool,
-    tenant: Uuid,
-    path: PathBuf,
-    horizon: u64,
-) -> Result<TenantIndex> {
+async fn build(pool: &sqlx::PgPool, tenant: Uuid, path: PathBuf) -> Result<TenantIndex> {
+    let horizon = db_horizon(pool).await?;
     let started = std::time::Instant::now();
     remove_dir(path.clone()).await?;
     tokio::fs::create_dir_all(&path).await?;
@@ -834,16 +874,13 @@ mod tests {
     }
 
     #[test]
-    fn a_position_round_trips_and_refuses_what_the_log_no_longer_covers() {
+    fn a_position_round_trips_and_another_format_is_refused() {
         let p = Position {
             horizon: 42,
             committed_at: 1_000,
         };
         assert_eq!(Position::parse(&p.payload()), Some(p));
-        assert_eq!(Position::parse("0|42|1000"), None, "another format");
+        assert_eq!(Position::parse("1|42|1000"), None, "another format");
         assert_eq!(Position::parse("garbage"), None);
-        assert!(p.usable(42, 1_000));
-        assert!(!p.usable(41, 1_000), "ahead of the database: restored");
-        assert!(!p.usable(42, 1_000 + MAX_INDEX_AGE_S), "older than the log");
     }
 }

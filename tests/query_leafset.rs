@@ -90,10 +90,8 @@ async fn two_trees(engine: &Engine) -> Two {
                 title: None,
                 text: MUSIC,
                 tag: SourceTag {
-                    source_id: None,
-                    source_run: None,
-                    item_key: None,
                     metadata: Some(json!({"kind": "arts"})),
+                    ..SourceTag::default()
                 },
             },
         )

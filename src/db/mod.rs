@@ -15,6 +15,7 @@ pub mod passages;
 pub mod platform;
 pub mod providers;
 pub mod search;
+pub mod siblings;
 pub mod stores;
 pub mod summaries;
 

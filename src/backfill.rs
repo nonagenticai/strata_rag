@@ -1,36 +1,156 @@
-//! `strata backfill-titles`: fills `documents.title_embedding` (migration 0036) for documents
-//! ingested before title embeddings existed, or whose title vector was cleared by a title/source
-//! change during a same-source re-delivery.
+//! Backfills of what ingest writes beside a document's text, for documents that lack it or have it
+//! from before a change:
 //!
-//! Resumable and idempotent: only rows with `title_embedding IS NULL` are read and updated, in
-//! keyset order per leaf, so a killed run leaves the finished rows done and a second run only sees
-//! what is left. Each leaf is embedded with its own resolved provider (its store binding, else
-//! the tenant's) and the tree's embed-model lineage is checked first, like ingest.
+//! - `strata backfill-titles`: `documents.title_embedding` (migration 0036) where it is NULL.
+//! - `strata backfill-profiles`: `profile_text` / `profile_embedding` (migration 0037) where they
+//!   are NULL or were made for an earlier title or source label.
+//! - `strata backfill-origins`: `document_origins` (migration 0050), read from the stored title,
+//!   source, metadata and first lines (`origin`). No embedding.
+//!
+//! All are resumable and idempotent: they walk the documents in keyset order and write only what
+//! is missing or differs, so a killed run leaves the finished rows done. The embedding ones use each
+//! leaf's own resolved provider (its store binding, else the tenant's) and check the tree's
+//! embed-model lineage first, like ingest.
+
+mod origin;
+
+use std::collections::BTreeMap;
 
 use pgvector::Vector;
+use serde_json::{Map, Value};
+use sqlx::types::Json;
 use uuid::Uuid;
 
+use crate::db::documents::Origin;
 use crate::db::stores;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
-use crate::ingest::{profile_embed_text, title_embed_text};
+use crate::inference::InferenceHandle;
+use crate::ingest::{PROFILE_EMBED_MAX_CHARS, profile_embed_text, title_embed_text};
 use crate::reembed::subtree_depths;
 use crate::tenant::Tenant;
 
-/// Default `--batch-size`: documents embedded per provider call and per keyset page.
+/// Default `--batch-size`: documents per keyset page, and per provider call where one is made.
 pub const DEFAULT_BACKFILL_BATCH: usize = 256;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct BackfillReport {
-    /// Documents whose title vector was written.
+    /// Documents whose vector was written.
     pub documents: usize,
     /// Leaves with at least one document written.
     pub stores: usize,
-    /// Documents whose title and source label are both blank: no text to embed, left NULL.
+    /// Documents without any text to embed, left NULL.
     pub skipped: usize,
 }
 
+/// What one source type's documents have in an origin backfill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct OriginCoverage {
+    pub documents: usize,
+    /// Documents whose origin the caller gave: never read or changed.
+    pub given: usize,
+    pub kind: usize,
+    pub origin_at: usize,
+    pub author: usize,
+    pub container_key: usize,
+    pub thread_key: usize,
+    pub parent_item_key: usize,
+    pub sequence: usize,
+}
+
+impl OriginCoverage {
+    fn count(&mut self, origin: &Origin) {
+        self.kind += usize::from(origin.kind.is_some());
+        self.origin_at += usize::from(origin.origin_at.is_some());
+        self.author += usize::from(origin.author.is_some());
+        self.container_key += usize::from(origin.container_key.is_some());
+        self.thread_key += usize::from(origin.thread_key.is_some());
+        self.parent_item_key += usize::from(origin.parent_item_key.is_some());
+        self.sequence += usize::from(origin.sequence.is_some());
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct OriginReport {
+    /// Documents whose stored origin was written, corrected or removed; 0 on a dry run.
+    pub written: usize,
+    /// By source type; labels the parser does not know count as `other`.
+    pub sources: BTreeMap<&'static str, OriginCoverage>,
+}
+
+/// Whether `profile_text` was made for another title or source label. The text starts with both
+/// ([`profile_embed_text`]), so the body is not needed to tell.
+fn profile_is_stale(title: Option<&str>, source: &str, profile_text: &str) -> bool {
+    let head = format!("{}\n{}\n", title.unwrap_or("").trim(), source.trim());
+    let head: String = head
+        .trim_start()
+        .chars()
+        .take(PROFILE_EMBED_MAX_CHARS)
+        .collect();
+    !profile_text.starts_with(&head) && profile_text != head.trim_end()
+}
+
+/// A page row of the origin backfill.
+#[derive(sqlx::FromRow)]
+struct StoredDocument {
+    id: Uuid,
+    hash: String,
+    source: String,
+    title: Option<String>,
+    source_id: Option<String>,
+    metadata: Json<Map<String, Value>>,
+    lead: String,
+    /// NULL without a stored origin.
+    inferred: Option<bool>,
+}
+
+/// An origin to store, with what it was read from: a document that changed since is left alone.
+#[derive(serde::Serialize)]
+struct FoundOrigin {
+    id: Uuid,
+    hash: String,
+    source: String,
+    title: Option<String>,
+    #[serde(flatten)]
+    origin: Origin,
+}
+
 impl Engine {
+    /// The stores of a backfill: `store`'s subtree, or all of `tenant`'s.
+    async fn backfill_scope(
+        &self,
+        tenant: Tenant,
+        store: Option<Uuid>,
+        batch_size: usize,
+    ) -> Result<Vec<Uuid>> {
+        if batch_size == 0 {
+            return Err(StrataError::InvalidInput(
+                "batch_size must be at least 1".to_string(),
+            ));
+        }
+        let rows = stores::list_stores(&self.pool, tenant).await?;
+        let Some(root) = store else {
+            return Ok(rows.iter().map(|r| r.id).collect());
+        };
+        if !rows.iter().any(|r| r.id == root) {
+            return Err(StrataError::NotFound(format!("store {root}")));
+        }
+        Ok(subtree_depths(&rows, root)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// The provider that embeds for `leaf`, once writing there is known to be allowed.
+    async fn backfill_inference(&self, tenant: Tenant, leaf: Uuid) -> Result<InferenceHandle> {
+        crate::db::platform::assert_writable(&self.pool, leaf).await?;
+        let inf = self.inference_for(tenant, Some(leaf)).await?;
+        let mut conn = self.pool.acquire().await?;
+        self.check_lineage_embed_model(&mut conn, leaf, inf.embed_model_id()?)
+            .await?;
+        Ok(inf)
+    }
+
     /// Backfills `title_embedding` for `tenant`'s documents in `store`'s subtree (`None` = the
     /// whole tenant), `batch_size` documents per provider call. Only NULL vectors are touched.
     pub async fn backfill_titles(
@@ -39,31 +159,7 @@ impl Engine {
         store: Option<Uuid>,
         batch_size: usize,
     ) -> Result<BackfillReport> {
-        if batch_size == 0 {
-            return Err(StrataError::InvalidInput(
-                "batch_size must be at least 1".to_string(),
-            ));
-        }
-        let rows = stores::list_stores(&self.pool, tenant).await?;
-        let member_ids: Vec<Uuid> = match store {
-            Some(root) => {
-                if !rows.iter().any(|r| r.id == root) {
-                    return Err(StrataError::NotFound(format!("store {root}")));
-                }
-                subtree_depths(&rows, root)
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect()
-            }
-            None => rows.iter().map(|r| r.id).collect(),
-        };
-        if member_ids.is_empty() {
-            return Ok(BackfillReport {
-                documents: 0,
-                stores: 0,
-                skipped: 0,
-            });
-        }
+        let member_ids = self.backfill_scope(tenant, store, batch_size).await?;
         let batch_i64 = i64::try_from(batch_size).unwrap_or(i64::MAX);
         let leaves: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT d.store_id FROM documents d JOIN stores s ON s.id = d.store_id \
@@ -79,13 +175,7 @@ impl Engine {
         let mut stores_done = 0usize;
         let mut skipped = 0usize;
         for leaf in leaves {
-            crate::db::platform::assert_writable(&self.pool, leaf).await?;
-            let inf = self.inference_for(tenant, Some(leaf)).await?;
-            {
-                let mut conn = self.pool.acquire().await?;
-                self.check_lineage_embed_model(&mut conn, leaf, inf.embed_model_id()?)
-                    .await?;
-            }
+            let inf = self.backfill_inference(tenant, leaf).await?;
             let mut last: Option<Uuid> = None;
             let mut written_here = 0usize;
             loop {
@@ -105,16 +195,16 @@ impl Engine {
                 };
                 let n = batch.len();
                 last = Some(last_row.0);
-                let mut pending: Vec<(Uuid, String)> = Vec::new();
+                let mut pending: Vec<(Uuid, String, Option<String>, String)> = Vec::new();
                 for (id, source, title) in batch {
                     match title_embed_text(title.as_deref(), &source) {
-                        Some(text) => pending.push((id, text)),
+                        Some(text) => pending.push((id, source, title, text)),
                         None => skipped += 1,
                     }
                 }
                 if !pending.is_empty() {
                     let vecs = inf
-                        .embed(pending.iter().map(|(_, text)| text.clone()).collect())
+                        .embed(pending.iter().map(|p| p.3.clone()).collect())
                         .await?;
                     if vecs.len() != pending.len() {
                         return Err(StrataError::Model(format!(
@@ -123,13 +213,17 @@ impl Engine {
                             pending.len()
                         )));
                     }
-                    for ((id, _), vec) in pending.into_iter().zip(vecs) {
+                    for ((id, source, title, _), vec) in pending.into_iter().zip(vecs) {
+                        // not over a vector, or a title, that an ingest wrote meanwhile
                         let changed = sqlx::query(
                             "UPDATE documents SET title_embedding = $1 \
-                             WHERE id = $2 AND title_embedding IS NULL",
+                             WHERE id = $2 AND title_embedding IS NULL AND source = $3 \
+                               AND title IS NOT DISTINCT FROM $4",
                         )
                         .bind(Vector::from(vec))
                         .bind(id)
+                        .bind(source)
+                        .bind(title)
                         .execute(&self.pool)
                         .await?
                         .rows_affected();
@@ -155,8 +249,9 @@ impl Engine {
 
     /// Backfills `profile_text` and `profile_embedding` for `tenant`'s documents in `store`'s
     /// subtree (`None` = whole tenant): title + source + the document's leading chunks, embedded
-    /// once per document. With `refresh = true` existing profile vectors are recomputed too;
-    /// otherwise only NULL rows are touched. Resumable and idempotent.
+    /// once per document. Documents without a profile vector get one, and those whose profile was
+    /// made for an earlier title or source label get a new one; with `refresh = true` every
+    /// document does. Resumable and idempotent.
     pub async fn backfill_profiles(
         &self,
         tenant: Tenant,
@@ -164,129 +259,268 @@ impl Engine {
         batch_size: usize,
         refresh: bool,
     ) -> Result<BackfillReport> {
-        if batch_size == 0 {
-            return Err(StrataError::InvalidInput(
-                "batch_size must be at least 1".to_string(),
-            ));
-        }
-        let rows = stores::list_stores(&self.pool, tenant).await?;
-        let member_ids: Vec<Uuid> = match store {
-            Some(root) => {
-                if !rows.iter().any(|r| r.id == root) {
-                    return Err(StrataError::NotFound(format!("store {root}")));
-                }
-                subtree_depths(&rows, root)
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect()
-            }
-            None => rows.iter().map(|r| r.id).collect(),
-        };
-        if member_ids.is_empty() {
-            return Ok(BackfillReport {
-                documents: 0,
-                stores: 0,
-                skipped: 0,
-            });
-        }
+        let member_ids = self.backfill_scope(tenant, store, batch_size).await?;
         let batch_i64 = i64::try_from(batch_size).unwrap_or(i64::MAX);
-        let leaves: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT d.store_id FROM documents d JOIN stores s ON s.id = d.store_id \
-             WHERE ($2::bool OR d.profile_embedding IS NULL) AND s.tenant = $1 \
-               AND d.store_id = ANY($3) ORDER BY d.store_id",
-        )
-        .bind(tenant.id())
-        .bind(refresh)
-        .bind(member_ids.as_slice())
-        .fetch_all(&self.pool)
-        .await?;
-        let mut documents = 0usize;
-        let mut stores_done = 0usize;
-        let mut skipped = 0usize;
-        for leaf in leaves {
-            crate::db::platform::assert_writable(&self.pool, leaf).await?;
-            let inf = self.inference_for(tenant, Some(leaf)).await?;
-            {
-                let mut conn = self.pool.acquire().await?;
-                self.check_lineage_embed_model(&mut conn, leaf, inf.embed_model_id()?)
-                    .await?;
-            }
+        let mut report = BackfillReport::default();
+        for leaf in member_ids {
+            // resolved with the first document to embed: a finished or frozen leaf needs none
+            let mut inf: Option<InferenceHandle> = None;
             let mut last: Option<Uuid> = None;
             let mut written_here = 0usize;
             loop {
-                let batch: Vec<(Uuid, String, Option<String>, String)> = sqlx::query_as(
-                    "SELECT d.id, d.source, d.title, COALESCE(( \
-                        SELECT string_agg(c.text, ' ' ORDER BY c.ord) \
-                        FROM (SELECT text, ord FROM chunks WHERE document_id = d.id \
-                              ORDER BY ord, id LIMIT 4) c), '') \
-                     FROM documents d WHERE d.store_id = $1 \
-                       AND ($2::bool OR d.profile_embedding IS NULL) \
-                       AND ($3::uuid IS NULL OR d.id > $3) \
-                     ORDER BY d.id LIMIT $4",
+                type Head = (Uuid, String, Option<String>, Option<String>);
+                let page: Vec<Head> = sqlx::query_as(
+                    "SELECT id, source, title, \
+                            CASE WHEN profile_embedding IS NOT NULL THEN profile_text END \
+                     FROM documents WHERE store_id = $1 AND ($2::uuid IS NULL OR id > $2) \
+                     ORDER BY id LIMIT $3",
                 )
                 .bind(leaf)
-                .bind(refresh)
                 .bind(last)
                 .bind(batch_i64)
                 .fetch_all(&self.pool)
                 .await?;
-                let Some(last_row) = batch.last() else {
+                let Some(last_row) = page.last() else {
                     break;
                 };
-                let n = batch.len();
                 last = Some(last_row.0);
-                let mut pending: Vec<(Uuid, String)> = Vec::new();
-                for (id, source, title, body) in batch {
-                    match profile_embed_text(title.as_deref(), &source, &body) {
-                        Some(text) => pending.push((id, text)),
-                        None => skipped += 1,
-                    }
-                }
-                if !pending.is_empty() {
-                    let vecs = inf
-                        .embed(pending.iter().map(|(_, text)| text.clone()).collect())
+                let n = page.len();
+                let wanted: Vec<Uuid> = page
+                    .iter()
+                    .filter(|(_, source, title, profile)| {
+                        refresh
+                            || profile
+                                .as_deref()
+                                .is_none_or(|p| profile_is_stale(title.as_deref(), source, p))
+                    })
+                    .map(|(id, ..)| *id)
+                    .collect();
+                if !wanted.is_empty() {
+                    let written = self
+                        .embed_profiles(tenant, leaf, &mut inf, &wanted, &mut report.skipped)
                         .await?;
-                    if vecs.len() != pending.len() {
-                        return Err(StrataError::Model(format!(
-                            "{} embeddings for {} document profiles",
-                            vecs.len(),
-                            pending.len()
-                        )));
-                    }
-                    // One transaction per batch: 511k profile rows are written with ~1k
-                    // commits rather than one fsync per document.
-                    let mut tx = self.pool.begin().await?;
-                    for ((id, text), vec) in pending.into_iter().zip(vecs) {
-                        let query = if refresh {
-                            "UPDATE documents SET profile_text = $1, profile_embedding = $2::halfvec WHERE id = $3"
-                        } else {
-                            "UPDATE documents SET profile_text = $1, profile_embedding = $2::halfvec WHERE id = $3 AND profile_embedding IS NULL"
-                        };
-                        let changed = sqlx::query(query)
-                            .bind(&text)
-                            .bind(Vector::from(vec))
-                            .bind(id)
-                            .execute(&mut *tx)
-                            .await?
-                            .rows_affected();
-                        let changed = usize::try_from(changed).unwrap_or(usize::MAX);
-                        documents += changed;
-                        written_here += changed;
-                    }
-                    tx.commit().await?;
+                    report.documents += written;
+                    written_here += written;
                 }
                 if n < batch_size {
                     break;
                 }
             }
             if written_here > 0 {
-                stores_done += 1;
+                report.stores += 1;
             }
         }
-        Ok(BackfillReport {
-            documents,
-            stores: stores_done,
-            skipped,
-        })
+        Ok(report)
+    }
+
+    /// Embeds and stores the profiles of `documents`, all in `leaf`; returns how many were written.
+    async fn embed_profiles(
+        &self,
+        tenant: Tenant,
+        leaf: Uuid,
+        inf: &mut Option<InferenceHandle>,
+        documents: &[Uuid],
+        skipped: &mut usize,
+    ) -> Result<usize> {
+        type Body = (Uuid, Vec<u8>, String, Option<String>, String);
+        let rows: Vec<Body> = sqlx::query_as(
+            "SELECT d.id, d.content_hash, d.source, d.title, COALESCE(( \
+                SELECT string_agg(c.text, ' ' ORDER BY c.ord) \
+                FROM (SELECT text, ord FROM chunks WHERE document_id = d.id \
+                      ORDER BY ord, id LIMIT 4) c), '') \
+             FROM documents d WHERE d.id = ANY($1) ORDER BY d.id",
+        )
+        .bind(documents)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut pending: Vec<(Body, String)> = Vec::new();
+        for row in rows {
+            match profile_embed_text(row.3.as_deref(), &row.2, &row.4) {
+                Some(text) => pending.push((row, text)),
+                None => *skipped += 1,
+            }
+        }
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let inf = match inf {
+            Some(inf) => inf,
+            None => inf.insert(self.backfill_inference(tenant, leaf).await?),
+        };
+        let vecs = inf
+            .embed(pending.iter().map(|(_, text)| text.clone()).collect())
+            .await?;
+        if vecs.len() != pending.len() {
+            return Err(StrataError::Model(format!(
+                "{} embeddings for {} document profiles",
+                vecs.len(),
+                pending.len()
+            )));
+        }
+        // One transaction per batch: 511k profile rows are written with ~1k commits rather than
+        // one fsync per document. A document an ingest changed meanwhile has its own new vector.
+        let mut written = 0u64;
+        let mut tx = self.pool.begin().await?;
+        for (((id, hash, source, title, _), text), vec) in pending.into_iter().zip(vecs) {
+            written += sqlx::query(
+                "UPDATE documents SET profile_text = $1, profile_embedding = $2::vector::halfvec \
+                 WHERE id = $3 AND content_hash = $4 AND source = $5 \
+                   AND title IS NOT DISTINCT FROM $6",
+            )
+            .bind(&text)
+            .bind(Vector::from(vec))
+            .bind(id)
+            .bind(hash)
+            .bind(source)
+            .bind(title)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(usize::try_from(written).unwrap_or(usize::MAX))
+    }
+
+    /// Reads the origin of `tenant`'s documents in `store`'s subtree (`None` = whole tenant) from
+    /// what is stored of them, and stores it where the caller gave none; what an earlier run read
+    /// is corrected when it would read otherwise now. `dry_run` only counts. No embedding, and no
+    /// lock longer than one batch's insert.
+    pub async fn backfill_origins(
+        &self,
+        tenant: Tenant,
+        store: Option<Uuid>,
+        batch_size: usize,
+        dry_run: bool,
+    ) -> Result<OriginReport> {
+        let member_ids = self.backfill_scope(tenant, store, batch_size).await?;
+        let batch_i64 = i64::try_from(batch_size).unwrap_or(i64::MAX);
+        let mut report = OriginReport::default();
+        let mut last = Uuid::nil();
+        loop {
+            let page: Vec<StoredDocument> = sqlx::query_as(
+                "SELECT d.id, encode(d.content_hash, 'hex') AS hash, d.source, d.title, \
+                        d.source_id, d.metadata, \
+                        (SELECT o.inferred FROM document_origins o \
+                         WHERE o.document_id = d.id) AS inferred, \
+                        COALESCE((SELECT left(c.text, 2000) FROM chunks c \
+                                  WHERE c.document_id = d.id ORDER BY c.ord LIMIT 1), '') AS lead \
+                 FROM documents d WHERE d.store_id = ANY($1) AND d.id > $2 ORDER BY d.id LIMIT $3",
+            )
+            .bind(&member_ids)
+            .bind(last)
+            .bind(batch_i64)
+            .fetch_all(&self.pool)
+            .await?;
+            let Some(last_row) = page.last() else {
+                return Ok(report);
+            };
+            last = last_row.id;
+            let mut found: Vec<FoundOrigin> = Vec::new();
+            for doc in page {
+                let read = origin::infer(
+                    &doc.source,
+                    doc.source_id.as_deref(),
+                    doc.title.as_deref(),
+                    &doc.metadata,
+                    &doc.lead,
+                );
+                let coverage = report.sources.entry(read.source_type).or_default();
+                coverage.documents += 1;
+                if doc.inferred == Some(false) {
+                    coverage.given += 1;
+                    continue;
+                }
+                coverage.count(&read.origin);
+                if doc.inferred.is_some() || read.origin != Origin::default() {
+                    found.push(FoundOrigin {
+                        id: doc.id,
+                        hash: doc.hash,
+                        source: doc.source,
+                        title: doc.title,
+                        origin: read.origin,
+                    });
+                }
+            }
+            if !dry_run && !found.is_empty() {
+                report.written +=
+                    crate::db::retry_once(|| self.store_origins(tenant, &found)).await?;
+            }
+        }
+    }
+
+    /// Stores one batch of inferred origins; returns how many rows changed. It holds the tenant's
+    /// write lock, so no ingest changes a document between the check and the insert.
+    async fn store_origins(&self, tenant: Tenant, found: &[FoundOrigin]) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
+        let empty: Vec<Uuid> = found
+            .iter()
+            .filter(|f| f.origin == Origin::default())
+            .map(|f| f.id)
+            .collect();
+        let removed =
+            sqlx::query("DELETE FROM document_origins WHERE document_id = ANY($1) AND inferred")
+                .bind(&empty)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        let named: Vec<&FoundOrigin> = found
+            .iter()
+            .filter(|f| f.origin != Origin::default())
+            .collect();
+        let stored = sqlx::query(
+            "INSERT INTO document_origins AS o (document_id, store_id, tenant, source_id, kind, \
+               origin_at, author, container_key, thread_key, parent_item_key, sequence, inferred) \
+             SELECT d.id, d.store_id, s.tenant, d.source_id, x.kind, x.origin_at, x.author, \
+                    x.container_key, x.thread_key, x.parent_item_key, x.sequence, true \
+             FROM jsonb_to_recordset($1) AS x(id uuid, hash text, source text, title text, \
+                    kind text, origin_at timestamptz, author text, container_key text, \
+                    thread_key text, parent_item_key text, sequence bigint) \
+             JOIN documents d ON d.id = x.id AND d.content_hash = decode(x.hash, 'hex') \
+                             AND d.source = x.source AND d.title IS NOT DISTINCT FROM x.title \
+             JOIN stores s ON s.id = d.store_id \
+             ON CONFLICT (document_id) DO UPDATE SET source_id = excluded.source_id, \
+               kind = excluded.kind, origin_at = excluded.origin_at, author = excluded.author, \
+               container_key = excluded.container_key, thread_key = excluded.thread_key, \
+               parent_item_key = excluded.parent_item_key, sequence = excluded.sequence \
+             WHERE o.inferred AND \
+               (o.source_id, o.kind, o.origin_at, o.author, o.container_key, o.thread_key, \
+                o.parent_item_key, o.sequence) IS DISTINCT FROM \
+               (excluded.source_id, excluded.kind, excluded.origin_at, excluded.author, \
+                excluded.container_key, excluded.thread_key, excluded.parent_item_key, \
+                excluded.sequence)",
+        )
+        .bind(Json(&named))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(usize::try_from(removed + stored).unwrap_or(usize::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_is_stale_exactly_when_its_title_or_label_changed() {
+        let long = "word ".repeat(400);
+        for (title, source, body) in [
+            (Some("Tide tables"), "wiki", "high water"),
+            (None, "wiki", "high water"),
+            (Some("Tide tables"), "wiki", ""),
+            (Some("Tide tables"), "", "high water"),
+            (Some(" Tide tables "), " wiki ", "high water"),
+            (Some(long.as_str()), "wiki", "high water"),
+        ] {
+            let text = profile_embed_text(title, source, body).unwrap();
+            assert!(!profile_is_stale(title, source, &text), "{title:?}");
+            assert!(profile_is_stale(Some("Berths"), source, &text));
+        }
+        let text = profile_embed_text(Some("Tide tables"), "wiki", "high water").unwrap();
+        assert!(profile_is_stale(Some("Tide tables"), "notes", &text));
+        assert!(profile_is_stale(None, "wiki", &text));
+        assert!(profile_is_stale(Some("Tide"), "wiki", &text));
     }
 }

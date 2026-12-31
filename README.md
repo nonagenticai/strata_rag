@@ -426,7 +426,7 @@ when full), reject a source whose leaf embed model differs from the tenant's res
 | `STRATA_SHORT_ANSWER_EXTRACT` | After `/api/ask` generates an answer, one bounded chat call re-extracts the trailing `Short answer:` span from the numbered sources and the prose answer using the source's full-noun-phrase conventions (default `false`; the prose body is always kept; a `NOT_FOUND`, empty, failed or timed-out reply keeps the original answer). Only the non-streaming `/api/ask` runs the pass. |
 | `STRATA_CANDIDATE_POOL` | Fused candidate-pool budget (default 50, 1–`MAX_CANDIDATES` = 1000). With `max_chunks_per_document: 1` a wide pool retrieves at document level: hundreds of distinct candidate documents are fused by RRF, and the best `rerank_candidates` are cross-encoder-scored. A request's `candidate_pool` clamps down to this value. |
 | `STRATA_MIN_RERANK_SCORE` | Drop results whose cross-encoder rerank score is below this value (default `0` = no cutoff, within [0, 1]). Applied before the `top_k` cut, so `top_k` stays a ceiling and a query may return fewer results. A request's `min_rerank_score` overrides it; the cutoff applies to the raw rerank score before platform precedence penalties. |
-| `STRATA_LEXICAL_INDEX_DIR` | Writable directory for the per-tenant whole-document BM25 indexes (unset = off). Derived from Postgres through `document_changes` (migration 0038) by `strata serve` every 5 s; ephemeral storage is fine, a missing index is rebuilt and queries keep the base ranking until it is ready. Its list is fused into the final ranking by reciprocal rank, for queries that read only the tenant's own leaves. |
+| `STRATA_LEXICAL_INDEX_DIR` | Writable directory for the per-tenant whole-document BM25 indexes (unset = off). Derived from Postgres through `document_changes` (migrations 0038 and 0051) by `strata serve` every 5 s; that log keeps about a million changes whether or not an index reads it, and an index that was away for longer is rebuilt; ephemeral storage is fine, a missing index is rebuilt and queries keep the base ranking until it is ready. Its list is fused into the final ranking by reciprocal rank, for queries that read only the tenant's own leaves. |
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
 | `STRATA_ASK_STRATEGY` | The ask strategy a request that names none uses: `single` (default), `scaffold` or `multi_hop` (a planning completion, then the answer; see [Pages and citations](#pages-and-citations)). An unknown value is a startup error. |
@@ -667,8 +667,9 @@ Each document can carry its caller-side provenance. Send these fields in the JSO
 |---|---|
 | `source_id` | the source the document came from (for example a care-bus source). Trimmed, 1–200 chars |
 | `source_run` | the sync run that delivered it. Same limits; only allowed together with `source_id` (422 otherwise) |
-| `item_key` | the item's stable name at the source (a page URL, a record's primary key), 1–2000 chars; needs `source_id`. See "Item keys". Not accepted by the batch route |
+| `item_key` | the item's stable name at the source (a page URL, a record's primary key), 1–2000 chars; needs `source_id`. See "Item keys" |
 | `metadata` | the source's mapped fields. Must be a JSON object (422 otherwise), at most 64 KiB as JSON (413). Absent means `{}` |
+| `origin` | JSON only. `{kind, origin_at, author, container_key, thread_key, parent_item_key, sequence}`, all optional. See "Origin" |
 | `topic_keys` | JSON only. Topic keys the document covers (platform documents), at most 32 keys of 128 chars; stored sorted, deduplicated |
 | `supersedes` | JSON only. Topic keys the document overrides (tenant documents shadowing platform ones); same limits |
 | `provenance` | JSON only. `{source_url, license, retrieved_at}` (non-blank, `retrieved_at` RFC 3339), stored as `metadata.provenance`. Required in a platform store, with a licence on `STRATA_PLATFORM_LICENSES` (422 otherwise) |
@@ -682,11 +683,12 @@ each `results[]` hit of `/api/query` and `/api/ask`. `topic_keys` and `supersede
 the ingest response and in each item of `GET /api/stores/{id}/documents`, always as arrays (`[]`
 when unset).
 
-If identical text is ingested again into the same store under the **same** `source_id`, nothing
-is re-embedded. The existing document takes the request's `source` label. It also takes
-`source_run`, `metadata` (replaced whole, not merged) and `title` when the request sends them; a
-field the request leaves out keeps its stored value, so a re-delivery never erases a run. The
-answer is `200 {"status":"existing",...}`.
+If identical text is ingested again into the same store under the **same** `source_id`, its chunks
+are not re-embedded. The existing document takes the request's `source` label. It also takes
+`source_run`, `metadata` and `origin` (each replaced whole, not merged) and `title` when the request
+sends them; a field the request leaves out keeps its stored value, so a re-delivery never erases a
+run. A new title or label also gets new title and profile vectors, in the same write. The answer is
+`200 {"status":"existing",...}`.
 
 **Item keys:** with an `item_key`, a document is that item of the source, whatever its text says. A
 known key with new text replaces the document in place (`200 {"status":"replaced",...}`, same id);
@@ -695,6 +697,41 @@ with the same text are two documents. The first keyed delivery of a text the sou
 without a key names that document. When the origin deletes one item,
 `DELETE /api/sources/{source_id}/documents?item_key=<key>` removes only that one, so a change feed
 needs no full re-sync.
+
+All of this is the same for `POST /api/stores/{id}/documents/batch`, document by document in request
+order: a later document of the batch meets the earlier ones as if they were already stored.
+
+**Origin:** where the document sits in its own system, so a question that needs several related
+documents can find the others from one of them (`document_origins`, migration 0050).
+
+| field | rule |
+|---|---|
+| `kind` | what it is there (`message`, `issue`, `page`), 1–200 chars |
+| `origin_at` | when it was written there: RFC 3339, or `YYYY-MM-DD` (midnight UTC). Returned in UTC |
+| `author` | 1–200 chars |
+| `container_key` | the channel, project, repository or folder it is in, 1–500 chars |
+| `thread_key` | the conversation it belongs to, 1–500 chars |
+| `parent_item_key` | the `item_key` of the item it hangs under, in the same source; needs `source_id` |
+| `sequence` | its place in the thread or container, an integer; it orders before `origin_at` |
+
+Keys are compared as they are, across all of the tenant's sources: give a key a prefix when two
+systems could use the same one. Changing only the origin embeds nothing. `"origin": {}` clears it,
+and also tells the backfill below to leave the document alone.
+
+Documents ingested without an origin can get one from what is stored of them:
+
+```bash
+strata backfill-origins --tenant <uuid> [--store <uuid-or-path>] [--batch-size 256] [--dry-run]
+```
+
+It reads the title, source label, metadata and first lines, makes no embedding call, and writes in
+short batches; it can be stopped and run again at any time. `metadata` keys named like the fields
+above win. Otherwise it knows the source labels `slack` (channel, file time), `gmail` (header:
+author, date, conversation), `hubspot` (company), `fireflies`, `google_drive` and `confluence` (a
+`Date:` line), `jira` and `linear` (only the kind); a form it does not know stays empty.
+`--dry-run` prints per source type how many documents would have each field. An origin the caller
+gave is never changed; one that was read this way is dropped when an ingest changes the title, label
+or text it came from.
 
 **Cross-source dedupe (documents without an item key):** a store keeps one copy of any given content. If the text is already
 stored there under a **different** source (or under no source), the answer is that existing
@@ -766,6 +803,9 @@ of `[a-z0-9_-]`, e.g. `industry/retail`).
 
 ### Migrations
 
+0050 and 0051 (origins, change log floor) only create empty tables and replace trigger functions:
+they take no lock on an existing table, whatever its size.
+
 `migrations/` is applied at startup; never edit a shipped file. A migration that writes `stores`
 rows and then runs `ALTER TABLE stores` must `SET CONSTRAINTS stores_bump_generation IMMEDIATE`
 between the two (or split them), or it fails with 55006 on any non-empty database: see
@@ -833,9 +873,9 @@ group, looks up the nearest document title vectors, maps each matching document 
 chunk, and fuses that list as one more RRF list (`search::TITLE_DENSE_WEIGHT` = 1.0); only positive
 cosine similarities enter the list. Documents with a NULL title embedding are skipped, so a
 database that has not been backfilled behaves as before (the title list contributes no rows). A
-same-source re-delivery still does not re-embed; if it changes the title or source label, the stored
-title vector is cleared and can be refilled by the backfill command below. `strata reembed`
-re-embeds title vectors along with the tree's chunks and summaries.
+same-source re-delivery that changes the title or source label embeds both the title and the profile
+(title, label and leading text, migration 0037) again in the same write. `strata reembed` re-embeds
+title vectors along with the tree's chunks and summaries.
 
 Backfill `documents.title_embedding` for documents that already exist (resumable and idempotent:
 only NULL rows are read and updated; `--store` accepts a uuid or a name path and covers that
@@ -844,6 +884,9 @@ store's subtree):
 ```bash
 strata backfill-titles --tenant <uuid> [--store <uuid-or-path>] [--batch-size 256]
 ```
+
+`strata backfill-profiles` takes the same options and does the same for the profile vectors. It also
+repairs a profile that was made for an earlier title or label; `--refresh` recomputes all of them.
 
 Ensure the dense HNSW indexes exist (creating missing ones concurrently — run it outside a
 transaction; a large table takes a while) and optionally drop legacy IVFFlat chunk-embedding
