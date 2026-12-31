@@ -149,6 +149,9 @@ const PARENT_SQL: &str = concat!(
     nearest!()
 );
 
+/// The given document, the related one, its sequence and its date.
+type Row = (Uuid, Uuid, Option<i64>, Option<DateTime<Utc>>);
+
 /// Up to `limit` related documents for each of `documents`: its thread first, then its parent
 /// item's family, then its container, and within each the nearest in the order (sequence, date,
 /// id). They are returned per given document, by relation and then in that order. The given
@@ -189,7 +192,7 @@ pub async fn siblings(
         }
         // `$1` also keeps the given documents out of the result, so all of them are bound; the
         // rows of a full one are dropped below.
-        let rows: Vec<(Uuid, Uuid, Option<i64>, Option<DateTime<Utc>>)> = sqlx::query_as(sql)
+        let rows: Vec<Row> = sqlx::query_as(sql)
             .bind(&wanted)
             .bind(leaves)
             .bind(&owners)
