@@ -1456,6 +1456,14 @@ impl Engine {
                 &job_row.embed_model,
             )
             .await?;
+            // The root takes the caller's place for the old one; everything below it is strata's
+            // to split, merge and describe.
+            if node.parent_key.is_some() {
+                sqlx::query("UPDATE stores SET managed = true, described_at = now() WHERE id = $1")
+                    .bind(inserted.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             key_to_id.insert(node.key.clone(), inserted.id);
         }
         let new_root = *key_to_id
@@ -1584,6 +1592,17 @@ impl Engine {
             )
             .await?;
         }
+
+        // Deliveries to the old tree, or to one it replaced before, go to the new one.
+        sqlx::query(
+            "UPDATE stores SET superseded_by = $1 \
+             WHERE tenant = $3 AND (id = $2 OR superseded_by = $2)",
+        )
+        .bind(new_root)
+        .bind(job_row.source_store)
+        .bind(tenant.id())
+        .execute(&mut *tx)
+        .await?;
 
         let old_name = source_row.name.clone();
         if job_row.delete_source {
@@ -1718,7 +1737,7 @@ fn build_plan(
         let vectors_refs: Vec<&[f32]> = group.iter().map(|&i| vectors[i].as_slice()).collect();
         let centroid = mean_normalized(&vectors_refs);
         let titles: Vec<String> = group.iter().map(|&i| docs[i].title.clone()).collect();
-        let description = leaf_description(&titles);
+        let description = leaf_description(titles.len() as i64, &titles);
         let mut hasher = Sha256::new();
         hasher.update(b"hierarchy-leaf-v1");
         for &i in group {
@@ -2045,7 +2064,7 @@ fn sample_positions(n: usize, k: usize, seed: u64) -> Vec<usize> {
     out
 }
 
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut sum = 0.0_f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
         sum += f64::from(x) * f64::from(y);
@@ -2053,7 +2072,7 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum as f32
 }
 
-fn mean_normalized(vectors: &[&[f32]]) -> Vec<f32> {
+pub(crate) fn mean_normalized(vectors: &[&[f32]]) -> Vec<f32> {
     if vectors.is_empty() {
         return vec![0.0; DIM];
     }
@@ -2084,7 +2103,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn leaf_description(titles: &[String]) -> String {
+/// A leaf of `count` documents, described by the first distinct ones of `titles`.
+pub(crate) fn leaf_description(count: i64, titles: &[String]) -> String {
     let mut seen: Vec<String> = Vec::new();
     for title in titles {
         let title = normalize_space(title);
@@ -2096,18 +2116,14 @@ fn leaf_description(titles: &[String]) -> String {
         }
     }
     let text = if seen.is_empty() {
-        format!("Semantic leaf of {} documents", titles.len())
+        format!("Semantic leaf of {count} documents")
     } else {
-        format!(
-            "Semantic leaf of {} documents: {}",
-            titles.len(),
-            seen.join("; ")
-        )
+        format!("Semantic leaf of {} documents: {}", count, seen.join("; "))
     };
     truncate_chars(&text, MAX_SUMMARY_BYTES.min(1000))
 }
 
-fn router_description(children: &[(String, String)]) -> String {
+pub(crate) fn router_description(children: &[(String, String)]) -> String {
     let labels: Vec<String> = children
         .iter()
         .map(|(name, description)| {

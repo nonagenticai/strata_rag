@@ -22,6 +22,7 @@ pub mod hierarchy;
 pub mod inference;
 pub mod ingest;
 pub mod ingest_jobs;
+pub mod layout;
 pub mod lexical_index;
 pub mod metering;
 pub mod metrics;

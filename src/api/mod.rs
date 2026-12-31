@@ -131,6 +131,8 @@ fn timed_routes() -> OpenApiRouter<handlers::AppState> {
             handlers::put_store_providers,
             handlers::delete_store_providers
         ))
+        .routes(routes!(handlers::split_store))
+        .routes(routes!(handlers::merge_stores))
         .routes(routes!(handlers::start_reembed_copy))
         .routes(routes!(handlers::get_reembed_copy))
         .routes(routes!(handlers::start_reembed))

@@ -3,20 +3,24 @@
 //! re-checks dedupe and cap, writes, and recomputes the ancestors. One document and a batch take
 //! the same path, so an item key means the same in both. Also the delete paths
 //! (one document, or a source's stale documents) that share the leaf-first lock order.
+//!
+//! A delivery may name any store. Under a router a known item is updated in the leaf it is in, and
+//! a new one goes to the nearest leaf; a leaf without room is split first (`crate::layout`).
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 use sqlx::types::chrono::{DateTime, NaiveDate, Utc};
-use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::documents::{self, DocumentRow, DocumentVectors, Origin, SourceFields};
-use crate::db::stores::{self, StoreKind, StoreRow};
+use crate::db::stores::{self, DeliveryScope, StoreRow};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
+use crate::layout::{self, Room};
 use crate::tenant::Tenant;
 use crate::text::{Chunk, chunk_text, normalize};
 
@@ -458,9 +462,9 @@ pub struct PruneRequest {
     pub all: bool,
     /// Delete this one item: the origin says it is gone.
     pub item_key: Option<String>,
-    /// Only this leaf's documents.
+    /// Only the documents in this store and below it.
     pub store_id: Option<Uuid>,
-    /// Prune a leaf even when none of the source's documents there carries `except_run`.
+    /// Prune even where none of the source's documents carries `except_run`.
     pub allow_empty: bool,
 }
 
@@ -471,31 +475,34 @@ pub struct PruneReport {
     pub kept: i64,
     /// The leaves documents were deleted from.
     pub stores: Vec<Uuid>,
-    /// The leaves left untouched because none of the source's documents there carries
-    /// `except_run` (the empty-sync guard; never with `allow_empty`).
+    /// The stores left untouched because none of the source's documents there carries
+    /// `except_run` (the empty-sync guard; never with `allow_empty`). A leaf, or the store
+    /// `store_id` named; for leaves strata made, the store above them that a caller made.
     pub refused_stores: Vec<Uuid>,
 }
 
-/// What one leaf's prune transaction did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeafOutcome {
-    Deleted(u64),
+/// What one prune transaction did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PruneOutcome {
+    /// Per leaf, how many documents went.
+    Deleted(Vec<(Uuid, u64)>),
     /// The empty-sync guard held: nothing deleted.
     Refused,
 }
 
-/// What one leaf-locked delete transaction removes.
+/// What one prune transaction removes.
 #[derive(Debug, Clone, Copy)]
-enum LeafDelete<'a> {
-    Document(Uuid),
-    Source {
-        source_id: &'a str,
-        except_run: Option<&'a str>,
-        item_key: Option<&'a str>,
-        /// Refuse the leaf when the source has documents there but none of run `except_run`.
-        guard_empty: bool,
-    },
+struct Prune<'a> {
+    source_id: &'a str,
+    except_run: Option<&'a str>,
+    item_key: Option<&'a str>,
+    /// Refuse when the source has documents in the store but none of run `except_run`.
+    guard_empty: bool,
 }
+
+/// Leaves one write may have split before it gives up. Every split is committed, so the caller's
+/// retry goes on from there.
+const MAX_SPLITS_PER_WRITE: usize = 64;
 
 fn check_cap(store_id: Uuid, current: i64, adding: i64, max: i64) -> Result<()> {
     if current + adding > max {
@@ -596,6 +603,68 @@ fn chunk_vectors(draft: &Draft, vectors: &Vectors) -> Result<Vec<Vec<f32>>> {
         .iter()
         .map(|c| vector_of(vectors, &c.text))
         .collect()
+}
+
+/// The document's own vector, for choosing its leaf: the mean of its chunks'.
+fn draft_vector(draft: &Draft, vectors: &Vectors) -> Result<Vec<f32>> {
+    let chunks = draft
+        .chunks
+        .iter()
+        .map(|c| vector_of(vectors, &c.text))
+        .collect::<Result<Vec<_>>>()?;
+    if chunks.is_empty() {
+        return Err(StrataError::Conflict {
+            message: "the document's stored copy vanished during the ingest; retry".to_string(),
+            retryable: true,
+        });
+    }
+    let chunks: Vec<&[f32]> = chunks.iter().map(Vec::as_slice).collect();
+    Ok(crate::hierarchy::mean_normalized(&chunks))
+}
+
+/// The leaves of `scope` that already hold the draft (`documents::homes`). An item in a leaf that
+/// embeds for itself is refused, because a second copy next to it would be wrong.
+async fn homes_in(
+    conn: &mut PgConnection,
+    scope: &DeliveryScope,
+    draft: &Draft,
+) -> Result<Vec<Uuid>> {
+    let homes = documents::homes(conn, &scope.leaves, &draft.hash, &draft.fields).await?;
+    if homes.is_empty()
+        && draft.fields.item_key.is_some()
+        && !scope.apart.is_empty()
+        && let Some(leaf) = documents::homes(conn, &scope.apart, &draft.hash, &draft.fields)
+            .await?
+            .first()
+    {
+        return Err(StrataError::Conflict {
+            message: format!(
+                "the item is in store {leaf}, which has an embedding provider or model of its \
+                 own; deliver it to that store"
+            ),
+            retryable: false,
+        });
+    }
+    Ok(homes)
+}
+
+/// A tree that a rebuild replaced is an archive: changing a document there would succeed and never
+/// be found.
+async fn assert_live(conn: &mut PgConnection, id: Uuid, store_id: Uuid) -> Result<()> {
+    if stores::addresses_of(conn, &[store_id])
+        .await?
+        .iter()
+        .any(|(_, superseded)| *superseded)
+    {
+        return Err(StrataError::Conflict {
+            message: format!(
+                "document {id} is in a tree that a rebuild replaced; deliver the text to store \
+                 {store_id} instead, which leads to the new tree"
+            ),
+            retryable: false,
+        });
+    }
+    Ok(())
 }
 
 /// Embeds the `texts` that have no vector yet, in one call.
@@ -738,7 +807,7 @@ impl Engine {
             .await
     }
 
-    /// Ingests into `tenant`'s leaf `req.store_id` (another tenant's store is 404), with the
+    /// Ingests into `tenant`'s store `req.store_id` (another tenant's store is 404), with the
     /// document's topic keys, supersedes and provenance. A platform store (owned by
     /// `STRATA_PLATFORM_OWNER`) requires provenance with an allow-listed licence (422), and a
     /// store inside a published pack refuses the write (409).
@@ -769,7 +838,7 @@ impl Engine {
             .await
     }
 
-    /// Ingests several documents into one leaf in a single transaction (`POST
+    /// Ingests several documents into one store in a single transaction (`POST
     /// /api/stores/{id}/documents/batch`). Each document gets what [`Engine::ingest_document_with`]
     /// would give it, in request order, a later one seeing the earlier ones: a known item key with
     /// new text is replaced in place, a text already in the store or earlier in the batch answers
@@ -822,7 +891,7 @@ impl Engine {
             .ok_or_else(|| StrataError::Model("an ingest without an outcome".to_string()))
     }
 
-    /// Ingests `docs` into the leaf `store_id`, in order. `job` belongs to a single document.
+    /// Ingests `docs` into the store `store_id`, in order. `job` belongs to a single document.
     async fn ingest_all(
         &self,
         tenant: Tenant,
@@ -831,56 +900,87 @@ impl Engine {
         job: Option<Uuid>,
     ) -> Result<Vec<IngestOutcome>> {
         let mut checked = Vec::with_capacity(docs.len());
+        let mut provenances = Vec::with_capacity(docs.len());
         for (req, knowledge) in docs {
             let (mut fields, origin) = req.tag.checked()?;
-            let provenance = knowledge.apply(&mut fields)?;
-            checked.push((req.source, req.title, req.text, fields, origin, provenance));
+            provenances.push(knowledge.apply(&mut fields)?);
+            checked.push((req.source, req.title, req.text, fields, origin));
         }
-
-        // The target must be a leaf; its providers are the nearest store binding's, else the
-        // tenant's. Everything here fails before embedding; whether the store is frozen is checked
-        // again under the leaf lock.
-        let inf = self.inference_for(tenant, Some(store_id)).await?;
-        let mut conn = self.pool.acquire().await?;
-        let leaf = stores::get_store(&mut conn, tenant, store_id).await?;
-        if leaf.kind != StoreKind::Leaf {
-            return Err(StrataError::InvalidTarget(format!(
-                "store {store_id} is a router; documents can only be added to a leaf"
-            )));
-        }
-        for (.., provenance) in &checked {
-            check_platform_license(
-                self.cfg.platform_owner,
-                &self.cfg.platform_licenses,
-                store_id,
-                leaf.tenant,
-                provenance.as_ref(),
-            )?;
-        }
-        crate::db::platform::assert_writable(&mut *conn, store_id).await?;
-        // the chunks' vectors land in the leaf and roll up into every ancestor
-        self.check_lineage_embed_model(&mut conn, store_id, inf.embed_model_id()?)
-            .await?;
-        drop(conn);
-
+        let (mut target, mut inf) = self.delivery(tenant, store_id, &provenances).await?;
         let mut drafts = checked
             .into_iter()
-            .map(|(source, title, text, fields, origin, _)| {
+            .map(|(source, title, text, fields, origin)| {
                 self.draft(source, title, text, fields, origin)
             })
             .collect::<Result<Vec<_>>>()?;
         let mut vectors = Vectors::new();
-        let first = self
-            .ingest_once(tenant, &leaf, &inf, &mut drafts, &mut vectors, job)
-            .await;
-        match first {
-            Err(e) if e.is_retryable() => {
-                tracing::warn!(error = %e, "ingest lost a concurrency race; retrying once");
-                self.ingest_once(tenant, &leaf, &inf, &mut drafts, &mut vectors, job)
-                    .await
+        let mut raced = false;
+        let mut splits = 0;
+        loop {
+            let mut room = None;
+            let failed = match self
+                .ingest_once(
+                    tenant,
+                    store_id,
+                    &target,
+                    &inf,
+                    &mut drafts,
+                    &mut vectors,
+                    job,
+                    &mut room,
+                )
+                .await
+            {
+                Ok(outcomes) => return Ok(outcomes),
+                Err(e) => e,
+            };
+            if let Some(room) = room {
+                if splits == MAX_SPLITS_PER_WRITE || !self.make_room(tenant, room).await? {
+                    return Err(failed);
+                }
+                splits += 1;
+            } else if failed.is_retryable() && !raced {
+                tracing::warn!(error = %failed, "ingest lost a concurrency race; retrying once");
+                raced = true;
+            } else {
+                return Err(failed);
             }
-            other => other,
+            let next = self.delivery(tenant, store_id, &provenances).await?;
+            if next.0.embed_model != target.embed_model {
+                vectors.clear(); // a rebuild replaced the tree with one of another model
+            }
+            (target, inf) = next;
         }
+    }
+
+    /// The store that takes a delivery to `store_id` (`stores::delivery_target`) and the providers
+    /// that embed for it: the nearest store binding's, else the tenant's. Everything here fails
+    /// before embedding; what can change is checked again under the write lock.
+    async fn delivery(
+        &self,
+        tenant: Tenant,
+        store_id: Uuid,
+        provenances: &[Option<Provenance>],
+    ) -> Result<(StoreRow, InferenceHandle)> {
+        let mut conn = self.pool.acquire().await?;
+        let target = stores::delivery_target(&mut conn, tenant, store_id).await?;
+        drop(conn);
+        let inf = self.inference_for(tenant, Some(target.id)).await?;
+        for provenance in provenances {
+            check_platform_license(
+                self.cfg.platform_owner,
+                &self.cfg.platform_licenses,
+                target.id,
+                target.tenant,
+                provenance.as_ref(),
+            )?;
+        }
+        let mut conn = self.pool.acquire().await?;
+        crate::db::platform::assert_writable(&mut *conn, target.id).await?;
+        // the chunks' vectors land in a leaf and roll up into every ancestor
+        self.check_lineage_embed_model(&mut conn, target.id, inf.embed_model_id()?)
+            .await?;
+        Ok((target, inf))
     }
 
     /// Nothing left after normalising → 422, no row written (Review Focus #1).
@@ -932,21 +1032,24 @@ impl Engine {
     }
 
     /// One attempt: look at what is stored to learn which texts need a vector, embed those with no
-    /// lock held, then write everything in one transaction that looks again under the leaf lock. A
-    /// document that changed in between can miss a vector: a retryable conflict.
+    /// lock held, then write everything in one transaction that looks again under the write lock. A
+    /// document that changed in between can miss a vector: a retryable conflict. `target` is what
+    /// `store_id` led to; `room` says what a `LeafFull` needs.
+    #[allow(clippy::too_many_arguments)]
     async fn ingest_once(
         &self,
         tenant: Tenant,
-        leaf: &StoreRow,
+        store_id: Uuid,
+        target: &StoreRow,
         inf: &InferenceHandle,
         drafts: &mut [Draft],
         vectors: &mut Vectors,
         job: Option<Uuid>,
+        room: &mut Option<Room>,
     ) -> Result<Vec<IngestOutcome>> {
-        let store_id = leaf.id;
         let mut conn = self.pool.acquire().await?;
+        let scope = stores::delivery_scope(&mut conn, target).await?;
         let mut texts: Vec<String> = Vec::new();
-        let mut adding: i64 = 0;
         let mut foreign: Vec<DocumentRow> = Vec::new();
         for i in 0..drafts.len() {
             let (earlier, rest) = drafts.split_at_mut(i);
@@ -956,51 +1059,65 @@ impl Engine {
                 .iter()
                 .filter(|e| e.hash == draft.hash || e.same_item(draft))
                 .collect();
-            // A stored copy that an earlier document of this call gives new text is no copy then.
-            let found = documents::find_same(&mut conn, store_id, &draft.hash, &draft.fields)
-                .await?
-                .filter(|doc| !earlier.iter().any(|e| e.replaces(doc, &draft.hash)));
-            if repeats.is_empty()
-                && let Some(doc) = &found
-            {
-                if !same_source(doc, &draft.fields) {
-                    foreign.push(doc.clone());
-                    continue;
-                }
-                if !draft.renames(doc) {
-                    continue;
-                }
+            let mut homes = homes_in(&mut conn, &scope, draft).await?;
+            if homes.is_empty() {
+                homes.push(target.id); // holds nothing of it: a new document
             }
-            let mut stored_title = found.as_ref().map(|d| d.title.clone());
-            if let Some(doc) = &found {
-                if !repeats.is_empty() {
-                    // an earlier document of this call may claim the stored copy for its item
-                    self.cut(draft)?;
-                    load_chunk_vectors(&mut conn, doc.id, vectors).await?;
-                }
-            } else {
-                self.cut(draft)?;
-                let mut replaced = 0;
-                if let (Some(source_id), Some(key)) =
-                    (&draft.fields.source_id, &draft.fields.item_key)
-                    && let Some(item) =
-                        documents::find_item(&mut conn, store_id, source_id, key).await?
+            let mut writes = false;
+            let mut stored_titles: Vec<Option<String>> = Vec::new();
+            for home in homes {
+                // A stored copy that an earlier document of this call gives new text is no copy then.
+                let found = documents::find_same(&mut conn, home, &draft.hash, &draft.fields)
+                    .await?
+                    .filter(|doc| !earlier.iter().any(|e| e.replaces(doc, &draft.hash)));
+                if repeats.is_empty()
+                    && let Some(doc) = &found
                 {
-                    load_chunk_vectors(&mut conn, item.id, vectors).await?;
-                    replaced = i64::from(item.token_count);
-                    stored_title = Some(item.title);
+                    if !same_source(doc, &draft.fields) {
+                        foreign.push(doc.clone());
+                        continue;
+                    }
+                    if !draft.renames(doc) {
+                        continue;
+                    }
                 }
-                if !repeats.iter().any(|e| e.hash == draft.hash) {
-                    adding += i64::from(draft.tokens) - replaced;
+                writes = true;
+                if let Some(doc) = &found {
+                    if !repeats.is_empty() {
+                        // an earlier document of this call may claim the stored copy for its item
+                        self.cut(draft)?;
+                        load_chunk_vectors(&mut conn, doc.id, vectors).await?;
+                    }
+                    stored_titles.push(doc.title.clone());
+                } else {
+                    self.cut(draft)?;
+                    if let (Some(source_id), Some(key)) =
+                        (&draft.fields.source_id, &draft.fields.item_key)
+                        && let Some(item) =
+                            documents::find_item(&mut conn, home, source_id, key).await?
+                    {
+                        load_chunk_vectors(&mut conn, item.id, vectors).await?;
+                        stored_titles.push(item.title);
+                    }
                 }
             }
+            if !writes {
+                continue;
+            }
+            // no split makes room for it, so it is never embedded
+            check_cap(
+                target.id,
+                0,
+                i64::from(draft.tokens),
+                self.cfg.leaf_max_tokens,
+            )?;
             texts.extend(draft.chunks.iter().map(|c| c.text.clone()));
             // Without a title of its own the document keeps the one of the document it meets.
             let mut titles: Vec<Option<String>> = Vec::new();
             if draft.title.is_some() {
                 titles.push(draft.title.clone());
             } else {
-                titles.extend(stored_title);
+                titles.extend(stored_titles);
                 titles.extend(repeats.iter().map(|e| e.title.clone()));
                 if !repeats.is_empty() || titles.is_empty() {
                     titles.push(None);
@@ -1016,31 +1133,84 @@ impl Engine {
         if foreign.len() == drafts.len() {
             return Ok(foreign.into_iter().map(IngestOutcome::Existing).collect());
         }
-        // cheap cap pre-check, so an over-cap document is never embedded
-        if adding > 0 {
-            check_cap(store_id, leaf.token_count, adding, self.cfg.leaf_max_tokens)?;
-        }
         embed_missing(inf, texts, vectors).await?;
 
-        // The leaf row lock serialises concurrent ingests into this leaf (Review Focus #2).
+        // The tenant's write lock: no document moves and no leaf changes hands until the commit.
+        // The leaf row locks serialise with a re-embed, which does not take it.
         let mut tx = self.pool.begin().await?;
         stores::lock_tenant_writes(&mut tx, tenant).await?;
-        let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
-        crate::db::platform::assert_writable(&mut *tx, store_id).await?;
-        let mut leaf_tokens = locked.token_count;
+        let live = stores::delivery_target(&mut tx, tenant, store_id).await?;
+        if (live.id, &live.embed_model) != (target.id, &target.embed_model) {
+            return Err(StrataError::Conflict {
+                message: format!("the tree of store {store_id} was replaced during the ingest"),
+                retryable: true,
+            });
+        }
+        crate::db::platform::assert_writable(&mut *tx, live.id).await?;
+        let mut scope = stores::delivery_scope(&mut tx, &live).await?;
+        let mut tokens: HashMap<Uuid, i64> = HashMap::new();
         let mut outcomes = Vec::with_capacity(drafts.len());
         let mut written: Option<i64> = None;
+        let mut changed: Vec<Uuid> = Vec::new();
         for draft in drafts.iter() {
-            let outcome = self
-                .write_draft(&mut tx, tenant, store_id, &mut leaf_tokens, draft, vectors)
-                .await?;
-            if !matches!(outcome, IngestOutcome::Existing(_)) {
-                written = Some(outcome.document().chunk_count);
+            let mut homes = homes_in(&mut tx, &scope, draft).await?;
+            let mut vector = None;
+            if homes.is_empty() {
+                let v = draft_vector(draft, vectors)?;
+                let leaf = match stores::nearest_leaf(&mut tx, &scope.leaves, &v).await? {
+                    Some(leaf) => leaf,
+                    None => {
+                        let leaf = layout::open_leaf(&mut tx, tenant, &live, &v).await?;
+                        scope.leaves.push(leaf);
+                        leaf
+                    }
+                };
+                homes.push(leaf);
+                vector = Some(v);
             }
-            outcomes.push(outcome);
+            let mut answer: Option<IngestOutcome> = None;
+            for leaf in homes {
+                let mut leaf_tokens = match tokens.get(&leaf) {
+                    Some(t) => *t,
+                    None => {
+                        stores::get_store_for_update(&mut tx, tenant, leaf)
+                            .await?
+                            .token_count
+                    }
+                };
+                let outcome = match self
+                    .write_draft(&mut tx, tenant, leaf, &mut leaf_tokens, draft, vectors)
+                    .await
+                {
+                    Err(e) => {
+                        if let StrataError::LeafFull { adding, .. } = &e {
+                            *room = Some(Room {
+                                leaf,
+                                tokens: *adding,
+                                vector,
+                            });
+                        }
+                        return Err(e);
+                    }
+                    Ok(outcome) => outcome,
+                };
+                tokens.insert(leaf, leaf_tokens);
+                if !matches!(outcome, IngestOutcome::Existing(_)) {
+                    written = Some(outcome.document().chunk_count);
+                    changed.push(leaf);
+                }
+                // of several copies, one that changed answers for all
+                if answer
+                    .as_ref()
+                    .is_none_or(|a| matches!(a, IngestOutcome::Existing(_)))
+                {
+                    answer = Some(outcome);
+                }
+            }
+            outcomes.extend(answer);
         }
         if let Some(chunks) = written {
-            stores::recompute_upwards(&mut tx, tenant, store_id, self.cfg.profile_alpha).await?;
+            stores::recompute_all(&mut tx, tenant, &changed, self.cfg.profile_alpha).await?;
             // The job's terminal row commits with the document: a job the stale sweep already
             // failed matches no `running` row here, the conflict rolls the whole transaction back,
             // and no document is left behind a `failed` job.
@@ -1167,6 +1337,7 @@ impl Engine {
         //    ingest path applies before embedding
         let mut conn = self.pool.acquire().await?;
         let store_id = documents::document_store_id(&mut conn, tenant, id).await?;
+        assert_live(&mut conn, id, store_id).await?;
         let leaf = stores::get_store(&mut conn, tenant, store_id).await?;
         let inf = self.inference_for(tenant, Some(store_id)).await?;
         check_platform_license(
@@ -1189,6 +1360,12 @@ impl Engine {
             origin,
         )?;
         self.cut(&mut draft)?;
+        check_cap(
+            store_id,
+            0,
+            i64::from(draft.tokens),
+            self.cfg.leaf_max_tokens,
+        )?;
         let mut vectors = Vectors::new();
         load_chunk_vectors(&mut conn, id, &mut vectors).await?;
         drop(conn);
@@ -1198,25 +1375,51 @@ impl Engine {
         texts.extend(profile_text);
         embed_missing(&inf, texts, &mut vectors).await?;
 
-        // 3. one transaction; retried once on a deadlock, like ingest and delete
-        let row = crate::db::retry_once(|| self.replace_tx(tenant, id, store_id, &draft, &vectors))
-            .await?;
+        // 3. one transaction; retried once on a deadlock, like ingest and delete, and after each
+        //    split its leaf needs before the longer text fits
+        let mut splits = 0;
+        let row = loop {
+            let failed =
+                match crate::db::retry_once(|| self.replace_tx(tenant, id, &draft, &vectors)).await
+                {
+                    Ok(row) => break row,
+                    Err(e) => e,
+                };
+            let StrataError::LeafFull {
+                store_id: leaf,
+                adding: tokens,
+                ..
+            } = failed
+            else {
+                return Err(failed);
+            };
+            let room = Room {
+                leaf,
+                tokens,
+                vector: None,
+            };
+            if splits == MAX_SPLITS_PER_WRITE || !self.make_room(tenant, room).await? {
+                return Err(failed);
+            }
+            splits += 1;
+        };
         self.cache.invalidate(tenant).await;
         Ok(row)
     }
 
-    /// Step 3's transaction: lock the leaf (ingest's lock order), then replace. The document is the
+    /// Step 3's transaction: lock the leaf the document is in by now, then replace. The document is the
     /// request's from now on, so an origin the request does not give is gone, like its metadata.
     async fn replace_tx(
         &self,
         tenant: Tenant,
         id: Uuid,
-        store_id: Uuid,
         draft: &Draft,
         vectors: &Vectors,
     ) -> Result<DocumentRow> {
         let mut tx = self.pool.begin().await?;
         stores::lock_tenant_writes(&mut tx, tenant).await?;
+        let store_id = documents::document_store_id(&mut tx, tenant, id).await?;
+        assert_live(&mut tx, id, store_id).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
         let mut leaf_tokens = locked.token_count;
@@ -1348,100 +1551,94 @@ impl Engine {
         Ok(())
     }
 
+    /// Locks the leaf BEFORE the document, ingest's order, so a delete and an ingest of the same
+    /// content cannot deadlock, and ingest's locked dedupe never sees a document that a delete has
+    /// already claimed.
     async fn delete_document_tx(&self, tenant: Tenant, id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let store_id = documents::document_store_id(&mut tx, tenant, id).await?;
-        self.delete_in_leaf(tx, tenant, store_id, LeafDelete::Document(id))
-            .await
-            .map(|_| ())
-    }
-
-    /// The one delete transaction (`delete_document`, `prune_source`). Locks the leaf BEFORE any
-    /// document — ingest's order (leaf, then document) — so a delete and an ingest of the same
-    /// content cannot deadlock, and ingest's locked dedupe never sees a document that a delete has
-    /// already claimed. A source prune then applies the empty-sync guard under that lock, so it
-    /// sees exactly the documents it would delete. Then deletes (chunks cascade) and recomputes the
-    /// leaf's counts and vectors up to the root.
-    async fn delete_in_leaf(
-        &self,
-        mut tx: Transaction<'static, Postgres>,
-        tenant: Tenant,
-        store_id: Uuid,
-        target: LeafDelete<'_>,
-    ) -> Result<LeafOutcome> {
         stores::lock_tenant_writes(&mut tx, tenant).await?;
-        match stores::get_store_for_update(&mut tx, tenant, store_id).await {
-            Ok(_) => {}
-            // the leaf (and with it its documents, by cascade) was deleted while we waited
-            Err(StrataError::NotFound(_)) => {
-                return match target {
-                    LeafDelete::Document(id) => {
-                        Err(StrataError::NotFound(format!("document {id}")))
-                    }
-                    LeafDelete::Source { .. } => Ok(LeafOutcome::Deleted(0)),
-                };
-            }
-            Err(e) => return Err(e),
-        }
-        // a published pack's documents are frozen (also against a source prune)
+        let store_id = documents::document_store_id(&mut tx, tenant, id).await?;
+        stores::get_store_for_update(&mut tx, tenant, store_id).await?;
+        // a published pack's documents are frozen
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
-        let deleted = match target {
-            LeafDelete::Document(id) => {
-                documents::delete_document(&mut tx, tenant, id).await?;
-                1
-            }
-            LeafDelete::Source {
-                source_id,
-                except_run,
-                item_key,
-                guard_empty,
-            } => {
-                if guard_empty && let Some(run) = except_run {
-                    let (total, carrying) = documents::source_counts(
-                        &mut tx,
-                        tenant,
-                        source_id,
-                        Some(store_id),
-                        Some(run),
-                    )
-                    .await?;
-                    if total > 0 && carrying == 0 {
-                        tx.rollback().await?;
-                        return Ok(LeafOutcome::Refused);
-                    }
-                }
-                documents::delete_source_documents(
-                    &mut tx, tenant, store_id, source_id, except_run, item_key,
-                )
-                .await?
-            }
-        };
-        if deleted == 0 {
-            tx.rollback().await?;
-            return Ok(LeafOutcome::Deleted(0));
-        }
+        documents::delete_document(&mut tx, tenant, id).await?;
         stores::recompute_upwards(&mut tx, tenant, store_id, self.cfg.profile_alpha).await?;
         tx.commit().await?;
-        Ok(LeafOutcome::Deleted(deleted))
+        Ok(())
     }
 
-    async fn prune_leaf_tx(
-        &self,
-        tenant: Tenant,
-        store_id: Uuid,
-        target: LeafDelete<'_>,
-    ) -> Result<LeafOutcome> {
-        let tx = self.pool.begin().await?;
-        self.delete_in_leaf(tx, tenant, store_id, target).await
+    /// Prunes the store `root` and everything below it, in one transaction: a document that moves
+    /// between two leaves of it is seen exactly once. The empty-sync guard is applied under the
+    /// lock, so it sees exactly the documents the prune would delete.
+    async fn prune_tx(&self, tenant: Tenant, root: Uuid, prune: Prune<'_>) -> Result<PruneOutcome> {
+        let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
+        let nothing = PruneOutcome::Deleted(Vec::new());
+        let below = match stores::get_store(&mut tx, tenant, root).await {
+            Ok(store) => stores::delivery_scope(&mut tx, &store).await?,
+            // deleted while we waited, and its documents with it
+            Err(StrataError::NotFound(_)) => return Ok(nothing),
+            Err(e) => return Err(e),
+        };
+        let all = [below.leaves, below.apart].concat();
+        let leaves = documents::source_prune_leaves(
+            &mut tx,
+            tenant,
+            prune.source_id,
+            Some(&all),
+            prune.except_run,
+            prune.item_key,
+        )
+        .await?;
+        if leaves.is_empty() {
+            return Ok(nothing);
+        }
+        crate::db::platform::assert_writable(&mut *tx, root).await?;
+        for leaf in &leaves {
+            stores::get_store_for_update(&mut tx, tenant, *leaf).await?;
+        }
+        if prune.guard_empty && prune.except_run.is_some() {
+            let (_, carrying) = documents::source_counts(
+                &mut tx,
+                tenant,
+                prune.source_id,
+                Some(&all),
+                prune.except_run,
+            )
+            .await?;
+            if carrying == 0 {
+                return Ok(PruneOutcome::Refused);
+            }
+        }
+        let mut deleted = Vec::with_capacity(leaves.len());
+        for leaf in &leaves {
+            let n = documents::delete_source_documents(
+                &mut tx,
+                tenant,
+                *leaf,
+                prune.source_id,
+                prune.except_run,
+                prune.item_key,
+            )
+            .await?;
+            deleted.push((*leaf, n));
+        }
+        stores::recompute_all(&mut tx, tenant, &leaves, self.cfg.profile_alpha).await?;
+        tx.commit().await?;
+        Ok(PruneOutcome::Deleted(deleted))
     }
 
     /// Deletes a source's documents except those of run `except_run` (or all of them with `all`;
-    /// exactly one is required), one leaf-locked transaction per affected leaf, then invalidates
-    /// the routing cache once. The empty-sync guard is per leaf and decided under its lock: a leaf
-    /// where the source has documents but none of run `except_run` is left untouched and listed in
-    /// `refused_stores` (the sync that should have delivered them likely failed there). Any refused
-    /// leaf makes the whole call a 409 `empty_sync_run` that still carries the report, since other
-    /// leaves may have been pruned. `allow_empty` turns the guard off. A source without documents
+    /// exactly one is required), then invalidates the routing cache once. Without `store_id`, each
+    /// store a delivery can name is pruned in its own transaction: a leaf a caller made, or the
+    /// whole tree strata made below one. With it, that store and everything below it is one scope.
+    /// The empty-sync guard is per scope and decided under the lock: a scope where the source has
+    /// documents but none of run `except_run` is left untouched and listed in `refused_stores`
+    /// (the sync that should have delivered them likely failed there). A tree that a rebuild
+    /// replaced gets no deliveries, so a run says nothing about it: only `all` and `item_key`
+    /// reach it, and `store_id` leads to the tree that replaced it. Any refused scope makes the
+    /// whole call a 409 `empty_sync_run` that still carries the report, since others may have been
+    /// pruned. `allow_empty` turns the guard off. A source without documents
     /// → all zero.
     /// Only `tenant`'s documents of the source are counted and deleted; `store_id` of another
     /// tenant is 404. Another tenant's documents under the same `source_id` are never touched.
@@ -1471,27 +1668,30 @@ impl Engine {
             _ => {}
         }
         let mut conn = self.pool.acquire().await?;
-        if let Some(id) = req.store_id {
-            let store = stores::get_store(&mut conn, tenant, id).await?;
-            if store.kind != StoreKind::Leaf {
-                return Err(StrataError::InvalidTarget(format!(
-                    "store {id} is a router; documents live in leaves"
-                )));
+        let roots: Vec<Uuid> = match req.store_id {
+            Some(id) => vec![stores::delivery_target(&mut conn, tenant, id).await?.id],
+            None => {
+                // a candidate list only: each scope is read again under the lock
+                let leaves = documents::source_prune_leaves(
+                    &mut conn,
+                    tenant,
+                    &source_id,
+                    None,
+                    except_run.as_deref(),
+                    item_key.as_deref(),
+                )
+                .await?;
+                stores::addresses_of(&mut conn, &leaves)
+                    .await?
+                    .into_iter()
+                    .filter(|(_, superseded)| except_run.is_none() || !superseded)
+                    .map(|(root, _)| root)
+                    .collect()
             }
-        }
-        // a candidate list only: each leaf is re-checked under its lock
-        let leaves = documents::source_prune_leaves(
-            &mut conn,
-            tenant,
-            &source_id,
-            req.store_id,
-            except_run.as_deref(),
-            item_key.as_deref(),
-        )
-        .await?;
+        };
         drop(conn);
 
-        let target = LeafDelete::Source {
+        let prune = Prune {
             source_id: &source_id,
             except_run: except_run.as_deref(),
             item_key: item_key.as_deref(),
@@ -1501,14 +1701,13 @@ impl Engine {
         let mut stores = Vec::new();
         let mut refused_stores = Vec::new();
         let mut failure = None;
-        for &leaf in &leaves {
-            match crate::db::retry_once(|| self.prune_leaf_tx(tenant, leaf, target)).await {
-                Ok(LeafOutcome::Deleted(0)) => {}
-                Ok(LeafOutcome::Deleted(n)) => {
-                    deleted += n;
-                    stores.push(leaf);
+        for &root in &roots {
+            match crate::db::retry_once(|| self.prune_tx(tenant, root, prune)).await {
+                Ok(PruneOutcome::Deleted(leaves)) => {
+                    deleted += leaves.iter().map(|(_, n)| n).sum::<u64>();
+                    stores.extend(leaves.into_iter().map(|(leaf, _)| leaf));
                 }
-                Ok(LeafOutcome::Refused) => refused_stores.push(leaf),
+                Ok(PruneOutcome::Refused) => refused_stores.push(root),
                 Err(e) => {
                     failure = Some(e);
                     break;
@@ -1523,8 +1722,16 @@ impl Engine {
             return Err(e);
         }
         let mut conn = self.pool.acquire().await?;
+        let scope = match (req.store_id, roots.first()) {
+            (Some(_), Some(root)) => {
+                let root = stores::get_store(&mut conn, tenant, *root).await?;
+                let below = stores::delivery_scope(&mut conn, &root).await?;
+                Some([below.leaves, below.apart].concat())
+            }
+            _ => None,
+        };
         let (kept, _) =
-            documents::source_counts(&mut conn, tenant, &source_id, req.store_id, None).await?;
+            documents::source_counts(&mut conn, tenant, &source_id, scope.as_deref(), None).await?;
         let report = PruneReport {
             deleted,
             kept,

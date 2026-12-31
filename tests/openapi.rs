@@ -141,6 +141,8 @@ fn golden_operations() -> BTreeMap<String, BTreeSet<String>> {
     const GOLDEN: &[(&str, &[&str])] = &[
         ("/api/stores", &["get", "post"]),
         ("/api/stores/{id}", &["delete", "get", "patch"]),
+        ("/api/stores/{id}/merge", &["post"]),
+        ("/api/stores/{id}/split", &["post"]),
         ("/api/stores/{id}/summaries", &["delete", "get", "put"]),
         ("/api/stores/{id}/summaries/generate", &["post"]),
         ("/api/stores/{id}/documents", &["get", "post"]),

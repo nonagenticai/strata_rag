@@ -744,6 +744,17 @@ to the new source. Callers should compare the `source_id` they get back with the
 mismatch means another source owns the content, and pruning that owning source deletes the
 document.
 
+**Delivering to a tree:** `{id}` may be any store, so a connector needs only the root's id. An item
+that is already in a leaf below it is updated there; a new document goes to the leaf nearest to it.
+A leaf without room (`STRATA_LEAF_MAX_TOKENS`) is split in two by subject first, by moving
+documents with their ids, chunks and vectors: nothing is embedded again. A leaf you created becomes
+the router above the two parts, so its id keeps meaning what it held. `leaf_full` is left for a text
+larger than a whole leaf. After a rebuild the ids of the old tree lead to the new one. A leaf with an
+embedding provider of its own takes deliveries only under its own id.
+`POST /api/stores/{id}/split` and `POST /api/stores/{id}/merge` (`strata store split`,
+`strata store merge`) split a leaf, or join small leaves that strata made, on request. The
+descriptions of the stores strata made are renewed in the background from their documents' titles.
+
 Re-sync recipe for a source `S`:
 
 1. Pick a new run id `R`, then ingest every current document of `S` with `source_id=S`,
@@ -752,19 +763,20 @@ Re-sync recipe for a source `S`:
    `R` (documents that were removed or changed at the source). The answer is
    `200 {"deleted":n,"kept":m,"stores":[leaf ids],"refused_stores":[]}`.
 
-The old documents stay searchable throughout. The prune runs one locked transaction per leaf,
-and each leaf has its own empty-sync guard. If a leaf holds documents of `S` but none of them
-carries `R`, that leaf is left untouched and listed in `refused_stores`, because its sync most
-likely failed. When any leaf is refused, the answer is `409 empty_sync_run`. Its body still
-carries `deleted`, `kept`, `stores` and `refused_stores` next to `error`, because other leaves
-may have been pruned. `allow_empty=true` turns the guard off. `store_id=<leaf uuid>` limits the
-prune to one leaf. To delete every document of a source, send `all=true` instead of `except_run`.
+The old documents stay searchable throughout. The prune runs one locked transaction per scope,
+each with its own empty-sync guard. A scope is a leaf you created, or everything strata made below
+one of your stores. If a scope holds documents of `S` but none of them carries `R`, it is left
+untouched and listed in `refused_stores`, because its sync most likely failed. When any scope is
+refused, the answer is `409 empty_sync_run`. Its body still carries `deleted`, `kept`, `stores` and
+`refused_stores` next to `error`, because others may have been pruned. `allow_empty=true` turns the
+guard off. `store_id=<uuid>` limits the prune to that store and everything below it, as one scope:
+name the store you deliver to. To delete every document of a source, send `all=true` instead of `except_run`.
 Exactly one of the two is required, otherwise the answer is 422. An unknown source answers
 `{"deleted":0,...}`.
 
 CLI equivalents:
-`strata ingest <leaf> <path> --source-id S --source-run R --metadata '{"url":"..."}'`
-and `strata source prune S (--except-run R | --all) [--store <leaf>] [--allow-empty]`.
+`strata ingest <store> <path> --source-id S --source-run R --metadata '{"url":"..."}'`
+and `strata source prune S (--except-run R | --all) [--store <store>] [--allow-empty]`.
 
 ### Platform knowledge
 

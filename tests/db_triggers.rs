@@ -151,8 +151,18 @@ async fn store_cannot_be_moved_under_a_leaf() {
     assert_raised(err, "must be a router");
 }
 
+async fn set_kind(pool: &PgPool, id: Uuid, kind: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE stores SET kind = $2 WHERE id = $1")
+        .bind(id)
+        .bind(kind)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+/// Only a leaf without documents may change, and only into a router.
 #[tokio::test]
-async fn store_kind_is_immutable() {
+async fn store_kind_is_immutable_but_for_an_empty_leaf() {
     let db = TestDb::start().await;
     let root = insert_store(&db.pool, None, "router", "root")
         .await
@@ -160,12 +170,20 @@ async fn store_kind_is_immutable() {
     let leaf = insert_store(&db.pool, Some(root), "leaf", "docs")
         .await
         .unwrap();
-    let err = sqlx::query("UPDATE stores SET kind = 'router' WHERE id = $1")
-        .bind(leaf)
+    let empty = insert_store(&db.pool, Some(root), "router", "empty")
+        .await
+        .unwrap();
+    let doc = insert_document(&db.pool, leaf, b"hash-1").await.unwrap();
+    let err = set_kind(&db.pool, leaf, "router").await.unwrap_err();
+    assert_raised(err, "kind is immutable");
+    let err = set_kind(&db.pool, empty, "leaf").await.unwrap_err();
+    assert_raised(err, "kind is immutable");
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(doc)
         .execute(&db.pool)
         .await
-        .unwrap_err();
-    assert_raised(err, "kind is immutable");
+        .unwrap();
+    set_kind(&db.pool, leaf, "router").await.unwrap();
 }
 
 #[tokio::test]
@@ -180,8 +198,18 @@ async fn document_must_live_in_a_leaf() {
     assert_raised(err, "must be in a leaf");
 }
 
+async fn move_document(pool: &PgPool, doc: Uuid, to: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE documents SET store_id = $1 WHERE id = $2")
+        .bind(to)
+        .bind(doc)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+/// A move takes the chunks, their vectors and the running sums of both leaves along.
 #[tokio::test]
-async fn document_cannot_move_between_stores() {
+async fn a_moved_document_takes_everything_along() {
     let db = TestDb::start().await;
     let root = insert_store(&db.pool, None, "router", "root")
         .await
@@ -193,13 +221,50 @@ async fn document_cannot_move_between_stores() {
         .await
         .unwrap();
     let doc = insert_document(&db.pool, a, b"hash-1").await.unwrap();
-    let err = sqlx::query("UPDATE documents SET store_id = $1 WHERE id = $2")
+    insert_chunk(&db.pool, doc, a, 0).await.unwrap();
+    insert_chunk(&db.pool, doc, a, 1).await.unwrap();
+    move_document(&db.pool, doc, b).await.unwrap();
+    let copies: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT store_id FROM chunks UNION ALL SELECT store_id FROM chunk_vectors",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(copies, vec![b; 4]);
+    let sums: Vec<(Uuid, i64, bool, bool)> = sqlx::query_as(
+        "SELECT s.id, s.content_chunks, s.content_sum IS NULL, \
+                s.content_tokens = COALESCE((SELECT sum(token_count) FROM documents d \
+                                             WHERE d.store_id = s.id), 0) \
+         FROM stores s WHERE s.kind = 'leaf' ORDER BY s.name",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(sums, vec![(a, 0, true, true), (b, 2, false, true)]);
+}
+
+#[tokio::test]
+async fn a_document_stays_within_its_model_and_in_leaves() {
+    let db = TestDb::start().await;
+    let root = insert_store(&db.pool, None, "router", "root")
+        .await
+        .unwrap();
+    let a = insert_store(&db.pool, Some(root), "leaf", "a")
+        .await
+        .unwrap();
+    let b = insert_store(&db.pool, Some(root), "leaf", "b")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE stores SET embed_model = 'another@1024' WHERE id = $1")
         .bind(b)
-        .bind(doc)
         .execute(&db.pool)
         .await
-        .unwrap_err();
+        .unwrap();
+    let doc = insert_document(&db.pool, a, b"hash-1").await.unwrap();
+    let err = move_document(&db.pool, doc, b).await.unwrap_err();
     assert_raised(err, "cannot move");
+    let err = move_document(&db.pool, doc, root).await.unwrap_err();
+    assert_raised(err, "must be in a leaf");
 }
 
 #[tokio::test]

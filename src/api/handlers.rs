@@ -506,6 +506,71 @@ pub async fn generate_store_summaries(
     }))
 }
 
+/// `POST /api/stores/{id}/split`: divides a leaf in two by subject, now instead of when a write
+/// finds it full. Documents keep their ids. A leaf a caller created becomes the router above the
+/// two, so its id still names everything it held.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/split",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "leaf store id")),
+    responses(
+        (status = 200, description = "{store_id, leaves, moved}: the leaves that hold the documents now", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget; a split already begun still completes", body = super::openapi::ApiError),
+        (status = 409, description = "fewer than two documents, a concurrent change, or a published platform pack", body = super::openapi::ApiError),
+        (status = 422, description = "the store is a router", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn split_store(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<crate::layout::SplitReport>> {
+    Ok(Json(engine.split_leaf(tenant, path_id(id)?).await?))
+}
+
+#[derive(Debug, Serialize)]
+pub struct MergeView {
+    pub merged: Vec<crate::layout::Merge>,
+}
+
+/// `POST /api/stores/{id}/merge`: joins small neighbouring leaves below the store. Only leaves
+/// strata made itself; documents keep their ids, a merged leaf's id is gone.
+#[utoipa::path(
+    post,
+    path = "/api/stores/{id}/merge",
+    tag = "stores",
+    params(("id" = Uuid, Path, description = "store id: the tree below it is searched")),
+    responses(
+        (status = 200, description = "{merged: [{from, into, documents}]}", body = serde_json::Value),
+        (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
+        (status = 401, description = "missing or invalid bearer token", body = super::openapi::ApiError),
+        (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
+        (status = 404, description = "store not found", body = super::openapi::ApiError),
+        (status = 408, description = "request exceeded the server's time budget; the merges already made stay", body = super::openapi::ApiError),
+        (status = 409, description = "a concurrent change, or a published platform pack", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store id in path", body = super::openapi::ApiError),
+        (status = 500, description = "internal error", body = super::openapi::ApiError),
+        (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn merge_stores(
+    State(engine): State<AppState>,
+    tenant: Tenant,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<MergeView>> {
+    let merged = engine.merge_leaves(tenant, path_id(id)?).await?;
+    Ok(Json(MergeView { merged }))
+}
+
 /// A parsed ingest body: the text plus its provenance. `POST .../documents` and its `/async` twin
 /// share this parser, so both accept exactly the same request.
 pub(crate) struct IngestBody {
@@ -600,7 +665,7 @@ pub(crate) fn parse_ingest_body(
     path = "/api/stores/{id}/documents",
     tag = "documents",
     params(
-        ("id" = Uuid, Path, description = "leaf store id"),
+        ("id" = Uuid, Path, description = "store id: a leaf, or a router whose tree finds the item or the nearest leaf"),
         ("source" = Option<String>, Query, description = "document source (default `api`)"),
         ("title" = Option<String>, Query, description = "document title"),
         ("source_id" = Option<String>, Query, description = "stable id: a repeat updates the existing document"),
@@ -677,7 +742,7 @@ pub async fn ingest_document(
     post,
     path = "/api/stores/{id}/documents/batch",
     tag = "documents",
-    params(("id" = Uuid, Path, description = "leaf store id")),
+    params(("id" = Uuid, Path, description = "store id: a leaf, or a router whose tree finds the item or the nearest leaf")),
     request_body(
         content((BatchIngestJson = "application/json")),
         description = "`{documents: [{text, source?, title?, source_id?, source_run?, item_key?, metadata?, topic_keys?, supersedes?, provenance?, origin?}]}` (1..=128 documents). A known item_key is replaced in place, as in the single ingest."
@@ -742,7 +807,7 @@ pub async fn ingest_documents_batch(
     path = "/api/stores/{id}/documents/async",
     tag = "documents",
     params(
-        ("id" = Uuid, Path, description = "leaf store id"),
+        ("id" = Uuid, Path, description = "store id: a leaf, or a router whose tree finds the item or the nearest leaf"),
         ("source" = Option<String>, Query, description = "document source (default `api`)"),
         ("title" = Option<String>, Query, description = "document title"),
         ("source_id" = Option<String>, Query, description = "stable id: a repeat updates the existing document"),
@@ -869,7 +934,7 @@ pub struct PruneParams {
         ("except_run" = Option<String>, Query, description = "keep this run's documents (one of except_run/all is required)"),
         ("all" = Option<bool>, Query, description = "remove every document of the source"),
         ("item_key" = Option<String>, Query, description = "remove this one item of the source"),
-        ("store_id" = Option<Uuid>, Query, description = "scope to one leaf store"),
+        ("store_id" = Option<Uuid>, Query, description = "scope to this store and everything below it"),
         ("allow_empty" = Option<bool>, Query, description = "accept a leaf where no document carried except_run")
     ),
     responses(
@@ -880,7 +945,7 @@ pub struct PruneParams {
         (status = 404, description = "store_id names an unknown store or another tenant's", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
         (status = 409, description = "empty_sync_run: a leaf was left untouched (also carries the four report fields)", body = super::openapi::ApiError),
-        (status = 422, description = "the request was rejected: missing or conflicting except_run/all, a blank or oversized source id or run, an unparseable query parameter, or store_id naming a router store (documents live in leaves)", body = super::openapi::ApiError),
+        (status = 422, description = "the request was rejected: missing or conflicting except_run/all, a blank or oversized source id or run, an unparseable query parameter", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)
     ),
@@ -2034,8 +2099,8 @@ pub struct DocumentPage {
 
 /// `GET /api/stores/{id}/documents?limit=&cursor=&source_id=`: one store's own documents (only
 /// `source_id`'s when given), newest first,
-/// keyset-paged on `(created_at, id)`. Non-recursive: a router holds no documents, so it answers
-/// an empty page. Unknown store → 404. `limit` defaults to 50; above 500 it is capped at 500.
+/// keyset-paged on `(created_at, id)`. Not recursive: a router answers an empty page, except for
+/// the documents in the leaves strata made below it (a leaf that was split, a built tree). Unknown store → 404. `limit` defaults to 50; above 500 it is capped at 500.
 #[utoipa::path(
     get,
     path = "/api/stores/{id}/documents",
@@ -2077,15 +2142,10 @@ pub async fn list_documents(
     let after = p.cursor.as_deref().map(decode_cursor).transpose()?;
     let source_id = source_field("source_id", p.source_id)?;
     let mut conn = engine.pool.acquire().await?;
-    let store = stores::get_store(&mut conn, tenant, store_id).await?;
-    if store.kind != StoreKind::Leaf {
-        return Ok(Json(DocumentPage {
-            items: Vec::new(),
-            next: None,
-        }));
-    }
+    stores::get_store(&mut conn, tenant, store_id).await?;
+    let leaves = stores::own_leaves(&mut conn, store_id).await?;
     let mut items =
-        documents::list_documents(&mut conn, store_id, limit + 1, after, source_id.as_deref())
+        documents::list_documents(&mut conn, &leaves, limit + 1, after, source_id.as_deref())
             .await?;
     let more = items.len() as i64 > limit;
     items.truncate(limit as usize);

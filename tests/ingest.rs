@@ -190,17 +190,10 @@ async fn empty_input_is_rejected_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn non_leaf_target_is_rejected() {
+async fn unknown_target_is_rejected() {
     let (engine, _db) = test_engine().await;
-    let t = build_tree(&engine).await;
+    build_tree(&engine).await;
 
-    for target in [t.mid, t.root] {
-        let err = engine
-            .ingest(tn(), target, "x.txt".into(), None, "some real text")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, StrataError::InvalidTarget(_)), "{err:?}");
-    }
     let err = engine
         .ingest(tn(), Uuid::now_v7(), "x.txt".into(), None, "some real text")
         .await
@@ -243,28 +236,19 @@ async fn leaf_cap_is_enforced() {
         .ingest(tn(), t.leaf, "fits.txt".into(), None, &words("delta", 40))
         .await
         .unwrap();
-    let err = engine
-        .ingest(tn(), t.leaf, "more.txt".into(), None, &words("epsilon", 20))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            StrataError::LeafFull {
-                current: 40,
-                adding: 20,
-                max: 50,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
     // exactly filling the cap is allowed
     engine
         .ingest(tn(), t.leaf, "exact.txt".into(), None, &words("zeta", 10))
         .await
         .unwrap();
-    assert_eq!(row(&engine, t.leaf).await.token_count, 50);
+    assert_eq!(row(&engine, t.leaf).await.kind, StoreKind::Leaf);
+    // one token more splits the leaf (tests/living_tree.rs); its id still counts everything
+    engine
+        .ingest(tn(), t.leaf, "more.txt".into(), None, &words("epsilon", 20))
+        .await
+        .unwrap();
+    let split = row(&engine, t.leaf).await;
+    assert_eq!((split.kind, split.token_count), (StoreKind::Router, 70));
 }
 
 /// The in-transaction cap re-check must read the leaf under `FOR UPDATE`. A second connection

@@ -150,6 +150,32 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             print!("{}", render_tree(&engine.store_tree(tenant).await?));
             Ok(ExitCode::SUCCESS)
         }
+        Command::Store(StoreCommand::Split {
+            tenant: TenantArg { tenant },
+            store,
+        }) => {
+            let id = resolve_store_ref(&engine.store_tree(tenant).await?, &store)?;
+            let report = engine.split_leaf(tenant, id).await?;
+            let leaves: Vec<String> = report.leaves.iter().map(Uuid::to_string).collect();
+            println!(
+                "split {id} into {}; {} documents moved",
+                leaves.join(" "),
+                report.moved
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Store(StoreCommand::Merge {
+            tenant: TenantArg { tenant },
+            store,
+        }) => {
+            let id = resolve_store_ref(&engine.store_tree(tenant).await?, &store)?;
+            let merged = engine.merge_leaves(tenant, id).await?;
+            for m in &merged {
+                println!("{} -> {} ({} documents)", m.from, m.into, m.documents);
+            }
+            println!("{} leaves merged", merged.len());
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Store(StoreCommand::Rm {
             tenant: TenantArg { tenant },
             id,
