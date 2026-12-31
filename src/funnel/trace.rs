@@ -131,6 +131,10 @@ pub struct QueryTrace {
     pub judged: Option<JudgeTrace>,
     pub prompt: Option<Vec<PromptTrace>>,
     pub degraded: Vec<Degraded>,
+    /// The time the funnel had, and what it did not start because that was used up. A stage that
+    /// was cut short is in `degraded`.
+    pub budget_ms: u64,
+    pub skipped: Vec<&'static str>,
     /// One entry per step, in the order they first ran. They add up to `total_us`.
     pub times: Vec<StepTime>,
     pub total_us: u64,
@@ -194,6 +198,18 @@ impl Tracer {
                 started: Instant::now(),
             })
         }))
+    }
+
+    pub fn budget(&mut self, total: std::time::Duration) {
+        if let Some(recording) = &mut self.0 {
+            recording.trace.budget_ms = u64::try_from(total.as_millis()).unwrap_or(u64::MAX);
+        }
+    }
+
+    pub fn skipped(&mut self, what: &'static str) {
+        if let Some(recording) = &mut self.0 {
+            recording.trace.skipped.push(what);
+        }
     }
 
     pub fn intent(&mut self, intent: Intent) {

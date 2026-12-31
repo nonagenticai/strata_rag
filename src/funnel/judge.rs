@@ -106,7 +106,9 @@ pub struct Judgement {
 }
 
 /// Shows the first `limit` documents of `scored` to the chat model and orders all of them by its
-/// verdict. Never fails: without a usable reply the order stays and `degraded` says why.
+/// verdict. Never fails: without a usable reply the order stays and `degraded` says why. Reading
+/// the documents and the call together take at most `within`.
+#[allow(clippy::too_many_arguments)]
 pub async fn judge(
     inf: &InferenceHandle,
     pool: &sqlx::PgPool,
@@ -115,23 +117,33 @@ pub async fn judge(
     scored: &[Scored],
     passages: &[Passage],
     limit: usize,
+    within: Duration,
 ) -> Judgement {
+    let started = std::time::Instant::now();
     let ranked: Vec<Uuid> = scored.iter().map(|s| s.document).collect();
     let head = &ranked[..limit.min(ranked.len())];
-    let chunks = match fetch_document_chunks(pool, owners, head).await {
-        Ok(chunks) => chunks,
-        Err(err) => {
+    let read = tokio::time::timeout(within, fetch_document_chunks(pool, owners, head)).await;
+    let read = match read {
+        Ok(Ok(chunks)) => Ok(chunks),
+        Ok(Err(err)) => {
             tracing::warn!(error = %err, "reading the documents to judge failed");
-            return order(
-                &ranked,
-                &[],
-                &Reply::default(),
-                Some("the documents could not be read"),
-            );
+            Err("the documents could not be read")
         }
+        Err(_) => Err("the documents could not be read in time"),
+    };
+    let chunks = match read {
+        Ok(chunks) => chunks,
+        Err(problem) => return order(&ranked, &[], &Reply::default(), Some(problem)),
     };
     let excerpts = excerpts(head, &best_passages(scored, passages), chunks);
-    let mut judgement = judge_excerpts(inf, asked, &ranked, &excerpts, JUDGE_TIMEOUT).await;
+    let mut judgement = judge_excerpts(
+        inf,
+        asked,
+        &ranked,
+        &excerpts,
+        within.saturating_sub(started.elapsed()),
+    )
+    .await;
     if excerpts.len() < head.len() && judgement.degraded.is_none() {
         judgement.degraded = Some(degraded(&format!(
             "{} documents have no stored text",
@@ -768,7 +780,17 @@ mod tests {
             })
             .collect();
         let inf = InferenceHandle::fake();
-        let judgement = judge(&inf, &pool, owners, single("q"), &scored, &[], 40).await;
+        let judgement = judge(
+            &inf,
+            &pool,
+            owners,
+            single("q"),
+            &scored,
+            &[],
+            40,
+            JUDGE_TIMEOUT,
+        )
+        .await;
         assert_eq!(documents(&judgement), ids(&[2, 1]));
         assert!(judgement.degraded.is_some());
     }

@@ -55,17 +55,17 @@ struct Reply {
 /// Asks the chat model. Never fails: without a usable reply the question stands alone.
 ///
 /// The call has no temperature of its own: the chat provider's setting decides, and only 0 gives
-/// equal questions equal rewrites.
+/// equal questions equal rewrites. It is given up after `within`.
 pub async fn understand(
     inf: &InferenceHandle,
     question: &str,
+    within: Duration,
 ) -> (Understanding, Option<Degraded>) {
     let messages = [
         ChatMessage::new("system", SYSTEM_PROMPT),
         ChatMessage::new("user", format!("Question: {question}")),
     ];
-    let reply =
-        tokio::time::timeout(UNDERSTAND_TIMEOUT, inf.chat_outcome(&messages, MAX_TOKENS)).await;
+    let reply = tokio::time::timeout(within, inf.chat_outcome(&messages, MAX_TOKENS)).await;
     let problem = match reply {
         Ok(Ok(reply)) if reply.finish_reason.as_deref() == Some("length") => {
             "the reply was cut off"
@@ -190,7 +190,8 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_chat_provider_the_question_stands_alone_and_it_is_reported() {
-        let (got, degraded) = understand(&InferenceHandle::fake(), "anything").await;
+        let (got, degraded) =
+            understand(&InferenceHandle::fake(), "anything", UNDERSTAND_TIMEOUT).await;
         assert_eq!(got, Understanding::default());
         assert_eq!(degraded.unwrap().stage, Stage::Understand);
     }

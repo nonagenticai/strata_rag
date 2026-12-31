@@ -44,6 +44,7 @@ pub struct QueryRequest {
     /// Absent: the deployment's `STRATA_MIN_RERANK_SCORE` applies (`0` = no cutoff). `top_k` then
     /// stays a ceiling: a query may return fewer results, or none, when every candidate scores
     /// below the cutoff. Applied to the raw rerank score, before platform precedence penalties.
+    /// Without effect in the document funnel (`STRATA_FUNNEL`), which scores passages.
     #[serde(default)]
     pub min_rerank_score: Option<f32>,
     /// Route from this store (one tree). At most one of `root_id` / `root_ids` / `leaf_ids`; none

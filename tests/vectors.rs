@@ -25,6 +25,9 @@ use strata_rag::funnel::DocumentHit;
 use strata_rag::vecmath::DIM;
 use uuid::Uuid;
 
+/// Longer than any search here takes.
+const SOON: Duration = Duration::from_secs(30);
+
 fn at(degrees: f32) -> Vec<f32> {
     let mut v = vec![0.0; DIM];
     v[0] = degrees.to_radians().cos();
@@ -115,7 +118,7 @@ async fn state(pool: &PgPool) -> (i64, i64, i64) {
 
 async fn search(pool: &PgPool, leaves: &[Uuid], angle: f32, depth: usize) -> Vec<DocumentHit> {
     let filter = ChunkFilter::default();
-    nearest_documents(pool, tn(), leaves, &[at(angle)], depth, &filter)
+    nearest_documents(pool, tn(), leaves, &[at(angle)], depth, &filter, SOON)
         .await
         .unwrap()
         .remove(0)
@@ -145,6 +148,7 @@ async fn each_query_gets_the_documents_ordered_by_their_best_chunk() {
         &[at(0.0), at(90.0)],
         10,
         &ChunkFilter::default(),
+        SOON,
     )
     .await
     .unwrap();
@@ -197,6 +201,7 @@ async fn equal_similarities_are_ordered_by_document_id_and_a_zero_vector_finds_n
         &[vec![0.0; DIM]],
         5,
         &ChunkFilter::default(),
+        SOON,
     )
     .await
     .unwrap();
@@ -245,7 +250,7 @@ async fn a_filtered_search_still_reaches_its_full_depth() {
             ..Default::default()
         },
     ] {
-        let lists = nearest_documents(&engine.pool, tn(), &[l], &[at(0.0)], 10, &filter)
+        let lists = nearest_documents(&engine.pool, tn(), &[l], &[at(0.0)], 10, &filter, SOON)
             .await
             .unwrap();
         assert_eq!(ids(&lists[0]), want, "{filter:?}");
@@ -255,9 +260,17 @@ async fn a_filtered_search_still_reaches_its_full_depth() {
         exclude_chunks: far[0].1.clone(),
         ..Default::default()
     };
-    let lists = nearest_documents(&engine.pool, tn(), &[l], &[at(0.0)], 10, &without_the_first)
-        .await
-        .unwrap();
+    let lists = nearest_documents(
+        &engine.pool,
+        tn(),
+        &[l],
+        &[at(0.0)],
+        10,
+        &without_the_first,
+        SOON,
+    )
+    .await
+    .unwrap();
     assert_eq!(lists[0][0].document, far[1].0);
     assert_eq!(lists[0].len(), 10);
 }
@@ -526,7 +539,7 @@ async fn titles_and_profiles_are_separate_lists_and_skip_missing_vectors() {
     let d = &documents;
     let all = ChunkFilter::default();
     let queries = [at(0.0), at(90.0)];
-    let hits = nearest_titles_and_profiles(pool, tn(), &[l], &queries, 10, &all)
+    let hits = nearest_titles_and_profiles(pool, tn(), &[l], &queries, 10, &all, SOON)
         .await
         .unwrap();
     assert_eq!(ids(&hits.titles[0]), [d[3], d[0], d[1]]);
@@ -541,13 +554,13 @@ async fn titles_and_profiles_are_separate_lists_and_skip_missing_vectors() {
         sources: Some(vec!["x".into()]),
         ..Default::default()
     };
-    let hits = nearest_titles_and_profiles(pool, tn(), &[l], &queries[..1], 1, &only_x)
+    let hits = nearest_titles_and_profiles(pool, tn(), &[l], &queries[..1], 1, &only_x, SOON)
         .await
         .unwrap();
     assert_eq!(ids(&hits.titles[0]), [d[0]]);
     assert_eq!(ids(&hits.profiles[0]), [d[0]]);
 
-    let hits = nearest_titles_and_profiles(pool, other(), &[l], &queries, 10, &all)
+    let hits = nearest_titles_and_profiles(pool, other(), &[l], &queries, 10, &all, SOON)
         .await
         .unwrap();
     assert_eq!(hits.titles, [Vec::new(), Vec::new()]);

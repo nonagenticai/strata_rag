@@ -15,6 +15,7 @@ use crate::clients::chat::ChatMessage;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::ExpansionInfo;
+use crate::funnel::budget::Budget;
 use crate::funnel::trace::{QueryTrace, Step, Tracer};
 use crate::funnel::{Degraded, context};
 use crate::inference::InferenceHandle;
@@ -6068,11 +6069,12 @@ impl Engine {
         let started = Instant::now();
         let question = req.query.query.trim().to_string();
         let mut tracer = Tracer::new(req.query.trace);
-        let mut run = self.funnel(tenant, &req.query, &mut tracer).await?;
+        let budget = Budget::new(std::time::Duration::from_millis(self.cfg.funnel_budget_ms));
+        let mut run = self.funnel(tenant, &req.query, budget, &mut tracer).await?;
         let context = run
             .found
             .context(&self.pool, run.owners, self.cfg.funnel_limits, &mut tracer)
-            .await;
+            .await?;
         let results: Vec<QueryResult> = context
             .documents
             .iter()

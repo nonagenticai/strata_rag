@@ -38,6 +38,9 @@ pub struct TitleProfileHits {
 ///
 /// Only documents of `owners` in `leaves` that pass `filter` count, and the depth is reached
 /// whenever that many of them have a vector.
+///
+/// The database stops the scan after `within`, so one that nobody waits for any more does not go
+/// on holding its connection.
 pub async fn nearest_documents(
     pool: &PgPool,
     owners: impl Into<Owners>,
@@ -45,13 +48,14 @@ pub async fn nearest_documents(
     queries: &[Vec<f32>],
     depth: usize,
     filter: &ChunkFilter,
+    within: Duration,
 ) -> Result<Vec<Vec<DocumentHit>>> {
     let none = vec![Vec::new(); queries.len()];
     if queries.is_empty() || depth == 0 {
         return Ok(none);
     }
     let mut tx = pool.begin().await?;
-    let Some(scope) = scope(&mut tx, owners.into(), leaves).await? else {
+    let Some(scope) = scope(&mut tx, owners.into(), leaves, within).await? else {
         return Ok(none);
     };
     let (table, id, embedding) = if scope.compact {
@@ -125,6 +129,7 @@ pub async fn nearest_titles_and_profiles(
     queries: &[Vec<f32>],
     depth: usize,
     filter: &ChunkFilter,
+    within: Duration,
 ) -> Result<TitleProfileHits> {
     let n = queries.len();
     let mut titles = vec![Vec::new(); n];
@@ -133,7 +138,7 @@ pub async fn nearest_titles_and_profiles(
         return Ok(TitleProfileHits { titles, profiles });
     }
     let mut tx = pool.begin().await?;
-    let Some(scope) = scope(&mut tx, owners.into(), leaves).await? else {
+    let Some(scope) = scope(&mut tx, owners.into(), leaves, within).await? else {
         return Ok(TitleProfileHits { titles, profiles });
     };
 
@@ -187,7 +192,12 @@ struct Scope {
 }
 
 /// Resolves the scope and prepares the transaction for the scan. `None` when nothing is readable.
-async fn scope(conn: &mut PgConnection, owners: Owners, leaves: &[Uuid]) -> Result<Option<Scope>> {
+async fn scope(
+    conn: &mut PgConnection,
+    owners: Owners,
+    leaves: &[Uuid],
+    within: Duration,
+) -> Result<Option<Scope>> {
     if leaves.is_empty() {
         return Ok(None);
     }
@@ -197,8 +207,11 @@ async fn scope(conn: &mut PgConnection, owners: Owners, leaves: &[Uuid]) -> Resu
     sqlx::query(
         "SELECT set_config('plan_cache_mode', 'force_custom_plan', true), \
          set_config('parallel_setup_cost', '0', true), \
-         set_config('parallel_tuple_cost', '0', true)",
+         set_config('parallel_tuple_cost', '0', true), \
+         set_config('statement_timeout', $1, true)",
     )
+    // 0 would switch the timeout off
+    .bind(within.as_millis().clamp(1, i32::MAX as u128).to_string())
     .execute(&mut *conn)
     .await?;
     let (leaves, wide, compact): (Vec<Uuid>, bool, bool) = sqlx::query_as(
@@ -305,7 +318,6 @@ pub async fn backfill_chunk_vectors(pool: &PgPool, batch: usize) -> Result<Chunk
             "batch_size must be at least 1".to_string(),
         ));
     }
-    let batch = i64::try_from(batch).unwrap_or(i64::MAX);
     let mut copied = 0;
     let mut idle = 0;
     loop {
@@ -350,33 +362,39 @@ pub async fn backfill_chunk_vectors(pool: &PgPool, batch: usize) -> Result<Chunk
 }
 
 /// One pass over all leaves. Returns the number of vectors copied.
-async fn copy_missing(pool: &PgPool, batch: i64) -> Result<u64> {
+///
+/// The missing chunks of a leaf are listed once and then copied by id. Looking for the next batch
+/// among the leaf's chunks each time would read and sort the whole leaf for every batch.
+async fn copy_missing(pool: &PgPool, batch: usize) -> Result<u64> {
     let leaves: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM stores WHERE content_chunks > 0 ORDER BY id")
             .fetch_all(pool)
             .await?;
     let mut copied = 0;
     for (done, leaf) in leaves.iter().enumerate() {
-        loop {
-            // The conflict clause is for a second backfill running at the same time.
-            let rows = sqlx::query(
+        // 16 bytes a chunk
+        let missing: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id FROM chunks c WHERE c.store_id = $1 \
+               AND NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.chunk_id = c.id) \
+             ORDER BY c.document_id, c.ord",
+        )
+        .bind(leaf)
+        .fetch_all(pool)
+        .await?;
+        for ids in missing.chunks(batch) {
+            // A chunk that a trigger or a second backfill reached meanwhile is left alone.
+            copied += sqlx::query(
                 "INSERT INTO chunk_vectors (chunk_id, document_id, store_id, embedding) \
                  SELECT c.id, c.document_id, c.store_id, c.embedding::halfvec(1024) FROM chunks c \
-                 WHERE c.store_id = $1 \
-                   AND NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.chunk_id = c.id) \
-                 ORDER BY c.document_id, c.ord LIMIT $2 \
+                 WHERE c.id = ANY($1) \
+                 ORDER BY c.document_id, c.ord \
                  FOR SHARE OF c SKIP LOCKED \
                  ON CONFLICT (chunk_id) DO NOTHING",
             )
-            .bind(leaf)
-            .bind(batch)
+            .bind(ids)
             .execute(pool)
             .await?
             .rows_affected();
-            if rows == 0 {
-                break;
-            }
-            copied += rows;
         }
         if (done + 1) % 100 == 0 {
             tracing::info!(

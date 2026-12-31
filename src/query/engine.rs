@@ -10,7 +10,8 @@ use crate::db::stores::StoreKind;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::{EXPAND_TIMEOUT, ExpansionInfo, expand};
-use crate::funnel::retrieve::{Group, Reader, documents_about};
+use crate::funnel::budget::Budget;
+use crate::funnel::retrieve::{Group, Reader, documents_about, own_connections};
 use crate::funnel::run::{self, Found, Options};
 use crate::funnel::trace::Tracer;
 use crate::inference::InferenceHandle;
@@ -778,7 +779,10 @@ impl Engine {
     async fn funnel_query(&self, tenant: Tenant, req: &QueryRequest) -> Result<QueryResponse> {
         let started = Instant::now();
         let mut tracer = Tracer::new(req.trace);
-        let run = self.funnel(tenant, req, &mut tracer).await?;
+        // the route answers 408 after this time, so the funnel must be done before
+        let timeout = std::time::Duration::from_millis(self.cfg.request_timeout_ms);
+        let budget = Budget::within_request(timeout);
+        let run = self.funnel(tenant, req, budget, &mut tracer).await?;
         let results = self.best_rows(&run, req.top_k).await?;
         let mut resp = run.resp;
         resp.results = results;
@@ -790,14 +794,16 @@ impl Engine {
     /// Runs the funnel over every leaf below the request's targets. The response lacks its results,
     /// trace and total time, which depend on what the caller does with the documents.
     ///
-    /// Of the request, the targets, the document filters, the platform rules, `min_rerank_score`,
-    /// `top_k` and `trace` apply. What tunes the other path (`route_mode`, `beam`, `max_leaves`,
-    /// `min_score`, `expand`, `llm_rerank`, `research`, `graph`, `max_chunks_per_document` and the
-    /// candidate and index knobs) does not.
+    /// Of the request, the targets, the document filters, the platform rules, `top_k` and `trace`
+    /// apply. What tunes the other path (`route_mode`, `beam`, `max_leaves`, `min_score`, `expand`,
+    /// `llm_rerank`, `research`, `graph`, `max_chunks_per_document` and the candidate and index
+    /// knobs) does not. Neither does `min_rerank_score`: it was set for scores of whole chunks, and
+    /// a passage of 60 tokens scores differently.
     pub(crate) async fn funnel(
         &self,
         tenant: Tenant,
         req: &QueryRequest,
+        budget: Budget,
         tracer: &mut Tracer,
     ) -> Result<FunnelRun> {
         validate(req)?;
@@ -869,14 +875,14 @@ impl Engine {
             groups,
             filter,
             replaced,
+            budget,
+            connections: own_connections(),
         };
         let options = Options {
             limits: self.cfg.funnel_limits,
             concurrency: self.cfg.rerank_batch_concurrency,
-            min_score: req.min_rerank_score.unwrap_or(self.cfg.min_rerank_score),
             platform_penalty: req.platform_penalty.unwrap_or(self.cfg.platform_penalty),
             platform_min_score: req.platform_min_score,
-            rows: req.top_k,
         };
         run.found = run::run(&reader, &inf, req.query.trim(), &options, tracer).await?;
         run.resp.timings_ms = run.found.timings;

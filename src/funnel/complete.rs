@@ -11,12 +11,11 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use uuid::Uuid;
 
-use super::judge::{Asked, Judgement, judge};
+use super::judge::{Asked, Judgement};
 use super::retrieve::{Reader, Searched};
-use super::run::{Found, Options, score};
+use super::run::{Found, Options, judged, out_of_time, score};
 use super::trace::Tracer;
 use super::{Candidate, Degraded, Passage, Scored, Stage, candidates};
-use crate::error::Result;
 use crate::inference::InferenceHandle;
 
 /// Documents scored in this round, over all its searches.
@@ -60,7 +59,7 @@ pub struct Before<'a> {
     pub variant: usize,
 }
 
-/// Runs the round and adds what it finds to `found`, which is untouched when it fails.
+/// Runs the round and adds what it finds to `found`.
 pub async fn round(
     reader: &Reader<'_>,
     inf: &InferenceHandle,
@@ -69,9 +68,9 @@ pub async fn round(
     options: &Options,
     found: &mut Found,
     tracer: &mut Tracer,
-) -> Result<()> {
+) {
     let mut degraded = Vec::new();
-    let lines = search(reader, asked, &before, found, &mut degraded, tracer).await?;
+    let lines = search(reader, asked, &before, found, &mut degraded, tracer).await;
     tracer.candidates(
         lines
             .iter()
@@ -96,34 +95,16 @@ pub async fn round(
             .collect();
         (next, passages)
     } else {
-        score_lines(reader, inf, &lines, options, found, &mut degraded, tracer).await?
+        score_lines(reader, inf, &lines, options, found, &mut degraded, tracer).await
     };
 
     if !scored.is_empty() {
         let limit = options.limits.judge;
-        let judgement = judge(
-            inf,
-            reader.pool(),
-            reader.owners,
-            asked,
-            &scored,
-            &passages,
-            limit,
-        )
-        .await;
-        tracer.judged(
-            scored.iter().take(limit).map(|s| s.document),
-            judgement
-                .documents
-                .iter()
-                .filter(|d| d.verdict.is_some())
-                .map(|d| d.document),
-        );
+        let judgement = judged(reader, inf, asked, &scored, &passages, limit, tracer).await;
         found.add(scored, passages, judgement);
     }
     found.degraded.append(&mut degraded);
     tracer.lap(Stage::Judge);
-    Ok(())
 }
 
 /// The new documents of every search: one for each missing part, and the related documents.
@@ -131,10 +112,10 @@ async fn search(
     reader: &Reader<'_>,
     asked: Asked<'_>,
     before: &Before<'_>,
-    found: &Found,
+    found: &mut Found,
     degraded: &mut Vec<Degraded>,
     tracer: &mut Tracer,
-) -> Result<Vec<Line>> {
+) -> Vec<Line> {
     let parts: Vec<String> = before
         .parts
         .iter()
@@ -153,7 +134,12 @@ async fn search(
         reader.related(&answering, RELATED),
     );
 
-    let Searched { searches, vectors } = searched;
+    let Searched {
+        searches,
+        vectors,
+        platform,
+    } = searched;
+    found.platform.extend(platform);
     let mut lists = Vec::new();
     for search in searches {
         match search {
@@ -180,10 +166,9 @@ async fn search(
                 Ok(list)
             })
             .collect();
-        if own.is_empty() {
+        let Ok((mut candidates, _)) = candidates::fuse(own, depth) else {
             continue; // every search for it failed and is in `degraded`
-        }
-        let (mut candidates, _) = candidates::fuse(own, depth)?;
+        };
         candidates.retain(|c| !before.shown.contains(&c.document));
         lines.push(Line {
             question: part,
@@ -197,6 +182,12 @@ async fn search(
 
     match related {
         Ok(related) => {
+            // a related document belongs to the owner of the one it is related to
+            for sibling in &related {
+                if found.platform.contains(&sibling.of) {
+                    found.platform.insert(sibling.document);
+                }
+            }
             // the nearest relation of every answering document first
             let by_document: Vec<Vec<Uuid>> = answering
                 .iter()
@@ -224,19 +215,13 @@ async fn search(
                 });
             }
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "reading related documents failed");
-            degraded.push(Degraded {
-                stage: Stage::Candidates,
-                reason: "the search for related documents failed".to_string(),
-            });
-        }
+        Err(lost) => degraded.push(lost),
     }
     let share = DOCUMENTS / lines.len().max(1);
     for line in &mut lines {
         line.candidates.truncate(share);
     }
-    Ok(lines)
+    lines
 }
 
 /// Scores each line's documents against its own question. The results take turns, because scores
@@ -246,23 +231,20 @@ async fn score_lines(
     inf: &InferenceHandle,
     lines: &[Line],
     options: &Options,
-    found: &mut Found,
+    found: &Found,
     degraded: &mut Vec<Degraded>,
     tracer: &mut Tracer,
-) -> Result<(Vec<Scored>, Vec<Passage>)> {
-    let documents: Vec<Uuid> = lines
-        .iter()
-        .flat_map(|l| l.candidates.iter().map(|c| c.document))
-        .collect();
-    found.platform.extend(reader.platform(&documents).await?);
+) -> (Vec<Scored>, Vec<Passage>) {
     let platform = &found.platform;
 
-    let selections = join_all(
-        lines
-            .iter()
-            .map(|l| reader.passages(&l.question, &[], &l.vectors, &l.candidates)),
-    )
-    .await;
+    // one after the other: each reads over all connections of the question
+    let mut selections = Vec::with_capacity(lines.len());
+    for l in lines {
+        let selection = reader
+            .passages(&l.question, &[], &l.vectors, &l.candidates)
+            .await;
+        selections.push(selection.unwrap_or_else(out_of_time));
+    }
     for selection in &selections {
         tracer.passages(selection.passages.iter().map(|p| (p.document, p.chunk)));
     }
@@ -276,7 +258,7 @@ async fn score_lines(
             &selection.passages,
             platform,
             options,
-            SCORE_DEADLINE,
+            reader.budget.stage(SCORE_DEADLINE),
         )
     }))
     .await;
@@ -298,7 +280,7 @@ async fn score_lines(
             }
         }
     }
-    Ok((scored, passages))
+    (scored, passages)
 }
 
 /// The first of every list, then the second of every list, and so on; a document counts once.

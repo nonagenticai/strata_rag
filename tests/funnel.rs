@@ -3,22 +3,34 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
 use strata_rag::clients::chat::{ChatMessage, RouterIdentity};
-use strata_rag::db::platform::{publish_pack, register_pack};
+use strata_rag::db::documents::Origin;
+use strata_rag::db::platform::{publish_pack, register_pack, upsert_exclusion};
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::error::{Result, StrataError};
-use strata_rag::inference::{Chat, FakeEmbedder, InferenceHandle, Reranker};
+use strata_rag::inference::{
+    Chat, DEFAULT_EMBED_MODEL_ID, EmbedProvider, Embedder, FakeEmbedder, InferenceHandle,
+    InputType, Limits, RerankProvider, Reranker,
+};
+use strata_rag::ingest::{IngestRequest, SourceTag};
 use strata_rag::lexical_index::LexicalIndexes;
 use strata_rag::query::{QueryRequest, QueryResponse};
 use strata_rag::routing::{BoxFut, RouteMode};
+use strata_rag::summaries::SUMMARY_KIND;
 use strata_rag::tenant::Tenant;
 use strata_rag::text::WhitespaceCounter;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use common::{other, platform, test_config, tn};
@@ -31,10 +43,21 @@ struct Script {
     /// A record that holds the first text gets the second as its verdict ("full 1").
     verdicts: Vec<(&'static str, &'static str)>,
     judge_fails: bool,
+    judge_hangs: bool,
     prompts: Mutex<Vec<String>>,
 }
 
 impl Script {
+    async fn wait(&self, messages: &[ChatMessage]) {
+        if self.judge_hangs
+            && messages[0]
+                .content
+                .starts_with("You compare numbered records")
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+
     fn reply(&self, messages: &[ChatMessage]) -> Result<String> {
         let system = &messages[0].content;
         let user = &messages[messages.len() - 1].content;
@@ -76,7 +99,10 @@ impl Chat for Script {
         _max_tokens: u32,
         _routed: Option<&'a RouterIdentity>,
     ) -> BoxFut<'a, Result<String>> {
-        Box::pin(async move { self.reply(messages) })
+        Box::pin(async move {
+            self.wait(messages).await;
+            self.reply(messages)
+        })
     }
 
     fn complete_stream<'a>(
@@ -166,6 +192,25 @@ impl World {
             .expect("ingest")
             .document()
             .id
+    }
+
+    /// A document with everything a request can filter on, and an origin.
+    async fn ingest_tagged(&self, leaf: Uuid, name: &str, text: &str, origin: Origin) -> Uuid {
+        let request = IngestRequest {
+            store_id: leaf,
+            source: format!("{name}.md"),
+            title: Some(name.to_string()),
+            text,
+            tag: SourceTag {
+                source_id: Some("log".to_string()),
+                item_key: Some(name.to_string()),
+                metadata: Some(json!({"name": name})),
+                origin: Some(origin),
+                ..SourceTag::default()
+            },
+        };
+        let stored = self.engine.ingest_document(tn(), request).await;
+        stored.expect("ingest").document().id
     }
 
     /// Brings the BM25 index up to every write made so far. It applies a change only when no older
@@ -322,7 +367,7 @@ async fn bm25_also_runs_when_a_platform_owner_is_configured() {
     let own = w
         .ingest(tn(), leaf, "leave", "acme staff get thirty days of leave")
         .await;
-    let (pack_leaf, statutory) = platform_pack(&w).await;
+    let (pack_leaf, statutory) = platform_pack(&w, true).await;
     w.index().await;
 
     let both = QueryRequest {
@@ -356,9 +401,9 @@ async fn bm25_also_runs_when_a_platform_owner_is_configured() {
     assert_eq!(documents(&w.query(&replaced).await), [own]);
 }
 
-/// A published pack with one document about `hr/leave`; returns its leaf and the document. The
-/// rows are written past the API, which has tests of its own.
-async fn platform_pack(w: &World) -> (Uuid, Uuid) {
+/// A pack with one document about `hr/leave`, published or a draft; returns its leaf and the
+/// document. The rows are written past the API, which has tests of its own.
+async fn platform_pack(w: &World, published: bool) -> (Uuid, Uuid) {
     let writer = Engine::new(
         w.db.pool.clone(),
         InferenceHandle::fake(),
@@ -401,7 +446,9 @@ async fn platform_pack(w: &World) -> (Uuid, Uuid) {
     register_pack(&mut conn, platform(), "base", 1, ids[0])
         .await
         .expect("register");
-    publish_pack(&mut *conn, "base", 1).await.expect("publish");
+    if published {
+        publish_pack(&mut *conn, "base", 1).await.expect("publish");
+    }
     (ids[1], document)
 }
 
@@ -591,5 +638,379 @@ async fn equal_input_gives_equal_output() {
         }
         let now = (results, trace);
         assert_eq!(seen.get_or_insert_with(|| now.clone()), &now);
+    }
+}
+
+/// Provider doubles that wait without blocking a thread, so that a timeout can end the wait.
+struct Slow;
+
+impl EmbedProvider for Slow {
+    fn embed<'a>(&'a self, texts: &'a [String], _: InputType) -> BoxFut<'a, Result<Vec<Vec<f32>>>> {
+        Box::pin(async { FakeEmbedder.embed(texts) })
+    }
+}
+
+impl RerankProvider for Slow {
+    fn rerank<'a>(&'a self, _: &'a str, _: &'a [String]) -> BoxFut<'a, Result<Vec<f32>>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A POST through the real router, with its request timeout.
+async fn post(engine: Engine, path: &str, body: Value) -> (StatusCode, String) {
+    let app = strata_rag::api::router(Arc::new(engine)).expect("router");
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let response = app.oneshot(common::with_tenant(request)).await.unwrap();
+    let status = response.status();
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn slow_providers_give_a_partial_result_and_never_a_timeout() {
+    let script = Script {
+        judge_hangs: true,
+        ..valve_script()
+    };
+    let (w, root, _, hidden) = valve_world(script).await;
+    let mut cfg = w.engine.cfg.clone();
+    cfg.request_timeout_ms = 8_000;
+    cfg.funnel_budget_ms = 6_000;
+    let providers = InferenceHandle::new(Arc::new(Slow), Arc::new(Slow), Limits::default());
+    let slow = Engine::new(
+        w.db.pool.clone(),
+        providers,
+        Arc::new(WhitespaceCounter),
+        cfg,
+    );
+    let mut slow = slow.with_chat(w.script.clone());
+    slow.lexical = w.engine.lexical.clone();
+
+    let body = json!({"query": VALVE_QUESTION, "root_id": root, "trace": true});
+    let ask = serde_json::from_value(body.clone()).expect("an ask request");
+    let answer = slow.ask(tn(), &ask).await.expect("ask");
+    let answer = serde_json::to_value(answer).expect("json");
+    let (status, response) = post(slow, "/api/query", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let response: Value = serde_json::from_str(&response).expect("json");
+
+    for (body, budget) in [(&response, 6_000), (&answer, 6_000)] {
+        let results = body["results"].as_array().expect("results");
+        let found = results.iter().any(|r| r["document_id"] == json!(hidden));
+        assert!(found, "{body}");
+        let degraded = body["degraded"].as_array().expect("degraded");
+        let stages: Vec<&Value> = degraded.iter().map(|d| &d["stage"]).collect();
+        assert_eq!(stages, ["score", "judge"], "{body}");
+        assert_eq!(body["trace"]["budget_ms"], budget);
+    }
+    assert_eq!(answer["answer"], "The first source says so [1].");
+}
+
+#[tokio::test]
+async fn an_extra_round_that_does_not_fit_is_skipped_and_named() {
+    let (mut w, root, _) = set_world(set_script(true)).await;
+    w.engine.cfg.request_timeout_ms = 10_000;
+    let response = w.query(&request(SET_QUESTION, root)).await;
+    assert_eq!(w.script.prompts_with("Records:"), 1);
+    assert!(!response.results.is_empty());
+    assert!(reasons(&response).contains("the extra round"));
+    let trace = serde_json::to_value(&response.trace).expect("json");
+    assert_eq!(trace["budget_ms"], 8_000);
+    assert_eq!(trace["skipped"], json!(["extra round"]));
+}
+
+/// Holds every read of `chunk_vectors` back until the transaction ends.
+async fn block_chunk_scans(w: &World) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = w.db.pool.begin().await.expect("transaction");
+    let pid = common::backend_pid(&mut tx).await;
+    sqlx::query("LOCK TABLE chunk_vectors IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .expect("lock");
+    (tx, pid)
+}
+
+#[tokio::test]
+async fn questions_that_wait_for_each_other_lose_no_signal() {
+    let (mut w, root, _, hidden) = valve_world(valve_script()).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect(&w.db.url)
+        .await
+        .expect("a small pool");
+    let engine = Engine::new(
+        pool,
+        InferenceHandle::fake(),
+        Arc::new(WhitespaceCounter),
+        w.engine.cfg.clone(),
+    );
+    let lexical = w.engine.lexical.take();
+    w.engine = engine.with_chat(w.script.clone());
+    w.engine.lexical = lexical;
+
+    // every scan takes longer than the pool waits for a connection
+    let (held, pid) = block_chunk_scans(&w).await;
+    let request = request(VALVE_QUESTION, root);
+    let (responses, ()) = tokio::join!(join_all((0..6).map(|_| w.query(&request))), async {
+        common::wait_until_blocked_by(&w.db.pool, pid).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        held.rollback().await.expect("rollback");
+    });
+    for response in &responses {
+        assert_eq!(reasons(response), "");
+        assert_eq!(response.results[0].document_id, hidden);
+    }
+}
+
+#[tokio::test]
+async fn all_wordings_of_a_question_share_one_chunk_scan() {
+    let rewrites = ["opening pressure of valve V9", "V9 relief setting in bar"];
+    let understanding = json!({"intent": "single", "rewrites": rewrites, "parts": []});
+    let script = Script {
+        understanding: Some(understanding.to_string()),
+        ..valve_script()
+    };
+    let (w, root, _, _) = valve_world(script).await;
+    let (held, pid) = block_chunk_scans(&w).await;
+    let request = request(VALVE_QUESTION, root);
+    let (response, ()) = tokio::join!(w.query(&request), async {
+        common::wait_until_blocked_by(&w.db.pool, pid).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let scans: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))",
+        )
+        .bind(pid)
+        .fetch_one(&w.db.pool)
+        .await
+        .expect("blocked scans");
+        assert_eq!(scans, 1);
+        held.rollback().await.expect("rollback");
+    });
+    let found = found_by_signal(&response);
+    let chunk_lists = found.keys().filter(|(signal, _)| signal == "chunk").count();
+    assert_eq!(chunk_lists, 3, "the question and both rewrites: {found:?}");
+}
+
+/// Documents per list, by signal and variant.
+fn found_by_signal(response: &QueryResponse) -> BTreeMap<(String, u64), u64> {
+    let trace = serde_json::to_value(&response.trace).expect("json");
+    let signals = trace["signals"].as_array().expect("signals");
+    signals
+        .iter()
+        .map(|s| {
+            let signal = s["signal"].as_str().expect("a signal").to_string();
+            let variant = s["variant"].as_u64().expect("a variant");
+            ((signal, variant), s["found"].as_u64().expect("a count"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_filter_holds_for_every_signal() {
+    let w = world(valve_script()).await;
+    let root = w.store(tn(), None, "plant").await;
+    let leaf = w.store(tn(), Some(root), "valves").await;
+    // the leaf signal needs more leaves than it looks into
+    for i in 0..9 {
+        let hall = w.store(tn(), Some(root), &format!("hall {i}")).await;
+        let text = format!("hall {i} has a valve that opens at bar");
+        w.ingest(tn(), hall, &format!("hall {i}"), &text).await;
+    }
+    let text = "valve V9 opens at seven bar";
+    w.ingest(tn(), leaf, "valve V9 summer", text).await;
+    let tagged = "valve V9 opens at seven bar in winter";
+    let tagged = w
+        .ingest_tagged(leaf, "valve V9 winter", tagged, Origin::default())
+        .await;
+    let texts = [VALVE_QUESTION.to_string()];
+    let summary = FakeEmbedder.embed(&texts).expect("a vector");
+    let mut tx = w.db.pool.begin().await.expect("transaction");
+    strata_rag::db::summaries::replace(
+        &mut tx,
+        tn(),
+        leaf,
+        SUMMARY_KIND,
+        &texts,
+        &summary,
+        DEFAULT_EMBED_MODEL_ID,
+        None,
+        None,
+    )
+    .await
+    .expect("summary");
+    tx.commit().await.expect("commit");
+    w.index().await;
+
+    let all = request(VALVE_QUESTION, root);
+    let signals = ["chunk", "title", "profile", "lexical", "leaf"];
+    let unfiltered = found_by_signal(&w.query(&all).await);
+    for signal in signals {
+        let found = unfiltered.get(&(signal.to_string(), 0));
+        assert!(found.is_some_and(|n| *n > 1), "{signal}: {unfiltered:?}");
+    }
+    for filtered in [
+        QueryRequest {
+            source_ids: Some(vec!["log".to_string()]),
+            ..all.clone()
+        },
+        QueryRequest {
+            sources: Some(vec!["valve V9 winter.md".to_string()]),
+            ..all.clone()
+        },
+        QueryRequest {
+            metadata: Some(json!({"name": "valve V9 winter"})),
+            ..all.clone()
+        },
+    ] {
+        let response = w.query(&filtered).await;
+        assert_eq!(documents(&response), [tagged]);
+        let found = found_by_signal(&response);
+        for signal in signals {
+            assert_eq!(found[&(signal.to_string(), 0)], 1, "{signal}: {found:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_extra_round_reads_the_documents_related_to_an_answer() {
+    let mut script = set_script(false);
+    script.verdicts.push(("zebra", "full 3"));
+    let (w, root, [_, pump, _]) = set_world(script).await;
+    let leaf: Uuid = sqlx::query_scalar(
+        "INSERT INTO document_origins (document_id, store_id, tenant, thread_key, sequence, inferred) \
+         SELECT id, store_id, $2, 't-1', 1, true FROM documents WHERE id = $1 RETURNING store_id",
+    )
+    .bind(pump)
+    .bind(tn().id())
+    .fetch_one(&w.db.pool)
+    .await
+    .expect("origin");
+    let next = Origin {
+        thread_key: Some("t-1".to_string()),
+        sequence: Some(2),
+        ..Origin::default()
+    };
+    // it shares no word with the question or a part of it
+    let reply = "ask zebra";
+    let reply = w.ingest_tagged(leaf, "answer", reply, next).await;
+    w.index().await;
+
+    let response = w.query(&request(SET_QUESTION, root)).await;
+    assert_eq!(w.script.prompts_with("Records:"), 2);
+    let first: Vec<Uuid> = documents(&response).into_iter().take(3).collect();
+    assert!(first.contains(&reply), "{first:?}");
+}
+
+#[tokio::test]
+async fn near_duplicates_stay_and_only_identical_copies_go() {
+    let mut w = world(valve_script()).await;
+    w.engine.cfg.platform_owner = Some(platform());
+    let root = w.store(tn(), None, "plant").await;
+    let line_a = w.store(tn(), Some(root), "line a").await;
+    let line_b = w.store(tn(), Some(root), "line b").await;
+    let near = "valve V9 opens at seven bar and is checked every spring by the crew of line";
+    let first = w.ingest(tn(), line_a, "check", &format!("{near} A")).await;
+    let second = w
+        .ingest(tn(), line_a, "check again", &format!("{near} B"))
+        .await;
+    let copy = "valve V9 opens at seven bar, says the manual";
+    let copies = [
+        w.ingest(tn(), line_a, "manual", copy).await,
+        w.ingest(tn(), line_b, "manual", copy).await,
+    ];
+    // nearly the text of a platform document
+    let own = "statutory annual leave is twenty working days now";
+    let own = w.ingest(tn(), line_b, "leave", own).await;
+    let (pack_leaf, statutory) = platform_pack(&w, true).await;
+    w.index().await;
+
+    let body = json!({
+        "query": VALVE_QUESTION, "leaf_ids": [line_a, line_b, pack_leaf], "trace": true,
+    });
+    let ask = serde_json::from_value(body).expect("an ask request");
+    let answer = w.engine.ask(tn(), &ask).await.expect("ask");
+    let answer = serde_json::to_value(answer).expect("json");
+    let sources = answer["documents"].as_array().expect("documents");
+    let given = |id: Uuid| sources.iter().any(|s| s["document_id"] == json!(id));
+    for document in [first, second, own, statutory] {
+        assert!(given(document), "{document} is missing: {answer}");
+    }
+    let kept = copies.into_iter().filter(|id| given(*id)).count();
+    assert_eq!(kept, 1, "{answer}");
+}
+
+#[tokio::test]
+async fn a_pack_that_is_a_draft_or_not_granted_cannot_be_read() {
+    for published in [false, true] {
+        let mut w = world(valve_script()).await;
+        w.engine.cfg.platform_owner = Some(platform());
+        let root = w.store(tn(), None, "acme").await;
+        let leaf = w.store(tn(), Some(root), "hr").await;
+        let text = "acme staff get thirty days of leave";
+        let own = w.ingest(tn(), leaf, "leave", text).await;
+        let (pack_leaf, statutory) = platform_pack(&w, published).await;
+        if published {
+            upsert_exclusion(&w.db.pool, tn(), "base", "not part of the contract")
+                .await
+                .expect("exclusion");
+        }
+        w.index().await;
+        let both = QueryRequest {
+            root_id: None,
+            leaf_ids: Some(vec![leaf, pack_leaf]),
+            ..request("statutory annual leave", root)
+        };
+        let refused = w.engine.query(tn(), &both).await;
+        assert!(matches!(refused, Err(StrataError::NotFound(_))));
+        let response = w.query(&request("statutory annual leave", root)).await;
+        assert_eq!(documents(&response), [own]);
+        let answer = w.ask(&request("statutory annual leave", root)).await;
+        assert!(!answer.to_string().contains(&statutory.to_string()));
+        assert_eq!(w.script.prompts_with("twenty working days"), 0);
+    }
+}
+
+#[tokio::test]
+async fn the_stream_route_answers_from_the_funnel() {
+    let (w, root, _, hidden) = valve_world(valve_script()).await;
+    let body = json!({"query": VALVE_QUESTION, "root_id": root, "trace": true});
+    let (status, text) = post(w.engine, "/api/ask/stream", body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let frame = |event: &str| -> Value {
+        let mut lines = text.lines().skip_while(|l| *l != format!("event: {event}"));
+        let data = lines.find_map(|l| l.strip_prefix("data: "));
+        serde_json::from_str(data.expect("its data")).expect("json")
+    };
+    let retrieval = frame("retrieval");
+    assert_eq!(retrieval["results"][0]["document_id"], json!(hidden));
+    let done = frame("done");
+    assert_eq!(done["answer"], "The first source says so [1].");
+    assert_eq!(done["documents"][0]["document_id"], json!(hidden));
+    assert!(done["trace"]["total_us"].is_u64(), "{done}");
+}
+
+#[tokio::test]
+async fn a_failed_chunk_scan_costs_only_its_signal() {
+    let (w, root, _, hidden) = valve_world(valve_script()).await;
+    sqlx::query("ALTER TABLE chunk_vectors RENAME TO chunk_vectors_away")
+        .execute(&w.db.pool)
+        .await
+        .expect("rename");
+    let response = w.query(&request(VALVE_QUESTION, root)).await;
+    assert_eq!(response.results[0].document_id, hidden);
+    assert_eq!(reasons(&response), "the chunk search failed");
+    let found = found_by_signal(&response);
+    assert!(!found.contains_key(&("chunk".to_string(), 0)));
+    for signal in ["title", "profile", "lexical"] {
+        assert!(found.contains_key(&(signal.to_string(), 0)), "{found:?}");
     }
 }

@@ -216,7 +216,8 @@ pub struct Config {
     pub graph_max_bridge_docs: usize,
     /// `STRATA_MIN_RERANK_SCORE` (default 0.0, within [0, 1]): when above 0, results whose
     /// cross-encoder rerank score is below this value are dropped for every query that does not
-    /// set its own `min_rerank_score` (`top_k` stays a ceiling).
+    /// set its own `min_rerank_score` (`top_k` stays a ceiling). Without effect under
+    /// `STRATA_FUNNEL`.
     pub min_rerank_score: f32,
     /// `STRATA_DOC_RERANK` (default false): document-level rerank refinement for every query —
     /// the top documents by best-chunk score are re-scored over up to `doc_rerank_chunks` of
@@ -497,6 +498,10 @@ pub struct Config {
     /// (default 40), and `STRATA_FUNNEL_CONTEXT_CHARS` (default 60000) of source text in an answer
     /// prompt; a question that needs several documents gets twice that.
     pub funnel_limits: crate::funnel::Limits,
+    /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
+    /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
+    /// `/api/query` takes its budget from `STRATA_REQUEST_TIMEOUT_MS` instead.
+    pub funnel_budget_ms: u64,
 }
 
 impl fmt::Debug for Config {
@@ -565,6 +570,7 @@ impl fmt::Debug for Config {
             .field("min_rerank_score", &self.min_rerank_score)
             .field("funnel", &self.funnel)
             .field("funnel_limits", &self.funnel_limits)
+            .field("funnel_budget_ms", &self.funnel_budget_ms)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
@@ -911,6 +917,7 @@ impl Config {
                 judge: parse(env, "STRATA_FUNNEL_JUDGE_DOCS", "40")?,
                 context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "60000")?,
             },
+            funnel_budget_ms: parse(env, "STRATA_FUNNEL_BUDGET_MS", "90000")?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -929,6 +936,12 @@ impl Config {
                  {MAX_FUNNEL_JUDGE}) <= STRATA_FUNNEL_SCORE_DOCS ({}) <= \
                  STRATA_FUNNEL_RETRIEVE_DOCS ({}, at most {MAX_FUNNEL_RETRIEVE})",
                 funnel.judge, funnel.score, funnel.retrieve
+            )));
+        }
+        if self.funnel_budget_ms < 1_000 {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_BUDGET_MS must be >= 1000, got {}",
+                self.funnel_budget_ms
             )));
         }
         if !(MIN_FUNNEL_CONTEXT..=MAX_FUNNEL_CONTEXT).contains(&funnel.context_chars) {

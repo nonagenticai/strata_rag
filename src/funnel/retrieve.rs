@@ -1,15 +1,24 @@
-//! Stage 2: asks every signal at once, over everything the caller may read.
+//! Stage 2: asks every signal, over everything the caller may read.
 //!
-//! No search waits for another and none is narrowed by a chosen leaf. The nearest leaves are only
-//! one more signal. A search that fails is an entry that names the loss, so the others still answer.
+//! None is narrowed by a chosen leaf; the nearest leaves are only one more signal. A search that
+//! fails is an entry that names the loss, so the others still answer.
+//!
+//! All vectors of a group are compared in one scan, because reading the rows is what costs. BM25
+//! waits for nothing.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::join_all;
 use sqlx::PgPool;
 use sqlx::types::Json;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::timeout;
 use uuid::Uuid;
 
+use super::budget::Budget;
 use super::passages::{self, Selection, Shape};
 use super::{Candidate, Degraded, DocumentHit, RankedList, Signal, Stage};
 use crate::db::search::{ChunkFilter, Owners};
@@ -28,6 +37,50 @@ const NEAR_LEAVES: usize = 8;
 const LEAF_DEPTH: usize = 200;
 /// The BM25 index does not know the request's filter, so a filtered search reads this much deeper.
 const FILTERED_DEPTH: usize = 10;
+/// Longest time for one search, waiting for a connection included.
+const SEARCH_LIMIT: Duration = Duration::from_secs(30);
+/// Longest time for choosing the passages.
+const PASSAGES_LIMIT: Duration = Duration::from_secs(20);
+/// Database connections one question holds at a time; the passages are read over as many.
+const CONNECTIONS: usize = 4;
+
+/// The connections all questions together may hold: three quarters of the pool. A question waits
+/// here, for as long as its budget allows, and not in the pool, which gives up after a few seconds
+/// and would lose the search. The rest of the pool stays free for everything else.
+#[derive(Clone)]
+pub struct Connections {
+    slots: Arc<Semaphore>,
+    size: usize,
+}
+
+impl Connections {
+    pub fn of(pool: &PgPool) -> Self {
+        let size = (pool.options().get_max_connections() as usize * 3 / 4).max(1);
+        Self {
+            slots: Arc::new(Semaphore::new(size)),
+            size,
+        }
+    }
+}
+
+/// Leave to use the database, and for how long.
+struct Turn<'a> {
+    _question: SemaphorePermit<'a>,
+    _all: SemaphorePermit<'a>,
+    within: Duration,
+}
+
+impl Turn<'_> {
+    async fn run<T>(self, what: &str, read: impl Future<Output = Result<T>>) -> Reading<T> {
+        match timeout(self.within, read).await {
+            Ok(Ok(found)) => Ok(found),
+            Ok(Err(err)) => Err(lost(what, &err)),
+            Err(_) => Err(late(what)),
+        }
+    }
+}
+
+type Reading<T> = std::result::Result<T, Degraded>;
 
 /// One started search: its list, or what was lost.
 pub type Search = std::result::Result<RankedList, Degraded>;
@@ -51,15 +104,26 @@ pub struct Reader<'a> {
     pub filter: ChunkFilter,
     /// Platform documents that the caller's own knowledge replaces. No search returns them.
     pub replaced: HashSet<Uuid>,
+    pub budget: Budget,
+    /// This question's share of the connections, from [`own_connections`].
+    pub connections: Semaphore,
+}
+
+/// The connections of one question.
+pub fn own_connections() -> Semaphore {
+    Semaphore::new(CONNECTIONS)
 }
 
 /// Per group of the reader the vectors of the searched texts, in the order of the texts. None for a
 /// group whose provider failed.
 pub type Vectors = Vec<Vec<Vec<f32>>>;
 
+#[derive(Default)]
 pub struct Searched {
     pub searches: Vec<Search>,
     pub vectors: Vectors,
+    /// The documents found in the platform owner's leaves.
+    pub platform: HashSet<Uuid>,
 }
 
 impl Reader<'_> {
@@ -67,35 +131,56 @@ impl Reader<'_> {
         &self.engine.pool
     }
 
+    /// Waits for `connections` of this question's and of all questions' connections.
+    async fn turn(&self, what: &str, connections: usize, limit: Duration) -> Reading<Turn<'_>> {
+        let limit = self.budget.stage(limit).ok_or_else(|| late(what))?;
+        let started = std::time::Instant::now();
+        let all = &self.engine.funnel_connections;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let permits = async {
+            // always in this order, so two questions never wait for each other
+            let question = self.connections.acquire_many(count(connections)).await;
+            let shared = all.slots.acquire_many(count(connections.min(all.size)));
+            Some((question.ok()?, shared.await.ok()?))
+        };
+        let Ok(Some((question, shared))) = timeout(limit, permits).await else {
+            return Err(late(what));
+        };
+        Ok(Turn {
+            _question: question,
+            _all: shared,
+            within: limit.saturating_sub(started.elapsed()),
+        })
+    }
+
     /// Searches for each of `texts` with every signal, to `depth` documents a list. The lists carry
     /// the variants `first`, `first + 1`, ... The leaf signal serves only variant 0, the question.
     pub async fn search(&self, texts: &[String], first: usize, depth: usize) -> Searched {
-        if texts.is_empty() {
-            return Searched {
-                searches: Vec::new(),
-                vectors: vec![Vec::new(); self.groups.len()],
-            };
-        }
-        let (mut searches, by_vector) = tokio::join!(
+        let (words, mut found) = tokio::join!(
             self.by_words(texts, first, depth),
-            join_all(
-                self.groups
-                    .iter()
-                    .map(|group| self.by_vector(group, texts, first, depth))
-            ),
+            self.by_vectors(texts, first, depth),
         );
-        let mut vectors = Vec::with_capacity(by_vector.len());
-        for (found, of_group) in by_vector {
-            searches.extend(found);
-            vectors.push(of_group);
-        }
-        for list in searches.iter_mut().flatten() {
-            list.hits.retain(|h| !self.replaced.contains(&h.document));
-        }
-        Searched { searches, vectors }
+        found.add(words);
+        found
     }
 
-    /// The chunk, title, profile and leaf signals of one group.
+    /// The chunk, title, profile and leaf signals: per group one scan of the chunks and one of the
+    /// documents for all `texts`.
+    pub async fn by_vectors(&self, texts: &[String], first: usize, depth: usize) -> Searched {
+        let mut found = Searched::default();
+        if texts.is_empty() {
+            found.vectors = vec![Vec::new(); self.groups.len()];
+            return found;
+        }
+        let groups = self.groups.iter();
+        let searched = join_all(groups.map(|g| self.by_vector(g, texts, first, depth))).await;
+        for (group, (searches, vectors)) in self.groups.iter().zip(searched) {
+            found.extend(self, group.owner, searches);
+            found.vectors.push(vectors);
+        }
+        found
+    }
+
     async fn by_vector(
         &self,
         group: &Group,
@@ -103,42 +188,61 @@ impl Reader<'_> {
         first: usize,
         depth: usize,
     ) -> (Vec<Search>, Vec<Vec<f32>>) {
-        let embedded = self
-            .engine
-            .query_cache
-            .embed_queries_for(self.caller, group.owner, &group.inf, texts.to_vec())
-            .await;
-        let vectors = match embedded {
-            Ok(vectors) => vectors,
-            Err(err) => return (vec![Err(lost("vector", &err))], Vec::new()),
+        let Some(limit) = self.budget.stage(SEARCH_LIMIT) else {
+            return (vec![Err(late("vector"))], Vec::new());
+        };
+        let embedding = self.engine.query_cache.embed_queries_for(
+            self.caller,
+            group.owner,
+            &group.inf,
+            texts.to_vec(),
+        );
+        let vectors = match timeout(limit, embedding).await {
+            Ok(Ok(vectors)) => vectors,
+            Ok(Err(err)) => return (vec![Err(lost("vector", &err))], Vec::new()),
+            Err(_) => return (vec![Err(late("vector"))], Vec::new()),
         };
         let question = if first == 0 { vectors.first() } else { None };
-        let (chunks, documents, leaf) = tokio::join!(
-            nearest_documents(
-                self.pool(),
+        let chunks = async {
+            let turn = self.turn("chunk", 1, SEARCH_LIMIT).await?;
+            let within = turn.within;
+            let (pool, leaves) = (self.pool(), &group.leaves);
+            let read = nearest_documents(
+                pool,
                 self.owners,
-                &group.leaves,
+                leaves,
                 &vectors,
                 depth,
-                &self.filter
-            ),
-            nearest_titles_and_profiles(
-                self.pool(),
+                &self.filter,
+                within,
+            );
+            turn.run("chunk", read).await
+        };
+        let documents = async {
+            let what = "title and profile";
+            let turn = self.turn(what, 1, SEARCH_LIMIT).await?;
+            let within = turn.within;
+            let (pool, leaves) = (self.pool(), &group.leaves);
+            let read = nearest_titles_and_profiles(
+                pool,
                 self.owners,
-                &group.leaves,
+                leaves,
                 &vectors,
                 depth,
-                &self.filter
-            ),
-            self.by_leaf(group, question),
-        );
-        let mut searches = lists(Signal::Chunk, first, chunks, "chunk");
+                &self.filter,
+                within,
+            );
+            turn.run(what, read).await
+        };
+        let (chunks, documents, leaf) =
+            tokio::join!(chunks, documents, self.by_leaf(group, question));
+        let mut searches = lists(Signal::Chunk, first, chunks);
         match documents {
             Ok(found) => {
-                searches.extend(lists(Signal::Title, first, Ok(found.titles), "title"));
-                searches.extend(lists(Signal::Profile, first, Ok(found.profiles), "profile"));
+                searches.extend(lists(Signal::Title, first, Ok(found.titles)));
+                searches.extend(lists(Signal::Profile, first, Ok(found.profiles)));
             }
-            Err(err) => searches.push(Err(lost("title and profile", &err))),
+            Err(lost) => searches.push(Err(lost)),
         }
         searches.extend(leaf);
         (searches, vectors)
@@ -148,19 +252,29 @@ impl Reader<'_> {
     /// that says nothing new: the group has few leaves, or they have no summaries.
     async fn by_leaf(&self, group: &Group, question: Option<&Vec<f32>>) -> Option<Search> {
         let question = question.filter(|_| group.leaves.len() > NEAR_LEAVES)?;
-        let found = self.near_leaves(group, question).await;
-        match found {
+        let found = async {
+            let turn = self.turn("leaf", 1, SEARCH_LIMIT).await?;
+            let within = turn.within;
+            turn.run("leaf", self.near_leaves(group, question, within))
+                .await
+        };
+        match found.await {
             Ok(hits) if hits.is_empty() => None,
             Ok(hits) => Some(Ok(RankedList {
                 signal: Signal::Leaf,
                 variant: 0,
                 hits,
             })),
-            Err(err) => Some(Err(lost("leaf", &err))),
+            Err(lost) => Some(Err(lost)),
         }
     }
 
-    async fn near_leaves(&self, group: &Group, question: &[f32]) -> Result<Vec<DocumentHit>> {
+    async fn near_leaves(
+        &self,
+        group: &Group,
+        question: &[f32],
+        within: Duration,
+    ) -> Result<Vec<DocumentHit>> {
         // a leaf has a few summaries, and any of them may be the near one
         let summaries = crate::db::summaries::search(
             self.pool(),
@@ -185,17 +299,22 @@ impl Reader<'_> {
             &question,
             LEAF_DEPTH,
             &self.filter,
+            within,
         )
         .await?;
         Ok(lists.into_iter().next().unwrap_or_default())
     }
 
     /// Whole-document BM25: one search per text in the index of every owner in scope.
-    async fn by_words(&self, texts: &[String], first: usize, depth: usize) -> Vec<Search> {
+    pub async fn by_words(&self, texts: &[String], first: usize, depth: usize) -> Searched {
+        let mut found = Searched::default();
+        if texts.is_empty() {
+            return found;
+        }
         let Some(index) = &self.engine.lexical else {
-            return vec![Err(degraded(
-                "BM25 is off: STRATA_LEXICAL_INDEX_DIR is not set",
-            ))];
+            let off = "BM25 is off: STRATA_LEXICAL_INDEX_DIR is not set";
+            found.searches.push(Err(degraded(off)));
+            return found;
         };
         let mut leaves: Vec<(Tenant, Vec<Uuid>)> = Vec::new();
         for group in &self.groups {
@@ -204,13 +323,13 @@ impl Reader<'_> {
                 None => leaves.push((group.owner, group.leaves.clone())),
             }
         }
-        let mut searches = Vec::new();
         for (owner, leaves) in &leaves {
-            for (i, text) in texts.iter().enumerate() {
-                searches.push(self.bm25(index, *owner, leaves, text, first + i, depth));
-            }
+            let texts = texts.iter().enumerate();
+            let searches =
+                texts.map(|(i, text)| self.bm25(index, *owner, leaves, text, first + i, depth));
+            found.extend(self, *owner, join_all(searches).await);
         }
-        join_all(searches).await
+        found
     }
 
     async fn bm25(
@@ -227,23 +346,23 @@ impl Reader<'_> {
         } else {
             depth * FILTERED_DEPTH
         };
-        let found = match index.search(owner, leaves, text, read).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return Err(degraded("the BM25 index is not built yet")),
-            Err(err) => return Err(lost("BM25", &err)),
+        let limit = self
+            .budget
+            .stage(SEARCH_LIMIT)
+            .ok_or_else(|| late("BM25"))?;
+        let found = match timeout(limit, index.search(owner, leaves, text, read)).await {
+            Ok(Ok(Some(found))) => found,
+            Ok(Ok(None)) => return Err(degraded("the BM25 index is not built yet")),
+            Ok(Err(err)) => return Err(lost("BM25", &err)),
+            Err(_) => return Err(late("BM25")),
         };
         // The index follows the database a few seconds behind, and it does not know the filter. The
         // database has the last word on what may be read.
         let documents: Vec<Uuid> = found.iter().map(|(document, _)| *document).collect();
-        let readable = readable_documents(
-            self.pool(),
-            self.owners.ids(),
-            leaves,
-            &documents,
-            &self.filter,
-        )
-        .await
-        .map_err(|err| lost("BM25", &err))?;
+        let turn = self.turn("BM25", 1, SEARCH_LIMIT).await?;
+        let owners = self.owners.ids();
+        let read = readable_documents(self.pool(), owners, leaves, &documents, &self.filter);
+        let readable = turn.run("BM25", read).await?;
         Ok(RankedList {
             signal: Signal::Lexical,
             variant,
@@ -261,14 +380,18 @@ impl Reader<'_> {
     }
 
     /// The passages of `candidates` for `question`, whose vector is the first of each group in
-    /// `vectors`, followed by those of `rewrites`.
+    /// `vectors`, followed by those of `rewrites`. `None` when no time is left for them.
     pub async fn passages(
         &self,
         question: &str,
         rewrites: &[String],
         vectors: &[Vec<Vec<f32>>],
         candidates: &[Candidate],
-    ) -> Selection {
+    ) -> Option<Selection> {
+        let turn = self
+            .turn("passage", CONNECTIONS, PASSAGES_LIMIT)
+            .await
+            .ok()?;
         let groups: Vec<DenseGroup<'_>> = self
             .groups
             .iter()
@@ -286,54 +409,55 @@ impl Reader<'_> {
             rewrites,
             shape: Shape::default(),
         };
-        passages::select(self.pool(), request, candidates).await
+        timeout(
+            turn.within,
+            passages::select(self.pool(), request, candidates),
+        )
+        .await
+        .ok()
     }
 
     /// Up to `limit` related documents for each of `documents`, whatever their text says.
-    pub async fn related(&self, documents: &[Uuid], limit: usize) -> Result<Vec<Sibling>> {
-        let mut found = siblings(
-            self.pool(),
-            self.owners,
-            &self.leaves(),
-            documents,
-            limit,
-            &self.filter,
-        )
-        .await?;
+    pub async fn related(&self, documents: &[Uuid], limit: usize) -> Reading<Vec<Sibling>> {
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let what = "related documents";
+        let turn = self.turn(what, 1, SEARCH_LIMIT).await?;
+        let leaves: Vec<Uuid> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.leaves.iter().copied())
+            .collect();
+        let (pool, filter) = (self.pool(), &self.filter);
+        let read = siblings(pool, self.owners, &leaves, documents, limit, filter);
+        let mut found = turn.run(what, read).await?;
         found.retain(|s| !self.replaced.contains(&s.document));
         Ok(found)
     }
+}
 
-    /// Those of `documents` that belong to the platform owner.
-    pub async fn platform(&self, documents: &[Uuid]) -> Result<HashSet<Uuid>> {
-        let Some(owner) = self.owners.platform else {
-            return Ok(HashSet::new());
-        };
-        readable_documents(
-            self.pool(),
-            vec![owner.id()],
-            &self.leaves(),
-            documents,
-            &self.filter,
-        )
-        .await
+impl Searched {
+    /// Adds the searches of one owner's leaves, without the documents the caller has replaced.
+    fn extend(&mut self, reader: &Reader<'_>, owner: Tenant, mut searches: Vec<Search>) {
+        for list in searches.iter_mut().flatten() {
+            list.hits.retain(|h| !reader.replaced.contains(&h.document));
+            if reader.owners.platform == Some(owner) && owner != reader.caller {
+                self.platform.extend(list.hits.iter().map(|h| h.document));
+            }
+        }
+        self.searches.extend(searches);
     }
 
-    fn leaves(&self) -> Vec<Uuid> {
-        self.groups
-            .iter()
-            .flat_map(|group| group.leaves.iter().copied())
-            .collect()
+    /// Adds the searches of `other`, which has no vectors.
+    pub fn add(&mut self, other: Searched) {
+        self.searches.extend(other.searches);
+        self.platform.extend(other.platform);
     }
 }
 
 /// One list per text; one entry for all of them when their common statement failed.
-fn lists(
-    signal: Signal,
-    first: usize,
-    found: Result<Vec<Vec<DocumentHit>>>,
-    what: &str,
-) -> Vec<Search> {
+fn lists(signal: Signal, first: usize, found: Reading<Vec<Vec<DocumentHit>>>) -> Vec<Search> {
     match found {
         Ok(lists) => lists
             .into_iter()
@@ -346,7 +470,7 @@ fn lists(
                 })
             })
             .collect(),
-        Err(err) => vec![Err(lost(what, &err))],
+        Err(lost) => vec![Err(lost)],
     }
 }
 
@@ -354,6 +478,10 @@ fn lists(
 fn lost(what: &str, err: &StrataError) -> Degraded {
     tracing::warn!(error = %err, search = what, "a retrieval search failed");
     degraded(&format!("the {what} search failed"))
+}
+
+fn late(what: &str) -> Degraded {
+    degraded(&format!("the {what} search ran out of time"))
 }
 
 fn degraded(reason: &str) -> Degraded {

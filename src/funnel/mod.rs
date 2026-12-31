@@ -9,6 +9,7 @@
 //! - Equal input gives equal output: every ordering ends in the document id.
 //! - A stage that failed or stopped early says so in [`Degraded`]; it never passes as a full one.
 
+pub mod budget;
 pub mod candidates;
 pub mod complete;
 pub mod context;

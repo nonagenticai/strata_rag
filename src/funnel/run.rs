@@ -7,23 +7,30 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use super::budget::skipped;
 use super::complete::{self, Before};
 use super::context::{self, Context, Shown};
-use super::judge::{Asked, Judged, Judgement, judge};
-use super::retrieve::Reader;
+use super::judge::{Asked, JUDGE_TIMEOUT, Judged, Judgement, judge};
+use super::passages::Selection;
+use super::retrieve::{Reader, Searched};
 use super::trace::{Placement, Tracer};
-use super::understand::understand;
+use super::understand::{UNDERSTAND_TIMEOUT, Understanding, understand};
 use super::{Candidate, Degraded, Intent, Limits, Passage, Scored, Stage, candidates};
-use crate::db::search::fetch_chunks;
 use crate::error::Result;
 use crate::inference::InferenceHandle;
-use crate::precedence::{self, DEFAULT_DEDUP_JACCARD, Layer, PrecedenceOpts, Ranked};
 use crate::query::Timings;
 use crate::search::elapsed_ms;
 
 /// Time for all calls to the cross-encoder in the first round. The scores that came in by then are
 /// used.
 const SCORE_DEADLINE: Duration = Duration::from_secs(45);
+/// The part of the whole budget that understanding may take, because the vector searches wait for
+/// it, and the part of scoring, because the judge comes after it. One in so many.
+const UNDERSTAND_SHARE: u32 = 4;
+const SCORE_SHARE: u32 = 2;
+/// The extra round is a search, a scoring and a judge call. With less time than this it would be
+/// cut off before its documents are judged.
+const ROUND_MIN: Duration = Duration::from_secs(15);
 /// Documents that go into the prompt behind those with a verdict.
 const UNJUDGED: usize = 5;
 /// Documents that go into the prompt when the judge gave no verdict.
@@ -37,14 +44,10 @@ pub struct Options {
     pub limits: Limits,
     /// Calls to the cross-encoder in flight.
     pub concurrency: usize,
-    /// Scored documents below this are dropped; 0 drops none.
-    pub min_score: f32,
     /// Subtracted from the score of a platform document, so the caller's own win near-ties.
     pub platform_penalty: f32,
     /// Platform documents below this after the penalty are dropped.
     pub platform_min_score: Option<f32>,
-    /// Rows the caller will show.
-    pub rows: usize,
 }
 
 /// The documents found for one question, best first, and what is known about them.
@@ -65,8 +68,9 @@ pub struct Found {
     pub timings: Timings,
 }
 
-/// Runs the stages. An error only when no search answered or the database is gone; anything less
-/// is in [`Found::degraded`].
+/// Runs the stages within the reader's budget. A stage for which no time is left is skipped and the
+/// ranking stays as the stages before it left it. An error only when no search answered; anything
+/// less is in [`Found::degraded`].
 pub async fn run(
     reader: &Reader<'_>,
     inf: &InferenceHandle,
@@ -78,25 +82,49 @@ pub async fn run(
     let limits = options.limits;
     let mut found = Found::default();
 
-    // The question's own searches do not wait for the chat call.
+    tracer.budget(reader.budget.total());
+
+    // BM25 for the question does not wait for the chat call. The vectors do: one scan for all
+    // wordings costs hardly more than one for the question alone, and a second would double it.
     let texts = [question.to_string()];
     let (own, (understood, others, embed)) =
-        tokio::join!(reader.search(&texts, 0, limits.retrieve), async {
-            let (understood, lost) = understand(inf, question).await;
+        tokio::join!(reader.by_words(&texts, 0, limits.retrieve), async {
+            let time = reader.budget.share(UNDERSTAND_TIMEOUT, UNDERSTAND_SHARE);
+            let (understood, lost) = match time {
+                Some(time) => understand(inf, question, time).await,
+                None => {
+                    tracer.skipped("understand");
+                    let lost = skipped(Stage::Understand, "understanding the question");
+                    (Understanding::default(), Some(lost))
+                }
+            };
             found.degraded.extend(lost);
             tracer.intent(understood.intent);
             tracer.lap(Stage::Understand);
             let embed = elapsed_ms(started);
-            let others = reader
-                .search(&understood.rewrites, 1, limits.retrieve)
-                .await;
+            let rewrites = &understood.rewrites;
+            let all: Vec<String> = [question.to_string()]
+                .into_iter()
+                .chain(rewrites.iter().cloned())
+                .collect();
+            let (words, mut others) = tokio::join!(
+                reader.by_words(rewrites, 1, limits.retrieve),
+                reader.by_vectors(&all, 0, limits.retrieve),
+            );
+            others.add(words);
             (understood, others, embed)
         });
     found.intent = understood.intent;
     found.timings.embed = embed;
 
-    let mut searches = own.searches;
-    searches.extend(others.searches);
+    let Searched {
+        mut searches,
+        vectors,
+        platform,
+    } = others;
+    searches.extend(own.searches);
+    found.platform = platform;
+    found.platform.extend(own.platform);
     for list in searches.iter().flatten() {
         tracer.signal(
             list.signal,
@@ -112,30 +140,25 @@ pub async fn run(
         .iter()
         .filter_map(|c| Some((c.document, c.chunk?)))
         .collect();
-    let documents: Vec<Uuid> = candidates.iter().map(|c| c.document).collect();
-    found.platform = reader.platform(&documents).await?;
     tracer.lap(Stage::Candidates);
 
-    // The question's vector leads in every group. A group without one gets none at all, or a
-    // rewrite would pass for the question.
-    let vectors: Vec<Vec<Vec<f32>>> = own
-        .vectors
-        .iter()
-        .zip(others.vectors)
-        .map(|(own, others)| {
-            let others = others.into_iter().filter(|_| !own.is_empty());
-            own.iter().cloned().chain(others).collect()
-        })
-        .collect();
     let selection = reader
         .passages(question, &understood.rewrites, &vectors, &candidates)
-        .await;
+        .await
+        .unwrap_or_else(|| {
+            tracer.skipped("passages");
+            out_of_time()
+        });
     found.passages = selection.passages;
     found.degraded.extend(selection.degraded);
     tracer.passages(found.passages.iter().map(|p| (p.document, p.chunk)));
     tracer.lap(Stage::Passages);
     found.timings.search = elapsed_ms(started).saturating_sub(embed);
 
+    let time = reader.budget.share(SCORE_DEADLINE, SCORE_SHARE);
+    if time.is_none() {
+        tracer.skipped("score");
+    }
     let (scored, lost) = score(
         inf,
         question,
@@ -143,7 +166,7 @@ pub async fn run(
         &found.passages,
         &found.platform,
         options,
-        SCORE_DEADLINE,
+        time,
     )
     .await;
     found.degraded.extend(lost);
@@ -155,14 +178,14 @@ pub async fn run(
         intent: understood.intent,
         parts: &understood.parts,
     };
-    let judgement = judge(
+    let judgement = judged(
+        reader,
         inf,
-        reader.pool(),
-        reader.owners,
         asked,
         &scored,
         &found.passages,
         limits.judge,
+        tracer,
     )
     .await;
     let shown: HashSet<Uuid> = scored
@@ -170,14 +193,6 @@ pub async fn run(
         .take(limits.judge)
         .map(|s| s.document)
         .collect();
-    tracer.judged(
-        scored.iter().take(limits.judge).map(|s| s.document),
-        judgement
-            .documents
-            .iter()
-            .filter(|d| d.verdict.is_some())
-            .map(|d| d.document),
-    );
     tracer.lap(Stage::Judge);
     let missing = complete::missing(&judgement);
     found.scored = scored;
@@ -185,23 +200,20 @@ pub async fn run(
     found.degraded.extend(judgement.degraded);
 
     if let Some(parts) = missing {
-        let before = Before {
-            parts,
-            shown,
-            question: &own.vectors,
-            variant: 1 + understood.rewrites.len(),
-        };
-        if let Err(err) =
-            complete::round(reader, inf, asked, before, options, &mut found, tracer).await
-        {
-            tracing::warn!(error = %err, "the extra round failed; keeping the first");
-            found.degraded.push(Degraded {
-                stage: Stage::Judge,
-                reason: "the search for what was missing failed".to_string(),
-            });
+        if reader.budget.left() < ROUND_MIN {
+            tracer.skipped("extra round");
+            let what = "the extra round for what is missing";
+            found.degraded.push(skipped(Stage::Judge, what));
+        } else {
+            let before = Before {
+                parts,
+                shown,
+                question: &question_only(&vectors),
+                variant: 1 + understood.rewrites.len(),
+            };
+            complete::round(reader, inf, asked, before, options, &mut found, tracer).await;
         }
     }
-    found.drop_copies(reader, options.rows).await?;
 
     // one failure may be met by several searches
     let mut told = HashSet::new();
@@ -217,8 +229,61 @@ pub async fn run(
     Ok(found)
 }
 
-/// [`super::score::score`], then the rules on scores: the cut-offs, and the caller's own knowledge
-/// before the platform's.
+/// The question's vector in every group, without those of the rewrites.
+fn question_only(vectors: &[Vec<Vec<f32>>]) -> Vec<Vec<Vec<f32>>> {
+    let first = |of_group: &Vec<Vec<f32>>| of_group.iter().take(1).cloned().collect();
+    vectors.iter().map(first).collect()
+}
+
+/// The passages when there was no time to choose them.
+pub(super) fn out_of_time() -> Selection {
+    Selection {
+        passages: Vec::new(),
+        degraded: vec![Degraded {
+            stage: Stage::Passages,
+            reason: "the passages could not be chosen in the time left".to_string(),
+        }],
+    }
+}
+
+/// [`judge`] in the time that is left, with its entry in the trace.
+pub(super) async fn judged(
+    reader: &Reader<'_>,
+    inf: &InferenceHandle,
+    asked: Asked<'_>,
+    scored: &[Scored],
+    passages: &[Passage],
+    limit: usize,
+    tracer: &mut Tracer,
+) -> Judgement {
+    let Some(time) = reader.budget.stage(JUDGE_TIMEOUT) else {
+        tracer.skipped("judge");
+        let unread = |s: &Scored| Judged {
+            document: s.document,
+            verdict: None,
+            parts: Vec::new(),
+        };
+        return Judgement {
+            documents: scored.iter().map(unread).collect(),
+            uncovered: None,
+            degraded: Some(skipped(Stage::Judge, "judging the documents")),
+        };
+    };
+    let (pool, owners) = (reader.pool(), reader.owners);
+    let judgement = judge(inf, pool, owners, asked, scored, passages, limit, time).await;
+    tracer.judged(
+        scored.iter().take(limit).map(|s| s.document),
+        judgement
+            .documents
+            .iter()
+            .filter(|d| d.verdict.is_some())
+            .map(|d| d.document),
+    );
+    judgement
+}
+
+/// [`super::score::score`], then the platform rules: the caller's own knowledge comes before the
+/// platform's. Without a `deadline` nothing is scored and the retrieval order stays.
 pub(super) async fn score(
     inf: &InferenceHandle,
     question: &str,
@@ -226,8 +291,12 @@ pub(super) async fn score(
     passages: &[Passage],
     platform: &HashSet<Uuid>,
     options: &Options,
-    deadline: Duration,
+    deadline: Option<Duration>,
 ) -> (Vec<Scored>, Vec<Degraded>) {
+    let Some(deadline) = deadline else {
+        let lost = skipped(Stage::Score, "scoring the passages");
+        return (super::score::order(candidates, &[]), vec![lost]);
+    };
     let (scored, degraded) = super::score::score(
         inf,
         question,
@@ -246,10 +315,6 @@ fn apply_rules(
     platform: &HashSet<Uuid>,
     options: &Options,
 ) -> Vec<Scored> {
-    if options.min_score > 0.0 {
-        // a document that could not be scored is not known to be poor
-        scored.retain(|s| s.best.is_none_or(|(_, score)| score >= options.min_score));
-    }
     if !scored.iter().any(|s| platform.contains(&s.document)) {
         return scored;
     }
@@ -317,52 +382,6 @@ impl Found {
         self.degraded.extend(judgement.degraded);
     }
 
-    /// Drops a platform document whose best chunk repeats one of the caller's own, within the part
-    /// of the ranking that is used.
-    async fn drop_copies(&mut self, reader: &Reader<'_>, rows: usize) -> Result<()> {
-        let used = rows.max(self.for_prompt().len());
-        let head: Vec<Uuid> = self.ranked.iter().take(used).map(|d| d.document).collect();
-        if !head.iter().any(|d| self.platform.contains(d)) {
-            return Ok(());
-        }
-        let chunks: Vec<Uuid> = head.iter().filter_map(|&d| self.best_chunk(d).0).collect();
-        let mut texts: HashMap<Uuid, String> = fetch_chunks(reader.pool(), reader.owners, &chunks)
-            .await?
-            .into_iter()
-            .map(|chunk| (chunk.document_id, chunk.text))
-            .collect();
-        let rows: Vec<Row> = head
-            .iter()
-            .enumerate()
-            .filter_map(|(place, document)| {
-                Some(Row {
-                    document: *document,
-                    layer: if self.platform.contains(document) {
-                        Layer::Platform
-                    } else {
-                        Layer::Tenant
-                    },
-                    // the order stands; only copies go
-                    score: -(place as f32),
-                    text: texts.remove(document)?,
-                })
-            })
-            .collect();
-        let compared: HashSet<Uuid> = rows.iter().map(|r| r.document).collect();
-        let only_copies = PrecedenceOpts {
-            platform_penalty: 0.0,
-            platform_min_score: None,
-            dedup_jaccard: DEFAULT_DEDUP_JACCARD,
-        };
-        let kept: HashSet<Uuid> = precedence::apply(rows, &only_copies, used)
-            .into_iter()
-            .map(|r| r.document)
-            .collect();
-        self.ranked
-            .retain(|d| !compared.contains(&d.document) || kept.contains(&d.document));
-        Ok(())
-    }
-
     /// The chunk that speaks for `document`, and its score when it was scored.
     pub fn best_chunk(&self, document: Uuid) -> (Option<Uuid>, Option<f32>) {
         let best = self
@@ -392,20 +411,22 @@ impl Found {
         self.ranked.iter().take(take).map(|d| d.document).collect()
     }
 
-    /// Reads the documents of [`Self::for_prompt`] into the sources of the answer prompt.
+    /// Reads the documents of [`Self::for_prompt`] into the sources of the answer prompt. An error
+    /// when they cannot be read.
     pub async fn context(
         &self,
         pool: &sqlx::PgPool,
         owners: crate::db::search::Owners,
         limits: Limits,
         tracer: &mut Tracer,
-    ) -> Context {
+    ) -> Result<Context> {
         let max_chars = match self.intent {
             Intent::Single => limits.context_chars,
             Intent::Set => limits.context_chars * SET_CONTEXT,
         };
         let passages = context::best_passages(&self.scored, &self.passages);
-        let context = context::build(pool, owners, &self.for_prompt(), &passages, max_chars).await;
+        let context =
+            context::build(pool, owners, &self.for_prompt(), &passages, max_chars).await?;
         let shown = context.documents.iter().map(|d| {
             let placement = match d.shown {
                 Shown::Whole => Placement::Whole,
@@ -422,30 +443,7 @@ impl Found {
             tracer.degraded(lost);
         }
         tracer.lap(Stage::Context);
-        context
-    }
-}
-
-/// A document in the comparison of [`Found::drop_copies`].
-struct Row {
-    document: Uuid,
-    layer: Layer,
-    score: f32,
-    text: String,
-}
-
-impl Ranked for Row {
-    fn layer(&self) -> Layer {
-        self.layer
-    }
-    fn score(&self) -> f32 {
-        self.score
-    }
-    fn set_score(&mut self, score: f32) {
-        self.score = score;
-    }
-    fn text(&self) -> &str {
-        &self.text
+        Ok(context)
     }
 }
 
@@ -486,10 +484,8 @@ mod tests {
         Options {
             limits: Limits::default(),
             concurrency: 1,
-            min_score: 0.0,
             platform_penalty: 0.05,
             platform_min_score: None,
-            rows: 8,
         }
     }
 
@@ -519,16 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cut_offs_drop_only_scored_documents() {
-        let mut all = scored(&[0.9, 0.2, 0.5]);
-        all[2].best = None;
-        let cut = Options {
-            min_score: 0.3,
-            ..options()
-        };
-        let got = apply_rules(&candidates(3), all, &HashSet::new(), &cut);
-        assert_eq!(documents(&got), [id(0), id(2)]);
-
+    fn the_platform_cut_off_drops_only_platform_documents() {
         let cut = Options {
             platform_min_score: Some(0.3),
             ..options()

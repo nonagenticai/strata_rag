@@ -5,7 +5,7 @@
 //! signals' own scores (a cosine, a BM25 score) have no common scale. The sum is what makes
 //! agreement count: place 40 in ten lists beats place 39 in one.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -34,8 +34,12 @@ fn signal_weight(signal: Signal) -> f32 {
 /// the loss. It comes back in the second value next to the candidates. An error when no search
 /// answered; a search that answered with no hits did answer.
 ///
-/// The result does not depend on the order of `searches`. Two lists of the same signal and variant
-/// count as one, and a document counts once in a list, at its best place.
+/// The result does not depend on the order of `searches`. Lists of the same signal and variant are
+/// parts of one list, one for each group of leaves, and are merged by the hits' own scores before
+/// places are counted: the best of five documents must not stand beside the best of a million just
+/// because its list is short. The scores of two groups come from the same formula; that their
+/// embedding models or word statistics may differ makes the merge rough, not one-sided by size. A
+/// document counts once in a list, at its best place.
 ///
 /// `keep` needs no share per signal. The places of a list add up slowly (at most about 5.3 for
 /// 12,000 hits), and the weights of all lists add up to at most 6.75, so fewer than 2,400 documents
@@ -61,6 +65,7 @@ pub fn fuse(
         });
     }
 
+    let lists = merge_groups(lists);
     let variants: BTreeSet<(Signal, usize)> = lists.iter().map(|l| (l.signal, l.variant)).collect();
     let weight = |signal: Signal, variant: usize| {
         let share = if variant == 0 {
@@ -117,6 +122,48 @@ pub fn fuse(
     });
     candidates.truncate(keep);
     Ok((candidates, degraded))
+}
+
+/// One list per signal and variant. Every list keeps its own order; between lists the better score
+/// goes first.
+fn merge_groups(lists: Vec<RankedList>) -> Vec<RankedList> {
+    let mut parts: BTreeMap<(Signal, usize), Vec<RankedList>> = BTreeMap::new();
+    for list in lists {
+        let key = (list.signal, list.variant);
+        parts.entry(key).or_default().push(list);
+    }
+    let merge = |((signal, variant), parts): ((Signal, usize), Vec<RankedList>)| {
+        let mut parts: Vec<_> = parts
+            .into_iter()
+            .map(|list| list.hits.into_iter().peekable())
+            .collect();
+        let mut seen = HashSet::new();
+        let mut hits = Vec::new();
+        loop {
+            // ties end in the ids, so the order of the lists does not show
+            let next = parts
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(at, part)| Some((*part.peek()?, at)))
+                .min_by(|(a, _), (b, _)| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then(a.document.cmp(&b.document))
+                        .then(a.chunk.cmp(&b.chunk))
+                });
+            let Some((hit, at)) = next else { break };
+            parts[at].next();
+            if seen.insert(hit.document) {
+                hits.push(hit);
+            }
+        }
+        RankedList {
+            signal,
+            variant,
+            hits,
+        }
+    };
+    parts.into_iter().map(merge).collect()
 }
 
 /// What the lists say about one document.
@@ -261,6 +308,30 @@ mod tests {
             docs(Signal::Chunk, 0, &[1, 2]),
         ]);
         assert_eq!(again[0].retrieval, twice[0].retrieval);
+    }
+
+    #[test]
+    fn a_small_pack_does_not_rank_high_because_its_lists_are_short() {
+        let scored = |document: usize, score: f32| DocumentHit {
+            score,
+            ..hit(document)
+        };
+        // 2,000 documents of the caller from 0.9 down, and a pack of five around 0.6, one of
+        // which fits the question better than anything the caller has
+        let mut lists = Vec::new();
+        for signal in CONTENT {
+            let own = (0..2_000).map(|d| scored(d, 0.9 - d as f32 / 4_000.0));
+            lists.push(list(signal, 0, own.collect()));
+            let mut pack = vec![scored(9_000, 0.95)];
+            pack.extend((1..5).map(|d| scored(9_000 + d, 0.6 - d as f32 / 1_000.0)));
+            lists.push(list(signal, 0, pack));
+        }
+        let got = order(&fused(lists));
+        let place = |d| got.iter().position(|x| *x == id(d)).unwrap();
+        assert_eq!(place(9_000), 0);
+        for weak in 9_001..9_005 {
+            assert!(place(weak) > 1_000, "{weak} at {}", place(weak));
+        }
     }
 
     #[test]
