@@ -11,6 +11,7 @@ use crate::error::Result;
 pub mod documents;
 pub mod eval;
 pub mod graph;
+pub mod passages;
 pub mod platform;
 pub mod providers;
 pub mod search;
