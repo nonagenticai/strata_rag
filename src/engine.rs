@@ -98,10 +98,16 @@ pub struct StoreView {
     pub token_count: i64,
     pub chunk_count: i64,
     pub children: Vec<Uuid>,
+    /// Strata made this store: it may be split, merged away or renamed, so its id is not one to
+    /// keep. A delivery to it goes to the nearest store above it that a caller made.
+    pub managed: bool,
+    /// On every store of a tree that a rebuild replaced: the root of the new tree, where deliveries
+    /// go now.
+    pub superseded_by: Option<Uuid>,
 }
 
 impl StoreView {
-    fn from_row(row: StoreRow, children: Vec<Uuid>) -> Self {
+    fn from_row(row: StoreRow, children: Vec<Uuid>, superseded_by: Option<Uuid>) -> Self {
         StoreView {
             id: row.id,
             parent_id: row.parent_id,
@@ -111,6 +117,8 @@ impl StoreView {
             token_count: row.token_count,
             chunk_count: row.chunk_count,
             children,
+            managed: row.managed,
+            superseded_by,
         }
     }
 }
@@ -696,7 +704,10 @@ impl Engine {
         let row =
             crate::db::retry_once(|| self.insert_store_tx(tenant, &new, &desc_vec, model)).await?;
         self.cache.invalidate(tenant).await;
-        Ok(StoreView::from_row(row, Vec::new()))
+        // a store created below a replaced root is part of the archive
+        let mut conn = self.pool.acquire().await?;
+        let replaced = stores::replaced_by(&mut conn, row.id).await?;
+        Ok(StoreView::from_row(row, Vec::new(), replaced))
     }
 
     /// `create_store`'s transaction: check the root / parent precondition under a lock, insert.
@@ -748,11 +759,23 @@ impl Engine {
                 children.entry(p).or_default().push(r.id);
             }
         }
+        let mut replaced: HashMap<Uuid, Uuid> = HashMap::new();
+        for r in &rows {
+            if let Some(successor) = r.superseded_by {
+                let mut below = vec![r.id];
+                while let Some(id) = below.pop() {
+                    if replaced.insert(id, successor).is_none() {
+                        below.extend(children.get(&id).into_iter().flatten());
+                    }
+                }
+            }
+        }
         Ok(rows
             .into_iter()
             .map(|r| {
                 let kids = children.remove(&r.id).unwrap_or_default();
-                StoreView::from_row(r, kids)
+                let successor = replaced.get(&r.id).copied();
+                StoreView::from_row(r, kids, successor)
             })
             .collect())
     }
@@ -761,7 +784,8 @@ impl Engine {
         let mut conn = self.pool.acquire().await?;
         let row = stores::get_store(&mut conn, tenant, id).await?;
         let children = stores::child_ids(&mut conn, id).await?;
-        Ok(StoreView::from_row(row, children))
+        let replaced = stores::replaced_by(&mut conn, id).await?;
+        Ok(StoreView::from_row(row, children, replaced))
     }
 
     /// Reads the store, embeds the new name/description with no lock held (inference is slow),
@@ -838,8 +862,7 @@ impl Engine {
         {
             return Err(StrataError::Conflict {
                 message: format!("store {id} was changed concurrently; retry the request"),
-                // rerunning this transaction would fail the same way: the embed is stale
-                retryable: false,
+                retryable: true,
             });
         }
         stores::update_store_meta(&mut tx, tenant, id, &meta.name, &meta.description, desc_vec)

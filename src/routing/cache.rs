@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::db::begin_within;
 use crate::db::stores::{RoutingRow, list_routing_rows};
 use crate::error::Result;
+use crate::funnel::budget::Budget;
 use crate::tenant::Tenant;
 
 use super::tree::Tree;
@@ -49,6 +51,26 @@ impl RoutingCache {
         let db_generation = store_generation(pool, tenant).await?;
         self.get_or_load(tenant, db_generation, list_routing_rows(pool, tenant))
             .await
+    }
+
+    /// [`Self::get`], whose reads the database stops when `budget` is used up. Each read has its own
+    /// transaction, so a caller that waits for another's load holds no connection.
+    pub async fn get_within(
+        &self,
+        pool: &sqlx::PgPool,
+        tenant: Tenant,
+        budget: Budget,
+    ) -> Result<Arc<Tree>> {
+        let mut tx = begin_within(pool, budget.left()).await?;
+        let db_generation = store_generation(&mut *tx, tenant).await?;
+        tx.commit().await?;
+        self.get_or_load(tenant, db_generation, async {
+            let mut tx = begin_within(pool, budget.left()).await?;
+            let rows = list_routing_rows(&mut *tx, tenant).await?;
+            tx.commit().await?;
+            Ok(rows)
+        })
+        .await
     }
 
     /// `get` with the database generation and the row load supplied by the caller (`get` passes
@@ -145,11 +167,11 @@ impl RoutingCache {
 
 /// `tenant`'s store-tree generation (`store_generations`, bumped at commit of every store write;
 /// 0 before the first).
-pub async fn store_generation(pool: &sqlx::PgPool, tenant: Tenant) -> Result<u64> {
+pub async fn store_generation<'e, E: sqlx::PgExecutor<'e>>(db: E, tenant: Tenant) -> Result<u64> {
     let g: Option<i64> =
         sqlx::query_scalar("SELECT generation FROM store_generations WHERE tenant = $1")
             .bind(tenant.id())
-            .fetch_optional(pool)
+            .fetch_optional(db)
             .await?;
     Ok(g.map_or(0, |g| u64::try_from(g).unwrap_or(0)))
 }

@@ -604,12 +604,15 @@ async fn prune_keeps_the_run_recomputes_the_tree_and_invalidates_the_cache() {
         6
     );
 
-    // a router as store scope is refused; an unknown store is 404
-    let err = engine
-        .prune_source(tn(), prune("s", Some("r2"), Some(t.mid), false))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), "invalid_target");
+    // a router as store scope is one scope (tests/living_tree.rs): refused as a whole
+    let rep = refused(
+        engine
+            .prune_source(tn(), prune("s", Some("r9"), Some(t.root), false))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(rep, report(0, 5, vec![], vec![t.root]));
+    // an unknown store is 404
     let err = engine
         .prune_source(tn(), prune("s", Some("r2"), Some(Uuid::now_v7()), false))
         .await

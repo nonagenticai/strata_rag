@@ -238,6 +238,48 @@ pub(crate) async fn find_same(
     row.as_ref().map(document_row).transpose()
 }
 
+/// The leaves among `leaves` that already hold what is delivered: every leaf with the item, else
+/// the one with a document of the same text (`find_same`'s rule). An item may lie in several leaves
+/// a caller filled one by one; a delivery to their common router then renews every copy.
+pub(crate) async fn homes(
+    conn: &mut PgConnection,
+    leaves: &[Uuid],
+    hash: &[u8],
+    origin: &SourceFields,
+) -> Result<Vec<Uuid>> {
+    let (Some(source_id), Some(item_key)) = (&origin.source_id, &origin.item_key) else {
+        return Ok(sqlx::query_scalar(
+            "SELECT store_id FROM documents WHERE store_id = ANY($1) AND content_hash = $2 \
+             ORDER BY (item_key IS NOT NULL), id LIMIT 1",
+        )
+        .bind(leaves)
+        .bind(hash)
+        .fetch_all(&mut *conn)
+        .await?);
+    };
+    let holders: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT store_id FROM documents \
+         WHERE store_id = ANY($1) AND source_id = $2 AND item_key = $3 ORDER BY store_id",
+    )
+    .bind(leaves)
+    .bind(source_id)
+    .bind(item_key)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !holders.is_empty() {
+        return Ok(holders);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT store_id FROM documents WHERE store_id = ANY($1) AND content_hash = $2 \
+           AND source_id = $3 AND item_key IS NULL ORDER BY id LIMIT 1",
+    )
+    .bind(leaves)
+    .bind(hash)
+    .bind(source_id)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// A re-delivered document of the same source: takes the new `source` label, and the run,
 /// metadata (replaced whole), topic keys and supersedes (each replaced whole) and title when
 /// given; an absent one keeps the stored value (a re-delivery never erases a run). Content and
@@ -608,8 +650,8 @@ pub(crate) async fn replace_chunks(
     insert_chunks(conn, document_id, store_id, &changes.added, embeddings).await
 }
 
-/// The leaf a document of `tenant` lives in (documents never move between stores). Another
-/// tenant's document is `NotFound`, like a missing one.
+/// The leaf a document of `tenant` lives in. It can move until the tenant's write lock is held
+/// (`stores::lock_tenant_writes`). Another tenant's document is `NotFound`, like a missing one.
 pub(crate) async fn document_store_id(
     conn: &mut PgConnection,
     tenant: Tenant,
@@ -669,22 +711,23 @@ pub(crate) async fn delete_document(
     store_id.ok_or_else(|| StrataError::NotFound(format!("document {id}")))
 }
 
-/// `tenant`'s documents of `source_id`, optionally in one store: (all of them, those whose run is
+/// `tenant`'s documents of `source_id`, optionally in some leaves only: (all of them, those whose run is
 /// `run`). With `run = None` the second count is 0.
 pub(crate) async fn source_counts(
     conn: &mut PgConnection,
     tenant: Tenant,
     source_id: &str,
-    store_id: Option<Uuid>,
+    leaves: Option<&[Uuid]>,
     run: Option<&str>,
 ) -> Result<(i64, i64)> {
     let counts: (i64, i64) = sqlx::query_as(
         "SELECT count(*), count(*) FILTER (WHERE d.source_run = $3) \
          FROM documents d JOIN stores s ON s.id = d.store_id \
-         WHERE d.source_id = $1 AND ($2::uuid IS NULL OR d.store_id = $2) AND s.tenant = $4",
+         WHERE d.source_id = $1 AND ($2::uuid[] IS NULL OR d.store_id = ANY($2)) \
+           AND s.tenant = $4",
     )
     .bind(source_id)
-    .bind(store_id)
+    .bind(leaves)
     .bind(run)
     .bind(tenant.id())
     .fetch_one(&mut *conn)
@@ -693,31 +736,31 @@ pub(crate) async fn source_counts(
 }
 
 /// `tenant`'s leaves holding a document of `source_id` that a prune keeping only run `except_run`
-/// (none when `None`) would delete, ordered by id.
+/// (none when `None`) would delete, ordered by id; only those among `leaves` when given.
 pub(crate) async fn source_prune_leaves(
     conn: &mut PgConnection,
     tenant: Tenant,
     source_id: &str,
-    store_id: Option<Uuid>,
+    leaves: Option<&[Uuid]>,
     except_run: Option<&str>,
     item_key: Option<&str>,
 ) -> Result<Vec<Uuid>> {
-    let leaves: Vec<Uuid> = sqlx::query_scalar(
+    let found: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT d.store_id FROM documents d JOIN stores s ON s.id = d.store_id \
-         WHERE d.source_id = $1 AND ($2::uuid IS NULL OR d.store_id = $2) \
+         WHERE d.source_id = $1 AND ($2::uuid[] IS NULL OR d.store_id = ANY($2)) \
            AND ($3::text IS NULL OR d.source_run IS DISTINCT FROM $3) \
            AND ($5::text IS NULL OR d.item_key = $5) \
            AND s.tenant = $4 \
          ORDER BY d.store_id",
     )
     .bind(source_id)
-    .bind(store_id)
+    .bind(leaves)
     .bind(except_run)
     .bind(tenant.id())
     .bind(item_key)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(leaves)
+    Ok(found)
 }
 
 /// Deletes `source_id`'s documents in one leaf, except those of run `except_run` (all of them when
@@ -780,12 +823,12 @@ pub type DocumentCursor = (DateTime<Utc>, Uuid);
 
 /// A store's documents, newest first (`created_at DESC, id DESC`), strictly after `after`; only
 /// `source_id`'s when given (the cursor works the same: the filter holds for every page).
-/// `WHERE store_id` holds for every page, so a cursor taken from another store only positions
-/// the page, it never returns that store's rows. Chunk counts come from one grouped scan of the
-/// store's chunks (`chunks_store_idx`), not a per-row subquery.
+/// `leaves` holds for every page, so a cursor taken from another store only
+/// positions the page, it never returns that store's rows. Each leaf gives at most one page from
+/// `documents_store_created_idx`, however many documents it holds.
 pub(crate) async fn list_documents(
     conn: &mut PgConnection,
-    store_id: Uuid,
+    leaves: &[Uuid],
     limit: i64,
     after: Option<DocumentCursor>,
     source_id: Option<&str>,
@@ -793,23 +836,22 @@ pub(crate) async fn list_documents(
     let (after_ts, after_id) = after.map_or((None, None), |(t, id)| (Some(t), Some(id)));
     let rows = sqlx::query(concat!(
         "WITH page AS ( \
-           SELECT d.id, d.store_id, d.source, d.title, d.content_hash, d.token_count, d.created_at, \
-                  d.source_id, d.source_run, d.item_key, d.metadata, d.topic_keys, d.supersedes \
-           FROM documents d \
-           WHERE d.store_id = $1 \
-             AND ($5::text IS NULL OR d.source_id = $5) \
-             AND ($2::timestamptz IS NULL OR (d.created_at, d.id) < ($2::timestamptz, $3::uuid)) \
-           ORDER BY d.created_at DESC, d.id DESC \
-           LIMIT $4) \
-         SELECT p.*, COALESCE(c.n, 0) AS chunk_count, ",
+           SELECT d.* FROM unnest($1::uuid[]) AS l(id) CROSS JOIN LATERAL ( \
+             SELECT d.id, d.store_id, d.source, d.title, d.content_hash, d.token_count, \
+                    d.created_at, d.source_id, d.source_run, d.item_key, d.metadata, \
+                    d.topic_keys, d.supersedes \
+             FROM documents d \
+             WHERE d.store_id = l.id \
+               AND ($5::text IS NULL OR d.source_id = $5) \
+               AND ($2::timestamptz IS NULL \
+                    OR (d.created_at, d.id) < ($2::timestamptz, $3::uuid)) \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT $4) d \
+           ORDER BY d.created_at DESC, d.id DESC LIMIT $4) \
+         SELECT p.*, (SELECT count(*) FROM chunks c WHERE c.document_id = p.id) AS chunk_count, ",
         origin_json!("p.id"),
-        " FROM page p \
-         LEFT JOIN (SELECT document_id, count(*) AS n FROM chunks \
-                    WHERE store_id = $1 AND document_id IN (SELECT id FROM page) \
-                    GROUP BY document_id) c ON c.document_id = p.id \
-         ORDER BY p.created_at DESC, p.id DESC"
+        " FROM page p ORDER BY p.created_at DESC, p.id DESC"
     ))
-    .bind(store_id)
+    .bind(leaves)
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)

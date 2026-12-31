@@ -126,6 +126,19 @@ pub struct Degraded {
     pub reason: String,
 }
 
+impl Degraded {
+    /// A split or merge moved documents while the search ran, and there was no time, or no quiet
+    /// moment, to search once more.
+    pub(crate) fn moved() -> Self {
+        Self {
+            stage: Stage::Candidates,
+            reason: "documents moved between stores during the search, so some may be missing; \
+                     ask again"
+                .to_string(),
+        }
+    }
+}
+
 /// How many documents each cut keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

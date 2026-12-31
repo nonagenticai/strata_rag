@@ -244,12 +244,18 @@ impl Engine {
         Ok(true)
     }
 
-    /// Runs [`Self::refresh_stale_summaries`] for the life of the server.
+    /// Runs [`Self::refresh_descriptions`] and [`Self::refresh_stale_summaries`] for the life of the
+    /// server; descriptions first, because a router's passages quote its children's.
     pub async fn keep_summaries_current(self: Arc<Self>) {
         let mut tick = tokio::time::interval(REFRESH_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            match self.refresh_descriptions(REFRESH_MIN_AGE).await {
+                Ok(0) => {}
+                Ok(stores) => tracing::info!(stores, "store descriptions refreshed"),
+                Err(e) => tracing::warn!(error = %e, "description refresh failed; retrying"),
+            }
             match self.refresh_stale_summaries(REFRESH_MIN_AGE).await {
                 Ok(0) => {}
                 Ok(stores) => tracing::info!(stores, "store summaries refreshed"),

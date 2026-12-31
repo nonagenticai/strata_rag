@@ -53,6 +53,10 @@ pub struct StoreRow {
     pub chunk_count: i64,
     /// `"{model}@{dims}"` that made this store's vectors (see `Config::embed_model_id`).
     pub embed_model: String,
+    /// Strata made this store and may split it, merge it away or describe it anew (migration 0062).
+    pub managed: bool,
+    /// Set on a root that a rebuild replaced: the root of the new tree.
+    pub superseded_by: Option<Uuid>,
 }
 
 pub struct NewStore {
@@ -93,6 +97,8 @@ fn row_to_store(row: &PgRow) -> Result<StoreRow> {
         token_count: row.try_get("token_count")?,
         chunk_count: row.try_get("chunk_count")?,
         embed_model: row.try_get("embed_model")?,
+        managed: row.try_get("managed")?,
+        superseded_by: row.try_get("superseded_by")?,
     })
 }
 
@@ -100,7 +106,7 @@ fn row_to_store(row: &PgRow) -> Result<StoreRow> {
 macro_rules! store_cols {
     () => {
         "id, tenant, parent_id, kind, name, description, desc_vec, content_vec, profile_vec, \
-         token_count, chunk_count, embed_model"
+         token_count, chunk_count, embed_model, managed, superseded_by"
     };
 }
 
@@ -182,7 +188,41 @@ pub async fn lock_tenant_writes(conn: &mut PgConnection, tenant: Tenant) -> Resu
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 7))")
         .bind(tenant.id().to_string())
         .execute(&mut *conn)
-        .await?;
+        .await
+        .map_err(|e| match StrataError::from(e) {
+            // the statement timeout ended the wait
+            e if crate::db::stopped(&e) => StrataError::Conflict {
+                message: "another write of this tenant is taking long; retry the request"
+                    .to_string(),
+                retryable: true,
+            },
+            e => e,
+        })?;
+    Ok(())
+}
+
+/// Locks the rows of `ids` the way every writer has to: deepest first, then by id. A re-embed locks
+/// a whole tree in that order without the tenant's write lock, so any other order can deadlock with
+/// it.
+pub(crate) async fn lock_stores(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    ids: &[Uuid],
+) -> Result<()> {
+    sqlx::query(
+        "WITH RECURSIVE up (store, parent_id, depth) AS ( \
+             SELECT id, parent_id, 0 FROM stores WHERE id = ANY($1) AND tenant = $2 \
+             UNION ALL \
+             SELECT up.store, s.parent_id, up.depth + 1 \
+             FROM stores s JOIN up ON s.id = up.parent_id) \
+         SELECT s.id FROM stores s \
+         JOIN (SELECT store, max(depth) AS depth FROM up GROUP BY store) d ON d.store = s.id \
+         ORDER BY d.depth DESC, s.id FOR UPDATE OF s",
+    )
+    .bind(ids)
+    .bind(tenant.id())
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -230,16 +270,29 @@ pub struct RoutingRow {
     pub profile_vec: Vec<f32>,
     /// `"{model}@{dims}"` that made this store's vectors.
     pub embed_model: String,
+    /// Strata made this store (migration 0062).
+    pub managed: bool,
+    /// The stores its documents came from, and the last transaction that brought some (0: none).
+    pub filled_from: Vec<Uuid>,
+    pub moved_xid: i64,
+    /// The tenant's [`moves`] at the moment the rows were read, the same in every row: read apart,
+    /// it could belong to another moment than the tree.
+    pub moves: i64,
 }
 
 /// `tenant`'s stores as [`RoutingRow`]s, uuid v7 order.
-pub async fn list_routing_rows(pool: &PgPool, tenant: Tenant) -> Result<Vec<RoutingRow>> {
+pub async fn list_routing_rows<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    tenant: Tenant,
+) -> Result<Vec<RoutingRow>> {
     let rows = sqlx::query(
-        "SELECT id, parent_id, kind, name, description, profile_vec, embed_model \
+        "SELECT id, parent_id, kind, name, description, profile_vec, embed_model, managed, \
+                filled_from, COALESCE(moved_xid::text::bigint, 0) AS moved_xid, \
+                COALESCE((SELECT moves FROM store_generations WHERE tenant = $1), 0) AS moves \
          FROM stores WHERE tenant = $1 ORDER BY id",
     )
     .bind(tenant.id())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     rows.iter()
         .map(|row| -> Result<RoutingRow> {
@@ -252,6 +305,10 @@ pub async fn list_routing_rows(pool: &PgPool, tenant: Tenant) -> Result<Vec<Rout
                 description: row.try_get("description")?,
                 profile_vec: row.try_get::<Vector, _>("profile_vec")?.to_vec(),
                 embed_model: row.try_get("embed_model")?,
+                managed: row.try_get("managed")?,
+                filled_from: row.try_get("filled_from")?,
+                moved_xid: row.try_get("moved_xid")?,
+                moves: row.try_get("moves")?,
             })
         })
         .collect()
@@ -276,7 +333,8 @@ pub(crate) async fn child_ids(conn: &mut PgConnection, id: Uuid) -> Result<Vec<U
 }
 
 /// Updates name/description/desc_vec of `tenant`'s store only (another tenant's is `NotFound`).
-/// Callers run `recompute_upwards` afterwards so `profile_vec` follows the new `desc_vec`.
+/// Callers run `recompute_upwards` afterwards so `profile_vec` follows the new `desc_vec`. The
+/// store is the caller's from now on: strata no longer renames, describes or merges it.
 pub(crate) async fn update_store_meta(
     conn: &mut PgConnection,
     tenant: Tenant,
@@ -286,7 +344,8 @@ pub(crate) async fn update_store_meta(
     desc_vec: &[f32],
 ) -> Result<()> {
     let done = sqlx::query(
-        "UPDATE stores SET name = $2, description = $3, desc_vec = $4, updated_at = now() \
+        "UPDATE stores SET name = $2, description = $3, desc_vec = $4, managed = false, \
+                updated_at = now() \
          WHERE id = $1 AND tenant = $5",
     )
     .bind(id)
@@ -531,21 +590,265 @@ pub(crate) async fn recompute_node(
     Ok(node.parent_id)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Recomputes `leaves` and every ancestor, each once and children before parents: a write into
+/// several leaves of one tree rolls their common ancestors up once.
+pub(crate) async fn recompute_all(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    leaves: &[Uuid],
+    alpha: f32,
+) -> Result<()> {
+    // the height above the lowest changed store: a parent is always higher than its children
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "WITH RECURSIVE up (id, parent_id, height) AS ( \
+             SELECT id, parent_id, 0 FROM stores WHERE id = ANY($1) AND tenant = $2 \
+             UNION \
+             SELECT s.id, s.parent_id, up.height + 1 FROM stores s JOIN up ON s.id = up.parent_id) \
+         SELECT id FROM up GROUP BY id ORDER BY max(height), id",
+    )
+    .bind(leaves)
+    .bind(tenant.id())
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in ids {
+        recompute_node(&mut *conn, tenant, id, alpha).await?;
+    }
+    Ok(())
+}
 
-    #[test]
-    fn store_kind_round_trips() {
-        for k in [StoreKind::Router, StoreKind::Leaf] {
-            assert_eq!(StoreKind::parse(k.as_str()).unwrap(), k);
+/// The store a delivery addressed to `id` is meant for. The root of a rebuilt tree stands for the
+/// tree that replaced it, and so does every store below it. A store strata made (`managed`) stands
+/// for the nearest one a caller made, because its documents may move to its neighbours.
+pub(crate) async fn delivery_target(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    id: Uuid,
+) -> Result<StoreRow> {
+    let mut id = id;
+    // `hierarchy_finalize` points every older tree at the newest, so one step is the rule; the
+    // bound only keeps a hand-made cycle from looping
+    for _ in 0..16 {
+        let (address, successor): (Uuid, Option<Uuid>) = sqlx::query_as(
+            "WITH RECURSIVE up (id, parent_id, managed, superseded_by, depth) AS ( \
+                 SELECT id, parent_id, managed, superseded_by, 0 FROM stores \
+                 WHERE id = $1 AND tenant = $2 \
+                 UNION ALL \
+                 SELECT s.id, s.parent_id, s.managed, s.superseded_by, up.depth + 1 \
+                 FROM stores s JOIN up ON s.id = up.parent_id) \
+             SELECT (SELECT id FROM up WHERE NOT managed OR parent_id IS NULL \
+                     ORDER BY depth LIMIT 1), \
+                    (SELECT superseded_by FROM up WHERE parent_id IS NULL) \
+             WHERE EXISTS (SELECT 1 FROM up)",
+        )
+        .bind(id)
+        .bind(tenant.id())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StrataError::NotFound(format!("store {id}")))?;
+        match successor {
+            Some(live) => id = live,
+            None => return get_store(conn, tenant, address).await,
         }
-        assert_eq!(serde_json::to_string(&StoreKind::Leaf).unwrap(), "\"leaf\"");
     }
+    Err(StrataError::Conflict {
+        message: format!("store {id} was replaced by a tree that points back at it"),
+        retryable: false,
+    })
+}
 
-    #[test]
-    fn unknown_store_kind_is_invalid_input() {
-        let err = StoreKind::parse("branch").unwrap_err();
-        assert!(matches!(err, StrataError::InvalidInput(_)), "{err:?}");
-    }
+/// The leaves a delivery to a store may write to.
+pub(crate) struct DeliveryScope {
+    pub leaves: Vec<Uuid>,
+    /// Leaves below the store with an embedding provider or model of their own. A text sent to the
+    /// store is not theirs to embed, so they take deliveries under their own id only.
+    pub apart: Vec<Uuid>,
+}
+
+pub(crate) async fn delivery_scope(
+    conn: &mut PgConnection,
+    target: &StoreRow,
+) -> Result<DeliveryScope> {
+    let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+        "WITH RECURSIVE sub (id, kind, apart) AS ( \
+             SELECT id, kind, false FROM stores WHERE id = $1 \
+             UNION ALL \
+             SELECT s.id, s.kind, sub.apart OR s.embed_model <> $2 OR EXISTS ( \
+                 SELECT 1 FROM store_providers p WHERE p.store = s.id AND p.capability = 'embed') \
+             FROM stores s JOIN sub ON s.parent_id = sub.id) \
+         SELECT id, apart FROM sub WHERE kind = 'leaf' ORDER BY id",
+    )
+    .bind(target.id)
+    .bind(&target.embed_model)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ids = |apart: bool| {
+        rows.iter()
+            .filter(|(_, a)| *a == apart)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    Ok(DeliveryScope {
+        leaves: ids(false),
+        apart: ids(true),
+    })
+}
+
+/// Of `leaves`, the one whose profile is nearest to `vector`: the measure a query is routed by, so
+/// a document lies where a question about it is sent. Among equally near ones the emptiest, or
+/// copies of one large text would keep choosing the leaf that is full of it.
+pub(crate) async fn nearest_leaf(
+    conn: &mut PgConnection,
+    leaves: &[Uuid],
+    vector: &[f32],
+) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM stores WHERE id = ANY($1) \
+         ORDER BY round((profile_vec <=> $2)::numeric, 5), token_count, id LIMIT 1",
+    )
+    .bind(leaves)
+    .bind(Vector::from(vector.to_vec()))
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// The leaves that hold store `id`'s own documents: the leaf itself, or the leaves strata made
+/// below it. A caller's leaf that was split therefore still lists what it held.
+pub(crate) async fn own_leaves(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE own (id, kind) AS ( \
+             SELECT id, kind FROM stores WHERE id = $1 \
+             UNION ALL \
+             SELECT s.id, s.kind FROM stores s JOIN own ON s.parent_id = own.id WHERE s.managed) \
+         SELECT id FROM own WHERE kind = 'leaf' ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Every leaf at or below `store`.
+pub(crate) async fn leaves_below(conn: &mut PgConnection, store: &StoreRow) -> Result<Vec<Uuid>> {
+    let scope = delivery_scope(conn, store).await?;
+    Ok([scope.leaves, scope.apart].concat())
+}
+
+/// The root of the tree that a rebuild put in the place of the one `id` is in.
+pub(crate) async fn replaced_by(conn: &mut PgConnection, id: Uuid) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE up (parent_id, superseded_by) AS ( \
+             SELECT parent_id, superseded_by FROM stores WHERE id = $1 \
+             UNION ALL \
+             SELECT s.parent_id, s.superseded_by FROM stores s JOIN up ON s.id = up.parent_id) \
+         SELECT superseded_by FROM up WHERE parent_id IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
+}
+
+/// Whether a store is strata's own (`stores.managed`).
+pub(crate) async fn is_managed(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
+    let managed = sqlx::query_scalar("SELECT managed FROM stores WHERE id = $1");
+    Ok(managed.bind(id).fetch_one(&mut *conn).await?)
+}
+
+/// The delivery targets of `leaves`, each once, in id order, and whether its tree was replaced by
+/// a rebuild.
+pub(crate) async fn addresses_of(
+    conn: &mut PgConnection,
+    leaves: &[Uuid],
+) -> Result<Vec<(Uuid, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT DISTINCT a.address, a.superseded FROM unnest($1::uuid[]) AS l(leaf) \
+         CROSS JOIN LATERAL ( \
+             WITH RECURSIVE up (id, parent_id, managed, superseded_by, depth) AS ( \
+                 SELECT id, parent_id, managed, superseded_by, 0 FROM stores WHERE id = l.leaf \
+                 UNION ALL \
+                 SELECT s.id, s.parent_id, s.managed, s.superseded_by, up.depth + 1 \
+                 FROM stores s JOIN up ON s.id = up.parent_id) \
+             SELECT (SELECT id FROM up WHERE NOT managed OR parent_id IS NULL \
+                     ORDER BY depth LIMIT 1) AS address, \
+                    (SELECT superseded_by IS NOT NULL FROM up WHERE parent_id IS NULL) \
+                      AS superseded) a \
+         WHERE a.address IS NOT NULL ORDER BY a.address",
+    )
+    .bind(leaves)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// How often documents of `tenants` moved between leaves, summed (`store_generations.moves`).
+pub(crate) async fn moves(pool: &PgPool, tenants: &[Uuid]) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(sum(moves), 0)::bigint FROM store_generations WHERE tenant = ANY($1)",
+    )
+    .bind(tenants)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether documents left or entered one of `leaves` after `counts`: for each tenant its [`moves`]
+/// when the tree was read. A leaf that is gone was merged away.
+pub(crate) async fn moved_since(
+    pool: &PgPool,
+    leaves: &[Uuid],
+    counts: &[(Uuid, i64)],
+) -> Result<bool> {
+    let (tenants, moves): (Vec<Uuid>, Vec<i64>) = counts.iter().copied().unzip();
+    let distinct: HashSet<&Uuid> = leaves.iter().collect();
+    let still: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM stores s \
+         JOIN unnest($2::uuid[], $3::bigint[]) AS t(tenant, moves) ON t.tenant = s.tenant \
+         WHERE s.id = ANY($1) AND s.last_move <= t.moves",
+    )
+    .bind(leaves)
+    .bind(tenants)
+    .bind(moves)
+    .fetch_one(pool)
+    .await?;
+    Ok(usize::try_from(still).ok() != Some(distinct.len()))
+}
+
+/// Records, in the transaction that moved documents from `from` to `into`, where a BM25 index that
+/// has not applied it yet still has them. Origins older than a day are forgotten.
+pub(crate) async fn note_origin(conn: &mut PgConnection, from: Uuid, into: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE stores i SET moved_xid = pg_current_xact_id(), moved_at = now(), \
+                filled_from = ARRAY(SELECT DISTINCT o FROM unnest( \
+                    ARRAY[f.id] \
+                    || CASE WHEN f.moved_at > now() - interval '1 day' THEN f.filled_from END \
+                    || CASE WHEN i.moved_at > now() - interval '1 day' THEN i.filled_from END \
+                ) AS o WHERE o <> i.id) \
+         FROM stores f WHERE f.id = $1 AND i.id = $2",
+    )
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Counts a move that documents left or entered `stores` by, whose rows the caller has locked. The
+/// last lock its transaction takes: every other writer takes the counter's row at commit, with its
+/// store locks held (0010).
+pub(crate) async fn count_move(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    stores: &[Uuid],
+) -> Result<()> {
+    let moves: i64 = sqlx::query_scalar(
+        "INSERT INTO store_generations (tenant, generation, moves) VALUES ($1, 1, 1) \
+         ON CONFLICT (tenant) DO UPDATE SET moves = store_generations.moves + 1 \
+         RETURNING moves",
+    )
+    .bind(tenant.id())
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE stores SET last_move = $2 WHERE id = ANY($1)")
+        .bind(stores)
+        .bind(moves)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }

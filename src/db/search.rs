@@ -5,6 +5,7 @@
 //! `exact_buckets` and merged by similarity.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use pgvector::Vector;
 use serde_json::{Map, Value};
@@ -645,8 +646,8 @@ pub async fn chunk_documents(
     Ok(rows.into_iter().collect())
 }
 
-pub async fn fetch_chunks(
-    pool: &sqlx::PgPool,
+pub async fn fetch_chunks<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
     owners: impl Into<Owners>,
     ids: &[Uuid],
 ) -> Result<Vec<ChunkText>> {
@@ -656,15 +657,15 @@ pub async fn fetch_chunks(
     let rows: Vec<ChunkText> = sqlx::query_as(FETCH_SQL)
         .bind(ids)
         .bind(owners.into().ids())
-        .fetch_all(pool)
+        .fetch_all(db)
         .await?;
     Ok(rows)
 }
 
 /// Every chunk of `document_ids` in the same owner scope as [`fetch_chunks`], ordered by
 /// document id and `ord`. Used by `/api/ask` document-context expansion (`cfg.ask_expand_documents`).
-pub async fn fetch_document_chunks(
-    pool: &sqlx::PgPool,
+pub async fn fetch_document_chunks<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
     owners: impl Into<Owners>,
     document_ids: &[Uuid],
 ) -> Result<Vec<ChunkText>> {
@@ -682,8 +683,24 @@ pub async fn fetch_document_chunks(
     )
     .bind(document_ids)
     .bind(owners.into().ids())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
+    Ok(rows)
+}
+
+/// [`fetch_document_chunks`], which the database stops after `within`.
+pub async fn fetch_document_chunks_within(
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    document_ids: &[Uuid],
+    within: Duration,
+) -> Result<Vec<ChunkText>> {
+    if document_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = super::begin_within(pool, within).await?;
+    let rows = fetch_document_chunks(&mut *tx, owners, document_ids).await?;
+    tx.commit().await?;
     Ok(rows)
 }
 

@@ -70,7 +70,12 @@ fn assert_error(status: StatusCode, body: &Value, want_status: StatusCode, code:
     let err = body["error"]
         .as_object()
         .unwrap_or_else(|| panic!("no error object: {body}"));
-    assert_eq!(err.len(), 2, "error has exactly code + message: {body}");
+    let keys = if code == "conflict" { 3 } else { 2 };
+    assert_eq!(
+        err.len(),
+        keys,
+        "exactly code + message (+ retryable): {body}"
+    );
     assert_eq!(err["code"], code);
     assert!(err["message"].as_str().is_some_and(|m| !m.is_empty()));
 }
@@ -124,8 +129,10 @@ async fn create_store_returns_201_with_view_shape() {
             "description",
             "id",
             "kind",
+            "managed",
             "name",
             "parent_id",
+            "superseded_by",
             "token_count"
         ]
     );

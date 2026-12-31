@@ -55,6 +55,7 @@ fn defaults_match_contract() {
     assert_eq!(c.bind, "127.0.0.1:8092".parse::<SocketAddr>().unwrap());
     assert_eq!(c.metrics_bind, None);
     assert_eq!(c.leaf_max_tokens, 1_000_000);
+    assert!(!c.split_full_leaves);
     assert!((c.profile_alpha - 0.7).abs() < f32::EPSILON);
     assert_eq!(c.chunk_target, 384);
     assert_eq!(c.chunk_overlap, 48);
@@ -135,6 +136,7 @@ fn overrides_are_parsed() {
         ("STRATA_DATABASE_URL", "postgres://u:p@db:5440/x"),
         ("STRATA_BIND", "0.0.0.0:9999"),
         ("STRATA_LEAF_MAX_TOKENS", "5000"),
+        ("STRATA_SPLIT_FULL_LEAVES", "true"),
         ("STRATA_PROFILE_ALPHA", "0.25"),
         ("STRATA_CHUNK_TARGET", "128"),
         ("STRATA_CHUNK_OVERLAP", "16"),
@@ -162,6 +164,7 @@ fn overrides_are_parsed() {
     assert_eq!(c.database_url, "postgres://u:p@db:5440/x");
     assert_eq!(c.bind.port(), 9999);
     assert_eq!(c.leaf_max_tokens, 5000);
+    assert!(c.split_full_leaves);
     assert!((c.profile_alpha - 0.25).abs() < f32::EPSILON);
     assert_eq!((c.chunk_target, c.chunk_overlap), (128, 16));
     assert_eq!(c.rerank_candidates, 16);

@@ -5,7 +5,7 @@
 //! signals' own scores (a cosine, a BM25 score) have no common scale. The sum is what makes
 //! agreement count: place 40 in ten lists beats place 39 in one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -17,6 +17,13 @@ use crate::search::RRF_K;
 /// The rewrites share it, so asking more of them never gives a signal more say, and they can
 /// support what the question found but not outvote it.
 const REWRITES_WEIGHT: f32 = 0.5;
+
+/// The platform's packs together are sure of one place in this many, and get more only where the
+/// caller has too few documents. No score says beforehand which group holds the answer, so every
+/// place a pack is sure of may cost the caller the document that stands last in its own order.
+/// With 600 places a pack still has its best 60 read, more than the judge compares, and the caller
+/// loses the 60 it ranked lowest and not half.
+const PACKS_SHARE: usize = 10;
 
 /// A signal's say. The signals that find a document by its own content count equally: no saved
 /// measurement supports a finer split. A leaf vouches for its neighbourhood and not for the
@@ -40,7 +47,7 @@ fn signal_weight(signal: Signal) -> f32 {
 /// Each group of leaves is fused by itself. Its place in a list says how a document compares with
 /// its own neighbours only, and scores do not help across groups: every owner's BM25 index has its
 /// own word statistics, and every embedding model its own range of cosines. [`cut`] then gives each
-/// group its share.
+/// group its share; `platform` holds the documents of the platform's packs.
 ///
 /// `keep` needs no share per signal. The places of a list add up slowly (at most about 5.3 for
 /// 12,000 hits), and the weights of all lists add up to at most 6.75, so fewer than 2,400 documents
@@ -48,6 +55,7 @@ fn signal_weight(signal: Signal) -> f32 {
 pub fn fuse(
     searches: Vec<std::result::Result<RankedList, Degraded>>,
     keep: usize,
+    platform: &HashSet<Uuid>,
 ) -> Result<(Vec<Candidate>, Vec<Degraded>)> {
     let mut lists = Vec::new();
     let mut degraded = Vec::new();
@@ -74,7 +82,7 @@ pub fn fuse(
     for (group, lists) in groups {
         candidates.extend(fuse_group(group, &lists));
     }
-    cut(&mut candidates, keep);
+    cut(&mut candidates, keep, platform);
     Ok((candidates, degraded))
 }
 
@@ -141,29 +149,50 @@ fn fuse_group(group: usize, lists: &[RankedList]) -> Vec<Candidate> {
 /// Keeps `keep` of `candidates`, which are in order within each group. With one group these are the
 /// first `keep`.
 ///
-/// Every group gets an equal share, and what a small group leaves goes to the others. Each group is
-/// then spread evenly over the result, so a pack of five neither leads because its lists are short
-/// nor falls behind a large corpus: its documents are read by the cross-encoder, which decides.
-pub fn cut(candidates: &mut Vec<Candidate>, keep: usize) {
+/// The groups of `platform` documents get what [`PACKS_SHARE`] says and the caller's all the rest.
+/// Groups of the same side share equally. What one leaves goes to the others, so no place stays
+/// empty. Each group is then spread evenly over the result, so a pack of five neither leads because
+/// its lists are short nor falls behind a large corpus: its documents are read by the
+/// cross-encoder, which decides.
+pub fn cut(candidates: &mut Vec<Candidate>, keep: usize, platform: &HashSet<Uuid>) {
     let mut groups: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates.drain(..) {
         groups.entry(candidate.group).or_default().push(candidate);
     }
-    let mut groups: Vec<Vec<Candidate>> = groups.into_values().collect();
-    groups.sort_by_key(Vec::len); // so that what is left over is known when it is given out
-    let (mut left, mut waiting) = (keep, groups.len());
+    // documents related to an answer are one group, whoever owns them; that one is not a pack
+    let (packs, own): (Vec<_>, Vec<_>) = groups
+        .into_values()
+        .partition(|group| group.iter().all(|c| platform.contains(&c.document)));
+    let size = |groups: &[Vec<Candidate>]| groups.iter().map(Vec::len).sum::<usize>();
+    let sure = size(&packs).min(keep.div_ceil(PACKS_SHARE));
+    let for_own = size(&own).min(keep - sure);
+    // the caller's first, so its documents win equal places
+    let groups = share(own, for_own)
+        .into_iter()
+        .chain(share(packs, keep - for_own));
+
     let mut placed: Vec<(f64, Candidate)> = Vec::new();
-    for mut group in groups {
-        group.truncate(left / waiting);
-        left -= group.len();
-        waiting -= 1;
+    for group in groups {
         let size = group.len() as f64;
         let place = |(i, candidate): (usize, Candidate)| ((i + 1) as f64 / size, candidate);
         placed.extend(group.into_iter().enumerate().map(place));
     }
-    // stable, so a group keeps its order; equal places go to the smaller group
+    // stable, so a group keeps its order; on one side equal places go to the smaller group
     placed.sort_by(|a, b| a.0.total_cmp(&b.0));
     candidates.extend(placed.into_iter().map(|(_, candidate)| candidate));
+}
+
+/// Shortens `groups` to `keep` documents in all, the smallest first in the result. Each gets an
+/// equal share, and what a small one leaves goes to the others.
+fn share(mut groups: Vec<Vec<Candidate>>, keep: usize) -> Vec<Vec<Candidate>> {
+    groups.sort_by_key(Vec::len); // so that what is left over is known when it is given out
+    let (mut left, mut waiting) = (keep, groups.len());
+    for group in &mut groups {
+        group.truncate(left / waiting);
+        left -= group.len();
+        waiting -= 1;
+    }
+    groups
 }
 
 /// What the lists say about one document.
@@ -190,6 +219,11 @@ mod tests {
 
     fn id(n: usize) -> Uuid {
         Uuid::from_u128(n as u128)
+    }
+
+    /// The platform's documents where there are none.
+    fn none() -> HashSet<Uuid> {
+        HashSet::new()
     }
 
     fn hit(document: usize) -> DocumentHit {
@@ -228,7 +262,8 @@ mod tests {
     }
 
     fn fused(lists: Vec<RankedList>) -> Vec<Candidate> {
-        let (candidates, degraded) = fuse(lists.into_iter().map(Ok).collect(), usize::MAX).unwrap();
+        let (candidates, degraded) =
+            fuse(lists.into_iter().map(Ok).collect(), usize::MAX, &none()).unwrap();
         assert!(degraded.is_empty());
         candidates
     }
@@ -270,7 +305,7 @@ mod tests {
             Ok(docs(Signal::Leaf, 0, &agreed)),
             Ok(docs(Signal::Lexical, 0, &lexical)),
         ];
-        let (kept, _) = fuse(lists, 600).unwrap();
+        let (kept, _) = fuse(lists, 600, &none()).unwrap();
         assert_eq!(kept.len(), 600);
         assert!(order(&kept).contains(&id(9_999)));
     }
@@ -340,7 +375,7 @@ mod tests {
                 lists.extend(group(small_at, small.clone(), scale));
                 let mut candidates = fused(lists);
                 assert_eq!(candidates.len(), 2_005);
-                cut(&mut candidates, 600);
+                cut(&mut candidates, 600, &none());
                 let got = order(&candidates);
                 assert_eq!(got.len(), 600);
                 let place = |d| got.iter().position(|x| *x == id(d));
@@ -384,14 +419,92 @@ mod tests {
         let mut lists = group(0, 0..500, 1.0);
         lists.extend(group(1, 1_000..1_500, 1.0));
         let mut both = fused(lists);
-        cut(&mut both, 100);
+        cut(&mut both, 100, &none());
         assert_eq!(both.iter().filter(|c| c.group == 0).count(), 50);
         assert_eq!(both.len(), 100);
 
         let one = fused(group(0, 0..500, 1.0));
         let mut shortened = one.clone();
-        cut(&mut shortened, 100);
+        cut(&mut shortened, 100, &none());
         assert_eq!(shortened, one[..100]);
+    }
+
+    /// How many of the caller's `own` documents and of each pack's survive the cut to 600, by the
+    /// real path: a cut to 4,000 and then the one for the cross-encoder. Every group is checked to
+    /// be its own best documents in their order.
+    fn kept(own: usize, packs: &[usize]) -> (usize, Vec<usize>) {
+        let mut lists = Vec::new();
+        let mut platform = HashSet::new();
+        // the caller's group is not always the first one
+        for (at, size) in packs.iter().enumerate() {
+            let documents = 100_000 * (at + 1)..100_000 * (at + 1) + size;
+            platform.extend(documents.clone().map(id));
+            lists.extend(group(at, documents, 1_000.0));
+        }
+        lists.extend(group(packs.len(), 0..own, 1.0));
+        let lists = lists.into_iter().map(Ok).collect();
+        let (mut candidates, _) = fuse(lists, 4_000, &platform).unwrap();
+        cut(&mut candidates, 600, &platform);
+        let of = |at: usize, first: usize| {
+            let documents: Vec<Uuid> = candidates
+                .iter()
+                .filter(|c| c.group == at)
+                .map(|c| c.document)
+                .collect();
+            let best: Vec<Uuid> = (first..first + documents.len()).map(id).collect();
+            assert_eq!(documents, best);
+            documents.len()
+        };
+        let of_packs = (0..packs.len()).map(|at| of(at, 100_000 * (at + 1)));
+        (of(packs.len(), 0), of_packs.collect())
+    }
+
+    #[test]
+    fn packs_take_no_more_than_a_tenth_from_the_caller() {
+        assert_eq!(kept(5_000, &[]), (600, vec![]));
+        // place 540 of the caller's own order is read, whatever number of packs there is
+        assert_eq!(kept(5_000, &[5_000]), (540, vec![60]));
+        assert_eq!(kept(5_000, &[5_000, 5_000, 5_000]), (540, vec![20, 20, 20]));
+        assert_eq!(kept(5_000, &[5, 5_000]), (540, vec![5, 55]));
+        // a small pack takes what it needs
+        assert_eq!(kept(5_000, &[5]), (595, vec![5]));
+    }
+
+    #[test]
+    fn packs_get_every_place_the_caller_cannot_fill() {
+        assert_eq!(kept(100, &[5_000]), (100, vec![500]));
+        assert_eq!(kept(560, &[5_000]), (540, vec![60]));
+        assert_eq!(kept(0, &[5_000]), (0, vec![600]));
+        assert_eq!(kept(100, &[200]), (100, vec![200]));
+    }
+
+    #[test]
+    fn the_best_of_a_large_pack_is_read_early_and_can_win() {
+        let mut lists = group(0, 0..5_000, 1.0);
+        lists.extend(group(1, 9_000..14_000, 1.0));
+        let platform: HashSet<Uuid> = (9_000..14_000).map(id).collect();
+        let mut candidates = fused(lists);
+        cut(&mut candidates, 600, &platform);
+        let got = order(&candidates);
+        assert_eq!(got[0], id(0), "the caller's own wins the first place");
+        let place = got.iter().position(|d| *d == id(9_000)).unwrap();
+        assert!(place < 15, "{place}");
+        // even a small cut has a place for it
+        let mut few = fused(group(0, 0..50, 1.0));
+        few.extend(fused(group(1, 9_000..9_050, 1.0)));
+        cut(&mut few, 5, &platform);
+        assert_eq!(few.iter().filter(|c| c.group == 1).count(), 1);
+    }
+
+    #[test]
+    fn one_group_with_documents_of_both_is_only_shortened() {
+        let both = fused(group(0, 0..500, 1.0));
+        for platform in [250..500, 0..500] {
+            let platform: HashSet<Uuid> = platform.map(id).collect();
+            let mut shortened = both.clone();
+            cut(&mut shortened, 100, &platform);
+            assert_eq!(shortened, both[..100]);
+        }
     }
 
     #[test]
@@ -432,13 +545,13 @@ mod tests {
             let documents: Vec<usize> = (0..50).map(|n| n * (3 + 10 * i) % 50).collect();
             lists.push(Ok(docs(signal, 0, &documents)));
         }
-        let expected = fuse(lists.clone(), 30).unwrap();
+        let expected = fuse(lists.clone(), 30, &none()).unwrap();
         for _ in 0..lists.len() {
             lists.rotate_left(1);
-            assert_eq!(fuse(lists.clone(), 30).unwrap(), expected);
+            assert_eq!(fuse(lists.clone(), 30, &none()).unwrap(), expected);
         }
         lists.reverse();
-        assert_eq!(fuse(lists, 30).unwrap(), expected);
+        assert_eq!(fuse(lists, 30, &none()).unwrap(), expected);
     }
 
     #[test]
@@ -459,6 +572,7 @@ mod tests {
                 Ok(docs(Signal::Chunk, 0, &[1])),
             ],
             10,
+            &none(),
         )
         .unwrap();
         assert_eq!(order(&got), vec![id(1)]);
@@ -467,13 +581,18 @@ mod tests {
 
     #[test]
     fn no_answer_at_all_is_an_error_but_an_empty_answer_is_not() {
-        let err = fuse(vec![Err(lost("b timed out")), Err(lost("a refused"))], 10).unwrap_err();
+        let err = fuse(
+            vec![Err(lost("b timed out")), Err(lost("a refused"))],
+            10,
+            &none(),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("[a refused; b timed out]"),
             "{err}"
         );
-        assert!(fuse(Vec::new(), 10).is_err());
-        let (got, _) = fuse(vec![Ok(docs(Signal::Chunk, 0, &[]))], 10).unwrap();
+        assert!(fuse(Vec::new(), 10, &none()).is_err());
+        let (got, _) = fuse(vec![Ok(docs(Signal::Chunk, 0, &[]))], 10, &none()).unwrap();
         assert!(got.is_empty());
     }
 }

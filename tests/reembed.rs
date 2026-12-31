@@ -649,6 +649,47 @@ async fn a_reembed_leaves_every_title_and_profile_in_the_new_model() {
     assert_eq!(left.unwrap().documents, 0, "nothing is left to backfill");
 }
 
+/// A leaf split while its documents are embedded: they are in stores the run did not know, and
+/// still end in the new model, each text embedded once.
+#[tokio::test]
+async fn a_leaf_split_during_a_reembed_ends_in_the_new_model() {
+    let (mut engine, db) = test_engine().await;
+    let t = tree(&engine).await;
+    engine
+        .ingest(tn(), t.sea, "x".into(), None, "the anchor holds")
+        .await
+        .unwrap();
+    switch_to_b(&mut engine);
+    engine.reembed_tree(tn(), t.root, 8).await.unwrap();
+
+    // `gated` embeds with model a, so this run switches the tree back
+    let Gate {
+        engine: reembedder,
+        reached,
+        release,
+        seen,
+    } = gated(&db.pool, ABYSS);
+    let (report, ()) = tokio::join!(reembedder.reembed_tree(tn(), t.root, 2), async {
+        reached.await.expect("the chunks are being embedded");
+        engine.split_leaf(tn(), t.sea).await.unwrap();
+        release.send(()).unwrap();
+    });
+    let report = report.unwrap();
+    assert_eq!(report.chunks, chunk_count(&engine).await);
+    let models: Vec<String> = sqlx::query_scalar("SELECT embed_model FROM stores")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(models.len(), report.stores);
+    assert!(
+        models.iter().all(|m| *m == report.embed_model),
+        "{models:?}"
+    );
+    assert_all_vectors(&db.pool, model_a).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|t| *t == ABYSS).count(), 1);
+}
+
 /// A write that embedded its texts before the switch must not store them after it.
 #[tokio::test]
 async fn a_write_that_outlives_a_model_switch_is_refused() {

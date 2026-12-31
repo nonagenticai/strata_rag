@@ -829,6 +829,8 @@ mod tests {
             token_count: 0,
             chunk_count: 7,
             children: Vec::new(),
+            managed: false,
+            superseded_by: None,
         }
     }
 

@@ -28,7 +28,7 @@ use crate::db::vectors::{nearest_documents, nearest_titles_and_profiles};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
-use crate::lexical_index::LexicalIndexes;
+use crate::lexical_index::{LexicalIndexes, MovedFrom};
 use crate::search::DenseGroup;
 use crate::tenant::Tenant;
 
@@ -95,6 +95,8 @@ pub struct Group {
     pub owner: Tenant,
     pub inf: InferenceHandle,
     pub leaves: Vec<Uuid>,
+    /// Where a BM25 index that is behind may still have documents of `leaves`.
+    pub moved_from: Vec<MovedFrom>,
 }
 
 /// Everything one question may read.
@@ -355,7 +357,8 @@ impl Reader<'_> {
             .budget
             .stage(self.search_limit())
             .ok_or_else(|| late("BM25"))?;
-        let found = match timeout(limit, index.search(owner, leaves, text, read)).await {
+        let search = index.search(owner, leaves, &group.moved_from, text, read);
+        let found = match timeout(limit, search).await {
             Ok(Ok(Some(found))) => found,
             Ok(Ok(None)) => return Err(degraded("the BM25 index is not built yet")),
             Ok(Err(err)) => return Err(lost("BM25", &err)),
@@ -530,16 +533,19 @@ async fn readable_documents(
     Ok(ids.into_iter().collect())
 }
 
-/// The documents of `owner` in `leaves` about one of `topics`.
+/// The documents of `owner` in `leaves` about one of `topics`. The database stops the statement
+/// after `within`.
 pub async fn documents_about(
     pool: &PgPool,
     owner: Tenant,
     leaves: &[Uuid],
     topics: &[String],
+    within: Duration,
 ) -> Result<HashSet<Uuid>> {
     if leaves.is_empty() || topics.is_empty() {
         return Ok(HashSet::new());
     }
+    let mut tx = begin_within(pool, within).await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT d.id FROM documents d JOIN stores s ON s.id = d.store_id \
          WHERE d.topic_keys && $1::text[] AND d.store_id = ANY($2) AND s.tenant = $3",
@@ -547,7 +553,8 @@ pub async fn documents_about(
     .bind(topics)
     .bind(leaves)
     .bind(owner.id())
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(ids.into_iter().collect())
 }

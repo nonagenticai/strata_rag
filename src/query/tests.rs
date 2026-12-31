@@ -243,6 +243,9 @@ fn node(id: Uuid, parent_id: Option<Uuid>, kind: StoreKind) -> crate::routing::T
         description: String::new(),
         profile_vec: Vec::new(),
         embed_model: "m@4".to_string(),
+        managed: false,
+        filled_from: Vec::new(),
+        moved_xid: 0,
     }
 }
 
@@ -271,6 +274,32 @@ fn readable_leaves_admits_own_leaves_only() {
         readable_leaves(&r, &[root]),
         Err(StrataError::InvalidInput(_))
     ));
+}
+
+/// A leaf that a split turned into a router stands for the leaves strata made of it.
+#[test]
+fn a_split_leaf_is_still_named_by_its_id() {
+    let id = Uuid::from_u128;
+    let (root, split, own) = (id(1), id(2), id(6));
+    let mut tree = small_tree(root, own);
+    tree.children.insert(root, vec![split, own]);
+    tree.nodes
+        .insert(split, node(split, Some(root), StoreKind::Router));
+    tree.children.insert(split, vec![id(3), id(4), id(5)]);
+    for (leaf, managed) in [(id(3), true), (id(4), true), (id(5), false)] {
+        let mut leaf = node(leaf, Some(split), StoreKind::Leaf);
+        leaf.managed = managed;
+        tree.nodes.insert(leaf.id, leaf);
+    }
+    let r = Readable::own(Arc::new(tree));
+    let mut found = readable_leaves(&r, &[id(4), split, own]).unwrap();
+    assert_eq!(found[0], id(4));
+    found.sort();
+    assert_eq!(
+        found,
+        vec![id(3), id(4), own],
+        "each leaf once; the one a caller added below is not part of the old leaf"
+    );
 }
 
 fn pack(key: &str, version: i32, root_id: Uuid) -> PlatformPack {

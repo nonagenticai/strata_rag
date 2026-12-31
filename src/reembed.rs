@@ -12,7 +12,9 @@
 //! refused with `embed_model_mismatch` while the stores still carry the old model. A tree
 //! re-embedded in its own model does take writes: the final transaction compares each document with
 //! what its vectors were made from, and one that was added, changed or renamed since is embedded by
-//! another pass, at most [`REEMBED_MAX_PASSES`]. A store deleted, or a summary changed, meanwhile
+//! another pass, at most [`REEMBED_MAX_PASSES`]. So are the stores: a leaf that was split or merged
+//! meanwhile (`crate::layout`), a store added, deleted or described anew, a summary replaced. A
+//! document that only moved to another leaf keeps its staged vectors. A tree that keeps changing
 //! fails the run with a retryable conflict; the next run of the tree with the same provider goes on
 //! with the vectors that one staged ([`Engine::reembed_tree_with`] can start afresh).
 //!
@@ -81,6 +83,105 @@ impl Runs {
     fn all(self) -> Vec<Uuid> {
         vec![self.chunks, self.titles, self.profiles]
     }
+}
+
+/// The stores of a tree and the texts embedded for them.
+#[derive(Debug, PartialEq)]
+struct Nodes {
+    /// Every store with its depth (root = 0), in id order.
+    members: Vec<(Uuid, i32)>,
+    /// `desc_text` of each member, in the same order.
+    descs: Vec<String>,
+    /// `(id, store_id, text)` of every summary passage.
+    summaries: Vec<(Uuid, Uuid, String)>,
+}
+
+impl Nodes {
+    async fn read(conn: &mut PgConnection, tenant: Tenant, root: Uuid) -> Result<Self> {
+        let mut members = stores::subtree(&mut *conn, tenant, root).await?;
+        members.sort_unstable();
+        let ids: Vec<Uuid> = members.iter().map(|(id, _)| *id).collect();
+        let texts: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT id, name, description FROM stores WHERE id = ANY($1) ORDER BY id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        // two reads: a store deleted in between is not one of the tree
+        members.retain(|(id, _)| texts.iter().any(|(t, _, _)| t == id));
+        let summaries = sqlx::query_as(
+            "SELECT id, store_id, text FROM store_summaries WHERE store_id = ANY($1) ORDER BY id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(Self {
+            members,
+            descs: texts.iter().map(|(_, n, d)| desc_text(n, d)).collect(),
+            summaries,
+        })
+    }
+
+    fn ids(&self) -> Vec<Uuid> {
+        self.members.iter().map(|(id, _)| *id).collect()
+    }
+}
+
+/// The vectors of store texts, kept over the passes so that a pass embeds only new ones.
+#[derive(Default)]
+struct NodeVectors {
+    descs: HashMap<String, Vec<f32>>,
+    summaries: HashMap<String, Vec<f32>>,
+}
+
+impl NodeVectors {
+    async fn embed(&mut self, inf: &InferenceHandle, nodes: &Nodes, batch: usize) -> Result<()> {
+        // desc_vec as create_store embeds it (query lane)
+        let new = unembedded(nodes.descs.iter(), &self.descs);
+        for part in new.chunks(batch) {
+            let vecs = inf.embed_queries(part.to_vec()).await?;
+            keep(&mut self.descs, part, vecs)?;
+        }
+        // Store summary passages are node-level vectors too; they must be re-embedded into the
+        // new model or a multi-level query would compare them in the old vector space.
+        let new = unembedded(nodes.summaries.iter().map(|(_, _, t)| t), &self.summaries);
+        for part in new.chunks(batch) {
+            let vecs = inf.embed(part.to_vec()).await?;
+            keep(&mut self.summaries, part, vecs)?;
+        }
+        Ok(())
+    }
+}
+
+fn unembedded<'a>(
+    texts: impl Iterator<Item = &'a String>,
+    known: &HashMap<String, Vec<f32>>,
+) -> Vec<String> {
+    let new: HashSet<&String> = texts.filter(|t| !known.contains_key(*t)).collect();
+    new.into_iter().cloned().collect()
+}
+
+fn keep(
+    known: &mut HashMap<String, Vec<f32>>,
+    texts: &[String],
+    vecs: Vec<Vec<f32>>,
+) -> Result<()> {
+    if vecs.len() != texts.len() {
+        return Err(StrataError::Model(format!(
+            "{} embeddings for {} store texts",
+            vecs.len(),
+            texts.len()
+        )));
+    }
+    known.extend(texts.iter().cloned().zip(vecs));
+    Ok(())
+}
+
+fn vector_for(known: &HashMap<String, Vec<f32>>, text: &str) -> Result<Vector> {
+    let vec = known
+        .get(text)
+        .ok_or_else(|| StrataError::Model("a store text was not embedded".to_string()))?;
+    Ok(Vector::from(vec.clone()))
 }
 
 /// The documents in `stores` without staged vectors of what they are now.
@@ -175,8 +276,8 @@ pub(crate) fn subtree_depths(rows: &[StoreRow], root: Uuid) -> Vec<(Uuid, i32)> 
     out
 }
 
-/// The tree changed between the embed pass and the transaction (a store or document deleted).
-/// Nothing was written; a fresh run starts from the current rows, so it is retryable.
+/// The tree kept changing, or its root is gone. Nothing was written; a fresh run starts from the
+/// current rows, so it is retryable.
 fn changed_meanwhile(what: String) -> StrataError {
     StrataError::Conflict {
         message: format!("{what} changed during the re-embed; nothing was written, run it again"),
@@ -227,8 +328,6 @@ impl Engine {
         let inf = self.inference_for(tenant, Some(root)).await?;
         let model = inf.embed_model_id()?.to_string();
 
-        let members = subtree_depths(&rows, root);
-        let by_id: HashMap<Uuid, &StoreRow> = rows.iter().map(|r| (r.id, r)).collect();
         let runs = Runs::of(root, &model, inf.embed_source()?);
         if fresh {
             self.drop_staged(runs).await?;
@@ -240,7 +339,7 @@ impl Engine {
             .await?;
         tx.commit().await?;
         let done = self
-            .reembed_staged(tenant, root, batch, runs, &members, &by_id, &model, &inf)
+            .reembed_staged(tenant, root, batch, runs, &model, &inf)
             .await;
         // The transaction rolled back. A run that was only overtaken by writers is to be run again,
         // and then needs its vectors; after any other failure they go (best effort).
@@ -250,11 +349,11 @@ impl Engine {
         {
             tracing::warn!(run = %runs.chunks, error = %e, "reembed: staged vectors not removed");
         }
-        let chunks = done?;
+        let (stores, chunks) = done?;
         self.cache.invalidate(tenant).await;
         Ok(ReembedReport {
             root,
-            stores: members.len(),
+            stores,
             chunks,
             embed_model: model,
         })
@@ -272,84 +371,36 @@ impl Engine {
 
     /// The two phases of `reembed_tree`: embed and stage every document and chunk batch by batch,
     /// then one transaction that locks the tree and switches it to the staged vectors. Returns the
-    /// number of chunks re-embedded.
-    #[allow(clippy::too_many_arguments)]
+    /// number of stores and chunks re-embedded.
     async fn reembed_staged(
         &self,
         tenant: Tenant,
         root: Uuid,
         batch: usize,
         runs: Runs,
-        members: &[(Uuid, i32)],
-        by_id: &HashMap<Uuid, &StoreRow>,
         model: &str,
         inf: &InferenceHandle,
-    ) -> Result<usize> {
-        let member_ids: Vec<Uuid> = members.iter().map(|(id, _)| *id).collect();
-
-        // 1. vectors, before the transaction. desc_vec as create_store embeds it (query lane).
-        let descs: Vec<String> = member_ids
-            .iter()
-            .map(|id| desc_text(&by_id[id].name, &by_id[id].description))
-            .collect();
-        let desc_vecs = inf.embed_queries(descs).await?;
-        if desc_vecs.len() != member_ids.len() {
-            return Err(StrataError::Model(format!(
-                "{} embeddings for {} store descriptions",
-                desc_vecs.len(),
-                member_ids.len()
-            )));
-        }
-        // Store summary passages are node-level vectors too; they must be re-embedded into the
-        // new model or a multi-level query would compare them in the old vector space.
-        let summary_rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
-            "SELECT id, store_id, text FROM store_summaries \
-             WHERE store_id = ANY($1) ORDER BY id",
-        )
-        .bind(member_ids.as_slice())
-        .fetch_all(&self.pool)
-        .await?;
-        let mut summary_vecs: Vec<(Uuid, Uuid, String, Vec<f32>)> =
-            Vec::with_capacity(summary_rows.len());
-        for part in summary_rows.chunks(batch) {
-            let vecs = inf
-                .embed(part.iter().map(|(_, _, text)| text.clone()).collect())
-                .await?;
-            if vecs.len() != part.len() {
-                return Err(StrataError::Model(format!(
-                    "{} embeddings for {} store summaries",
-                    vecs.len(),
-                    part.len()
-                )));
-            }
-            summary_vecs.extend(
-                part.iter()
-                    .zip(vecs)
-                    .map(|((id, store_id, text), v)| (*id, *store_id, text.clone(), v)),
-            );
-        }
-        // 2. the documents and chunks, staged. What changes meanwhile is found under the locks and
-        //    embedded by another pass, with the rest of the staged vectors kept.
+    ) -> Result<(usize, usize)> {
+        let mut vectors = NodeVectors::default();
+        // What changes while a pass embeds is found under the locks and embedded by another pass,
+        // with everything embedded so far kept.
         for pass in 1..=REEMBED_MAX_PASSES {
-            self.stage_pending(tenant, batch, runs, &member_ids, inf)
+            let mut conn = self.pool.acquire().await?;
+            let nodes = Nodes::read(&mut conn, tenant, root).await?;
+            drop(conn);
+            if nodes.members.is_empty() {
+                return Err(changed_meanwhile(format!("store {root}")));
+            }
+            vectors.embed(inf, &nodes, batch).await?;
+            self.stage_pending(tenant, batch, runs, &nodes.ids(), inf)
                 .await?;
             let switched = self
-                .switch_tree(
-                    tenant,
-                    root,
-                    batch,
-                    runs,
-                    members,
-                    by_id,
-                    model,
-                    &desc_vecs,
-                    &summary_vecs,
-                )
+                .switch_tree(tenant, root, batch, runs, &nodes, &vectors, model)
                 .await?;
             if let Some(chunks) = switched {
-                return Ok(chunks);
+                return Ok((nodes.members.len(), chunks));
             }
-            tracing::info!(%tenant, %root, pass, "reembed: documents changed; embedding those");
+            tracing::info!(%tenant, %root, pass, "reembed: the tree changed; embedding what is new");
         }
         Err(changed_meanwhile(format!("the documents under {root}")))
     }
@@ -448,7 +499,7 @@ impl Engine {
     }
 
     /// The final transaction: the tree switches to the staged vectors and `model`. `None`, with
-    /// nothing written, when a document or chunk was added or changed since it was staged.
+    /// nothing written, when a store, document or chunk was added or changed since it was staged.
     /// Otherwise the number of chunks written.
     #[allow(clippy::too_many_arguments)]
     async fn switch_tree(
@@ -457,18 +508,17 @@ impl Engine {
         root: Uuid,
         batch: usize,
         runs: Runs,
-        members: &[(Uuid, i32)],
-        by_id: &HashMap<Uuid, &StoreRow>,
+        nodes: &Nodes,
+        vectors: &NodeVectors,
         model: &str,
-        desc_vecs: &[Vec<f32>],
-        summary_vecs: &[(Uuid, Uuid, String, Vec<f32>)],
     ) -> Result<Option<usize>> {
-        let member_ids: Vec<Uuid> = members.iter().map(|(id, _)| *id).collect();
-        // lock the tree child before parent (every writer's order), then write chunks, desc_vecs and the model, then recompute the rollups bottom-up.
+        let member_ids = nodes.ids();
+        // lock the tree child before parent (every writer's order), then write chunks, desc_vecs
+        // and the model, then recompute the rollups bottom-up.
         let mut tx = self.pool.begin().await?;
-        let depths: Vec<i32> = members.iter().map(|(_, d)| *d).collect();
-        let locked: Vec<(Uuid, String, String)> = sqlx::query_as(
-            "SELECT s.id, s.name, s.description FROM stores s \
+        let depths: Vec<i32> = nodes.members.iter().map(|(_, d)| *d).collect();
+        let locked: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT s.id FROM stores s \
              JOIN unnest($1::uuid[], $2::int4[]) AS t(id, depth) ON t.id = s.id \
              WHERE s.tenant = $3 \
              ORDER BY t.depth DESC, s.id \
@@ -479,15 +529,11 @@ impl Engine {
         .bind(tenant.id())
         .fetch_all(&mut *tx)
         .await?;
-        if locked.len() != member_ids.len() {
-            return Err(changed_meanwhile(format!("the tree under {root}")));
-        }
         crate::db::platform::assert_writable(&mut *tx, root).await?;
-        for (id, name, description) in &locked {
-            let read = by_id[id];
-            if *name != read.name || *description != read.description {
-                return Err(changed_meanwhile(format!("store {id}")));
-            }
+        // Every writer of a store or summary holds the store, and a new child holds its parent.
+        if Nodes::read(&mut tx, tenant, root).await? != *nodes {
+            tx.rollback().await?;
+            return Ok(None);
         }
         // the wait for the locks had the pool's limit
         stop_after(&mut tx, WHOLE_TREE_LIMIT).await?;
@@ -549,48 +595,33 @@ impl Engine {
                 "the staged vectors of the tree under {root}"
             )));
         }
-        for (id, desc_vec) in member_ids.iter().zip(desc_vecs) {
+        for (id, desc) in member_ids.iter().zip(&nodes.descs) {
             sqlx::query(
                 "UPDATE stores SET desc_vec = $2, embed_model = $3, updated_at = now() \
                  WHERE id = $1 AND tenant = $4",
             )
             .bind(id)
-            .bind(Vector::from(desc_vec.clone()))
+            .bind(vector_for(&vectors.descs, desc)?)
             .bind(model)
             .bind(tenant.id())
             .execute(&mut *tx)
             .await?;
         }
-        for (id, store_id, text, vec) in summary_vecs {
-            let changed = sqlx::query(
+        for (id, _, text) in &nodes.summaries {
+            sqlx::query(
                 "UPDATE store_summaries SET embedding = $2, embed_model = $3, updated_at = now() \
-                 WHERE id = $1 AND store_id = $4 AND text = $5",
+                 WHERE id = $1",
             )
             .bind(id)
-            .bind(Vector::from(vec.clone()))
+            .bind(vector_for(&vectors.summaries, text)?)
             .bind(model)
-            .bind(store_id)
-            .bind(text)
             .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if changed != 1 {
-                return Err(changed_meanwhile(format!("the summaries under {root}")));
-            }
-        }
-        // no summary may have been added after the read (it would still carry the old model)
-        let summary_now: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM store_summaries WHERE store_id = ANY($1)")
-                .bind(member_ids.as_slice())
-                .fetch_one(&mut *tx)
-                .await?;
-        if usize::try_from(summary_now).unwrap_or(usize::MAX) != summary_vecs.len() {
-            return Err(changed_meanwhile(format!("the summaries under {root}")));
+            .await?;
         }
         // every vector changed: rebuild the leaves' running sums exactly, then the rollups
         // deepest first (a router aggregates its children's fresh content_vecs)
         stores::rebuild_content_sums(&mut tx, &member_ids).await?;
-        for (id, _, _) in &locked {
+        for id in &locked {
             stores::recompute_node(&mut tx, tenant, *id, self.cfg.profile_alpha).await?;
         }
         sqlx::query("DELETE FROM reembed_staging WHERE run = ANY($1)")
@@ -621,6 +652,8 @@ mod tests {
             token_count: 0,
             chunk_count: 0,
             embed_model: "m".to_string(),
+            managed: false,
+            superseded_by: None,
         }
     }
 

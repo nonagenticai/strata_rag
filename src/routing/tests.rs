@@ -43,6 +43,9 @@ fn add(
             description: format!("{name} description"),
             profile_vec: profile,
             embed_model: "BAAI/bge-m3@1024".to_string(),
+            managed: false,
+            filled_from: Vec::new(),
+            moved_xid: 0,
         },
     );
     match parent {
@@ -403,6 +406,10 @@ fn row(id: Uuid, parent: Option<Uuid>, kind: StoreKind, name: &str) -> RoutingRo
         description: format!("{name} store"),
         profile_vec: axis(&[(0, 1.0)]),
         embed_model: "BAAI/bge-m3@1024".to_string(),
+        managed: false,
+        filled_from: Vec::new(),
+        moved_xid: 0,
+        moves: 0,
     }
 }
 

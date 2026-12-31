@@ -125,10 +125,10 @@ pub async fn run(
             list.hits.iter().map(|h| h.document),
         );
     }
-    let (mut candidates, lost) = candidates::fuse(searches, limits.retrieve)?;
+    let (mut candidates, lost) = candidates::fuse(searches, limits.retrieve, &found.platform)?;
     found.degraded.extend(lost);
     tracer.candidates(candidates.iter().map(|c| c.document));
-    candidates::cut(&mut candidates, limits.score);
+    candidates::cut(&mut candidates, limits.score, &found.platform);
     found.nearest = candidates
         .iter()
         .filter_map(|c| Some((c.document, c.chunk?)))
@@ -405,12 +405,13 @@ impl Found {
     }
 
     /// Reads the documents of [`Self::for_prompt`] into the sources of the answer prompt. An error
-    /// when they cannot be read.
+    /// when they cannot be read. The database stops reading after `within`.
     pub async fn context(
         &self,
         pool: &sqlx::PgPool,
         owners: crate::db::search::Owners,
         limits: Limits,
+        within: Duration,
         tracer: &mut Tracer,
     ) -> Result<Context> {
         let max_chars = match self.intent {
@@ -418,8 +419,8 @@ impl Found {
             Intent::Set => limits.context_chars * SET_CONTEXT,
         };
         let passages = context::best_passages(&self.scored, &self.passages);
-        let context =
-            context::build(pool, owners, &self.for_prompt(), &passages, max_chars).await?;
+        let chosen = self.for_prompt();
+        let context = context::build(pool, owners, &chosen, &passages, max_chars, within).await?;
         let shown = context.documents.iter().map(|d| {
             let placement = match d.shown {
                 Shown::Whole => Placement::Whole,

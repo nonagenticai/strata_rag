@@ -252,6 +252,22 @@ pub enum StoreCommand {
         #[command(flatten)]
         tenant: TenantArg,
     },
+    /// Divide a leaf in two by subject. A leaf you created becomes a router for good, whatever
+    /// STRATA_SPLIT_FULL_LEAVES says: a client that delivers to it and accepts only leaves, as older
+    /// versions of strata_ingest do, can no longer sync.
+    Split {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// uuid or name path
+        store: String,
+    },
+    /// Join small neighbouring leaves below a store, of those strata made itself.
+    Merge {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// uuid or name path
+        store: String,
+    },
     /// Delete a store (uuid or name path).
     Rm {
         #[command(flatten)]
@@ -266,8 +282,8 @@ pub enum StoreCommand {
 #[derive(Debug, Subcommand)]
 pub enum SourceCommand {
     /// Delete a source's documents, except those of `--except-run` (the re-sync step after
-    /// ingesting every document with that run), or all of them with `--all`. A leaf where no
-    /// document carries the run is left untouched and the command fails.
+    /// ingesting every document with that run), or all of them with `--all`. A leaf (or the store
+    /// given) where no document carries the run is left untouched and the command fails.
     #[command(group(clap::ArgGroup::new("keep").required(true).args(["except_run", "all"])))]
     Prune {
         #[command(flatten)]
@@ -279,7 +295,7 @@ pub enum SourceCommand {
         /// Delete every document of the source.
         #[arg(long)]
         all: bool,
-        /// Only this leaf (uuid or name path).
+        /// Only this store and everything below it (uuid or name path).
         #[arg(long)]
         store: Option<String>,
         /// Prune even when no document carries --except-run.

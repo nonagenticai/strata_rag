@@ -55,7 +55,8 @@ pub struct QueryRequest {
     #[serde(default)]
     pub root_ids: Option<Vec<Uuid>>,
     /// Search exactly these leaves: no routing (`route_mode`, `beam` and `min_score` do not apply).
-    /// Each must be a leaf the caller may read (`readable_leaves`).
+    /// Each must be a leaf the caller may read, or one that was split since, which stands for its
+    /// present leaves (`readable_leaves`).
     #[serde(default)]
     pub leaf_ids: Option<Vec<Uuid>>,
     /// Query expansion (HyDE passage + rewrites, one chat-provider call) for the dense search; see
@@ -290,7 +291,8 @@ pub struct QueryResponse {
     /// Present only when the request asked for `expand`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expansion: Option<ExpansionInfo>,
-    /// The funnel's stages that did less than they were asked to. Absent when all did their work.
+    /// The stages that did less than they were asked to. Absent when all did their work. Without the
+    /// funnel only a search that documents moved under says so here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<Degraded>,
     /// Present only when the request asked for `trace` and the funnel answered.

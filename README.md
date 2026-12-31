@@ -483,7 +483,9 @@ a hung request).
 pooled connection; the migration connection runs without it, so a rewrite migration is not cut
 short.
 
-Every error is `{"error":{"code","message"}}`. A 4xx message is specific; a **5xx body is always
+Every error is `{"error":{"code","message"}}`. A 409 with code `conflict` also has
+`error.retryable`: `true` when another writer was in the way and the same request may succeed when
+it is sent again, `false` when it never will. A 4xx message is specific; a **5xx body is always
 generic** — `internal server error`, `upstream service unavailable; retry` (502) or `service
 temporarily unavailable; retry` (503) — while the full error goes to the log, so a provider name or
 upstream text never reaches a client. Unknown JSON fields on a store body are `422 invalid_input`
@@ -691,7 +693,8 @@ Each document can carry its caller-side provenance. Send these fields in the JSO
 rather than silently ignored, so a misspelt `source_id` cannot quietly bypass dedup.
 
 The three source fields come back in the ingest response, in each item of
-`GET /api/stores/{id}/documents` (filter with `?source_id=`, which works with `cursor`), and in
+`GET /api/stores/{id}/documents` (filter with `?source_id=`, which works with `cursor` and covers the
+stores a delivery to `{id}` would; without the filter, `{id}` and everything below it), and in
 each `results[]` hit of `/api/query` and `/api/ask`. `topic_keys` and `supersedes` come back in
 the ingest response and in each item of `GET /api/stores/{id}/documents`, always as arrays (`[]`
 when unset).
@@ -753,6 +756,41 @@ to the new source. Callers should compare the `source_id` they get back with the
 mismatch means another source owns the content, and pruning that owning source deletes the
 document.
 
+**Delivering to a tree:** `{id}` may be any store, so a connector needs only the root's id. An item
+that is already in a leaf below it is updated there; a new document goes to the leaf nearest to it.
+A leaf without room (`STRATA_LEAF_MAX_TOKENS`) answers `409 leaf_full`. With
+`STRATA_SPLIT_FULL_LEAVES=true` (default `false`) it is split in two by subject first, by moving
+documents with their ids, chunks and vectors: nothing is embedded again. A leaf you created becomes
+the router above the two parts, so its id keeps meaning what it held; switch this on only when every
+client accepts a router as the store it delivers to. `leaf_full` is then left for a text larger than
+a whole leaf. After a rebuild, deliveries to ids of the old tree go to the new one. A leaf with an
+embedding provider of its own takes deliveries only under its own id.
+`POST /api/stores/{id}/split` and `POST /api/stores/{id}/merge` (`strata store split`,
+`strata store merge`) split a leaf, or join small leaves that strata made, on request. The
+descriptions of the stores strata made are renewed in the background from their documents' titles.
+
+**Before you split on request:** the route and the command work whatever `STRATA_SPLIT_FULL_LEAVES`
+says. A leaf you created becomes a router and never a leaf again, so a client that delivers to it and
+accepts only stores of kind `leaf`, as older versions of strata_ingest do, can no longer sync. Update
+such clients first.
+
+A leaf a caller made becomes a router when it is split: `DELETE /api/stores/{id}` then needs
+`recursive=true` (else `409 has_children`), and in `leaf_ids` its id stands for its present leaves.
+Such a split is one transaction, in which the tenant's other writes wait: measured 9 s for a full
+default leaf of 2,000 documents (3,000 chunks of 1024 dimensions, indexes over 21,000 chunks), and
+longer in larger indexes. A split of a leaf that strata made commits about every 2 s, so writes go
+on in between. A write that waits longer than `STRATA_DB_STATEMENT_TIMEOUT_MS` gets a `409 conflict`
+with `retryable: true`.
+
+A search that documents moved under runs once more when there is time for it; otherwise, or when they
+move again, its answer has an entry in `degraded` that says some may be missing. This costs a search
+one read by primary key.
+
+During a rolling deploy across migrations 0061 and 0062, a server of the version before can leave a
+store's totals wrong when it deletes while a new one splits (the next split or merge of that leaf
+counts them again), and a tree it rebuilds is not marked as strata's own: old ids do not lead to it,
+and its leaves are neither split into neighbours nor merged. Rebuild and split after the deploy.
+
 Re-sync recipe for a source `S`:
 
 1. Pick a new run id `R`, then ingest every current document of `S` with `source_id=S`,
@@ -761,19 +799,26 @@ Re-sync recipe for a source `S`:
    `R` (documents that were removed or changed at the source). The answer is
    `200 {"deleted":n,"kept":m,"stores":[leaf ids],"refused_stores":[]}`.
 
-The old documents stay searchable throughout. The prune runs one locked transaction per leaf,
-and each leaf has its own empty-sync guard. If a leaf holds documents of `S` but none of them
-carries `R`, that leaf is left untouched and listed in `refused_stores`, because its sync most
-likely failed. When any leaf is refused, the answer is `409 empty_sync_run`. Its body still
-carries `deleted`, `kept`, `stores` and `refused_stores` next to `error`, because other leaves
-may have been pruned. `allow_empty=true` turns the guard off. `store_id=<leaf uuid>` limits the
-prune to one leaf. To delete every document of a source, send `all=true` instead of `except_run`.
+The old documents stay searchable throughout. The prune runs one locked transaction per scope,
+each with its own empty-sync guard. A scope is a leaf you created, or everything strata made below
+one of your stores. If a scope holds documents of `S` but none of them carries `R`, it is left
+untouched and listed in `refused_stores`, because its sync most likely failed. When any scope is
+refused, the answer is `409 empty_sync_run`. Its body still carries `deleted`, `kept`, `stores` and
+`refused_stores` next to `error`, because others may have been pruned. `allow_empty=true` turns the
+guard off. `store_id=<uuid>` limits the prune to that store and everything below it, as one scope:
+name the store you deliver to. Unlike a delivery, a prune never goes to another store than the one
+named: for a store of a tree that a rebuild replaced the answer is a 409 `conflict` that names the
+new tree. `item_key=<key>` instead removes one item, and with `store_id` it looks wherever a delivery
+of that item to the same store would. For a store of a replaced tree that is the new tree, and the
+copy in the replaced tree is removed too. Without `store_id` it removes the item from every store of
+the tenant, all replaced trees included. To delete every document of a source, send `all=true`
+instead of `except_run`.
 Exactly one of the two is required, otherwise the answer is 422. An unknown source answers
 `{"deleted":0,...}`.
 
 CLI equivalents:
-`strata ingest <leaf> <path> --source-id S --source-run R --metadata '{"url":"..."}'`
-and `strata source prune S (--except-run R | --all) [--store <leaf>] [--allow-empty]`.
+`strata ingest <store> <path> --source-id S --source-run R --metadata '{"url":"..."}'`
+and `strata source prune S (--except-run R | --all) [--store <store>] [--allow-empty]`.
 
 ### Platform knowledge
 

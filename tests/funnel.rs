@@ -1050,6 +1050,7 @@ async fn a_database_that_hangs_ends_in_an_error_and_not_in_a_timeout() {
         let mut engine = engine.with_chat(w.script.clone());
         engine.lexical = w.engine.lexical.clone();
         let mut held = w.db.pool.begin().await.expect("transaction");
+        let pid = common::backend_pid(&mut held).await;
         let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
         sqlx::query(sqlx::AssertSqlSafe(lock))
             .execute(&mut *held)
@@ -1061,6 +1062,7 @@ async fn a_database_that_hangs_ends_in_an_error_and_not_in_a_timeout() {
         assert!(started.elapsed() < Duration::from_secs(6), "{table}");
         assert_eq!(err.status(), 502, "{table}: {err}");
         assert!(err.to_string().contains(what), "{table}: {err}");
+        common::wait_until_none_blocked_by(&w.db.pool, pid).await;
         held.rollback().await.expect("rollback");
     }
 }

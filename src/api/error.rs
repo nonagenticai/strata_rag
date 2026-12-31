@@ -1,4 +1,5 @@
-//! `StrataError` → HTTP response. Body: `{"error":{"code","message"}}`.
+//! `StrataError` → HTTP response. Body: `{"error":{"code","message"}}`; a `conflict` also carries
+//! `retryable`.
 //! 500s log the full error and return a generic message (no internals leak to clients).
 
 use axum::Json;
@@ -38,6 +39,10 @@ impl IntoResponse for StrataError {
             self.to_string()
         };
         let mut body = json!({ "error": { "code": code, "message": message } });
+        // the one code that stands for both a lost race and a request that can never succeed
+        if matches!(self, StrataError::Conflict { .. }) {
+            body["error"]["retryable"] = self.is_retryable().into();
+        }
         if let (Some(serde_json::Value::Object(fields)), Some(b)) = (report, body.as_object_mut()) {
             b.extend(fields);
         }
@@ -74,7 +79,8 @@ mod tests {
 
     fn assert_shape(v: &Value, code: &str) {
         let err = v["error"].as_object().expect("error object");
-        assert_eq!(err.len(), 2, "exactly code + message: {v}");
+        let keys = if code == "conflict" { 3 } else { 2 };
+        assert_eq!(err.len(), keys, "exactly code + message (+ retryable): {v}");
         assert_eq!(err["code"], code);
         assert!(err["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
@@ -125,6 +131,20 @@ mod tests {
         let (s, v) = parts(e).await;
         assert_eq!(s, StatusCode::CONFLICT);
         assert_shape(&v, "leaf_full");
+    }
+
+    #[tokio::test]
+    async fn a_conflict_says_whether_a_retry_can_help() {
+        for retryable in [true, false] {
+            let (s, v) = parts(StrataError::Conflict {
+                message: "x".into(),
+                retryable,
+            })
+            .await;
+            assert_eq!(s, StatusCode::CONFLICT);
+            assert_shape(&v, "conflict");
+            assert_eq!(v["error"]["retryable"], retryable);
+        }
     }
 
     #[tokio::test]

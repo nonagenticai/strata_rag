@@ -188,14 +188,15 @@ async fn documents_page_through_with_an_opaque_cursor() {
     assert_eq!(all["items"].as_array().unwrap().len(), 3);
     assert_eq!(all["next"], Value::Null);
 
-    // a router holds no documents of its own: empty page
+    // a router lists everything below it
     let (s, r) = send(
         &app,
         req("GET", &format!("/api/stores/{root}/documents"), None, None),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(r, json!({"items": [], "next": null}));
+    assert_eq!(r["items"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["next"], Value::Null);
 
     // a cursor from another store positions the page but never leaks that store's rows
     let (_, st) = send(

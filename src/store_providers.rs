@@ -161,7 +161,7 @@ impl Engine {
                     "store {} was changed concurrently; retry the request",
                     read.id
                 ),
-                retryable: false,
+                retryable: true,
             });
         }
         for cap in STORE_CAPABILITIES {

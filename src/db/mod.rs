@@ -6,7 +6,7 @@ use std::time::Duration;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 
-use crate::error::Result;
+use crate::error::{Result, StrataError};
 
 pub mod documents;
 pub mod eval;
@@ -88,8 +88,29 @@ async fn migrate(url: &str) -> Result<()> {
     sqlx::query("SET statement_timeout = 0")
         .execute(&mut conn)
         .await?;
-    sqlx::migrate!("./migrations").run(&mut conn).await?;
-    Ok(())
+    // A migration that alters a table in use sets a `lock_timeout`: waiting for its lock, it would
+    // hold up every later reader of the table. It rolled back, so it is simply run again.
+    let mut tries = 1;
+    loop {
+        match sqlx::migrate!("./migrations").run(&mut conn).await {
+            Err(e) if tries < MIGRATE_TRIES && lock_timed_out(&e) => {
+                tracing::warn!(error = %e, tries, "a migration did not get its lock; trying again");
+                tries += 1;
+                tokio::time::sleep(MIGRATE_PAUSE).await;
+            }
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// How often, and how far apart, a migration that did not get its lock is tried: about a minute and
+/// a half in all, after which the process exits and is started again.
+const MIGRATE_TRIES: usize = 20;
+const MIGRATE_PAUSE: Duration = Duration::from_secs(2);
+
+fn lock_timed_out(e: &sqlx::migrate::MigrateError) -> bool {
+    matches!(e, sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(db), _)
+        if db.code().as_deref() == Some("55P03"))
 }
 
 /// A transaction for reads that the database itself stops after `within`. Giving up on a future does
@@ -110,6 +131,12 @@ pub async fn stop_after(conn: &mut PgConnection, within: Duration) -> Result<()>
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// Whether the database stopped the statement of [`stop_after`] at its limit. The caller's own clock
+/// runs out at the same moment, and either may be first.
+pub(crate) fn stopped(err: &StrataError) -> bool {
+    matches!(err, StrataError::Db(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014"))
 }
 
 /// `within` as Postgres reads it. Never 0, which would switch the timeout off.
@@ -139,7 +166,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::error::StrataError;
 
     fn conflict(retryable: bool) -> StrataError {
         StrataError::Conflict {

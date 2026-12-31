@@ -20,7 +20,8 @@ use uuid::Uuid;
 use super::context::{DocumentText, best_passages, one_line};
 use super::{Degraded, Intent, Passage, Scored, Stage};
 use crate::clients::chat::ChatMessage;
-use crate::db::search::{ChunkText, Owners, fetch_document_chunks};
+use crate::db::search::{ChunkText, Owners, fetch_document_chunks_within};
+use crate::db::stopped;
 use crate::error::StrataError;
 use crate::inference::InferenceHandle;
 
@@ -122,9 +123,10 @@ pub async fn judge(
     let started = std::time::Instant::now();
     let ranked: Vec<Uuid> = scored.iter().map(|s| s.document).collect();
     let head = &ranked[..limit.min(ranked.len())];
-    let read = tokio::time::timeout(within, fetch_document_chunks(pool, owners, head)).await;
-    let read = match read {
+    let read = fetch_document_chunks_within(pool, owners, head, within);
+    let read = match tokio::time::timeout(within, read).await {
         Ok(Ok(chunks)) => Ok(chunks),
+        Ok(Err(err)) if stopped(&err) => Err("the documents could not be read in time"),
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "reading the documents to judge failed");
             Err("the documents could not be read")
