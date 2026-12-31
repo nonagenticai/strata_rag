@@ -83,8 +83,7 @@ async fn corpus(engine: &Engine) -> (Uuid, Vec<(String, Uuid)>) {
             .await
             .expect("ingest");
         let row = match outcome {
-            strata_rag::ingest::IngestOutcome::Created(row)
-            | strata_rag::ingest::IngestOutcome::Existing(row) => row,
+            outcome => outcome.document().clone(),
         };
         ids.push((label.to_string(), row.id));
     }
@@ -228,8 +227,7 @@ async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, text: &str) -> Uuid
         .await
         .expect("ingest");
     match outcome {
-        strata_rag::ingest::IngestOutcome::Created(row)
-        | strata_rag::ingest::IngestOutcome::Existing(row) => row.id,
+        outcome => outcome.document().id,
     }
 }
 

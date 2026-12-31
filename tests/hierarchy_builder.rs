@@ -51,7 +51,7 @@ async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, title: &str, text: 
         .await
         .expect("ingest")
     {
-        IngestOutcome::Created(doc) | IngestOutcome::Existing(doc) => doc.id,
+        outcome => outcome.document().id,
     }
 }
 
@@ -562,7 +562,7 @@ async fn tenant_and_platform_boundaries_are_enforced() {
         .await
         .unwrap();
     let other_doc_id = match other_doc {
-        IngestOutcome::Created(d) | IngestOutcome::Existing(d) => d.id,
+        outcome => outcome.document().id,
     };
 
     let started = engine

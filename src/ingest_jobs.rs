@@ -437,9 +437,7 @@ impl Engine {
             .await;
         let (chunks, failed) = match outcome {
             Ok(Ok(ingested)) => {
-                let doc = match &ingested {
-                    IngestOutcome::Created(d) | IngestOutcome::Existing(d) => d,
-                };
+                let doc = ingested.document();
                 tracing::info!(%tenant, %job, chunks = doc.chunk_count, "async ingest done");
                 (doc.chunk_count, None)
             }

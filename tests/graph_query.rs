@@ -71,6 +71,7 @@ async fn ingest_with_source_id(
                 tag: SourceTag {
                     source_id: Some(source_id.to_string()),
                     source_run: None,
+                    item_key: None,
                     metadata: None,
                 },
             },
@@ -78,7 +79,7 @@ async fn ingest_with_source_id(
         .await
         .expect("ingest");
     match outcome {
-        IngestOutcome::Created(doc) | IngestOutcome::Existing(doc) => doc.id,
+        outcome => outcome.document().id,
     }
 }
 

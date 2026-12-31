@@ -98,6 +98,7 @@ fn tag(id: Option<&str>, run: Option<&str>, metadata: Option<Value>) -> SourceTa
     SourceTag {
         source_id: id.map(str::to_string),
         source_run: run.map(str::to_string),
+        item_key: None,
         metadata,
     }
 }
@@ -484,6 +485,7 @@ fn prune(
         except_run: except.map(str::to_string),
         // no run to keep = an explicit whole-source wipe
         all: except.is_none(),
+        item_key: None,
         store_id: store,
         allow_empty,
     }

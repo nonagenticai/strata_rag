@@ -1468,8 +1468,8 @@ impl Engine {
         loop {
             let doc_rows = sqlx::query(
                 "SELECT jd.leaf_key, d.id, d.source, d.title, d.content_hash, d.token_count, \
-                        d.source_id, d.source_run, d.metadata, d.topic_keys, d.supersedes, \
-                        d.title_embedding \
+                        d.source_id, d.source_run, d.item_key, d.metadata, d.topic_keys, \
+                        d.supersedes, d.title_embedding \
                  FROM hierarchy_job_docs jd JOIN documents d ON d.id = jd.document_id \
                  WHERE jd.job_id = $1 \
                    AND (jd.leaf_key > $2 OR (jd.leaf_key = $2 AND jd.document_id > $3)) \
@@ -1495,7 +1495,10 @@ impl Engine {
                     ))
                 })?;
                 let content_hash: Vec<u8> = row.try_get("content_hash")?;
-                if !copied_hashes.insert((target_leaf, content_hash.clone())) {
+                let item_key: Option<String> = row.try_get("item_key")?;
+                // an item is itself even when another carries the same text
+                if item_key.is_none() && !copied_hashes.insert((target_leaf, content_hash.clone()))
+                {
                     continue;
                 }
                 let source: String = row.try_get("source")?;
@@ -1519,6 +1522,7 @@ impl Engine {
                     &SourceFields {
                         source_id,
                         source_run,
+                        item_key,
                         metadata: Some(metadata),
                         topic_keys: Some(topic_keys),
                         supersedes: Some(supersedes),

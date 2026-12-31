@@ -256,7 +256,7 @@ async fn ingest_timed(
                 chunks += d.chunk_count;
             }
             // a dedup hit embeds nothing; counting it would inflate chunks/s
-            IngestOutcome::Existing(_) => {}
+            IngestOutcome::Existing(_) | IngestOutcome::Replaced(_) => {}
         }
     }
     let seconds = started.elapsed().as_secs_f64();

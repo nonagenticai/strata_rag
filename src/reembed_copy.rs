@@ -137,6 +137,7 @@ struct SourceDoc {
     token_count: i32,
     source_id: Option<String>,
     source_run: Option<String>,
+    item_key: Option<String>,
     metadata: Map<String, Value>,
     topic_keys: Vec<String>,
     supersedes: Vec<String>,
@@ -864,11 +865,12 @@ impl Engine {
             Json<Map<String, Value>>,
             Vec<String>,
             Vec<String>,
+            Option<String>,
         );
         let member_ids: Vec<Uuid> = members.iter().map(|(id, _)| *id).collect();
         let docs: Vec<DocTuple> = sqlx::query_as(
             "SELECT id, store_id, source, title, content_hash, token_count, source_id, \
-                    source_run, metadata, topic_keys, supersedes \
+                    source_run, metadata, topic_keys, supersedes, item_key \
              FROM documents WHERE store_id = ANY($1) ORDER BY store_id, created_at, id",
         )
         .bind(member_ids.as_slice())
@@ -888,6 +890,7 @@ impl Engine {
                 metadata: (d.8).0,
                 topic_keys: d.9,
                 supersedes: d.10,
+                item_key: d.11,
             })
             .collect();
         if docs.iter().any(|d| !state.docs.contains_key(&d.id)) {
@@ -963,6 +966,7 @@ impl Engine {
                 &SourceFields {
                     source_id: d.source_id.clone(),
                     source_run: d.source_run.clone(),
+                    item_key: d.item_key.clone(),
                     metadata: Some(d.metadata.clone()),
                     topic_keys: Some(d.topic_keys.clone()),
                     supersedes: Some(d.supersedes.clone()),

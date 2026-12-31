@@ -133,10 +133,10 @@ async fn ingest_one(engine: &Engine, leaf: Uuid, label: String, text: String) ->
         .expect("ingest");
     let row = match outcome {
         strata_rag::ingest::IngestOutcome::Created(row) => row,
-        strata_rag::ingest::IngestOutcome::Existing(row) => panic!(
+        other => panic!(
             "document {label:?} deduped onto an existing document {} (text {text:?}); the corpus \
              needs one distinct document per label",
-            row.id
+            other.document().id
         ),
     };
     (label, row.id)

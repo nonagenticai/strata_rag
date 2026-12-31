@@ -60,7 +60,7 @@ async fn tree() -> (Engine, TestDb, Uuid) {
 
 fn doc_id(out: IngestOutcome) -> Uuid {
     match out {
-        IngestOutcome::Created(d) | IngestOutcome::Existing(d) => d.id,
+        outcome => outcome.document().id,
     }
 }
 

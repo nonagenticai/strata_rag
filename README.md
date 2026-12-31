@@ -659,6 +659,7 @@ Each document can carry its caller-side provenance. Send these fields in the JSO
 |---|---|
 | `source_id` | the source the document came from (for example a care-bus source). Trimmed, 1–200 chars |
 | `source_run` | the sync run that delivered it. Same limits; only allowed together with `source_id` (422 otherwise) |
+| `item_key` | the item's stable name at the source (a page URL, a record's primary key), 1–2000 chars; needs `source_id`. See "Item keys". Not accepted by the batch route |
 | `metadata` | the source's mapped fields. Must be a JSON object (422 otherwise), at most 64 KiB as JSON (413). Absent means `{}` |
 | `topic_keys` | JSON only. Topic keys the document covers (platform documents), at most 32 keys of 128 chars; stored sorted, deduplicated |
 | `supersedes` | JSON only. Topic keys the document overrides (tenant documents shadowing platform ones); same limits |
@@ -679,7 +680,15 @@ is re-embedded. The existing document takes the request's `source` label. It als
 field the request leaves out keeps its stored value, so a re-delivery never erases a run. The
 answer is `200 {"status":"existing",...}`.
 
-**Cross-source dedupe:** a store keeps one copy of any given content. If the text is already
+**Item keys:** with an `item_key`, a document is that item of the source, whatever its text says. A
+known key with new text replaces the document in place (`200 {"status":"replaced",...}`, same id);
+only chunks whose text changed are embedded. With unchanged text the answer is `existing`. Two items
+with the same text are two documents. The first keyed delivery of a text the source already stored
+without a key names that document. When the origin deletes one item,
+`DELETE /api/sources/{source_id}/documents?item_key=<key>` removes only that one, so a change feed
+needs no full re-sync.
+
+**Cross-source dedupe (documents without an item key):** a store keeps one copy of any given content. If the text is already
 stored there under a **different** source (or under no source), the answer is that existing
 document, unchanged, with **its own** `source_id`, `source_run` and `metadata`. It is not re-tagged
 to the new source. Callers should compare the `source_id` they get back with the one they sent. A

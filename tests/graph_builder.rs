@@ -25,7 +25,7 @@ async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, title: &str, text: 
         .await
         .expect("ingest")
     {
-        IngestOutcome::Created(doc) | IngestOutcome::Existing(doc) => doc.id,
+        outcome => outcome.document().id,
     }
 }
 

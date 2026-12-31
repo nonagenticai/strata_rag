@@ -61,7 +61,7 @@ async fn ingest(engine: &Engine, tenant: Tenant, store: Uuid, source: &str, text
         .await
         .expect("ingest")
     {
-        IngestOutcome::Created(d) | IngestOutcome::Existing(d) => d.id,
+        outcome => outcome.document().id,
     }
 }
 
