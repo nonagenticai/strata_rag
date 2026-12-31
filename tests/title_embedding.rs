@@ -59,9 +59,7 @@ async fn tree() -> (Engine, TestDb, Uuid) {
 }
 
 fn doc_id(out: IngestOutcome) -> Uuid {
-    match out {
-        outcome => outcome.document().id,
-    }
+    out.document().id
 }
 
 fn assert_close(got: &[f32], want: &[f32]) {

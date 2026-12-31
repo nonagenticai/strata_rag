@@ -561,9 +561,7 @@ async fn tenant_and_platform_boundaries_are_enforced() {
         )
         .await
         .unwrap();
-    let other_doc_id = match other_doc {
-        outcome => outcome.document().id,
-    };
+    let other_doc_id = other_doc.document().id;
 
     let started = engine
         .start_hierarchy(

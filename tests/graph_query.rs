@@ -78,9 +78,7 @@ async fn ingest_with_source_id(
         )
         .await
         .expect("ingest");
-    match outcome {
-        outcome => outcome.document().id,
-    }
+    outcome.document().id
 }
 
 async fn link_entity(pool: &PgPool, entity_tenant: Uuid, entity: Uuid, docs: &[Uuid]) {
