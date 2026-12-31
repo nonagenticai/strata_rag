@@ -1,11 +1,15 @@
 //! Knowledge-graph layer: deterministic entity extraction from documents, entity statistics, and
 //! a resumable background build that clusters a tenant's entity co-occurrence graph.
 //!
-//! The job runs in two phases: `extract` walks the subtree's documents in `documents.id` order,
-//! checkpoints `last_document_id` after every batch, and upserts entities and document links;
-//! `analyze` recomputes `doc_freq`/`idf`, builds the co-occurrence graph over the tenant's hub
-//! entities, runs Leiden for communities and a weighted PageRank, and writes the analytics back in
-//! batched updates. A running job whose heartbeat goes stale reads `interrupted` and can be
+//! A document's links and relations are always those of its current text. A change to the document
+//! removes them in its own transaction (migration 0063), and extracting it replaces them.
+//!
+//! The job runs in two phases: `extract` walks the subtree's documents that are new or changed
+//! since their last extraction in `documents.id` order, checkpoints `last_document_id` after every
+//! batch, and replaces their entity links and relations; `analyze` removes the entities no document
+//! mentions any more, recomputes `doc_freq`/`idf`, builds the co-occurrence graph over the tenant's
+//! hub entities, runs Leiden for communities and a weighted PageRank, and writes the analytics back
+//! in batched updates. A running job whose heartbeat goes stale reads `interrupted` and can be
 //! resumed from its persisted phase/checkpoint.
 
 use std::collections::HashMap;
@@ -33,6 +37,9 @@ const INTERNAL_MESSAGE: &str = "internal server error";
 /// The error/state of a job whose worker stopped beating.
 pub const INTERRUPTED: &str = "interrupted: the graph build's process stopped; resume the job";
 
+/// The version of the extraction rules. Raise it when `extract_records` or `extract_relations`
+/// finds something else in the same text: every document is then extracted again.
+pub const EXTRACTOR: i32 = 1;
 /// Documents extracted per phase batch.
 const EXTRACT_BATCH: i64 = 50;
 /// Upper bound on the co-occurrence edge map.
@@ -59,7 +66,10 @@ pub struct GraphJob {
     pub state: String,
     /// `extract`, `analyze` or `done`.
     pub phase: String,
+    /// The documents to extract: those new or changed since their last extraction.
     pub documents_total: i64,
+    /// The documents extracted. It ends below `documents_total` when some changed while the job
+    /// read them; the next job extracts those.
     pub documents_done: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_document_id: Option<Uuid>,
@@ -92,7 +102,8 @@ impl Engine {
     pub async fn start_graph(&self, tenant: Tenant, store_id: Uuid) -> Result<GraphJob> {
         let mut conn = self.pool.acquire().await?;
         stores::get_store(&mut conn, tenant, store_id).await?;
-        let documents_total = graph::subtree_document_count(&mut conn, tenant, store_id).await?;
+        let documents_total =
+            graph::pending_document_count(&mut conn, tenant, store_id, EXTRACTOR).await?;
         drop(conn);
         let permit = self
             .hierarchy_slots
@@ -387,13 +398,15 @@ async fn run_graph_job(pool: &PgPool, tenant: Tenant, job: Uuid) -> Result<()> {
     }
 }
 
-/// Phase 1: walk the subtree's documents in id order from the job's checkpoint, extract entities
-/// and write entities, links and the checkpoint atomically per batch.
+/// Phase 1: walk the subtree's new and changed documents in id order from the job's checkpoint and
+/// replace their links and relations, atomically with the checkpoint per batch. A document that
+/// changes meanwhile gets nothing written and stays pending for the next job.
 async fn extract_documents(pool: &PgPool, tenant: Tenant, job: &GraphJob) -> Result<()> {
     let mut after = job.last_document_id;
     loop {
         let docs =
-            graph::next_document_batch(pool, tenant, job.store_id, after, EXTRACT_BATCH).await?;
+            graph::next_pending_batch(pool, tenant, job.store_id, EXTRACTOR, after, EXTRACT_BATCH)
+                .await?;
         if docs.is_empty() {
             break;
         }
@@ -428,9 +441,13 @@ async fn extract_documents(pool: &PgPool, tenant: Tenant, job: &GraphJob) -> Res
         let Some(last_document_id) = after else {
             break;
         };
-        let processed = i64::try_from(docs.len()).unwrap_or(i64::MAX);
         let mut tx = pool.begin().await?;
-        graph::upsert_document_entities(&mut tx, tenant, &batch).await?;
+        graph::share_entities(&mut tx, tenant).await?;
+        let unchanged = graph::lock_unchanged(&mut tx, &docs).await?;
+        batch.retain(|doc| unchanged.contains(&doc.document_id));
+        doc_relations.retain(|(document_id, _)| unchanged.contains(document_id));
+        let extracted: Vec<Uuid> = batch.iter().map(|doc| doc.document_id).collect();
+        graph::replace_document_entities(&mut tx, tenant, &batch).await?;
         let mut norms: Vec<String> = batch
             .iter()
             .flat_map(|doc| doc.entities.iter().map(|entity| entity.norm.clone()))
@@ -446,23 +463,29 @@ async fn extract_documents(pool: &PgPool, tenant: Tenant, job: &GraphJob) -> Res
                 &entity_ids,
             ));
         }
-        relations::upsert_relations(&mut tx, tenant, &resolved).await?;
-        graph::advance_extraction_checkpoint(&mut tx, job.id, processed, last_document_id).await?;
+        relations::replace_relations(&mut tx, tenant, &extracted, &resolved).await?;
+        graph::mark_extracted(&mut tx, &extracted, EXTRACTOR).await?;
+        let count = i64::try_from(extracted.len()).unwrap_or(i64::MAX);
+        graph::advance_extraction_checkpoint(&mut tx, job.id, count, last_document_id).await?;
         tx.commit().await?;
     }
     Ok(())
 }
 
-/// Phase 2: recompute entity statistics, select the tenant's hub entities, accumulate
-/// co-occurrence edges, run Leiden + weighted PageRank and write the analytics back atomically
-/// with the job's terminal state.
+/// Phase 2: remove the entities no document mentions, recompute entity statistics, select the
+/// tenant's hub entities, accumulate co-occurrence edges, run Leiden + weighted PageRank and write
+/// the analytics back atomically with the job's terminal state.
 async fn analyze_graph(pool: &PgPool, tenant: Tenant, job: Uuid) -> Result<()> {
     let ids = {
-        let mut conn = pool.acquire().await?;
-        let ndocs = graph::tenant_document_count(&mut conn, tenant).await?;
-        graph::recompute_entity_stats(&mut conn, tenant, ndocs).await?;
+        let mut tx = pool.begin().await?;
+        graph::lock_entities(&mut tx, tenant).await?;
+        graph::delete_unmentioned_entities(&mut tx, tenant).await?;
+        let ndocs = graph::tenant_document_count(&mut tx, tenant).await?;
+        graph::recompute_entity_stats(&mut tx, tenant, ndocs).await?;
         let hub_max = (ndocs / 50).max(50);
-        graph::select_graph_entities(&mut conn, tenant, hub_max).await?
+        let ids = graph::select_graph_entities(&mut tx, tenant, hub_max).await?;
+        tx.commit().await?;
+        ids
     };
     let links = if ids.is_empty() {
         Vec::new()
@@ -553,6 +576,7 @@ async fn analyze_graph(pool: &PgPool, tenant: Tenant, job: Uuid) -> Result<()> {
     };
     let edges_total = i64::try_from(edges.len()).unwrap_or(i64::MAX);
     let mut tx = pool.begin().await?;
+    graph::lock_entities(&mut tx, tenant).await?;
     graph::reset_entity_analytics(&mut tx, tenant).await?;
     if n > 0 {
         graph::update_entity_analytics(
