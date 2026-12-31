@@ -45,7 +45,7 @@ async fn deliver(
                     source_id: Some("web-1".to_string()),
                     source_run: run.map(str::to_string),
                     item_key: key.map(str::to_string),
-                    metadata: None,
+                    ..SourceTag::default()
                 },
             },
         )

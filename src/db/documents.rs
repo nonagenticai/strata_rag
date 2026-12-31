@@ -37,6 +37,34 @@ pub struct SourceFields {
     pub supersedes: Option<Vec<String>>,
 }
 
+/// Where a document sits in its own system (migration 0050): the keys that find the other documents
+/// of its thread, its parent item and its container (`crate::db::siblings`). Every field is
+/// optional; validated by the caller (`crate::ingest::validate_origin`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Origin {
+    /// What it is there: `message`, `issue`, `page`, ...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// When it was written there: RFC 3339, or a date (midnight UTC). Stored and returned in UTC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// The channel, project, repository or folder it is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_key: Option<String>,
+    /// The conversation it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_key: Option<String>,
+    /// The `item_key` of the item it hangs under, in the same source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_item_key: Option<String>,
+    /// Its place in the thread or container; it orders before the date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<i64>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DocumentRow {
     pub id: Uuid,
@@ -51,15 +79,41 @@ pub struct DocumentRow {
     pub metadata: Map<String, Value>,
     pub topic_keys: Vec<String>,
     pub supersedes: Vec<String>,
+    pub origin: Option<Origin>,
+}
+
+/// The `Origin` of the document with this id as JSON; NULL without one.
+macro_rules! origin_json {
+    ($id:literal) => {
+        concat!(
+            "(SELECT jsonb_strip_nulls(jsonb_build_object('kind', o.kind, \
+              'origin_at', to_char(o.origin_at AT TIME ZONE 'UTC', \
+                                   'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
+              'author', o.author, 'container_key', o.container_key, 'thread_key', o.thread_key, \
+              'parent_item_key', o.parent_item_key, 'sequence', o.sequence)) \
+              FROM document_origins o WHERE o.document_id = ",
+            $id,
+            ") AS origin"
+        )
+    };
+}
+
+/// The `origin` column of a row; a caller's empty origin reads like none.
+fn origin_column(r: &PgRow) -> Result<Option<Origin>> {
+    let origin: Option<Json<Origin>> = r.try_get("origin")?;
+    Ok(origin.map(|Json(o)| o).filter(|o| *o != Origin::default()))
 }
 
 /// The `DocumentRow` columns of `documents d`, plus its chunk count. A macro so `concat!` keeps
 /// the SQL a `&'static str` literal (sqlx refuses runtime-built SQL).
 macro_rules! document_row_cols {
     () => {
-        "d.id, d.store_id, d.source, d.title, d.token_count, d.source_id, d.source_run, \
-         d.item_key, d.metadata, d.topic_keys, d.supersedes, \
-         (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count"
+        concat!(
+            "d.id, d.store_id, d.source, d.title, d.token_count, d.source_id, d.source_run, \
+             d.item_key, d.metadata, d.topic_keys, d.supersedes, \
+             (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count, ",
+            origin_json!("d.id")
+        )
     };
 }
 
@@ -78,6 +132,7 @@ fn document_row(r: &PgRow) -> Result<DocumentRow> {
         metadata,
         topic_keys: r.try_get("topic_keys")?,
         supersedes: r.try_get("supersedes")?,
+        origin: origin_column(r)?,
     })
 }
 
@@ -153,11 +208,9 @@ pub(crate) async fn find_same(
 /// A re-delivered document of the same source: takes the new `source` label, and the run,
 /// metadata (replaced whole), topic keys and supersedes (each replaced whole) and title when
 /// given; an absent one keeps the stored value (a re-delivery never erases a run). Content and
-/// chunk vectors are untouched. `title_embedding` is the caller's freshly embedded title vector
-/// when it has one; otherwise a changed title or source clears the stored vector (a stale vector
-/// for the old title is worse than none, and the backfill command can fill it again) while an
-/// unchanged label keeps it. `None`: the document is gone (deleted concurrently) or not
-/// `tenant`'s. Callers hold the leaf lock.
+/// chunk vectors are untouched. `vectors` replaces the title and profile vectors; the caller gives
+/// it whenever the title or the label changes, because both vectors are made from them. `None`:
+/// the document is gone (deleted concurrently) or not `tenant`'s. Callers hold the leaf lock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_document_source(
     conn: &mut PgConnection,
@@ -166,14 +219,16 @@ pub(crate) async fn update_document_source(
     source: &str,
     title: Option<&str>,
     origin: &SourceFields,
-    title_embedding: Option<&[f32]>,
+    vectors: Option<&DocumentVectors>,
 ) -> Result<Option<DocumentRow>> {
+    let profile = vectors.and_then(|v| v.profile.as_ref());
     let row = sqlx::query(concat!(
         "UPDATE documents d SET source = $5, source_run = COALESCE($2, d.source_run), \
          metadata = COALESCE($3, d.metadata), title = COALESCE($4, d.title), \
-         title_embedding = COALESCE($9::vector, CASE WHEN \
-           d.title IS DISTINCT FROM COALESCE($4, d.title) OR d.source IS DISTINCT FROM $5 \
-           THEN NULL ELSE d.title_embedding END), \
+         title_embedding = CASE WHEN $11 THEN $9::vector ELSE d.title_embedding END, \
+         profile_text = CASE WHEN $11 THEN $12 ELSE d.profile_text END, \
+         profile_embedding = CASE WHEN $11 THEN $13::vector::halfvec \
+                                  ELSE d.profile_embedding END, \
          topic_keys = COALESCE($7::text[], d.topic_keys), \
          supersedes = COALESCE($8::text[], d.supersedes), \
          item_key = COALESCE($10, d.item_key) \
@@ -188,8 +243,11 @@ pub(crate) async fn update_document_source(
     .bind(tenant.id())
     .bind(origin.topic_keys.as_deref())
     .bind(origin.supersedes.as_deref())
-    .bind(title_embedding.map(|v| Vector::from(v.to_vec())))
+    .bind(vectors.and_then(|v| v.title.clone()).map(Vector::from))
     .bind(origin.item_key.as_deref())
+    .bind(vectors.is_some())
+    .bind(profile.map(|(text, _)| text.as_str()))
+    .bind(profile.map(|(_, v)| Vector::from(v.clone())))
     .fetch_optional(&mut *conn)
     .await?;
     row.as_ref().map(document_row).transpose()
@@ -253,6 +311,75 @@ pub(crate) async fn insert_document(
         )
     })?;
     Ok(id)
+}
+
+/// Gives document `id` the origin its caller sent, replacing any it had. An empty one is stored
+/// too: the caller says there is nothing to know, so the backfill leaves the document alone. It
+/// copies the document's `source_id`, so it runs after a write that changes that.
+pub(crate) async fn write_origin(conn: &mut PgConnection, id: Uuid, origin: &Origin) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO document_origins (document_id, store_id, tenant, source_id, kind, origin_at, \
+           author, container_key, thread_key, parent_item_key, sequence, inferred) \
+         SELECT d.id, d.store_id, s.tenant, d.source_id, $2, $3::text::timestamptz, $4, $5, $6, \
+                $7, $8, false \
+         FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.id = $1 \
+         ON CONFLICT (document_id) DO UPDATE SET source_id = excluded.source_id, \
+           kind = excluded.kind, origin_at = excluded.origin_at, author = excluded.author, \
+           container_key = excluded.container_key, thread_key = excluded.thread_key, \
+           parent_item_key = excluded.parent_item_key, sequence = excluded.sequence, \
+           inferred = false",
+    )
+    .bind(id)
+    .bind(origin.kind.as_deref())
+    .bind(origin.origin_at.as_deref())
+    .bind(origin.author.as_deref())
+    .bind(origin.container_key.as_deref())
+    .bind(origin.thread_key.as_deref())
+    .bind(origin.parent_item_key.as_deref())
+    .bind(origin.sequence)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Removes document `id`'s origin; with `inferred_only`, only one the backfill read from a title or
+/// text that has changed since.
+pub(crate) async fn drop_origin(
+    conn: &mut PgConnection,
+    id: Uuid,
+    inferred_only: bool,
+) -> Result<()> {
+    sqlx::query("DELETE FROM document_origins WHERE document_id = $1 AND (inferred OR NOT $2)")
+        .bind(id)
+        .bind(inferred_only)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn origin_of(conn: &mut PgConnection, id: Uuid) -> Result<Option<Origin>> {
+    let row = sqlx::query(concat!("SELECT ", origin_json!("$1")))
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    origin_column(&row)
+}
+
+/// Gives document `to`, a copy of `from` in another store, the origin of `from`.
+pub async fn copy_origin(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO document_origins (document_id, store_id, tenant, source_id, kind, origin_at, \
+           author, container_key, thread_key, parent_item_key, sequence, inferred) \
+         SELECT d.id, d.store_id, s.tenant, d.source_id, o.kind, o.origin_at, o.author, \
+                o.container_key, o.thread_key, o.parent_item_key, o.sequence, o.inferred \
+         FROM document_origins o JOIN documents d ON d.id = $2 JOIN stores s ON s.id = d.store_id \
+         WHERE o.document_id = $1",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn insert_chunks(
@@ -453,6 +580,7 @@ pub struct DocumentListItem {
     pub topic_keys: Vec<String>,
     /// Topic keys the document overrides; `[]` when unset (same as on `DocumentRow`).
     pub supersedes: Vec<String>,
+    pub origin: Option<Origin>,
     /// RFC 3339, UTC, microsecond precision.
     pub created_at: String,
     #[serde(skip)]
@@ -475,7 +603,7 @@ pub(crate) async fn list_documents(
     source_id: Option<&str>,
 ) -> Result<Vec<DocumentListItem>> {
     let (after_ts, after_id) = after.map_or((None, None), |(t, id)| (Some(t), Some(id)));
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "WITH page AS ( \
            SELECT d.id, d.store_id, d.source, d.title, d.content_hash, d.token_count, d.created_at, \
                   d.source_id, d.source_run, d.item_key, d.metadata, d.topic_keys, d.supersedes \
@@ -485,13 +613,14 @@ pub(crate) async fn list_documents(
              AND ($2::timestamptz IS NULL OR (d.created_at, d.id) < ($2::timestamptz, $3::uuid)) \
            ORDER BY d.created_at DESC, d.id DESC \
            LIMIT $4) \
-         SELECT p.*, COALESCE(c.n, 0) AS chunk_count \
-         FROM page p \
+         SELECT p.*, COALESCE(c.n, 0) AS chunk_count, ",
+        origin_json!("p.id"),
+        " FROM page p \
          LEFT JOIN (SELECT document_id, count(*) AS n FROM chunks \
                     WHERE store_id = $1 AND document_id IN (SELECT id FROM page) \
                     GROUP BY document_id) c ON c.document_id = p.id \
-         ORDER BY p.created_at DESC, p.id DESC",
-    )
+         ORDER BY p.created_at DESC, p.id DESC"
+    ))
     .bind(store_id)
     .bind(after_ts)
     .bind(after_id)
@@ -518,6 +647,7 @@ pub(crate) async fn list_documents(
                 metadata,
                 topic_keys: r.try_get("topic_keys")?,
                 supersedes: r.try_get("supersedes")?,
+                origin: origin_column(r)?,
                 created_at: created.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
                 created_at_ts: created,
             })
@@ -554,6 +684,7 @@ pub struct DocumentDetail {
     pub metadata: Map<String, Value>,
     pub topic_keys: Vec<String>,
     pub supersedes: Vec<String>,
+    pub origin: Option<Origin>,
     /// RFC 3339, UTC, microsecond precision.
     pub created_at: String,
     /// `chunk_count` can exceed the returned passages; `truncated` says whether it does.
@@ -567,13 +698,11 @@ pub(crate) async fn get_document(
     id: Uuid,
     limit: i64,
 ) -> Result<DocumentDetail> {
-    let head = sqlx::query(
-        "SELECT d.id, d.store_id, d.source, d.title, d.token_count, d.created_at, \
-                d.source_id, d.source_run, d.item_key, d.metadata, d.topic_keys, d.supersedes, \
-                (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count \
-         FROM documents d JOIN stores s ON s.id = d.store_id \
-         WHERE d.id = $1 AND s.tenant = $2",
-    )
+    let head = sqlx::query(concat!(
+        "SELECT d.created_at, ",
+        document_row_cols!(),
+        " FROM documents d JOIN stores s ON s.id = d.store_id WHERE d.id = $1 AND s.tenant = $2"
+    ))
     .bind(id)
     .bind(tenant.id())
     .fetch_optional(&mut *conn)
@@ -615,6 +744,7 @@ pub(crate) async fn get_document(
         metadata,
         topic_keys: head.try_get("topic_keys")?,
         supersedes: head.try_get("supersedes")?,
+        origin: origin_column(&head)?,
         created_at: created.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
         truncated: chunk_count > passages.len() as i64,
         passages,

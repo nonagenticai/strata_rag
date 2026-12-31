@@ -275,8 +275,17 @@ impl Engine {
     /// dead process's job fail when no client asks, so its tenant's cap (`STRATA_TENANT_JOBS`),
     /// the one-running-per-store indexes and the streaming job counts cannot stay pinned forever.
     /// Ages are measured on the database clock only, so replicas' clock skew does not matter.
-    /// Answers how many rows it failed.
+    /// Answers how many rows it failed. The sweep over every tenant also trims `document_changes`.
     pub async fn sweep_stale_jobs(&self, only: Option<Tenant>) -> Result<u64> {
+        // The global sweep also bounds the change log: it is the one periodic task every serving
+        // process has, with a BM25 index or without. A failure is no reason to skip the jobs.
+        if only.is_none()
+            && let Err(e) =
+                crate::lexical_index::trim_changes(&self.pool, crate::lexical_index::CHANGES_KEPT)
+                    .await
+        {
+            tracing::warn!(error = %e, "trimming the document change log failed; retrying");
+        }
         let mut conn = self.pool.acquire().await?;
         sweep_stale_jobs_on(&mut conn, only).await
     }

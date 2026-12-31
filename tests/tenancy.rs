@@ -547,8 +547,7 @@ async fn engine_operations_on_another_tenants_ids_are_not_found() {
                 tag: SourceTag {
                     source_id: Some("s1".into()),
                     source_run: Some("r1".into()),
-                    item_key: None,
-                    metadata: None,
+                    ..SourceTag::default()
                 },
             },
         )
@@ -626,9 +625,8 @@ async fn filter_fixture(engine: &Engine, tenant: Tenant) -> Uuid {
                     text: &text,
                     tag: SourceTag {
                         source_id: Some(source.into()),
-                        source_run: None,
-                        item_key: None,
                         metadata: Some(json!({"lang": lang, "n": 1})),
+                        ..SourceTag::default()
                     },
                 },
             )

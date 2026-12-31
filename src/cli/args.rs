@@ -57,6 +57,10 @@ pub enum Command {
         /// Sync run that delivered the document(s); needs --source-id.
         #[arg(long, requires = "source_id")]
         source_run: Option<String>,
+        /// The item's stable name at the source (single file / stdin only); needs --source-id.
+        /// A known key replaces that document in place.
+        #[arg(long, requires = "source_id")]
+        item_key: Option<String>,
         /// Mapped source fields, a JSON object (every file of a directory).
         #[arg(long, value_parser = parse_json)]
         metadata: Option<serde_json::Value>,
@@ -137,8 +141,9 @@ pub enum Command {
         #[arg(long, default_value_t = crate::backfill::DEFAULT_BACKFILL_BATCH)]
         batch_size: usize,
     },
-    /// Backfill `documents.profile_embedding` (title + source + leading content) for existing
-    /// documents; resumable and idempotent. With `--refresh`, recompute existing profile vectors.
+    /// Backfill `documents.profile_embedding` (title + source + leading content) where it is
+    /// missing or was made for an earlier title or source label; resumable and idempotent. With
+    /// `--refresh`, recompute every profile vector.
     BackfillProfiles {
         #[command(flatten)]
         tenant: TenantArg,
@@ -151,6 +156,22 @@ pub enum Command {
         /// Recompute profile vectors for documents that already have one.
         #[arg(long)]
         refresh: bool,
+    },
+    /// Read the origin (kind, date, author, container, thread) of existing documents from their
+    /// stored title, source, metadata and first lines. No embedding; resumable and idempotent. An
+    /// origin a caller gave is never changed.
+    BackfillOrigins {
+        #[command(flatten)]
+        tenant: TenantArg,
+        /// Only this store's subtree: uuid or name path.
+        #[arg(long)]
+        store: Option<String>,
+        /// Documents read and written per batch.
+        #[arg(long, default_value_t = crate::backfill::DEFAULT_BACKFILL_BATCH)]
+        batch_size: usize,
+        /// Write nothing; report what would be found per source type.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Ensure the dense HNSW vector indexes exist (created concurrently when missing) and
     /// optionally drop legacy IVFFlat chunk-embedding indexes so the planner uses HNSW. Run on a
