@@ -1,0 +1,141 @@
+//! The document funnel: find documents with every signal at once, score short passages of the best
+//! ones, let the chat model pick the few that answer, and hand those over whole.
+//!
+//! Rules every stage keeps:
+//! - The document is the unit until the context is assembled; a passage only speaks for one.
+//! - Each stage has one ordering rule, and no signal enters after the cut it should influence.
+//! - Leaves give scope, exact passage search and the unit of update. They never decide what can be
+//!   found: a document found globally is not dropped for the leaf it sits in.
+//! - Equal input gives equal output: every ordering ends in the document id.
+//! - A stage that failed or stopped early says so in [`Degraded`]; it never passes as a full one.
+
+pub mod candidates;
+pub mod context;
+pub mod judge;
+pub mod passages;
+pub mod score;
+pub mod trace;
+
+use uuid::Uuid;
+
+/// How a list found its documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    /// Nearest chunks, rolled up to their documents.
+    Chunk,
+    Title,
+    Profile,
+    /// Whole-document BM25.
+    Lexical,
+    /// Documents of the leaves nearest the question.
+    Leaf,
+}
+
+/// One document in a retrieval list, best first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DocumentHit {
+    pub document: Uuid,
+    /// The chunk that found it, when the signal reads chunks.
+    pub chunk: Option<Uuid>,
+    pub score: f32,
+}
+
+/// The answer of one signal to one form of the question. `variant` 0 is the question itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedList {
+    pub signal: Signal,
+    pub variant: usize,
+    pub hits: Vec<DocumentHit>,
+}
+
+/// A document's place (from 0) in one [`RankedList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SignalRank {
+    pub signal: Signal,
+    pub variant: usize,
+    pub rank: usize,
+}
+
+/// A document in the running, with the evidence that brought it here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub document: Uuid,
+    /// The fused retrieval score the candidates are ordered by.
+    pub retrieval: f32,
+    pub ranks: Vec<SignalRank>,
+    /// The nearest chunk any list named.
+    pub chunk: Option<Uuid>,
+}
+
+/// A short piece of a document for the cross-encoder. `text` starts with the title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passage {
+    pub document: Uuid,
+    pub chunk: Uuid,
+    pub text: String,
+}
+
+/// A candidate after the cross-encoder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scored {
+    pub document: Uuid,
+    /// The document's best passage and that passage's own score. `None` when none was scored.
+    pub best: Option<(Uuid, f32)>,
+    /// Place (from 0) in the candidate order.
+    pub retrieval_rank: usize,
+    /// The score the documents are ordered by.
+    pub fused: f32,
+}
+
+/// Whether one document answers the question or several must be combined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    #[default]
+    Single,
+    Set,
+}
+
+/// The funnel stage a [`Degraded`] speaks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Understand,
+    Candidates,
+    Passages,
+    Score,
+    Judge,
+    Context,
+}
+
+/// A stage that did less than it was asked to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Degraded {
+    pub stage: Stage,
+    pub reason: String,
+}
+
+/// How many documents each cut keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Documents kept from retrieval.
+    pub retrieve: usize,
+    /// Documents the cross-encoder scores.
+    pub score: usize,
+    /// Documents the chat model compares.
+    pub judge: usize,
+    /// Characters of document text in the answer prompt.
+    pub context_chars: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            retrieve: 4_000,
+            score: 600,
+            judge: 40,
+            context_chars: 60_000,
+        }
+    }
+}

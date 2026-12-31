@@ -15,6 +15,7 @@ pub mod engine;
 pub mod error;
 pub mod eval;
 pub mod expand;
+pub mod funnel;
 pub mod grade;
 pub mod graph;
 pub mod hierarchy;
