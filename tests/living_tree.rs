@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use pgvector::Vector;
 use sqlx::PgPool;
+use strata_rag::cli::{self, SourceCommand, TenantArg};
 use strata_rag::db::documents::Origin;
 use strata_rag::db::stores::{self, NewStore, StoreKind, StoreRow};
 use strata_rag::engine::Engine;
@@ -229,6 +230,7 @@ async fn a_router_without_leaves_opens_one() {
 async fn full_leaves_split_as_writes_need_room() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.leaf_max_tokens = 100;
+    engine.cfg.split_full_leaves = true;
     let t = tree(&engine).await;
     let mut before = Snapshot::new();
     for i in 0..100 {
@@ -281,6 +283,7 @@ async fn full_leaves_split_as_writes_need_room() {
 async fn a_text_larger_than_a_leaf_is_refused_and_a_large_one_gets_its_own() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.leaf_max_tokens = 100;
+    engine.cfg.split_full_leaves = true;
     let t = tree(&engine).await;
     let whole = deliver(
         &engine,
@@ -308,6 +311,7 @@ async fn a_text_larger_than_a_leaf_is_refused_and_a_large_one_gets_its_own() {
 async fn putting_a_longer_text_splits_its_leaf() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.leaf_max_tokens = 100;
+    engine.cfg.split_full_leaves = true;
     let t = tree(&engine).await;
     let mut ids = Vec::new();
     for i in 0..5 {
@@ -342,6 +346,7 @@ async fn putting_a_longer_text_splits_its_leaf() {
 async fn writers_at_the_root_do_not_lose_each_others_documents() {
     let (mut engine, _db) = test_engine().await;
     engine.cfg.leaf_max_tokens = 100;
+    engine.cfg.split_full_leaves = true;
     let t = tree(&engine).await;
     let engine = Arc::new(engine);
     let mut writers = tokio::task::JoinSet::new();
@@ -659,5 +664,120 @@ async fn old_ids_lead_to_the_rebuilt_tree() {
         .await
         .unwrap();
     assert_eq!(report.deleted, 3);
+    assert_sound(&engine).await;
+}
+
+/// The item keys of the documents in `stores`, sorted.
+async fn keys_in(engine: &Engine, stores: &[Uuid]) -> Vec<String> {
+    sqlx::query_scalar("SELECT item_key FROM documents WHERE store_id = ANY($1) ORDER BY item_key")
+        .bind(stores)
+        .fetch_all(&engine.pool)
+        .await
+        .unwrap()
+}
+
+fn all_of(store_id: Uuid) -> PruneRequest {
+    PruneRequest {
+        all: true,
+        ..prune(None, None, Some(store_id))
+    }
+}
+
+#[tokio::test]
+async fn a_prune_of_a_store_strata_made_stays_in_it() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    mixed_leaf(&engine, t.sea).await;
+    deliver(
+        &engine,
+        t.music,
+        "m",
+        &text("hall", 50, 8),
+        keyed("m", "r1"),
+    )
+    .await
+    .unwrap();
+    let parts = engine.split_leaf(tn(), t.sea).await.unwrap().leaves;
+    let others = keys_in(&engine, &[parts[1]]).await;
+
+    let report = engine.prune_source(tn(), all_of(parts[0])).await.unwrap();
+    assert_eq!((report.deleted, report.kept), (4, 0));
+    assert_eq!(report.stores, vec![parts[0]]);
+    assert_eq!(keys_in(&engine, &[parts[1]]).await, others);
+
+    // the split leaf's own id covers its parts, and nothing beside it
+    let report = engine.prune_source(tn(), all_of(t.sea)).await.unwrap();
+    assert_eq!((report.deleted, report.stores), (4, vec![parts[1]]));
+    assert_eq!(keys_in(&engine, &[t.music]).await, ["m"]);
+    assert_sound(&engine).await;
+}
+
+/// Without a store, each address is a scope of its own: a run delivered to the root says nothing
+/// about a leaf a caller made below it.
+#[tokio::test]
+async fn an_unscoped_prune_keeps_a_callers_leaves_apart_from_the_root() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "empty").await;
+    let opened = deliver(&engine, root, "a", &text("sea", 1, 8), keyed("a", "r1")).await;
+    let opened = opened.unwrap().document().store_id;
+    let own = store(&engine, Some(root), StoreKind::Leaf, "violin concert hall").await;
+    deliver(&engine, own, "b", &text("hall", 1, 8), keyed("b", "r2"))
+        .await
+        .unwrap();
+    let err = engine
+        .prune_source(tn(), prune(Some("r1"), None, None))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "empty_sync_run");
+    assert_eq!(keys_in(&engine, &[own]).await, ["b"]);
+    assert_eq!(keys_in(&engine, &[opened]).await, ["a"]);
+}
+
+#[tokio::test]
+async fn a_prune_of_a_replaced_store_is_refused_and_names_the_new_tree() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    // two leaves synced by runs of their own
+    for (leaf, subject, run) in [(t.sea, "sea", "ra"), (t.music, "hall", "rb")] {
+        for i in 0..3 {
+            let tag = keyed(&format!("{subject}{i}"), run);
+            deliver(&engine, leaf, "x", &text(subject, i, 20), tag)
+                .await
+                .unwrap();
+        }
+    }
+    let engine = Arc::new(engine);
+    let live = rebuild(&engine, t.root).await;
+    let before = snapshot(&engine.pool).await;
+    for old in [t.root, t.sea] {
+        for request in [
+            all_of(old),
+            prune(Some("ra"), None, Some(old)),
+            prune(None, Some("sea0"), Some(old)),
+        ] {
+            let err = engine.prune_source(tn(), request).await.unwrap_err();
+            assert_eq!((err.code(), err.is_retryable()), ("conflict", false));
+            assert!(err.to_string().contains(&live.to_string()), "{err}");
+        }
+    }
+    let command = |store: Uuid| {
+        cli::Command::Source(SourceCommand::Prune {
+            tenant: TenantArg { tenant: tn() },
+            source_id: "wiki".into(),
+            except_run: None,
+            all: true,
+            store: Some(store.to_string()),
+            allow_empty: false,
+        })
+    };
+    let refused = cli::run_command(Arc::clone(&engine), command(t.sea)).await;
+    assert!(format!("{:?}", refused.unwrap_err()).contains(&live.to_string()));
+    assert_eq!(snapshot(&engine.pool).await, before);
+
+    cli::run_command(Arc::clone(&engine), command(live))
+        .await
+        .unwrap();
+    assert_eq!(keys_in(&engine, &[t.sea, t.music]).await.len(), 6);
+    assert_eq!(snapshot(&engine.pool).await.len(), 6, "only the archive");
     assert_sound(&engine).await;
 }

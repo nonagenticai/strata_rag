@@ -919,7 +919,7 @@ pub struct PruneParams {
 }
 
 /// `DELETE /api/sources/{source_id}/documents?except_run=|all=true&store_id=&allow_empty=`: removes
-/// the source's documents (in one leaf with `store_id`) except those of run `except_run`, or all
+/// the source's documents (with `store_id` in that store and below it) except those of run `except_run`, or all
 /// of them with `all=true` (one of the two is required, else 422); see `Engine::prune_source`.
 /// 200 `{deleted, kept, stores, refused_stores}`, also for an unknown source (all zero). A leaf
 /// where none of the source's documents carries `except_run` is left untouched, and then the
@@ -944,7 +944,7 @@ pub struct PruneParams {
         (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
         (status = 404, description = "store_id names an unknown store or another tenant's", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
-        (status = 409, description = "empty_sync_run: a leaf was left untouched (also carries the four report fields)", body = super::openapi::ApiError),
+        (status = 409, description = "empty_sync_run: a leaf was left untouched (also carries the four report fields); conflict: store_id is in a tree that a rebuild replaced", body = super::openapi::ApiError),
         (status = 422, description = "the request was rejected: missing or conflicting except_run/all, a blank or oversized source id or run, an unparseable query parameter", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)

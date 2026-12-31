@@ -498,6 +498,8 @@ struct Prune<'a> {
     item_key: Option<&'a str>,
     /// Refuse when the source has documents in the store but none of run `except_run`.
     guard_empty: bool,
+    /// The caller named the store: everything below it is meant, also the caller's own leaves.
+    named: bool,
 }
 
 /// Leaves one write may have split before it gives up. Every split is committed, so the caller's
@@ -936,7 +938,10 @@ impl Engine {
                 Err(e) => e,
             };
             if let Some(room) = room {
-                if splits == MAX_SPLITS_PER_WRITE || !self.make_room(tenant, room).await? {
+                if !self.cfg.split_full_leaves
+                    || splits == MAX_SPLITS_PER_WRITE
+                    || !self.make_room(tenant, room).await?
+                {
                     return Err(failed);
                 }
                 splits += 1;
@@ -1410,7 +1415,10 @@ impl Engine {
                 vector: None,
                 model: model.to_string(),
             };
-            if splits == MAX_SPLITS_PER_WRITE || !self.make_room(tenant, room).await? {
+            if !self.cfg.split_full_leaves
+                || splits == MAX_SPLITS_PER_WRITE
+                || !self.make_room(tenant, room).await?
+            {
                 return Err(failed);
             }
             splits += 1;
@@ -1581,20 +1589,45 @@ impl Engine {
         Ok(())
     }
 
-    /// Prunes the store `root` and everything below it, in one transaction: a document that moves
+    /// Prunes one scope in one transaction: the store the caller `named` and everything below it, or
+    /// the leaves that take the deliveries to `root` (`stores::own_leaves`). A document that moves
     /// between two leaves of it is seen exactly once. The empty-sync guard is applied under the
     /// lock, so it sees exactly the documents the prune would delete.
     async fn prune_tx(&self, tenant: Tenant, root: Uuid, prune: Prune<'_>) -> Result<PruneOutcome> {
         let mut tx = self.pool.begin().await?;
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let nothing = PruneOutcome::Deleted(Vec::new());
-        let below = match stores::get_store(&mut tx, tenant, root).await {
-            Ok(store) => stores::delivery_scope(&mut tx, &store).await?,
+        let store = match stores::get_store(&mut tx, tenant, root).await {
+            Ok(store) => store,
             // deleted while we waited, and its documents with it
             Err(StrataError::NotFound(_)) => return Ok(nothing),
             Err(e) => return Err(e),
         };
-        let all = [below.leaves, below.apart].concat();
+        let replaced = stores::addresses_of(&mut tx, &[root])
+            .await?
+            .iter()
+            .any(|(_, superseded)| *superseded);
+        // Deliveries to a replaced tree went elsewhere. Following them would delete in a tree the
+        // caller did not name; pruning here would answer 200 while the live copies stay.
+        if replaced && prune.named {
+            let live = stores::delivery_target(&mut tx, tenant, root).await?.id;
+            return Err(StrataError::Conflict {
+                message: format!(
+                    "a rebuild replaced the tree of store {root} with store {live}; name a store \
+                     of the new tree to prune it"
+                ),
+                retryable: false,
+            });
+        }
+        if replaced && prune.except_run.is_some() {
+            return Ok(nothing); // a rebuild finished since the scopes were chosen
+        }
+        let all = if prune.named {
+            let below = stores::delivery_scope(&mut tx, &store).await?;
+            [below.leaves, below.apart].concat()
+        } else {
+            stores::own_leaves(&mut tx, root).await?
+        };
         let leaves = documents::source_prune_leaves(
             &mut tx,
             tenant,
@@ -1645,13 +1678,14 @@ impl Engine {
     /// Deletes a source's documents except those of run `except_run` (or all of them with `all`;
     /// exactly one is required), then invalidates the routing cache once. Without `store_id`, each
     /// store a delivery can name is pruned in its own transaction: a leaf a caller made, or the
-    /// whole tree strata made below one. With it, that store and everything below it is one scope.
+    /// whole tree strata made below one. With it, exactly that store and everything below it is one
+    /// scope; unlike a delivery, a prune is never led to another store.
     /// The empty-sync guard is per scope and decided under the lock: a scope where the source has
     /// documents but none of run `except_run` is left untouched and listed in `refused_stores`
     /// (the sync that should have delivered them likely failed there). A tree that a rebuild
     /// replaced gets no deliveries, so a run says nothing about it: only `all` and `item_key`
-    /// reach it, and `store_id` leads to the tree that replaced it. Any refused scope makes the
-    /// whole call a 409 `empty_sync_run` that still carries the report, since others may have been
+    /// reach it, and naming a store of it is a 409 that names the new tree. Any refused scope makes
+    /// the whole call a 409 `empty_sync_run` that still carries the report, since others may have been
     /// pruned. `allow_empty` turns the guard off. A source without documents
     /// → all zero.
     /// Only `tenant`'s documents of the source are counted and deleted; `store_id` of another
@@ -1683,7 +1717,7 @@ impl Engine {
         }
         let mut conn = self.pool.acquire().await?;
         let roots: Vec<Uuid> = match req.store_id {
-            Some(id) => vec![stores::delivery_target(&mut conn, tenant, id).await?.id],
+            Some(id) => vec![stores::get_store(&mut conn, tenant, id).await?.id],
             None => {
                 // a candidate list only: each scope is read again under the lock
                 let leaves = documents::source_prune_leaves(
@@ -1710,6 +1744,7 @@ impl Engine {
             except_run: except_run.as_deref(),
             item_key: item_key.as_deref(),
             guard_empty: !req.allow_empty,
+            named: req.store_id.is_some(),
         };
         let mut deleted = 0_u64;
         let mut stores = Vec::new();

@@ -242,9 +242,18 @@ async fn leaf_cap_is_enforced() {
         .await
         .unwrap();
     assert_eq!(row(&engine, t.leaf).await.kind, StoreKind::Leaf);
-    // one token more splits the leaf (tests/living_tree.rs); its id still counts everything
+    // one token more is refused, or splits the leaf when that is switched on
+    // (tests/living_tree.rs); its id still counts everything
+    let more = words("epsilon", 20);
+    let err = engine
+        .ingest(tn(), t.leaf, "more.txt".into(), None, &more)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "leaf_full");
+    assert_eq!(row(&engine, t.leaf).await.kind, StoreKind::Leaf);
+    engine.cfg.split_full_leaves = true;
     engine
-        .ingest(tn(), t.leaf, "more.txt".into(), None, &words("epsilon", 20))
+        .ingest(tn(), t.leaf, "more.txt".into(), None, &more)
         .await
         .unwrap();
     let split = row(&engine, t.leaf).await;

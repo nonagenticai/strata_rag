@@ -755,10 +755,12 @@ document.
 
 **Delivering to a tree:** `{id}` may be any store, so a connector needs only the root's id. An item
 that is already in a leaf below it is updated there; a new document goes to the leaf nearest to it.
-A leaf without room (`STRATA_LEAF_MAX_TOKENS`) is split in two by subject first, by moving
+A leaf without room (`STRATA_LEAF_MAX_TOKENS`) answers `409 leaf_full`. With
+`STRATA_SPLIT_FULL_LEAVES=true` (default `false`) it is split in two by subject first, by moving
 documents with their ids, chunks and vectors: nothing is embedded again. A leaf you created becomes
-the router above the two parts, so its id keeps meaning what it held. `leaf_full` is left for a text
-larger than a whole leaf. After a rebuild the ids of the old tree lead to the new one. A leaf with an
+the router above the two parts, so its id keeps meaning what it held; switch this on only when every
+client accepts a router as the store it delivers to. `leaf_full` is then left for a text larger than
+a whole leaf. After a rebuild, deliveries to ids of the old tree go to the new one. A leaf with an
 embedding provider of its own takes deliveries only under its own id.
 `POST /api/stores/{id}/split` and `POST /api/stores/{id}/merge` (`strata store split`,
 `strata store merge`) split a leaf, or join small leaves that strata made, on request. The
@@ -779,7 +781,9 @@ untouched and listed in `refused_stores`, because its sync most likely failed. W
 refused, the answer is `409 empty_sync_run`. Its body still carries `deleted`, `kept`, `stores` and
 `refused_stores` next to `error`, because others may have been pruned. `allow_empty=true` turns the
 guard off. `store_id=<uuid>` limits the prune to that store and everything below it, as one scope:
-name the store you deliver to. To delete every document of a source, send `all=true` instead of `except_run`.
+name the store you deliver to. Unlike a delivery, a prune never goes to another store than the one
+named: for a store of a tree that a rebuild replaced the answer is a 409 `conflict` that names the
+new tree. To delete every document of a source, send `all=true` instead of `except_run`.
 Exactly one of the two is required, otherwise the answer is 422. An unknown source answers
 `{"deleted":0,...}`.
 

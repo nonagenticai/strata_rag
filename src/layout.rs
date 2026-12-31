@@ -16,8 +16,8 @@
 //! neighbours instead, which moves only the smaller part and keeps the tree flat until its router
 //! has [`MAX_ROUTER_FANOUT`] children. Only those are merged and redescribed.
 //!
-//! **When.** A write that finds its leaf full splits it ([`Engine::make_room`]), or someone asks
-//! for it. No timer does. A new document goes to the *nearest* leaf also when that one is full and
+//! **When.** A write that finds its leaf full splits it ([`Engine::make_room`], only with
+//! `STRATA_SPLIT_FULL_LEAVES`), or someone asks for it. No timer does. A new document goes to the *nearest* leaf also when that one is full and
 //! a farther one has room: filling the neighbours first would scatter a subject over the tree, and
 //! after the split the nearest leaf does have room.
 //!

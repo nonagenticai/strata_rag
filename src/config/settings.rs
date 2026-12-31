@@ -33,6 +33,10 @@ pub struct Config {
     /// `None` (unset or empty) disables it.
     pub metrics_bind: Option<SocketAddr>,
     pub leaf_max_tokens: i64,
+    /// `STRATA_SPLIT_FULL_LEAVES` (default false): a write that finds its leaf full splits it
+    /// (`crate::layout`) instead of failing with `leaf_full`. A caller's leaf becomes a router by
+    /// that, so every client has to accept routers as delivery targets first.
+    pub split_full_leaves: bool,
     pub profile_alpha: f32,
     pub chunk_target: usize,
     pub chunk_overlap: usize,
@@ -511,6 +515,7 @@ impl fmt::Debug for Config {
             .field("bind", &self.bind)
             .field("metrics_bind", &self.metrics_bind)
             .field("leaf_max_tokens", &self.leaf_max_tokens)
+            .field("split_full_leaves", &self.split_full_leaves)
             .field("profile_alpha", &self.profile_alpha)
             .field("chunk_target", &self.chunk_target)
             .field("chunk_overlap", &self.chunk_overlap)
@@ -673,6 +678,7 @@ impl Config {
                 })?),
             },
             leaf_max_tokens: parse(env, "STRATA_LEAF_MAX_TOKENS", "1000000")?,
+            split_full_leaves: parse(env, "STRATA_SPLIT_FULL_LEAVES", "false")?,
             profile_alpha: parse(env, "STRATA_PROFILE_ALPHA", "0.7")?,
             chunk_target: parse(env, "STRATA_CHUNK_TARGET", "384")?,
             chunk_overlap: parse(env, "STRATA_CHUNK_OVERLAP", "48")?,
