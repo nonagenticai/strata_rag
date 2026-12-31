@@ -30,6 +30,7 @@ reimplemented here.
 | `question_sets.py` | draws `data/sets/*.json`: hard questions, easy controls, development and held-out sets (ids only) |
 | `trace_store.py` | one `traces/<question_id>.json.gz` per question: document ids at every stage, no text |
 | `funnel_report.py` | the stage that lost each gold document, recall at every cut, time per stage; paired comparison of two runs with confidence intervals |
+| `rebuild_store.py` | rebuilds the 512k-document store from the corpus and the saved leaf manifest, resumable after a kill; `verify` checks any copy of it |
 | `dry_run.py` | `run.py --dry-run`: rehearses a command against a small fake server |
 | `prompts.py` | the server's synthesis system prompt as fixed variants (`v11`, `v16`) for answer-only replays |
 | `snapshot.py` | retrieval snapshot format, the server's prompt rendering (`Sources:` block, labels, global context budget, fair-share/partial/overlap mode), answer post-processing, bench-Postgres gold lookup |
@@ -235,6 +236,45 @@ uv run python judge_controls.py --erb-repo ~/src/EnterpriseRAG-Bench --out runs/
 
 Bounds: positive ≥ n−2 correct, negative ≤ 2, citation-only 0; `--repeat` rescores the positive
 arm and reports per-question agreement (judge drift). Exit 3 if positive or negative fails.
+
+## Rebuilding the full store
+
+A dump is the first line of recovery. `rebuild_store.py` is the second: it makes the 511,794-document
+store again from the corpus parquet and two saved files, `leaf_manifest.jsonl.gz` and
+`ingest_checkpoint.jsonl.gz`. All three are checked against pinned sha256 values and only read.
+
+It needs an empty database with a strata server on it, `psql` access (`PGPASSWORD`), the `strata`
+command with the server's environment, and about 6 GB for `--out`. Tokens come from
+`STRATA_API_TOKEN` and `STRATA_EMBED_API_KEY`.
+
+```bash
+# A small store first: 5 of the 1,772 leaves, checked in the same way
+uv run --extra corpus python rebuild_store.py run --limit 5 --out runs/rebuild-5 \
+  --saved ~/bench/erb_v17_full --corpus ~/data/erb/test.parquet \
+  --embed-url http://127.0.0.1:18011/v1 --lexical-index-dir /var/lib/strata/lexical
+# Then everything, into another empty database: the same without --limit, and another --out.
+# Checks alone, against any copy of the store. Writes verify.json; exit 1 on a mismatch.
+uv run python rebuild_store.py verify --out runs/check --saved ... --embed-url ...
+```
+
+- **After a kill** run the same command again. `state.json` holds the finished steps; the ingest
+  goes on from `ingest_checkpoint.jsonl`, which `run.py --resume --reuse-store` can use afterwards.
+  A `strata` command that outlived the script keeps the lock, so a rerun refuses until it ends.
+- **It refuses** a store that holds anything, another database than the one it started on, changed
+  inputs, and an `--out` beside or under an input, under `strata-bench`, or with foreign files.
+- **Load**: at most `--concurrency` requests at a time. A failure pauses all of them, up to a minute
+  each time; a request that is too slow is repeated with fewer documents. After 30 minutes without
+  any success it stops. Expect embedding to take a day or more; the estimate it prints covers the
+  current step only, at the rate just measured.
+- **Vector indexes** are dropped before the load and built after it. Give that build memory with
+  `PGOPTIONS='-c maintenance_work_mem=8GB'`, or it is several times slower.
+- **Adding a step**: append a `PostIngest` to `POST_INGEST` with the `strata` arguments
+  (`{tenant}` and `{root}` are filled in) and one `Check` per thing to verify, SQL that gives 0 when
+  nothing is missing. It then runs before the indexes are built, its first check is its progress, and
+  `verify` repeats its checks. A new vector column also belongs in `HNSW_COLUMNS`.
+- **Not the same as the original**: ids, the description texts, and the summaries, which are the
+  server's own (`/summaries/generate`), not the topic passages of the published runs. `verify.json`
+  lists as `not_checked` what it could not compare, such as the chunk count with `--limit`.
 
 ## Funnel runs: rehearse, run, report
 
