@@ -113,6 +113,7 @@ impl Chat for Script {
         on_delta: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> BoxFut<'a, Result<String>> {
         Box::pin(async move {
+            self.wait(messages).await; // the judge streams
             let reply = self.reply(messages)?;
             on_delta(&reply)?;
             Ok(reply)

@@ -364,6 +364,8 @@ mod tests {
     #[test]
     fn a_trace_serialises_to_the_layout_the_harness_reads() {
         let mut tracer = Tracer::new(true);
+        tracer.budget(std::time::Duration::from_secs(90));
+        tracer.skipped("extra round");
         tracer.intent(Intent::Set);
         tracer.signal(Signal::Chunk, 0, [id(7), id(8)]);
         tracer.signal(Signal::Lexical, 1, [id(8), id(9)]);

@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::judge::JUDGE_TIMEOUT;
+use super::understand::UNDERSTAND_TIMEOUT;
 use super::{Degraded, Stage};
 
 /// A stage that gets less than this is not started: it could only fail.
@@ -54,7 +56,7 @@ impl Budget {
         (time >= MIN_STAGE).then_some(time)
     }
 
-    /// The own limit of a database stage: `own`, or one `share`th of a budget so large that this is
+    /// The own limit of a stage: `own`, or one `share`th of a budget so large that this is
     /// more. Who gives a question an hour does not want to lose a signal after half a minute.
     pub fn stretch(&self, own: Duration, share: u32) -> Duration {
         own.max(self.total / share)
@@ -66,10 +68,26 @@ impl Budget {
         (self.total + self.margin * 3 / 4).saturating_sub(self.started.elapsed())
     }
 
-    /// Like [`Self::stage`], for a stage that others wait for: at most one `share`th of the whole
-    /// budget, so that a slow provider leaves time for them.
-    pub fn share(&self, own: Duration, share: u32) -> Option<Duration> {
-        self.stage(own.min(self.total / share))
+    // The calls to models. Each limit holds up to the default budget of 90 s and is a fixed share of
+    // a larger one. The later stages wait for the first two, so a small budget cuts those as well.
+
+    pub fn understanding(&self) -> Option<Duration> {
+        let own = self.stretch(UNDERSTAND_TIMEOUT, 6);
+        self.stage(own.min(self.total / 4))
+    }
+
+    /// Half of any budget: 45 s of the default one.
+    pub fn scoring(&self) -> Option<Duration> {
+        self.stage(self.total / 2)
+    }
+
+    pub fn judging(&self) -> Option<Duration> {
+        self.stage(self.stretch(JUDGE_TIMEOUT, 3))
+    }
+
+    /// The scoring of the extra round, which comes on top of a full one.
+    pub fn scoring_again(&self) -> Option<Duration> {
+        self.stage(self.stretch(Duration::from_secs(15), 6))
     }
 }
 
@@ -91,10 +109,6 @@ mod tests {
         let own = Duration::from_secs(5);
         assert_eq!(budget.stage(own), Some(own));
         assert!(budget.stage(Duration::from_secs(90)).unwrap() <= Duration::from_secs(60));
-        assert_eq!(
-            budget.share(Duration::from_secs(90), 4),
-            Some(Duration::from_secs(15))
-        );
         let spent = Budget::new(Duration::ZERO);
         assert_eq!(spent.stage(own), None);
         assert_eq!(spent.left(), Duration::ZERO);
@@ -108,6 +122,27 @@ mod tests {
         assert_eq!(of(1_000), Duration::from_millis(500));
         let result = Budget::within_request(Duration::from_secs(60)).result();
         assert!(result > Duration::from_secs(54) && result < Duration::from_secs(59));
+    }
+
+    #[test]
+    fn a_large_budget_stretches_the_limits_of_the_models() {
+        let of = |s| {
+            let budget = Budget::new(Duration::from_secs(s));
+            [
+                budget.understanding(),
+                budget.scoring(),
+                budget.judging(),
+                budget.scoring_again(),
+            ]
+            .map(|time| time.expect("time is left").as_secs())
+        };
+        assert_eq!(
+            of(40),
+            [10, 20, 30, 15],
+            "a small one keeps time for the judge"
+        );
+        assert_eq!(of(90), [15, 45, 30, 15]);
+        assert_eq!(of(600), [100, 300, 200, 100]);
     }
 
     #[test]

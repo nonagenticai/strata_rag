@@ -91,6 +91,25 @@ def test_the_summary_counts_losses_recall_depth_and_time() -> None:
     assert "unknown id" in text and "judge_kept" in text
 
 
+def test_the_time_budget_and_what_it_skipped_are_shown() -> None:
+    before_budgets = {k: v for k, v in TRACE.items() if k not in ("budget_ms", "skipped")}
+    rows = [
+        _row(),
+        _row("qst_0002", trace={**TRACE, "budget_ms": 600_000, "skipped": []}),
+        _row("qst_0003", trace=before_budgets),
+        _row("qst_0004", trace=None),
+    ]
+    report = funnel_report.report_run({row["question_id"]: row for row in rows})
+    assert report["all"]["budget_ms"] == {"90000": 1, "600000": 1}
+    assert report["all"]["skipped_questions"] == {"extra round": 1}
+    text = funnel_report.format_run(report)
+    assert "time budget (questions): 90 s (1), 600 s (1)" in text
+    assert "left no time for a stage: extra round 1" in text
+
+    old = funnel_report.format_run(funnel_report.report_run({"qst_0003": rows[2]}))
+    assert "budget" not in old
+
+
 def test_t_quantile_matches_the_tables() -> None:
     assert funnel_report.t_quantile_975(9) == pytest.approx(2.2622, abs=2e-3)
     assert funnel_report.t_quantile_975(59) == pytest.approx(2.0010, abs=1e-3)

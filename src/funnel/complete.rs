@@ -6,7 +6,6 @@
 //! documents are judged once. There is never a second extra round.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use futures_util::future::join_all;
 use uuid::Uuid;
@@ -22,8 +21,6 @@ use crate::inference::InferenceHandle;
 const DOCUMENTS: usize = 80;
 /// Related documents taken for each document that answers.
 const RELATED: usize = 10;
-/// This round comes on top of a full one, so it gets a quarter of the time.
-const SCORE_DEADLINE: Duration = Duration::from_secs(15);
 
 /// The parts to search for again, as positions in [`Asked::parts`]. `None`: no round is needed. A
 /// judge that failed is no reason for one, because it does not say that anything is missing.
@@ -259,7 +256,7 @@ async fn score_lines(
             &selection.passages,
             platform,
             options,
-            reader.budget.stage(SCORE_DEADLINE),
+            reader.budget.scoring_again(),
         )
     }))
     .await;

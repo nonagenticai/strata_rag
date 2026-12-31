@@ -83,6 +83,10 @@
    "reason": "reply cut short"
   }
  ],
+ "budget_ms": 90000,
+ "skipped": [
+  "extra round"
+ ],
  "times": [
   {
    "step": "candidates",

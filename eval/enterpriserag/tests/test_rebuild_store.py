@@ -6,7 +6,6 @@ import copy
 import gzip
 import hashlib
 import json
-import re
 import signal
 import subprocess
 import sys
@@ -205,9 +204,9 @@ class Fake:
         return 200, "done\n"
 
     def _psql(self, script: str) -> tuple[int, Any]:
-        found = re.search(r"/\* (.*?) \*/ (.*);\n", script, re.S)
-        assert found is not None
-        name, sql = found.groups()
+        name, end, sql = script.partition("/* ")[2].partition(" */ ")
+        sql, terminator, _ = sql.rpartition(";\n")
+        assert end and terminator, script
         if name == "drop index":
             self.indexes.pop(sql.split('"')[1], None)
             return 200, ""

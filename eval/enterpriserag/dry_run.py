@@ -202,6 +202,8 @@ class FakeStrata:
                     {"document": i, "placement": "whole", "chars": 9} for i in range(len(final))
                 ],
                 "degraded": [],
+                "budget_ms": 90000,
+                "skipped": [],
                 "times": [{"step": "candidates", "us": 2000}, {"step": "answer", "us": 4000}],
                 "total_us": 6000,
             }

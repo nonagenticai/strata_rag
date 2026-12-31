@@ -10,24 +10,17 @@ use uuid::Uuid;
 use super::budget::skipped;
 use super::complete::{self, Before};
 use super::context::{self, Context, Shown};
-use super::judge::{Asked, JUDGE_TIMEOUT, Judged, Judgement, judge};
+use super::judge::{Asked, Judged, Judgement, judge};
 use super::passages::Selection;
 use super::retrieve::{Reader, Searched};
 use super::trace::{Placement, Tracer};
-use super::understand::{UNDERSTAND_TIMEOUT, Understanding, understand};
+use super::understand::{Understanding, understand};
 use super::{Candidate, Degraded, Intent, Limits, Passage, Scored, Stage, candidates};
 use crate::error::Result;
 use crate::inference::InferenceHandle;
 use crate::query::Timings;
 use crate::search::elapsed_ms;
 
-/// Time for all calls to the cross-encoder in the first round. The scores that came in by then are
-/// used.
-const SCORE_DEADLINE: Duration = Duration::from_secs(45);
-/// The part of the whole budget that understanding may take, because the vector searches wait for
-/// it, and the part of scoring, because the judge comes after it. One in so many.
-const UNDERSTAND_SHARE: u32 = 4;
-const SCORE_SHARE: u32 = 2;
 /// The extra round is a search, a scoring and a judge call. With less time than this it would be
 /// cut off before its documents are judged.
 const ROUND_MIN: Duration = Duration::from_secs(15);
@@ -89,7 +82,7 @@ pub async fn run(
     let texts = [question.to_string()];
     let (own, (understood, others, embed)) =
         tokio::join!(reader.by_words(&texts, 0, limits.retrieve), async {
-            let time = reader.budget.share(UNDERSTAND_TIMEOUT, UNDERSTAND_SHARE);
+            let time = reader.budget.understanding();
             let (understood, lost) = match time {
                 Some(time) => understand(inf, question, time).await,
                 None => {
@@ -155,7 +148,7 @@ pub async fn run(
     tracer.lap(Stage::Passages);
     found.timings.search = elapsed_ms(started).saturating_sub(embed);
 
-    let time = reader.budget.share(SCORE_DEADLINE, SCORE_SHARE);
+    let time = reader.budget.scoring();
     if time.is_none() {
         tracer.skipped("score");
     }
@@ -256,7 +249,7 @@ pub(super) async fn judged(
     limit: usize,
     tracer: &mut Tracer,
 ) -> Judgement {
-    let Some(time) = reader.budget.stage(JUDGE_TIMEOUT) else {
+    let Some(time) = reader.budget.judging() else {
         tracer.skipped("judge");
         let unread = |s: &Scored| Judged {
             document: s.document,

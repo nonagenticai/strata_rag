@@ -9,7 +9,7 @@ For one run, per question type:
   it did. A document that a later stage brought back is therefore not counted as lost earlier;
 * recall at every cut: the mean share of a question's gold documents that passed it;
 * recall at fixed depths of each ranked list, which says how deep the next stage must read;
-* the time of each stage.
+* the time of each stage, the time budget, and the stages it left no time for.
 
 The cuts, in order (a cut the trace does not carry is left out, never counted as a loss):
 
@@ -168,6 +168,8 @@ def summarise(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     depth: dict[str, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
     seconds: dict[str, list[float]] = defaultdict(list)
     degraded: Counter[str] = Counter()
+    skipped: Counter[str] = Counter()
+    budgets: Counter[int] = Counter()
     n_gold = 0
     unbalanced = 0
     for row in rows:
@@ -191,6 +193,10 @@ def summarise(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         if trace:
             seconds["total"].append(trace["total_us"] / 1e6)
         degraded.update({d["stage"] for d in trace.get("degraded") or []})
+        # A trace of before the time budget carries neither.
+        skipped.update(set(trace.get("skipped") or []))
+        if trace.get("budget_ms") is not None:
+            budgets[trace["budget_ms"]] += 1
     return {
         "questions": len(rows),
         "traced": sum(row.get("trace") is not None for row in rows),
@@ -211,6 +217,8 @@ def summarise(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         },
         "times_not_adding_up": unbalanced,
         "degraded_questions": dict(degraded.most_common()),
+        "skipped_questions": dict(skipped.most_common()),
+        "budget_ms": {str(ms): n for ms, n in sorted(budgets.items())},
     }
 
 
@@ -411,6 +419,12 @@ def format_run(report: Mapping[str, Any]) -> str:
     if total["degraded_questions"]:
         counts = ", ".join(f"{stage} {n}" for stage, n in total["degraded_questions"].items())
         lines += ["", f"questions with a degraded stage: {counts}"]
+    if total["budget_ms"]:
+        counts = ", ".join(f"{int(ms) / 1000:g} s ({n})" for ms, n in total["budget_ms"].items())
+        lines += ["", f"time budget (questions): {counts}"]
+    if total["skipped_questions"]:
+        counts = ", ".join(f"{what} {n}" for what, n in total["skipped_questions"].items())
+        lines.append(f"WARNING: questions where the budget left no time for a stage: {counts}")
     return "\n".join(lines)
 
 

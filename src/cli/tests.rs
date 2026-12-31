@@ -500,7 +500,8 @@ fn parses_reembed() {
 
 #[test]
 fn parses_backfill_chunk_vectors() {
-    let batch = |args: &[&str]| match parse(args).command {
+    // it works on the whole database, so it has no --tenant for `parse` to add
+    let batch = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").command {
         Command::BackfillChunkVectors { batch_size } => batch_size,
         other => panic!("unexpected {other:?}"),
     };
