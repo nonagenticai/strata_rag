@@ -128,7 +128,8 @@ fn build_embed(
                 bulk_concurrency: limits.bulk_concurrency.min(spec.concurrency),
             },
         )
-        .with_meta(meta(owner, spec)),
+        .with_meta(meta(owner, spec))
+        .with_source(format!("{} {} {}", spec.base_url, spec.dialect, spec.model)),
     ))
 }
 

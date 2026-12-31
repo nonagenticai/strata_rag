@@ -517,10 +517,12 @@ impl Engine {
     ///
     /// The row carries no work: [`Engine::reembed_tree`] re-reads the tree, so a job that reads
     /// `interrupted` is retried by sending the same request again.
+    /// `fresh`: see [`Engine::reembed_tree_with`].
     pub async fn start_reembed(
         self: &Arc<Self>,
         tenant: Tenant,
         store_id: Uuid,
+        fresh: bool,
     ) -> Result<IngestJob> {
         let parent: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT parent_id FROM stores WHERE id = $1 AND tenant = $2")
@@ -556,7 +558,7 @@ impl Engine {
         .bind(job)
         .bind(tenant.id())
         .bind(store_id)
-        .bind(serde_json::json!({ "batch": crate::reembed::DEFAULT_REEMBED_BATCH }))
+        .bind(serde_json::json!({ "batch": crate::reembed::DEFAULT_REEMBED_BATCH, "fresh": fresh }))
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -573,7 +575,7 @@ impl Engine {
         let caller = crate::metering::current_caller();
         tokio::spawn(crate::metering::with_caller(caller, async move {
             engine
-                .supervise_reembed(tenant, job, store_id, permit)
+                .supervise_reembed(tenant, job, store_id, fresh, permit)
                 .await;
         }));
         tracing::info!(%tenant, %job, store = %store_id, "re-embed started");
@@ -593,6 +595,7 @@ impl Engine {
         tenant: Tenant,
         job: Uuid,
         store: Uuid,
+        fresh: bool,
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         // As in `supervise_ingest`: in its own task, so a panic becomes a value, and the beat is
@@ -601,7 +604,7 @@ impl Engine {
         let outcome = self
             .supervised(job, BEAT_EVERY, async move {
                 engine
-                    .reembed_tree(tenant, store, crate::reembed::DEFAULT_REEMBED_BATCH)
+                    .reembed_tree_with(tenant, store, crate::reembed::DEFAULT_REEMBED_BATCH, fresh)
                     .await
             })
             .await;

@@ -137,6 +137,36 @@ async fn a_reembed_reports_its_outcome() {
 }
 
 #[tokio::test]
+async fn a_reembed_can_be_told_to_start_afresh() {
+    let (engine, _db) = common::test_engine().await;
+    let (root, _leaf) = tree(&engine).await;
+    let app = app_of(engine);
+    for (query, status, fresh) in [
+        (
+            "?fresh=maybe",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Value::Null,
+        ),
+        ("?fresh=true", StatusCode::ACCEPTED, json!(true)),
+        ("", StatusCode::ACCEPTED, json!(false)),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(common::with_tenant(post(&format!(
+                "/api/stores/{root}/reembed{query}"
+            ))))
+            .await
+            .expect("infallible");
+        assert_eq!(resp.status(), status, "{query}");
+        let v = body_json(resp).await;
+        assert_eq!(v["detail"]["fresh"], fresh, "{v}");
+        if let Some(job) = v["job"].as_str() {
+            assert_eq!(wait_done(&app, root, job).await["state"], "done");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_non_root_store_is_422() {
     let (engine, _db) = common::test_engine().await;
     let (_root, leaf) = tree(&engine).await;

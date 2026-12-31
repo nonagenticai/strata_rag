@@ -482,11 +482,17 @@ fn parses_reembed() {
             tenant: TenantArg { tenant: t },
             store,
             batch,
+            fresh,
         } => {
             assert_eq!(t, tenant());
             assert_eq!(store, "library");
             assert_eq!(batch, 64);
+            assert!(!fresh);
         }
+        other => panic!("unexpected {other:?}"),
+    }
+    match parse(&["strata", "reembed", "--store", "library", "--fresh"]).command {
+        Command::Reembed { fresh, .. } => assert!(fresh),
         other => panic!("unexpected {other:?}"),
     }
     match parse(&["strata", "reembed", "--store", "library"]).command {

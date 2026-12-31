@@ -13,12 +13,12 @@
 //! re-embedded in its own model does take writes: the final transaction compares each document with
 //! what its vectors were made from, and one that was added, changed or renamed since is embedded by
 //! another pass, at most [`REEMBED_MAX_PASSES`]. A store deleted, or a summary changed, meanwhile
-//! fails the run with a retryable conflict; the next run of the tree in the same model goes on with
-//! the vectors that one staged.
+//! fails the run with a retryable conflict; the next run of the tree with the same provider goes on
+//! with the vectors that one staged ([`Engine::reembed_tree_with`] can start afresh).
 //!
 //! Memory is bounded by one batch, whatever the tree holds: chunks are read and embedded `batch`
 //! at a time (so are the documents' title and profile texts) and each batch of vectors is staged in `reembed_staging` (migration 0021) under the
-//! ids of this tree and model; the transaction then copies them into `chunks` `batch` rows per UPDATE. Only the
+//! ids of this tree and provider; the transaction then copies them into `chunks` `batch` rows per UPDATE. Only the
 //! chunk and document ids (16 bytes each) and the store descriptions' vectors are held for the whole run.
 
 use std::collections::{HashMap, HashSet};
@@ -51,8 +51,10 @@ pub const REEMBED_MAX_PASSES: usize = 8;
 /// the vectors of a few million chunks takes longer than that.
 const WHOLE_TREE_LIMIT: Duration = Duration::from_secs(60 * 60);
 
-/// The ids under which the three kinds of vectors of one tree in one model are staged in
-/// `reembed_staging`. A run finds there what an earlier one left. Vectors are used only while they
+/// The ids under which the three kinds of vectors of one tree from one provider are staged in
+/// `reembed_staging`. A run finds there what an earlier one left. The provider is its endpoint
+/// and the model asked of it, not only the name the vectors are recorded under: one that was
+/// replaced under the same name makes other vectors. Vectors are used only while they
 /// match the current rows, so two runs at once cannot spoil each other's result.
 #[derive(Debug, Clone, Copy)]
 struct Runs {
@@ -62,9 +64,9 @@ struct Runs {
 }
 
 impl Runs {
-    fn of(root: Uuid, model: &str) -> Runs {
+    fn of(root: Uuid, model: &str, source: &str) -> Runs {
         let id = |kind: &str| {
-            let digest = Sha256::digest(format!("{kind} {root} {model}"));
+            let digest = Sha256::digest(format!("{kind}\n{root}\n{model}\n{source}"));
             let mut bytes = [0u8; 16];
             bytes.copy_from_slice(&digest[..16]);
             Uuid::from_bytes(bytes)
@@ -192,6 +194,18 @@ impl Engine {
         root: Uuid,
         batch: usize,
     ) -> Result<ReembedReport> {
+        self.reembed_tree_with(tenant, root, batch, false).await
+    }
+
+    /// [`Self::reembed_tree`]; `fresh` first drops the vectors that an unfinished run left, for a
+    /// provider that makes other vectors now behind the same endpoint and model name.
+    pub async fn reembed_tree_with(
+        &self,
+        tenant: Tenant,
+        root: Uuid,
+        batch: usize,
+        fresh: bool,
+    ) -> Result<ReembedReport> {
         if batch == 0 {
             return Err(StrataError::InvalidInput(
                 "batch must be at least 1".to_string(),
@@ -215,7 +229,10 @@ impl Engine {
 
         let members = subtree_depths(&rows, root);
         let by_id: HashMap<Uuid, &StoreRow> = rows.iter().map(|r| (r.id, r)).collect();
-        let runs = Runs::of(root, &model);
+        let runs = Runs::of(root, &model, inf.embed_source()?);
+        if fresh {
+            self.drop_staged(runs).await?;
+        }
         // rows that no later run came to use
         let mut tx = begin_within(&self.pool, WHOLE_TREE_LIMIT).await?;
         sqlx::query("DELETE FROM reembed_staging WHERE created_at < now() - interval '7 days'")
@@ -605,6 +622,22 @@ mod tests {
             chunk_count: 0,
             embed_model: "m".to_string(),
         }
+    }
+
+    #[test]
+    fn staged_vectors_belong_to_one_tree_model_and_provider() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let ids: Vec<Uuid> = [
+            (a, "m", "http://one m"),
+            (a, "m", "http://two m"),
+            (a, "n", "http://one m"),
+            (b, "m", "http://one m"),
+        ]
+        .into_iter()
+        .flat_map(|(root, model, source)| Runs::of(root, model, source).all())
+        .collect();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 12);
+        assert_eq!(Runs::of(a, "m", "http://one m").all(), ids[..3]);
     }
 
     #[test]

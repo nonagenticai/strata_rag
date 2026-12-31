@@ -875,3 +875,56 @@ async fn a_reembed_gives_up_on_steady_writers_and_the_next_run_uses_its_vectors(
         .unwrap();
     assert_eq!(staged, 0);
 }
+
+/// A run that was killed leaves the title and profile vectors of model A. Only a run with the same
+/// provider goes on with them, and not when it is told to start afresh.
+#[tokio::test]
+async fn vectors_an_unfinished_run_left_are_used_only_with_the_same_provider() {
+    for (source, fresh, reused) in [
+        ("https://one.test m", false, true),
+        ("https://two.test m", false, false),
+        ("https://one.test m", true, false),
+    ] {
+        let (mut engine, db) = test_engine().await;
+        let t = tree(&engine).await;
+        let Gate {
+            engine: mut killed,
+            reached,
+            release,
+            ..
+        } = gated(&db.pool, ABYSS);
+        killed.providers = Providers::fixed(
+            killed
+                .inference_for(tn(), None)
+                .await
+                .unwrap()
+                .with_embed_source("https://one.test m"),
+        );
+        tokio::select! {
+            _ = killed.reembed_tree(tn(), t.root, 8) => panic!("it waits for its chunks"),
+            r = reached => r.expect("the titles are staged, the chunks are being embedded"),
+        }
+        drop(release);
+
+        // replaced under the same model name, so the tree does not refuse it
+        engine.providers = Providers::fixed(
+            InferenceHandle::in_process(Box::new(Reversed), Box::new(FakeReranker))
+                .with_embed_source(source),
+        );
+        engine
+            .reembed_tree_with(tn(), t.root, 8, fresh)
+            .await
+            .unwrap();
+        if reused {
+            let title: Vector = sqlx::query_scalar(
+                "SELECT title_embedding FROM documents WHERE source = 'abyss.txt'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert!(close(&title.to_vec(), &model_a("abyss.txt")));
+        } else {
+            assert_all_vectors(&db.pool, model_b).await;
+        }
+    }
+}

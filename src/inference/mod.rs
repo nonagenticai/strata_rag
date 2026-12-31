@@ -201,6 +201,8 @@ pub struct EmbedLane {
     id: u64,
     provider: Arc<dyn EmbedProvider>,
     model_id: String,
+    /// Where the vectors come from, see [`Self::with_source`].
+    source: String,
     /// What a cost event names as provider / model / funding (`crate::metering`).
     meta: ProviderMeta,
     limits: Limits,
@@ -222,6 +224,7 @@ impl EmbedLane {
             provider,
             meta: ProviderMeta::in_process(&model_id),
             model_id,
+            source: String::new(),
             limits,
             batch: limits.embed_batch.max(1),
             query_slots: Semaphore::new(limits.query_concurrency.max(1)),
@@ -231,6 +234,17 @@ impl EmbedLane {
 
     pub fn with_meta(self, meta: ProviderMeta) -> Self {
         EmbedLane { meta, ..self }
+    }
+
+    /// Names the endpoint and the model asked of it. Two registrations may record their vectors
+    /// under one `model_id`; this tells them apart where vectors are kept for later
+    /// (`crate::reembed`). Empty for an in-process provider. It may hold a URL's credentials: never
+    /// log or store it as it is.
+    pub fn with_source(self, source: impl Into<String>) -> Self {
+        EmbedLane {
+            source: source.into(),
+            ..self
+        }
     }
 
     pub fn model_id(&self) -> &str {
@@ -549,7 +563,24 @@ impl InferenceHandle {
     /// The same providers with the embedder recorded under `id` (tests simulating a model change).
     pub fn with_embed_model_id(self, id: impl Into<String>) -> Self {
         let embed = self.embed.map(|l| {
-            Arc::new(EmbedLane::new(l.provider.clone(), id, l.limits).with_meta(l.meta.clone()))
+            Arc::new(
+                EmbedLane::new(l.provider.clone(), id, l.limits)
+                    .with_meta(l.meta.clone())
+                    .with_source(l.source.clone()),
+            )
+        });
+        Self { embed, ..self }
+    }
+
+    /// The same providers with the embedder at `source` ([`EmbedLane::with_source`]; tests
+    /// simulating a provider replaced under the same model name).
+    pub fn with_embed_source(self, source: &str) -> Self {
+        let embed = self.embed.map(|l| {
+            Arc::new(
+                EmbedLane::new(l.provider.clone(), l.model_id.clone(), l.limits)
+                    .with_meta(l.meta.clone())
+                    .with_source(source),
+            )
         });
         Self { embed, ..self }
     }
@@ -780,6 +811,11 @@ impl InferenceHandle {
     /// The identity this embedder's vectors are recorded under (`stores.embed_model`).
     pub fn embed_model_id(&self) -> Result<&str> {
         Ok(self.embed_lane()?.model_id())
+    }
+
+    /// Which endpoint makes the vectors ([`EmbedLane::with_source`]).
+    pub(crate) fn embed_source(&self) -> Result<&str> {
+        Ok(&self.embed_lane()?.source)
     }
 
     /// The embed lane's process-unique id (see `EmbedLane::id`).

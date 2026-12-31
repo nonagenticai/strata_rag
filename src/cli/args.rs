@@ -128,6 +128,9 @@ pub enum Command {
         /// Chunk texts per embed call and rows per UPDATE.
         #[arg(long, default_value_t = crate::reembed::DEFAULT_REEMBED_BATCH)]
         batch: usize,
+        /// Embed everything again, also what an unfinished re-embed with the same provider left.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Backfill `documents.title_embedding` for existing documents that have none (resumable;
     /// only NULL rows are read and updated).

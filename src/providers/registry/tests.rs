@@ -237,3 +237,38 @@ fn a_view_serialises_without_a_key_field() {
     assert!(j["embed"].get("api_key").is_none());
     assert_eq!(j["rerank"], serde_json::json!({"source": "unconfigured"}));
 }
+
+/// Two endpoints under one model name record the same `embed_model`; vectors kept for later must
+/// still not be shared between them. The key is no part of it: rotating one changes no vector.
+#[test]
+fn an_embed_lane_names_its_endpoint_and_model() {
+    let lane = |spec: &ProviderSpec| {
+        let lane = build(
+            Capability::Embed,
+            spec,
+            LaneLimits::default(),
+            &HostGuard::Off,
+        );
+        let Ok(Lane::Embed(lane)) = lane else {
+            panic!("an embed lane");
+        };
+        let inf = InferenceHandle::from_lanes(Some(lane), None, None);
+        (
+            inf.embed_model_id().unwrap().to_string(),
+            inf.embed_source().unwrap().to_string(),
+        )
+    };
+    let spec = crate::providers::tests::embed_spec();
+    let one = lane(&spec);
+    let (model, source) = lane(&ProviderSpec {
+        base_url: "https://other.example.test/v1".into(),
+        ..spec.clone()
+    });
+    assert_eq!(model, one.0);
+    assert_ne!(source, one.1);
+    let rotated = lane(&ProviderSpec {
+        api_key: Some(Secret::new("sk-unit-other")),
+        ..spec
+    });
+    assert_eq!(rotated, one);
+}

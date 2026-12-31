@@ -307,9 +307,10 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             tenant: TenantArg { tenant },
             store,
             batch,
+            fresh,
         } => {
             let root = resolve_store_ref(&engine.store_tree(tenant).await?, &store)?;
-            let report = engine.reembed_tree(tenant, root, batch).await?;
+            let report = engine.reembed_tree_with(tenant, root, batch, fresh).await?;
             println!(
                 "re-embedded root={} stores={} chunks={} embed_model={}",
                 report.root, report.stores, report.chunks, report.embed_model

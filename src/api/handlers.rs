@@ -118,6 +118,12 @@ pub struct DeleteStoreParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct ReembedParams {
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct IngestParams {
     #[serde(default)]
     pub source: Option<String>,
@@ -1803,7 +1809,10 @@ pub async fn get_reembed_copy(
     post,
     path = "/api/stores/{id}/reembed",
     tag = "reembed",
-    params(("id" = Uuid, Path, description = "root store id")),
+    params(
+        ("id" = Uuid, Path, description = "root store id"),
+        ("fresh" = Option<bool>, Query, description = "embed everything again, also what an unfinished re-embed with the same provider left (default false)")
+    ),
     responses(
         (status = 202, description = "The re-embed job was started", body = serde_json::Value),
         (status = 400, description = "tenant header missing or invalid", body = super::openapi::ApiError),
@@ -1812,7 +1821,7 @@ pub async fn get_reembed_copy(
         (status = 404, description = "store not found, or not a root", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
         (status = 409, description = "this store's re-embed or every re-embed slot is busy", body = super::openapi::ApiError),
-        (status = 422, description = "invalid store id in path", body = super::openapi::ApiError),
+        (status = 422, description = "invalid store id in path or query parameter", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth or a provider is temporarily unavailable", body = super::openapi::ApiError)
     ),
@@ -1822,11 +1831,13 @@ pub async fn start_reembed(
     State(engine): State<AppState>,
     tenant: Tenant,
     id: std::result::Result<Path<Uuid>, PathRejection>,
+    params: std::result::Result<Query<ReembedParams>, QueryRejection>,
 ) -> Result<(StatusCode, Json<crate::ingest_jobs::IngestJob>)> {
     let store_id = path_id(id)?;
+    let fresh = query_params(params)?.fresh;
     Ok((
         StatusCode::ACCEPTED,
-        Json(engine.start_reembed(tenant, store_id).await?),
+        Json(engine.start_reembed(tenant, store_id, fresh).await?),
     ))
 }
 
