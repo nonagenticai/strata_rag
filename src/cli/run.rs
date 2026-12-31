@@ -382,21 +382,23 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             println!("wrote {} document origin(s)", report.written);
             Ok(ExitCode::SUCCESS)
         }
+        Command::BackfillChunkVectors { batch_size } => {
+            let pool = maintenance_pool(&engine).await?;
+            let report = crate::db::vectors::backfill_chunk_vectors(&pool, batch_size).await?;
+            println!(
+                "copied {} chunk vector(s); all {} chunks have one",
+                report.copied, report.chunks
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::EnsureIndexes { drop_ivfflat } => {
-            let pool = crate::db::connect_with(
-                &engine.cfg.database_url,
-                crate::db::PoolSettings {
-                    max_connections: 1,
-                    statement_timeout: std::time::Duration::ZERO,
-                    ..crate::db::PoolSettings::default()
-                },
-            )
-            .await?;
+            let pool = maintenance_pool(&engine).await?;
             let report = crate::db::search::ensure_vector_indexes(&pool, drop_ivfflat).await?;
             println!(
-                "chunks_hnsw_created={} titles_hnsw_created={} ivfflat_dropped={}",
+                "chunks_hnsw_created={} titles_hnsw_created={} invalid_dropped={} ivfflat_dropped={}",
                 report.chunks_hnsw_created,
                 report.titles_hnsw_created,
+                report.invalid_dropped.join(","),
                 report.ivfflat_dropped.join(",")
             );
             Ok(ExitCode::SUCCESS)
@@ -476,6 +478,19 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// One connection without a statement timeout, for commands that read or build whole tables.
+async fn maintenance_pool(engine: &Engine) -> Result<sqlx::PgPool> {
+    crate::db::connect_with(
+        &engine.cfg.database_url,
+        crate::db::PoolSettings {
+            max_connections: 1,
+            statement_timeout: std::time::Duration::ZERO,
+            ..crate::db::PoolSettings::default()
+        },
+    )
+    .await
 }
 
 async fn read_utf8(path: &Path) -> Result<String> {

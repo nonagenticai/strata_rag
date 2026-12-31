@@ -246,7 +246,7 @@ async fn valve_world(script: Script) -> (World, Uuid, Uuid, Uuid) {
     (w, root, food, hidden)
 }
 
-const VALVE_QUESTION: &str = "at which pressure does valve V9 open: seven bar";
+const VALVE_QUESTION: &str = "valve V9 opens at which pressure: seven bar";
 
 fn valve_script() -> Script {
     Script {

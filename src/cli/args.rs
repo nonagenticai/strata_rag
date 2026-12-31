@@ -173,11 +173,19 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Ensure the dense HNSW vector indexes exist (created concurrently when missing) and
-    /// optionally drop legacy IVFFlat chunk-embedding indexes so the planner uses HNSW. Run on a
+    /// Copy the vectors of existing chunks to `chunk_vectors`, the compact table exact searches
+    /// read (resumable, safe while others write). Until it completes, searches read `chunks`,
+    /// which is slower.
+    BackfillChunkVectors {
+        /// Chunks copied per transaction.
+        #[arg(long, default_value_t = crate::db::vectors::DEFAULT_CHUNK_VECTOR_BATCH)]
+        batch_size: usize,
+    },
+    /// Ensure valid dense HNSW vector indexes exist (created concurrently when missing or invalid)
+    /// and optionally drop legacy IVFFlat chunk-embedding indexes so the planner uses HNSW. Run on a
     /// database restored from a dump whose vector indexes do not match the migrations.
     EnsureIndexes {
-        /// Drop legacy IVFFlat chunk-embedding indexes once the chunks HNSW index exists.
+        /// Drop legacy IVFFlat chunk-embedding indexes once a valid chunks HNSW index exists.
         #[arg(long)]
         drop_ivfflat: bool,
     },

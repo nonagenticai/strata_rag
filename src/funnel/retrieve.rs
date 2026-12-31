@@ -14,6 +14,7 @@ use super::passages::{self, Selection, Shape};
 use super::{Candidate, Degraded, DocumentHit, RankedList, Signal, Stage};
 use crate::db::search::{ChunkFilter, Owners};
 use crate::db::siblings::{Sibling, siblings};
+use crate::db::vectors::{nearest_documents, nearest_titles_and_profiles};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -408,114 +409,4 @@ pub async fn documents_about(
     .fetch_all(pool)
     .await?;
     Ok(ids.into_iter().collect())
-}
-
-// TO BE REPLACED by `crate::db::vectors` (slice document-funnel/vectors), whose two functions have
-// these names, arguments and results: delete everything below and import them. These read every
-// vector in scope once per query vector, which is exact but too slow for a large store.
-
-struct TitleProfileHits {
-    titles: Vec<Vec<DocumentHit>>,
-    profiles: Vec<Vec<DocumentHit>>,
-}
-
-/// `$1` the vector, `$2` leaves, `$3` owners, `$4`-`$6` the filter, `$7` the depth.
-macro_rules! scope {
-    () => {
-        "d.store_id = ANY($2) AND s.tenant = ANY($3) \
-         AND ($4::text[] IS NULL OR d.source_id = ANY($4)) \
-         AND ($5::jsonb IS NULL OR d.metadata @> $5) \
-         AND ($6::text[] IS NULL OR d.source = ANY($6))"
-    };
-}
-macro_rules! nearest_by {
-    ($distance:literal, $column:literal) => {
-        concat!(
-            "SELECT d.id, NULL::uuid, 1 - (",
-            $distance,
-            ") FROM documents d JOIN stores s ON s.id = d.store_id WHERE ",
-            $column,
-            " IS NOT NULL AND ",
-            scope!(),
-            " ORDER BY ",
-            $distance,
-            ", d.id LIMIT $7"
-        )
-    };
-}
-
-const CHUNKS_SQL: &str = concat!(
-    "SELECT document_id, id, 1 - distance FROM ( \
-       SELECT DISTINCT ON (c.document_id) c.document_id, c.id, c.embedding <=> $1 AS distance \
-       FROM chunks c JOIN documents d ON d.id = c.document_id JOIN stores s ON s.id = d.store_id \
-       WHERE ",
-    scope!(),
-    " ORDER BY c.document_id, c.embedding <=> $1, c.id) n \
-     ORDER BY distance, document_id LIMIT $7"
-);
-// `+ 0` keeps the planner off the vector indexes, which would miss documents
-const TITLES_SQL: &str = nearest_by!("(d.title_embedding <=> $1) + 0", "d.title_embedding");
-const PROFILES_SQL: &str = nearest_by!(
-    "(d.profile_embedding <=> $1::halfvec) + 0",
-    "d.profile_embedding"
-);
-
-async fn nearest_documents(
-    pool: &PgPool,
-    owners: Owners,
-    leaves: &[Uuid],
-    queries: &[Vec<f32>],
-    depth: usize,
-    filter: &ChunkFilter,
-) -> Result<Vec<Vec<DocumentHit>>> {
-    let mut lists = Vec::with_capacity(queries.len());
-    for query in queries {
-        lists.push(nearest(pool, CHUNKS_SQL, owners, leaves, query, depth, filter).await?);
-    }
-    Ok(lists)
-}
-
-async fn nearest_titles_and_profiles(
-    pool: &PgPool,
-    owners: Owners,
-    leaves: &[Uuid],
-    queries: &[Vec<f32>],
-    depth: usize,
-    filter: &ChunkFilter,
-) -> Result<TitleProfileHits> {
-    let (mut titles, mut profiles) = (Vec::new(), Vec::new());
-    for query in queries {
-        titles.push(nearest(pool, TITLES_SQL, owners, leaves, query, depth, filter).await?);
-        profiles.push(nearest(pool, PROFILES_SQL, owners, leaves, query, depth, filter).await?);
-    }
-    Ok(TitleProfileHits { titles, profiles })
-}
-
-async fn nearest(
-    pool: &PgPool,
-    sql: &'static str,
-    owners: Owners,
-    leaves: &[Uuid],
-    query: &[f32],
-    depth: usize,
-    filter: &ChunkFilter,
-) -> Result<Vec<DocumentHit>> {
-    let rows: Vec<(Uuid, Option<Uuid>, f64)> = sqlx::query_as(sql)
-        .bind(pgvector::Vector::from(query.to_vec()))
-        .bind(leaves)
-        .bind(owners.ids())
-        .bind(filter.source_ids.as_deref())
-        .bind(filter.metadata.as_ref().map(Json))
-        .bind(filter.sources.as_deref())
-        .bind(i64::try_from(depth).unwrap_or(i64::MAX))
-        .fetch_all(pool)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(document, chunk, similarity)| DocumentHit {
-            document,
-            chunk,
-            score: similarity as f32,
-        })
-        .collect())
 }
