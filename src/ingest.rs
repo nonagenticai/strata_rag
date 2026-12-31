@@ -584,18 +584,19 @@ fn head_vectors(draft: &Draft, title: Option<&str>, vectors: &Vectors) -> Result
     })
 }
 
-fn chunk_vectors(draft: &Draft, vectors: &Vectors) -> Result<Vec<Vec<f32>>> {
+/// The draft's chunks. None yet: a stored copy made cutting it unnecessary, and is gone now.
+fn cut_chunks(draft: &Draft) -> Result<&[Chunk]> {
     if draft.chunks.is_empty() {
         return Err(StrataError::Conflict {
             message: "the document's stored copy vanished during the ingest; retry".to_string(),
             retryable: true,
         });
     }
-    draft
-        .chunks
-        .iter()
-        .map(|c| vector_of(vectors, &c.text))
-        .collect()
+    Ok(&draft.chunks)
+}
+
+fn chunk_vectors(chunks: &[Chunk], vectors: &Vectors) -> Result<Vec<Vec<f32>>> {
+    chunks.iter().map(|c| vector_of(vectors, &c.text)).collect()
 }
 
 /// Embeds the `texts` that have no vector yet, in one call.
@@ -1112,7 +1113,7 @@ impl Engine {
                 .map(IngestOutcome::Replaced);
         }
         let adding = i64::from(draft.tokens);
-        let chunks = chunk_vectors(draft, vectors)?;
+        let chunks = chunk_vectors(cut_chunks(draft)?, vectors)?;
         let head = head_vectors(draft, draft.title.as_deref(), vectors)?;
         check_cap(store_id, *leaf_tokens, adding, self.cfg.leaf_max_tokens)?;
         let id = documents::insert_document(
@@ -1145,10 +1146,10 @@ impl Engine {
 
     /// `PUT /api/documents/{id}`: replaces a document's text in place, keeping its id. Chunking and
     /// embedding happen before the transaction (no row lock during inference); one transaction then
-    /// deletes the old chunks, updates the row and inserts the new chunks, so a failed embed leaves
-    /// the document untouched. 404 for another tenant's document; 409 (not retryable) when the new
-    /// text is already another document's in the same store (the store's dedup key); 422 when the
-    /// text normalises to nothing; the leaf cap applies to the token **delta**.
+    /// updates the row and the chunks that differ, so a failed embed leaves the document untouched.
+    /// 404 for another tenant's document; 409 (not retryable) when the new text is already another
+    /// document's in the same store (the store's dedup key); 422 when the text normalises to
+    /// nothing; the leaf cap applies to the token **delta**.
     #[allow(clippy::too_many_arguments)]
     pub async fn replace_document_with(
         &self,
@@ -1244,9 +1245,10 @@ impl Engine {
     }
 
     /// Gives document `id` the draft's text, `title` and `fields`, under the leaf lock (`PUT`, and
-    /// an ingest of a known item key): re-checks the document, dedupe and cap, then swaps the
-    /// chunks and the row. The migration 0020 triggers keep the leaf's token and vector rollups in
-    /// step; the caller's `recompute_upwards` lifts them into the ancestors.
+    /// an ingest of a known item key): re-checks the document, dedupe and cap, then writes the
+    /// row and the chunks that differ (`documents::ChunkChanges`). The migration 0020 triggers keep
+    /// the leaf's token and vector rollups in step; the caller's `recompute_upwards` lifts them into
+    /// the ancestors.
     #[allow(clippy::too_many_arguments)]
     async fn replace_in_place(
         &self,
@@ -1289,15 +1291,12 @@ impl Engine {
                 retryable: false,
             });
         }
-        let chunks = chunk_vectors(draft, vectors)?;
+        let changes = documents::chunk_changes(conn, id, cut_chunks(draft)?).await?;
+        let added = chunk_vectors(&changes.added, vectors)?;
         let head = head_vectors(draft, title.as_deref(), vectors)?;
         let adding = i64::from(draft.tokens) - i64::from(old_tokens);
         check_cap(store_id, *leaf_tokens, adding, self.cfg.leaf_max_tokens)?;
 
-        sqlx::query("DELETE FROM chunks WHERE document_id = $1")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
         sqlx::query(
             "UPDATE documents SET source = $2, title = $3, content_hash = $4, token_count = $5, \
              source_id = $6, source_run = $7, metadata = $8, topic_keys = $9, supersedes = $10, \
@@ -1334,7 +1333,7 @@ impl Engine {
             }
             other => StrataError::from(other),
         })?;
-        documents::insert_chunks(conn, id, store_id, &draft.chunks, &chunks).await?;
+        documents::replace_chunks(conn, id, store_id, &changes, &added).await?;
         *leaf_tokens += adding;
         let origin = documents::origin_of(conn, id).await?;
         let fields = SourceFields { item_key, ..fields };

@@ -1,5 +1,7 @@
 //! Document and chunk rows.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use pgvector::Vector;
 use serde_json::{Map, Value};
 use sqlx::postgres::PgRow;
@@ -420,6 +422,161 @@ pub(crate) async fn insert_chunks(
     Ok(())
 }
 
+/// A stored chunk row, without its vector.
+#[derive(Debug, sqlx::FromRow)]
+struct StoredChunk {
+    id: Uuid,
+    ord: i32,
+    text: String,
+    token_count: i32,
+    page_start: Option<i32>,
+    page_end: Option<i32>,
+}
+
+/// A stored row that stays, for the chunk it now is.
+#[derive(Debug, Clone, PartialEq)]
+struct KeptChunk {
+    id: Uuid,
+    from: i32,
+    to: i32,
+    token_count: i32,
+    page_start: Option<i32>,
+    page_end: Option<i32>,
+}
+
+/// What giving a document new chunks changes on its stored rows. A chunk is embedded from its text
+/// alone, so a row whose text comes back keeps its id and its vector, and only its place moves.
+#[derive(Debug, Default)]
+pub(crate) struct ChunkChanges {
+    gone: Vec<Uuid>,
+    /// Only the rows that need a write; a row that also keeps its place is not touched.
+    moved: Vec<KeptChunk>,
+    /// The chunks that need a row, and so a vector.
+    pub added: Vec<Chunk>,
+}
+
+/// Compares document `id`'s rows with `chunks`. Callers hold the leaf lock until the changes are
+/// written (`replace_chunks`), so no other writer of the document comes in between.
+pub(crate) async fn chunk_changes(
+    conn: &mut PgConnection,
+    id: Uuid,
+    chunks: &[Chunk],
+) -> Result<ChunkChanges> {
+    let stored: Vec<StoredChunk> = sqlx::query_as(
+        "SELECT id, ord, text, token_count, page_start, page_end FROM chunks \
+         WHERE document_id = $1 ORDER BY ord",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(compare_chunks(&stored, chunks))
+}
+
+fn compare_chunks(stored: &[StoredChunk], chunks: &[Chunk]) -> ChunkChanges {
+    let mut changes = ChunkChanges::default();
+    // A row that has its text at its place already is taken first: of several equal pieces, the
+    // ones that need no write stay where they are.
+    let in_place: HashMap<i32, &StoredChunk> = stored.iter().map(|s| (s.ord, s)).collect();
+    let stays = |c: &Chunk| in_place.get(&c.ord).filter(|s| s.text == c.text).copied();
+    let settled: HashSet<Uuid> = chunks.iter().filter_map(stays).map(|s| s.id).collect();
+    let mut free: HashMap<&str, VecDeque<&StoredChunk>> = HashMap::new();
+    for s in stored.iter().filter(|s| !settled.contains(&s.id)) {
+        free.entry(&s.text).or_default().push_back(s);
+    }
+    for c in chunks {
+        let row = stays(c).or_else(|| free.get_mut(c.text.as_str()).and_then(VecDeque::pop_front));
+        let Some(s) = row else {
+            changes.added.push(c.clone());
+            continue;
+        };
+        if (s.ord, s.token_count, s.page_start, s.page_end)
+            != (c.ord, c.token_count, c.page_start, c.page_end)
+        {
+            changes.moved.push(KeptChunk {
+                id: s.id,
+                from: s.ord,
+                to: c.ord,
+                token_count: c.token_count,
+                page_start: c.page_start,
+                page_end: c.page_end,
+            });
+        }
+    }
+    changes.gone = free.into_values().flatten().map(|s| s.id).collect();
+    changes
+}
+
+/// A place no chunk has, where a row waits while two or more swap places.
+const PARKED: i32 = -1;
+
+/// The writes, in order, that take every row from its old place to its new one without two rows
+/// ever sharing a place: `UNIQUE (document_id, ord)` is checked row by row, also inside one
+/// statement. A row is written once, or twice when it has to be parked. The places in `to` are
+/// distinct, and no row outside `moved` holds one.
+fn placement(moved: &[KeptChunk]) -> Vec<KeptChunk> {
+    let mut holder: HashMap<i32, &KeptChunk> = moved.iter().map(|m| (m.from, m)).collect();
+    let mut writes = Vec::with_capacity(moved.len());
+    for first in moved {
+        if !holder.contains_key(&first.from) {
+            continue; // written as part of an earlier chain
+        }
+        // Each row waits for the one that holds its new place; the last of the chain goes first.
+        let mut chain = vec![first];
+        let mut last = first;
+        while let Some(next) = holder.get(&last.to).copied() {
+            if next.id == first.id {
+                if last.id != first.id {
+                    writes.push(KeptChunk {
+                        to: PARKED,
+                        ..first.clone()
+                    });
+                }
+                break;
+            }
+            chain.push(next);
+            last = next;
+        }
+        for m in chain.into_iter().rev() {
+            holder.remove(&m.from);
+            writes.push(m.clone());
+        }
+    }
+    writes
+}
+
+/// Writes `changes` to document `document_id`; `embeddings` are those of `changes.added`.
+pub(crate) async fn replace_chunks(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    store_id: Uuid,
+    changes: &ChunkChanges,
+    embeddings: &[Vec<f32>],
+) -> Result<()> {
+    if !changes.gone.is_empty() {
+        sqlx::query("DELETE FROM chunks WHERE id = ANY($1)")
+            .bind(&changes.gone)
+            .execute(&mut *conn)
+            .await?;
+    }
+    // One statement a row, because only separate statements have an order. Postgres enters a moved
+    // row into every index of `chunks` again (`ord` is indexed), which costs far more than the
+    // round trip; parking all rows first would do that twice.
+    for m in placement(&changes.moved) {
+        sqlx::query(
+            "UPDATE chunks SET ord = $2, token_count = $3, page_start = $4, page_end = $5 \
+             WHERE id = $1",
+        )
+        .bind(m.id)
+        .bind(m.to)
+        .bind(m.token_count)
+        .bind(m.page_start)
+        .bind(m.page_end)
+        .execute(&mut *conn)
+        .await?;
+    }
+    insert_chunks(conn, document_id, store_id, &changes.added, embeddings).await
+}
+
 /// The leaf a document of `tenant` lives in (documents never move between stores). Another
 /// tenant's document is `NotFound`, like a missing one.
 pub(crate) async fn document_store_id(
@@ -775,6 +932,85 @@ pub fn decode_cursor(s: &str) -> Result<DocumentCursor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunk(ord: i32, text: &str) -> Chunk {
+        Chunk {
+            ord,
+            text: text.to_string(),
+            token_count: 1,
+            page_start: None,
+            page_end: None,
+        }
+    }
+
+    /// A document's rows after `changes`, written as `replace_chunks` writes them: (id, text) by
+    /// place. Panics when a write meets a taken place. An added row has the nil id.
+    fn written(stored: &[StoredChunk], changes: &ChunkChanges) -> Vec<(Uuid, String)> {
+        let mut places: HashMap<i32, (Uuid, String)> = stored
+            .iter()
+            .filter(|s| !changes.gone.contains(&s.id))
+            .map(|s| (s.ord, (s.id, s.text.clone())))
+            .collect();
+        for m in placement(&changes.moved) {
+            let from = *places.iter().find(|(_, (id, _))| *id == m.id).unwrap().0;
+            let row = places.remove(&from).unwrap();
+            assert!(places.insert(m.to, row).is_none(), "place {} taken", m.to);
+        }
+        for c in &changes.added {
+            let row = (Uuid::nil(), c.text.clone());
+            assert!(places.insert(c.ord, row).is_none(), "place {} taken", c.ord);
+        }
+        (0..places.len() as i32)
+            .map(|ord| places.remove(&ord).expect("no gap"))
+            .collect()
+    }
+
+    /// Every document of up to four pieces out of three texts, changed into every other: repeats,
+    /// shifts both ways, swaps, longer cycles.
+    #[test]
+    fn a_new_text_reuses_every_row_it_can_and_no_two_rows_ever_share_a_place() {
+        let mut documents: Vec<Vec<&str>> = vec![Vec::new()];
+        for from in 0.. {
+            let Some(doc) = documents.get(from).cloned() else {
+                break;
+            };
+            if doc.len() < 4 {
+                documents.extend(["a", "b", "c"].map(|t| [doc.clone(), vec![t]].concat()));
+            }
+        }
+        assert_eq!(documents.len(), 1 + 3 + 9 + 27 + 81);
+        for old in &documents {
+            let stored: Vec<StoredChunk> = old
+                .iter()
+                .enumerate()
+                .map(|(i, t)| StoredChunk {
+                    id: Uuid::from_u128(i as u128 + 1),
+                    ord: i as i32,
+                    text: t.to_string(),
+                    token_count: 1,
+                    page_start: None,
+                    page_end: None,
+                })
+                .collect();
+            for new in &documents {
+                let chunks: Vec<Chunk> = (0..).zip(new).map(|(i, t)| chunk(i, t)).collect();
+                let changes = compare_chunks(&stored, &chunks);
+                let rows = written(&stored, &changes);
+                let texts: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
+                assert_eq!(&texts, new, "from {old:?}");
+                let reusable: usize = ["a", "b", "c"]
+                    .iter()
+                    .map(|t| {
+                        let count = |d: &[&str]| d.iter().filter(|x| *x == t).count();
+                        count(old).min(count(new))
+                    })
+                    .sum();
+                assert_eq!(new.len() - changes.added.len(), reusable, "{old:?} {new:?}");
+                let unmoved = old.iter().zip(new).filter(|(a, b)| a == b).count();
+                assert_eq!(changes.moved.len(), reusable - unmoved, "{old:?} {new:?}");
+            }
+        }
+    }
 
     #[test]
     fn cursor_round_trips_and_rejects_garbage() {

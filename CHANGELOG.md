@@ -32,6 +32,7 @@ All notable changes to this project are documented here. The format follows
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "scaffold"` (default `STRATA_ASK_STRATEGY`, `single`): a planning completion lists and grounds the reasoning steps from the sources, then the answer completion receives them as non-citable notes. A planning failure falls back to the single-pass answer and is reported in `scaffold.fallback`; the response gains `scaffold` and `timings_ms.plan`.
 
 ### Changed
+- Replacing a document's text keeps the rows of its unchanged chunks: their ids and vectors stay, only their position and page numbers move.
 - `POST /api/stores/{id}/documents/batch` honours `item_key`: a known item is replaced in place and answers `replaced`, as in the single ingest.
 - A re-delivery with a new title or source label embeds the title and profile again in the same write (they stayed stale or were cleared before), and `strata backfill-profiles` also repairs profiles made for an earlier title or label.
 - The BM25 index follows a source-label change, and `document_changes` is bounded by size on every server, with or without an index (migration 0051). The index format changed: each server rebuilds its BM25 indexes once in the background after the upgrade.
