@@ -238,6 +238,8 @@ POST_INGEST: tuple[PostIngest, ...] = (
             ),
         ),
     ),
+    # No check: a document whose text names no origin has no row, like one not read yet.
+    PostIngest("origins", ("backfill-origins", "--tenant", "{tenant}", "--store", "{root}")),
     PostIngest(
         "summaries",
         generate_summaries,
