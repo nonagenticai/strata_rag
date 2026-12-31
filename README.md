@@ -322,7 +322,7 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
   (`error`). A running job whose process stopped beating for 60 s is marked `failed`
   (`interrupted`) by the server itself — at startup, every 30 s, and on every submit — so a
   crashed process never keeps a tenant at its job cap.
-- `POST /api/stores/{id}/reembed` → `202` with the job
+- `POST /api/stores/{id}/reembed[?fresh=true]` → `202` with the job
   `{job, store_id, kind: "reembed", state: "running", source: "reembed", chunks, started_at,
   detail}`. A background task re-embeds the whole tree **in place** with the tenant's current
   embed provider — every chunk, document title and profile, and store description, the rollups recomputed and the tree
@@ -791,6 +791,10 @@ store's totals wrong when it deletes while a new one splits (the next split or m
 counts them again), and a tree it rebuilds is not marked as strata's own: old ids do not lead to it,
 and its leaves are neither split into neighbours nor merged. Rebuild and split after the deploy.
 
+Migrations 0061 to 0063 change tables that are written to all the time. Each gives up its lock after
+3 s, so writes behind it go on, and the starting server tries again, 20 times in all; then it exits
+and has to be started again. A write transaction that stays open for minutes keeps it from starting.
+
 Re-sync recipe for a source `S`:
 
 1. Pick a new run id `R`, then ingest every current document of `S` with `source_id=S`,
@@ -974,7 +978,7 @@ from the tenant's current embed provider (`409 embed_model_mismatch`). To move a
 provider:
 
 ```bash
-strata reembed --tenant <uuid> --store <root name or uuid> [--batch 256]
+strata reembed --tenant <uuid> --store <root name or uuid> [--batch 256] [--fresh]
 ```
 
 It embeds every chunk, every document's title and profile (bulk lane) and every store description
@@ -988,8 +992,17 @@ accepted: re-embedding a subtree under an ancestor in the old model would mix ve
 ancestor's rollup. A tree re-embedded in its own model keeps taking writes: documents added or
 changed meanwhile are embedded by another pass before the switch, at most 8 passes. The vectors wait
 in `reembed_staging`, not in memory. A run that writers overtook every time ends with a retryable
-`conflict`; its vectors stay for 7 days, and the next run of the same tree in the same model embeds
-only what is missing or changed.
+`conflict`; its vectors stay for 7 days, and the next run of the same tree with the same provider
+(endpoint and model) embeds only what is missing or changed. When the server behind the same URL and
+model name makes other vectors now, start afresh: `--fresh`, or `?fresh=true` on
+`POST /api/stores/{id}/reembed`.
+
+**The switch locks the whole tree, and every write of the tenant waits for it.** A write that waits
+longer than `STRATA_DB_STATEMENT_TIMEOUT_MS` (30 s) fails; queries go on. The time goes into the
+vector indexes, about 10 ms per chunk and per document (measured with 20,000 chunks; a larger index
+is slower): 3,000 chunks take 30 s, a million some hours. A run logs a warning with its estimate
+before it embeds anything. Re-embed a large tree when nothing needs to be written, or pause the
+writers.
 
 ### Query-embedding cache
 

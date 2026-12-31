@@ -49,9 +49,17 @@ pub const DEFAULT_REEMBED_BATCH: usize = 256;
 /// changing gives up.
 pub const REEMBED_MAX_PASSES: usize = 8;
 
-/// What one statement over the whole tree may take. The pool's limit is for requests; adding up
-/// the vectors of a few million chunks takes longer than that.
-const WHOLE_TREE_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// What one statement over the whole tree may take. The pool's limit is for requests. The slowest
+/// one adds up the vectors of every chunk: measured 9 s per million chunks, so ten million have
+/// room to take six times as long.
+const WHOLE_TREE_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// What the final transaction takes for one chunk or document, nearly all of it for the HNSW
+/// indexes: measured 10 ms, for 20,000 chunks and 5,000 documents. Only for a warning.
+const SWITCH_TIME_PER_ROW: Duration = Duration::from_millis(10);
+
+/// The tenant's writes wait for the final transaction, and by default a statement may take this.
+const WRITES_WAIT: Duration = Duration::from_secs(30);
 
 /// The ids under which the three kinds of vectors of one tree from one provider are staged in
 /// `reembed_staging`. A run finds there what an earlier one left. The provider is its endpoint
@@ -391,6 +399,9 @@ impl Engine {
             if nodes.members.is_empty() {
                 return Err(changed_meanwhile(format!("store {root}")));
             }
+            if pass == 1 {
+                self.warn_of_long_switch(tenant, root, &nodes.ids()).await?;
+            }
             vectors.embed(inf, &nodes, batch).await?;
             self.stage_pending(tenant, batch, runs, &nodes.ids(), inf)
                 .await?;
@@ -403,6 +414,36 @@ impl Engine {
             tracing::info!(%tenant, %root, pass, "reembed: the tree changed; embedding what is new");
         }
         Err(changed_meanwhile(format!("the documents under {root}")))
+    }
+
+    /// Warns, before anything is embedded, when the final transaction will hold the tree for longer
+    /// than writes wait.
+    async fn warn_of_long_switch(
+        &self,
+        tenant: Tenant,
+        root: Uuid,
+        member_ids: &[Uuid],
+    ) -> Result<()> {
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COALESCE(sum(content_chunks), 0)::bigint FROM stores \
+                     WHERE id = ANY($1)) \
+                  + (SELECT count(*) FROM documents WHERE store_id = ANY($1))",
+        )
+        .bind(member_ids)
+        .fetch_one(&self.pool)
+        .await?;
+        let expected = SWITCH_TIME_PER_ROW.saturating_mul(u32::try_from(rows).unwrap_or(u32::MAX));
+        if expected > WRITES_WAIT {
+            tracing::warn!(
+                %tenant,
+                %root,
+                rows,
+                expected_seconds = expected.as_secs(),
+                "reembed: the switch at the end locks the tree for about this long; meanwhile the \
+                 tenant's writes wait and then fail"
+            );
+        }
+        Ok(())
     }
 
     /// Embeds and stages, `batch` at a time, the documents and chunks of `member_ids` that `runs`

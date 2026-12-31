@@ -12,9 +12,12 @@
 -- Keyed by document only. A document that moves to another store of its tenant keeps its id, its
 -- links and its row.
 --
--- Locks: the foreign key and the trigger take a SHARE ROW EXCLUSIVE lock on `documents`, which
--- waits for open write transactions and is held until this file commits. No table is read or
--- rewritten under it.
+-- Locks: the foreign key and the trigger take a SHARE ROW EXCLUSIVE lock on `documents`, held until
+-- this file commits; no table is read or rewritten under it. The lock waits for open write
+-- transactions, and every later write would wait behind it, so it gives up after 3 s and
+-- `db::connect` runs the file again (as 0061).
+SET LOCAL lock_timeout = '3s';
+
 CREATE TABLE graph_documents (
   document_id uuid PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
   extractor   integer NOT NULL
