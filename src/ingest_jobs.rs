@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
-use crate::ingest::{IngestOutcome, IngestRequest, KnowledgeTag, SourceTag};
+use crate::ingest::{IngestRequest, KnowledgeTag, SourceTag};
 use crate::tenant::Tenant;
 
 /// A running job whose `heartbeat_at` is older than this reads `failed` (`interrupted`).

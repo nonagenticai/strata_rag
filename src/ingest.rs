@@ -1026,7 +1026,7 @@ impl Engine {
                 "document produced no chunks".to_string(),
             ));
         }
-        let doc_tokens = i32::try_from(self.tc.count(&normalized))
+        let doc_tokens = i32::try_from(self.tc.count(normalized))
             .map_err(|_| StrataError::InvalidInput("document exceeds 2^31 tokens".to_string()))?;
         // A chunk whose text the document already had keeps its vector: the leaf has one embedding
         // model, so the same text embeds to the same vector. An edit costs its own chunks only.
