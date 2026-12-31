@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::documents::{self, DocumentRow, SourceFields};
+use crate::db::documents::{self, DocumentRow, DocumentVectors, SourceFields};
 use crate::db::stores::{self, StoreKind};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
@@ -564,17 +564,19 @@ impl Engine {
             chunks: Vec<Chunk>,
             origin: SourceFields,
             embeddings: Vec<Vec<f32>>,
-            title_embedding: Option<Vec<f32>>,
+            vectors: DocumentVectors,
         }
         let mut prepared: Vec<Prepared> = Vec::with_capacity(docs.len());
         let mut first_of: HashMap<Vec<u8>, usize> = HashMap::new();
-        // Chunk texts and title texts are collected separately and concatenated (chunks first,
-        // titles second) before the single embed call, so the response slices at `owners.len()`
+        // Chunk, title and profile texts are collected separately and concatenated (in that order)
+        // before the single embed call, so the response slices at `owners.len()`
         // align with their owners even with several documents in one batch.
         let mut chunk_texts: Vec<String> = Vec::new();
         let mut title_texts: Vec<String> = Vec::new();
+        let mut profile_texts: Vec<String> = Vec::new();
         let mut owners: Vec<usize> = Vec::new();
         let mut title_owners: Vec<usize> = Vec::new();
+        let mut profile_owners: Vec<usize> = Vec::new();
         for doc in docs {
             let mut origin = doc.tag.validate()?;
             if origin.item_key.is_some() {
@@ -624,6 +626,12 @@ impl Engine {
                     title_texts.push(text);
                     title_owners.push(idx);
                 }
+                if let Some(text) =
+                    profile_embed_text(doc.title.as_deref(), &doc.source, &normalized)
+                {
+                    profile_texts.push(text);
+                    profile_owners.push(idx);
+                }
             }
             prepared.push(Prepared {
                 source: doc.source,
@@ -633,27 +641,38 @@ impl Engine {
                 chunks,
                 origin,
                 embeddings: Vec::new(),
-                title_embedding: None,
+                vectors: DocumentVectors::default(),
             });
         }
         if !chunk_texts.is_empty() || !title_texts.is_empty() {
             let mut texts = chunk_texts;
             texts.extend(title_texts);
+            texts.extend(profile_texts.iter().cloned());
             let mut vectors = inf.embed(texts).await?;
             let chunk_vectors = owners.len();
-            if vectors.len() != chunk_vectors + title_owners.len() {
+            if vectors.len() != chunk_vectors + title_owners.len() + profile_owners.len() {
                 return Err(StrataError::Model(format!(
-                    "{} embeddings for {chunk_vectors} chunks and {} document titles",
+                    "{} embeddings for {chunk_vectors} chunks, {} document titles and {} \
+                     profiles",
                     vectors.len(),
-                    title_owners.len()
+                    title_owners.len(),
+                    profile_owners.len()
                 )));
             }
+            let profile_vectors = vectors.split_off(chunk_vectors + title_owners.len());
             let title_vectors = vectors.split_off(chunk_vectors);
             for (vector, &idx) in vectors.into_iter().zip(&owners) {
                 prepared[idx].embeddings.push(vector);
             }
             for (vector, &idx) in title_vectors.into_iter().zip(&title_owners) {
-                prepared[idx].title_embedding = Some(vector);
+                prepared[idx].vectors.title = Some(vector);
+            }
+            for ((vector, text), &idx) in profile_vectors
+                .into_iter()
+                .zip(profile_texts)
+                .zip(&profile_owners)
+            {
+                prepared[idx].vectors.profile = Some((text, vector));
             }
         }
 
@@ -701,7 +720,7 @@ impl Engine {
                         &p.source,
                         p.title.as_deref(),
                         &p.origin,
-                        p.title_embedding.as_deref(),
+                        p.vectors.title.as_deref(),
                     )
                     .await?;
                     seen.insert(p.hash.clone(), row.clone());
@@ -719,7 +738,7 @@ impl Engine {
                 p.title.as_deref(),
                 &p.hash,
                 p.doc_tokens,
-                p.title_embedding.as_deref(),
+                &p.vectors,
                 &p.origin,
             )
             .await?;
@@ -862,25 +881,24 @@ impl Engine {
         check_cap(store_id, leaf.token_count, adding, self.cfg.leaf_max_tokens)?;
 
         // 6. embed BEFORE the transaction: no row lock held during inference. The document title
-        //    vector rides in the same provider call as the chunks (InputType::Document).
+        //    and profile vectors ride in the same provider call as the chunks
+        //    (InputType::Document).
         let title_text = title_embed_text(title.as_deref(), &source);
-        let has_title = title_text.is_some();
+        let profile_text = profile_embed_text(title.as_deref(), &source, &normalized);
         let mut embed_texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-        if let Some(text) = &title_text {
-            embed_texts.push(text.clone());
-        }
+        embed_texts.extend(title_text.iter().chain(&profile_text).cloned());
+        let expected = embed_texts.len();
         let mut embeddings = inf.embed(embed_texts).await?;
-        let title_embedding = if has_title {
-            if embeddings.len() != chunks.len() + 1 {
-                return Err(StrataError::Model(format!(
-                    "{} embeddings for {} chunks and 1 document title",
-                    embeddings.len(),
-                    chunks.len()
-                )));
-            }
-            embeddings.pop()
-        } else {
-            None
+        if embeddings.len() != expected {
+            return Err(StrataError::Model(format!(
+                "{} embeddings for {expected} texts",
+                embeddings.len()
+            )));
+        }
+        let mut row_vectors = embeddings.split_off(chunks.len()).into_iter();
+        let vectors = DocumentVectors {
+            title: title_text.and_then(|_| row_vectors.next()),
+            profile: profile_text.zip(row_vectors.next()),
         };
 
         // 7. one transaction; the leaf row lock serialises concurrent ingests
@@ -895,7 +913,7 @@ impl Engine {
                 doc_tokens,
                 &chunks,
                 &embeddings,
-                title_embedding.as_deref(),
+                &vectors,
                 &origin,
                 job,
             )
@@ -1249,7 +1267,7 @@ impl Engine {
         doc_tokens: i32,
         chunks: &[Chunk],
         embeddings: &[Vec<f32>],
-        title_embedding: Option<&[f32]>,
+        vectors: &DocumentVectors,
         origin: &SourceFields,
         job: Option<Uuid>,
     ) -> Result<std::result::Result<Uuid, DocumentRow>> {
@@ -1258,9 +1276,16 @@ impl Engine {
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
         if let Some(doc) = documents::find_same(&mut tx, store_id, hash, origin).await? {
-            let doc =
-                reconcile_existing(&mut tx, tenant, doc, source, title, origin, title_embedding)
-                    .await?;
+            let doc = reconcile_existing(
+                &mut tx,
+                tenant,
+                doc,
+                source,
+                title,
+                origin,
+                vectors.title.as_deref(),
+            )
+            .await?;
             tx.commit().await?;
             return Ok(Err(doc));
         }
@@ -1281,14 +1306,7 @@ impl Engine {
             self.cfg.leaf_max_tokens,
         )?;
         let doc_id = documents::insert_document(
-            &mut tx,
-            store_id,
-            source,
-            title,
-            hash,
-            doc_tokens,
-            title_embedding,
-            origin,
+            &mut tx, store_id, source, title, hash, doc_tokens, vectors, origin,
         )
         .await?;
         documents::insert_chunks(&mut tx, doc_id, store_id, chunks, embeddings).await?;

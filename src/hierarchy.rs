@@ -1469,7 +1469,8 @@ impl Engine {
             let doc_rows = sqlx::query(
                 "SELECT jd.leaf_key, d.id, d.source, d.title, d.content_hash, d.token_count, \
                         d.source_id, d.source_run, d.item_key, d.metadata, d.topic_keys, \
-                        d.supersedes, d.title_embedding \
+                        d.supersedes, d.title_embedding, d.profile_text, \
+                        d.profile_embedding::vector AS profile_embedding \
                  FROM hierarchy_job_docs jd JOIN documents d ON d.id = jd.document_id \
                  WHERE jd.job_id = $1 \
                    AND (jd.leaf_key > $2 OR (jd.leaf_key = $2 AND jd.document_id > $3)) \
@@ -1510,7 +1511,12 @@ impl Engine {
                 let topic_keys: Vec<String> = row.try_get("topic_keys")?;
                 let supersedes: Vec<String> = row.try_get("supersedes")?;
                 let title_embedding: Option<Vector> = row.try_get("title_embedding")?;
-                let title_embedding = title_embedding.map(|v| v.to_vec());
+                let profile_text: Option<String> = row.try_get("profile_text")?;
+                let profile: Option<Vector> = row.try_get("profile_embedding")?;
+                let vectors = documents::DocumentVectors {
+                    title: title_embedding.map(|v| v.to_vec()),
+                    profile: profile_text.zip(profile.map(|v| v.to_vec())),
+                };
                 let new_doc = documents::insert_document(
                     &mut tx,
                     target_leaf,
@@ -1518,7 +1524,7 @@ impl Engine {
                     title.as_deref(),
                     &content_hash,
                     token_count,
-                    title_embedding.as_deref(),
+                    &vectors,
                     &SourceFields {
                         source_id,
                         source_run,

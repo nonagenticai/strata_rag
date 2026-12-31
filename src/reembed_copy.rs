@@ -962,7 +962,10 @@ impl Engine {
                 d.title.as_deref(),
                 &d.content_hash,
                 d.token_count,
-                copy.title_embedding.as_deref(),
+                &documents::DocumentVectors {
+                    title: copy.title_embedding.clone(),
+                    profile: None,
+                },
                 &SourceFields {
                     source_id: d.source_id.clone(),
                     source_run: d.source_run.clone(),

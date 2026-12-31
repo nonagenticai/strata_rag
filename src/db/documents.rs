@@ -195,6 +195,15 @@ pub(crate) async fn update_document_source(
     row.as_ref().map(document_row).transpose()
 }
 
+/// The document-level vectors stored on its row: they let a query find the document, and its leaf,
+/// without a chunk that matches.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DocumentVectors {
+    pub title: Option<Vec<f32>>,
+    /// The profile text and its vector.
+    pub profile: Option<(String, Vec<f32>)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_document(
     conn: &mut PgConnection,
@@ -203,15 +212,17 @@ pub(crate) async fn insert_document(
     title: Option<&str>,
     hash: &[u8],
     token_count: i32,
-    title_embedding: Option<&[f32]>,
+    vectors: &DocumentVectors,
     origin: &SourceFields,
 ) -> Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO documents \
            (id, store_id, source, title, content_hash, token_count, title_embedding, source_id, \
-            source_run, metadata, topic_keys, supersedes, item_key) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            source_run, metadata, topic_keys, supersedes, item_key, profile_text, \
+            profile_embedding) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
+                 $15::vector::halfvec)",
     )
     .bind(id)
     .bind(store_id)
@@ -219,13 +230,20 @@ pub(crate) async fn insert_document(
     .bind(title)
     .bind(hash)
     .bind(token_count)
-    .bind(title_embedding.map(|v| Vector::from(v.to_vec())))
+    .bind(vectors.title.clone().map(Vector::from))
     .bind(origin.source_id.as_deref())
     .bind(origin.source_run.as_deref())
     .bind(Json(origin.metadata.clone().unwrap_or_default()))
     .bind(origin.topic_keys.as_deref().unwrap_or_default())
     .bind(origin.supersedes.as_deref().unwrap_or_default())
     .bind(origin.item_key.as_deref())
+    .bind(vectors.profile.as_ref().map(|(text, _)| text.as_str()))
+    .bind(
+        vectors
+            .profile
+            .as_ref()
+            .map(|(_, v)| Vector::from(v.clone())),
+    )
     .execute(&mut *conn)
     .await
     .map_err(|e| {

@@ -184,3 +184,19 @@ async fn a_key_needs_its_source() {
         .unwrap_err();
     assert_eq!(err.status(), 422);
 }
+
+#[tokio::test]
+async fn a_new_document_has_its_profile_vector_from_the_start() {
+    let (engine, db) = common::test_engine().await;
+    let store = leaf(&engine).await;
+    let doc = created(deliver(&engine, store, None, Some("/a"), "tide tables").await);
+    let (text, has_vector): (Option<String>, bool) = sqlx::query_as(
+        "SELECT profile_text, profile_embedding IS NOT NULL FROM documents WHERE id = $1",
+    )
+    .bind(doc.id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(text.unwrap().contains("tide tables"));
+    assert!(has_vector);
+}
