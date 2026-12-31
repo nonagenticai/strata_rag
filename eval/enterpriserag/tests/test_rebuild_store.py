@@ -263,6 +263,12 @@ class Fake:
             "recall exact": lambda: distances,
             "recall indexed": lambda: distances,
             "facts": lambda: [{"postgres": "19"}],
+            "chunks without a compact vector": lambda: (
+                0 if "backfill-chunk-vectors" in self.commands else 7
+            ),
+            "compact vectors not marked complete": lambda: (
+                0 if "backfill-chunk-vectors" in self.commands else 1
+            ),
             "rows the lead wants": lambda: 0 if "backfill-new" in self.commands else 7,
         }
         return answers[name]()

@@ -238,6 +238,21 @@ POST_INGEST: tuple[PostIngest, ...] = (
             ),
         ),
     ),
+    PostIngest(
+        "chunk-vectors",
+        ("backfill-chunk-vectors",),
+        (
+            Check(
+                "chunks without a compact vector",
+                "SELECT count(*) AS n FROM chunks c JOIN tree t ON t.id = c.store_id"
+                " WHERE NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.chunk_id = c.id)",
+            ),
+            Check(
+                "compact vectors not marked complete",
+                "SELECT 1 - count(*) AS n FROM chunk_vectors_complete",
+            ),
+        ),
+    ),
     # No check: a document whose text names no origin has no row, like one not read yet.
     PostIngest("origins", ("backfill-origins", "--tenant", "{tenant}", "--store", "{root}")),
     PostIngest(
