@@ -82,9 +82,7 @@ async fn corpus(engine: &Engine) -> (Uuid, Vec<(String, Uuid)>) {
             .ingest(tn(), leaf, format!("{label}.txt"), None, text)
             .await
             .expect("ingest");
-        let row = match outcome {
-            outcome => outcome.document().clone(),
-        };
+        let row = outcome.document().clone();
         ids.push((label.to_string(), row.id));
     }
     (leaf, ids)
@@ -226,9 +224,7 @@ async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, text: &str) -> Uuid
         .ingest(tn(), leaf, name.to_string(), None, text)
         .await
         .expect("ingest");
-    match outcome {
-        outcome => outcome.document().id,
-    }
+    outcome.document().id
 }
 
 async fn stem_corpus(engine: &Engine) -> (Uuid, Uuid, Uuid) {

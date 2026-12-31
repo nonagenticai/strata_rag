@@ -65,13 +65,12 @@ async fn batch_creates_documents_rolls_up_once_and_answers_duplicates() {
     let (engine, _db) = test_engine().await;
     let (root, leaf) = tree(&engine).await;
     // one pre-existing document
-    let pre_id = match engine
+    let pre_id = engine
         .ingest(tn(), leaf, "pre".to_string(), None, "already here")
         .await
         .unwrap()
-    {
-        outcome => outcome.document().id,
-    };
+        .document()
+        .id;
     let out = engine
         .ingest_batch(
             tn(),
