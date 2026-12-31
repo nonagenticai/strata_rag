@@ -976,6 +976,7 @@ impl Engine {
                 },
             )
             .await?;
+            documents::copy_origin(&mut tx, d.id, new_doc).await?;
             documents::insert_chunks(&mut tx, new_doc, leaf, &copy.chunks, &copy.vecs).await?;
             written += copy.chunks.len();
         }
