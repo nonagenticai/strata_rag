@@ -17,9 +17,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 use super::{Candidate, Degraded, Passage, Stage};
-use crate::db::passages::{
-    ChunkBody, ChunkMatch, MAX_CHUNKS, MAX_TERMS, Scope, chunk_bodies, match_chunks,
-};
+use crate::db::passages::{ChunkBody, ChunkMatch, MAX_TERMS, Scope, chunk_bodies, match_chunks};
 use crate::db::search::{ChunkFilter, Owners};
 use crate::search::{DenseGroup, is_question_stopword};
 use crate::text::normalize;
@@ -136,6 +134,12 @@ pub async fn select(pool: &PgPool, request: Request<'_>, candidates: &[Candidate
     Selection { passages, degraded }
 }
 
+/// The documents one statement compares, and the chunks retrieval named for them.
+struct Batch {
+    documents: Vec<Uuid>,
+    named: Vec<Uuid>,
+}
+
 async fn read_matches(
     pool: &PgPool,
     request: &Request<'_>,
@@ -144,34 +148,39 @@ async fn read_matches(
     failed: &mut HashSet<Uuid>,
 ) -> HashMap<Uuid, Vec<ChunkMatch>> {
     let texts = terms.for_postgres();
-    let batches: Vec<(Vec<Uuid>, Vec<Uuid>)> = candidates
+    let batches: Vec<Batch> = candidates
         .chunks(DOCUMENTS_PER_READ)
-        .map(|batch| {
-            (
-                batch.iter().map(|c| c.document).collect(),
-                batch.iter().filter_map(|c| c.chunk).collect(),
-            )
+        .map(|batch| Batch {
+            documents: batch.iter().map(|c| c.document).collect(),
+            named: batch.iter().filter_map(|c| c.chunk).collect(),
         })
         .collect();
     // Only the group whose leaf holds a document returns it, so its chunks are compared with the
     // vectors of the model that embedded them.
-    let reads: Vec<(&DenseGroup<'_>, &(Vec<Uuid>, Vec<Uuid>))> = request
+    let reads: Vec<(&DenseGroup<'_>, &Batch)> = request
         .groups
         .iter()
         .flat_map(|group| batches.iter().map(move |batch| (group, batch)))
         .collect();
     let mut matches: HashMap<Uuid, Vec<ChunkMatch>> = HashMap::new();
     for wave in reads.chunks(READS_AT_ONCE) {
-        let results = join_all(wave.iter().map(|(group, (documents, named))| {
+        let results = join_all(wave.iter().map(|(group, batch)| {
             let scope = Scope {
                 owners: request.owners,
                 leaves: group.leaves,
                 filter: request.filter,
             };
-            match_chunks(pool, scope, documents, named, group.q_vecs, &texts)
+            match_chunks(
+                pool,
+                scope,
+                &batch.documents,
+                &batch.named,
+                group.q_vecs,
+                &texts,
+            )
         }))
         .await;
-        for ((_, (documents, _)), result) in wave.iter().zip(results) {
+        for ((_, batch), result) in wave.iter().zip(results) {
             match result {
                 Ok(rows) => {
                     for row in rows {
@@ -180,7 +189,7 @@ async fn read_matches(
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "passages: comparing chunks failed");
-                    failed.extend(documents);
+                    failed.extend(&batch.documents);
                 }
             }
         }
