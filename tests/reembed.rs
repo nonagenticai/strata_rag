@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex, mpsc};
+
 use common::{other, test_engine, tn};
 
 use pgvector::Vector;
@@ -13,6 +15,9 @@ use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::{Engine, desc_text};
 use strata_rag::error::StrataError;
 use strata_rag::inference::{Embedder, FakeEmbedder, FakeReranker, InferenceHandle};
+use strata_rag::ingest::{
+    IngestRequest, KnowledgeTag, SourceTag, profile_embed_text, title_embed_text,
+};
 use strata_rag::providers::Providers;
 use strata_rag::query::QueryRequest;
 use strata_rag::vecmath::cosine;
@@ -446,4 +451,296 @@ async fn a_reembed_rewrites_store_summaries_into_the_new_model() {
         close(&after[0].3.to_vec(), &model_b(text)),
         "the summary has model B's vector"
     );
+}
+
+const ABYSS: &str = "Anglerfish hunt in the dark abyss with a glowing lure far below the surface.";
+
+fn model_a(text: &str) -> Vec<f32> {
+    FakeEmbedder.embed(&[text.to_string()]).unwrap().remove(0)
+}
+
+/// Model A, stopping the first time it is given exactly `ABYSS` (a chunk, not a title or profile):
+/// it says so on `reached` and goes on after `release`. `seen` keeps every text it embeds.
+struct Gated {
+    gate: Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Embedder for Gated {
+    fn embed(&mut self, texts: &[String]) -> strata_rag::Result<Vec<Vec<f32>>> {
+        self.seen.lock().unwrap().extend_from_slice(texts);
+        if texts.iter().any(|t| t == ABYSS)
+            && let Some((reached, release)) = self.gate.take()
+        {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
+        FakeEmbedder.embed(texts)
+    }
+}
+
+struct Gate {
+    engine: Engine,
+    reached: tokio::sync::oneshot::Receiver<()>,
+    release: mpsc::Sender<()>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+fn gated(pool: &sqlx::PgPool) -> Gate {
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let embedder = Gated {
+        gate: Some((reached_tx, release_rx)),
+        seen: Arc::clone(&seen),
+    };
+    let engine = Engine::new(
+        pool.clone(),
+        InferenceHandle::in_process(Box::new(embedder), Box::new(FakeReranker)),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        common::test_config(),
+    );
+    Gate {
+        engine,
+        reached,
+        release,
+        seen,
+    }
+}
+
+/// Every chunk, title and profile vector in the database is `embed`'s of the current text, title
+/// and label. For documents of one chunk.
+async fn assert_all_vectors(pool: &sqlx::PgPool, embed: fn(&str) -> Vec<f32>) {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        source: String,
+        title: Option<String>,
+        text: String,
+        embedding: Vector,
+        title_embedding: Option<Vector>,
+        profile_text: Option<String>,
+        profile_embedding: Option<Vector>,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT d.source, d.title, c.text, c.embedding, d.title_embedding, d.profile_text, \
+                d.profile_embedding::vector AS profile_embedding \
+         FROM documents d JOIN chunks c ON c.document_id = d.id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(!rows.is_empty());
+    // the profile vector is stored in half precision
+    let near = |got: Option<Vector>, want: Vec<f32>| {
+        let got = got.expect("a vector").to_vec();
+        got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-3)
+    };
+    for r in rows {
+        let (title, source) = (r.title.as_deref(), r.source.as_str());
+        assert!(near(Some(r.embedding), embed(&r.text)), "{source}: chunk");
+        let want = title_embed_text(title, source).unwrap();
+        assert!(near(r.title_embedding, embed(&want)), "{source}: title");
+        let want = profile_embed_text(title, source, &r.text).unwrap();
+        assert_eq!(r.profile_text.as_ref(), Some(&want), "{source}");
+        assert!(near(r.profile_embedding, embed(&want)), "{source}: profile");
+    }
+}
+
+/// A tree re-embedded in its own model takes writes meanwhile. Every document that changed after
+/// its vectors were staged gets the vectors of what it is at the end, and no other is embedded again.
+#[tokio::test]
+async fn documents_changed_during_a_reembed_end_with_their_own_vectors() {
+    let (engine, db) = test_engine().await;
+    let t = tree(&engine).await;
+    let tag = |key: &str| SourceTag {
+        source_id: Some("log".to_string()),
+        item_key: Some(key.to_string()),
+        ..SourceTag::default()
+    };
+    let deliver = |key: &'static str, title: &'static str, text: &'static str| {
+        engine.ingest_document(
+            tn(),
+            IngestRequest {
+                store_id: t.sea,
+                source: "log".to_string(),
+                title: Some(title.to_string()),
+                text,
+                tag: tag(key),
+            },
+        )
+    };
+    let put =
+        |id: Uuid, key: &str, label: &'static str, title: &'static str, text: &'static str| {
+            engine.replace_document_with(
+                tn(),
+                id,
+                label,
+                Some(title),
+                text,
+                tag(key),
+                KnowledgeTag::default(),
+            )
+        };
+    deliver("a", "Draft a", "the anchor holds").await.unwrap();
+    let b = deliver("b", "Draft b", "the bilge is dry").await.unwrap();
+    let c = deliver("c", "Draft c", "the compass turns").await.unwrap();
+    let sea: Uuid = sqlx::query_scalar("SELECT id FROM documents WHERE source = 'sea.txt'")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    let Gate {
+        engine: reembedder,
+        reached,
+        release,
+        seen,
+    } = gated(&db.pool);
+    let (report, ()) = tokio::join!(reembedder.reembed_tree(tn(), t.root, 2), async {
+        reached.await.expect("the chunks are being embedded");
+        deliver("a", "Anchor", "the anchor holds").await.unwrap();
+        put(b.document().id, "b", "deck", "Bilge", "the bilge is dry")
+            .await
+            .unwrap();
+        put(
+            c.document().id,
+            "c",
+            "log",
+            "Draft c",
+            "the compass is lost",
+        )
+        .await
+        .unwrap();
+        deliver("d", "Davits", "the davits creak").await.unwrap();
+        engine.delete_document(tn(), sea).await.unwrap();
+        release.send(()).unwrap();
+    });
+    assert_eq!(report.unwrap().chunks, chunk_count(&engine).await);
+    assert_all_vectors(&db.pool, model_a).await;
+    let titles: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT title FROM documents WHERE source_id = 'log' ORDER BY item_key")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let want = ["Anchor", "Bilge", "Draft c", "Davits"].map(|t| Some(t.to_string()));
+    assert_eq!(titles, want);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|t| *t == ABYSS).count(), 1);
+}
+
+#[tokio::test]
+async fn a_reembed_leaves_every_title_and_profile_in_the_new_model() {
+    let (mut engine, db) = test_engine().await;
+    let t = tree(&engine).await;
+    // one document without a profile, one whose title changed without new vectors
+    for sql in [
+        "UPDATE documents SET profile_text = NULL, profile_embedding = NULL \
+         WHERE source = 'abyss.txt'",
+        "UPDATE documents SET title = 'Whaling' WHERE source = 'sea.txt'",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    switch_to_b(&mut engine);
+    engine.reembed_tree(tn(), t.root, 1).await.unwrap();
+    assert_all_vectors(&db.pool, model_b).await;
+    let left = engine.backfill_profiles(tn(), None, 16, false).await;
+    assert_eq!(left.unwrap().documents, 0, "nothing is left to backfill");
+}
+
+/// A leaf split while its documents are embedded: they are in stores the run did not know, and
+/// still end in the new model, each text embedded once.
+#[tokio::test]
+async fn a_leaf_split_during_a_reembed_ends_in_the_new_model() {
+    let (mut engine, db) = test_engine().await;
+    let t = tree(&engine).await;
+    engine
+        .ingest(tn(), t.sea, "x".into(), None, "the anchor holds")
+        .await
+        .unwrap();
+    switch_to_b(&mut engine);
+    engine.reembed_tree(tn(), t.root, 8).await.unwrap();
+
+    // `gated` embeds with model a, so this run switches the tree back
+    let Gate {
+        engine: reembedder,
+        reached,
+        release,
+        seen,
+    } = gated(&db.pool);
+    let (report, ()) = tokio::join!(reembedder.reembed_tree(tn(), t.root, 2), async {
+        reached.await.expect("the chunks are being embedded");
+        engine.split_leaf(tn(), t.sea).await.unwrap();
+        release.send(()).unwrap();
+    });
+    let report = report.unwrap();
+    assert_eq!(report.chunks, chunk_count(&engine).await);
+    let models: Vec<String> = sqlx::query_scalar("SELECT embed_model FROM stores")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(models.len(), report.stores);
+    assert!(
+        models.iter().all(|m| *m == report.embed_model),
+        "{models:?}"
+    );
+    assert_all_vectors(&db.pool, model_a).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|t| *t == ABYSS).count(), 1);
+}
+
+/// A write that embedded its texts before the switch must not store them after it.
+#[tokio::test]
+async fn a_write_that_outlives_a_model_switch_is_refused() {
+    for replace in [false, true] {
+        let (mut engine, db) = test_engine().await;
+        let t = tree(&engine).await;
+        sqlx::query("DELETE FROM documents WHERE source = 'abyss.txt'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let sea: Uuid = sqlx::query_scalar("SELECT id FROM documents")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        switch_to_b(&mut engine);
+        let Gate {
+            engine: writer,
+            reached,
+            release,
+            ..
+        } = gated(&db.pool);
+        let write = async {
+            if replace {
+                let tag = SourceTag::default();
+                writer
+                    .replace_document_with(
+                        tn(),
+                        sea,
+                        "x",
+                        None,
+                        ABYSS,
+                        tag,
+                        KnowledgeTag::default(),
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                writer
+                    .ingest(tn(), t.sea, "x".to_string(), None, ABYSS)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let (written, ()) = tokio::join!(write, async {
+            reached.await.expect("the write embeds its text");
+            engine.reembed_tree(tn(), t.root, 8).await.unwrap();
+            release.send(()).unwrap();
+        });
+        assert_eq!(written.unwrap_err().code(), "embed_model_mismatch");
+        let sources: Vec<String> = sqlx::query_scalar("SELECT source FROM documents")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(sources, ["sea.txt"]);
+        assert_all_vectors(&db.pool, model_b).await;
+    }
 }

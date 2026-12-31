@@ -248,6 +248,33 @@ async fn a_new_title_or_label_gets_new_title_and_profile_vectors_at_once() {
     assert_eq!(f.embedded(), 2);
     f.assert_head_vectors(id, "harbour crane", "messages", text)
         .await;
+
+    // and through a replacement that sends the same text: no chunk is embedded or written
+    let chunk = || async {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, xmin::text FROM chunks WHERE document_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap()
+    };
+    let before = chunk().await;
+    f.engine
+        .replace_document_with(
+            tn(),
+            id,
+            "log",
+            Some("quay crane"),
+            text,
+            item(Some("m-1"), None),
+            KnowledgeTag::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.embedded(), 2);
+    assert_eq!(chunk().await, before);
+    f.assert_head_vectors(id, "quay crane", "log", text).await;
 }
 
 #[tokio::test]

@@ -62,6 +62,8 @@ pub(crate) struct Room {
     pub tokens: i64,
     /// The vector of a new document; `None` when a document of the leaf grows.
     pub vector: Option<Vec<f32>>,
+    /// The embedding model of the write.
+    pub model: String,
 }
 
 /// What `split_leaf` did.
@@ -307,7 +309,8 @@ async fn split(
     if leaf.kind == StoreKind::Router
         || room
             .as_ref()
-            .is_some_and(|r| leaf.token_count + r.tokens <= cap)
+            // of another model by now: the write is refused, and its vector fits nowhere here
+            .is_some_and(|r| leaf.token_count + r.tokens <= cap || r.model != leaf.embed_model)
     {
         return Ok(Split::Changed);
     }

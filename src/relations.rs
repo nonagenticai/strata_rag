@@ -508,22 +508,19 @@ pub async fn upsert_relations(
     Ok(())
 }
 
-/// Replaces one document's relations for `tenant`: deletes its existing rows and upserts the
-/// freshly extracted ones resolved through `entity_ids` (unresolved norms and self-edges skipped).
-pub async fn replace_document_relations(
+/// Makes `relations` the only relations of `document_ids`, which must hold every document they
+/// name. A document without any keeps none.
+pub async fn replace_relations(
     conn: &mut PgConnection,
     tenant: Tenant,
-    document_id: Uuid,
-    relations: &[ExtractedRelation],
-    entity_ids: &HashMap<String, Uuid>,
+    document_ids: &[Uuid],
+    relations: &[ResolvedRelation],
 ) -> Result<()> {
-    sqlx::query("DELETE FROM entity_relations WHERE tenant = $1 AND document_id = $2")
-        .bind(tenant.id())
-        .bind(document_id)
+    sqlx::query("DELETE FROM entity_relations WHERE document_id = ANY($1)")
+        .bind(document_ids)
         .execute(&mut *conn)
         .await?;
-    let resolved = resolve_relations(document_id, relations, entity_ids);
-    upsert_relations(conn, tenant, &resolved).await
+    upsert_relations(conn, tenant, relations).await
 }
 
 struct Token {

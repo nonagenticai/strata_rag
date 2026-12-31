@@ -309,7 +309,7 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
   `STRATA_TENANT_JOBS` background jobs (default 4): past either, the request is a retryable
   `429 too_many_requests` and no job row is created. The source is not changed, and keeps taking
   writes (D91): after the snapshot pass, delta passes embed what the source gained meanwhile
-  (new documents, new or renamed stores) until the final transaction, holding the target and the
+  (new, changed or renamed documents, new or renamed stores) until the final transaction, holding the target and the
   source subtree locked, finds nothing new; it then writes the copy and marks the job `done`.
   A document deleted from the source before that is not copied. At most 8 passes; a source that
   never holds still fails the job `conflict: re-embed copy did not converge ...` with nothing
@@ -325,7 +325,7 @@ nearest ancestor's → the tenant's → the dev default → 409 `provider_not_co
 - `POST /api/stores/{id}/reembed` → `202` with the job
   `{job, store_id, kind: "reembed", state: "running", source: "reembed", chunks, started_at,
   detail}`. A background task re-embeds the whole tree **in place** with the tenant's current
-  embed provider — every chunk and every store's description, the rollups recomputed and the tree
+  embed provider — every chunk, document title and profile, and store description, the rollups recomputed and the tree
   re-tagged, all in one transaction at the end, so queries answer in the old model until it
   finishes. `{id}` must be the tree's root (`422 invalid_input` otherwise); one re-embed per
   store at a time (`409 conflict`, not retryable), one process runs at most
@@ -591,7 +591,7 @@ behaviour is unchanged.
 ### Knowledge graph
 
 The service can build a lightweight entity graph in plain PostgreSQL (no graph-database extension,
-migrations `0034_store_graph.sql` and `0035_entity_relations.sql`):
+migrations `0034_store_graph.sql`, `0035_entity_relations.sql` and `0063_graph_documents.sql`):
 
 - `entities` — canonical entities per tenant (title entity, identifier tokens, capitalized phrases;
   deterministic extraction, no LLM), with `doc_freq`, `idf`, `community_id`, `degree`, `pagerank`;
@@ -600,9 +600,18 @@ migrations `0034_store_graph.sql` and `0035_entity_relations.sql`):
   normalized verb/qualifier (`relation`, e.g. `leads`, `works_with`, `managed`) and a strength
   (`strength > 0`), extracted deterministically from sentence-level verb patterns (passive voice
   flips the direction);
+- `graph_documents` — the documents whose links and relations are those of their current text, and
+  the version of the extraction rules that made them (migration 0063);
 - `graph_jobs` — resumable background build (entity extraction checkpointed by document id, then
   co-occurrence analytics: Leiden communities via `leiden-rs`, weighted PageRank and degree on a
   bounded `petgraph` graph).
+
+A job reads only the documents that are new or changed since their last extraction (all of them the
+first time after migration 0063, or when the extraction rules change), replaces their links and
+relations, and removes entities no document mentions any more. `documents_total` counts those
+documents. A document whose text, title or source label changes loses its links and relations in the
+same transaction and has none until the next job, so a query never follows a link of the old text;
+nothing starts that job by itself.
 
 Start, inspect and resume builds with `POST /api/stores/{id}/graph`,
 `GET /api/stores/{id}/graph/{job}` and `POST /api/stores/{id}/graph/{job}/resume` (or
@@ -891,7 +900,7 @@ cosine similarities enter the list. Documents with a NULL title embedding are sk
 database that has not been backfilled behaves as before (the title list contributes no rows). A
 same-source re-delivery that changes the title or source label embeds both the title and the profile
 (title, label and leading text, migration 0037) again in the same write. `strata reembed` re-embeds
-title vectors along with the tree's chunks and summaries.
+both along with the tree's chunks and summaries, and `reembed-copy` gives them to the copy.
 
 Backfill `documents.title_embedding` for documents that already exist (resumable and idempotent:
 only NULL rows are read and updated; `--store` accepts a uuid or a name path and covers that
@@ -933,14 +942,17 @@ provider:
 strata reembed --tenant <uuid> --store <root name or uuid> [--batch 256]
 ```
 
-It embeds every chunk (bulk lane) and every store description with the current provider first, then
+It embeds every chunk, every document's title and profile (bulk lane) and every store description
+with the current provider first, then
 in one transaction writes the vectors, recomputes the content / profile rollups and tags the whole
 tree with the new model. Queries keep answering 409 until it commits, then 200, in every serving
 process too: each process's routing cache checks the tenant's `store_generations` row (bumped at
 commit of every store write, migration 0010) on every query and reloads when it moved, so no
 restart is needed after a CLI run or a write on another replica. Only the root is
 accepted: re-embedding a subtree under an ancestor in the old model would mix vector spaces in the
-ancestor's rollup. Memory: about 4 KiB per chunk is held until the transaction.
+ancestor's rollup. A tree re-embedded in its own model keeps taking writes: documents added or
+changed meanwhile are embedded by another pass before the switch, at most 8 passes. The vectors wait
+in `reembed_staging`, not in memory.
 
 ### Query-embedding cache
 

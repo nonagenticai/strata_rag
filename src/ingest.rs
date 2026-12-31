@@ -591,18 +591,19 @@ fn head_vectors(draft: &Draft, title: Option<&str>, vectors: &Vectors) -> Result
     })
 }
 
-fn chunk_vectors(draft: &Draft, vectors: &Vectors) -> Result<Vec<Vec<f32>>> {
+/// The draft's chunks. None yet: a stored copy made cutting it unnecessary, and is gone now.
+fn cut_chunks(draft: &Draft) -> Result<&[Chunk]> {
     if draft.chunks.is_empty() {
         return Err(StrataError::Conflict {
             message: "the document's stored copy vanished during the ingest; retry".to_string(),
             retryable: true,
         });
     }
-    draft
-        .chunks
-        .iter()
-        .map(|c| vector_of(vectors, &c.text))
-        .collect()
+    Ok(&draft.chunks)
+}
+
+fn chunk_vectors(chunks: &[Chunk], vectors: &Vectors) -> Result<Vec<Vec<f32>>> {
+    chunks.iter().map(|c| vector_of(vectors, &c.text)).collect()
 }
 
 /// The document's own vector, for choosing its leaf: the mean of its chunks'.
@@ -1140,7 +1141,7 @@ impl Engine {
         let mut tx = self.pool.begin().await?;
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let live = stores::delivery_target(&mut tx, tenant, store_id).await?;
-        if (live.id, &live.embed_model) != (target.id, &target.embed_model) {
+        if live.id != target.id {
             return Err(StrataError::Conflict {
                 message: format!("the tree of store {store_id} was replaced during the ingest"),
                 retryable: true,
@@ -1148,6 +1149,7 @@ impl Engine {
         }
         crate::db::platform::assert_writable(&mut *tx, live.id).await?;
         let mut scope = stores::delivery_scope(&mut tx, &live).await?;
+        let model = inf.embed_model_id()?;
         let mut tokens: HashMap<Uuid, i64> = HashMap::new();
         let mut outcomes = Vec::with_capacity(drafts.len());
         let mut written: Option<i64> = None;
@@ -1160,6 +1162,9 @@ impl Engine {
                 let leaf = match stores::nearest_leaf(&mut tx, &scope.leaves, &v).await? {
                     Some(leaf) => leaf,
                     None => {
+                        stores::get_store_for_update(&mut tx, tenant, live.id).await?;
+                        self.check_lineage_embed_model(&mut tx, live.id, model)
+                            .await?;
                         let leaf = layout::open_leaf(&mut tx, tenant, &live, &v).await?;
                         scope.leaves.push(leaf);
                         leaf
@@ -1173,9 +1178,11 @@ impl Engine {
                 let mut leaf_tokens = match tokens.get(&leaf) {
                     Some(t) => *t,
                     None => {
-                        stores::get_store_for_update(&mut tx, tenant, leaf)
-                            .await?
-                            .token_count
+                        let locked = stores::get_store_for_update(&mut tx, tenant, leaf).await?;
+                        // a re-embed may have given the tree another model while this waited
+                        // for the leaf, or for a split
+                        self.check_lineage_embed_model(&mut tx, leaf, model).await?;
+                        locked.token_count
                     }
                 };
                 let outcome = match self
@@ -1188,6 +1195,7 @@ impl Engine {
                                 leaf,
                                 tokens: *adding,
                                 vector,
+                                model: model.to_string(),
                             });
                         }
                         return Err(e);
@@ -1282,7 +1290,7 @@ impl Engine {
                 .map(IngestOutcome::Replaced);
         }
         let adding = i64::from(draft.tokens);
-        let chunks = chunk_vectors(draft, vectors)?;
+        let chunks = chunk_vectors(cut_chunks(draft)?, vectors)?;
         let head = head_vectors(draft, draft.title.as_deref(), vectors)?;
         check_cap(store_id, *leaf_tokens, adding, self.cfg.leaf_max_tokens)?;
         let id = documents::insert_document(
@@ -1315,10 +1323,10 @@ impl Engine {
 
     /// `PUT /api/documents/{id}`: replaces a document's text in place, keeping its id. Chunking and
     /// embedding happen before the transaction (no row lock during inference); one transaction then
-    /// deletes the old chunks, updates the row and inserts the new chunks, so a failed embed leaves
-    /// the document untouched. 404 for another tenant's document; 409 (not retryable) when the new
-    /// text is already another document's in the same store (the store's dedup key); 422 when the
-    /// text normalises to nothing; the leaf cap applies to the token **delta**.
+    /// updates the row and the chunks that differ, so a failed embed leaves the document untouched.
+    /// 404 for another tenant's document; 409 (not retryable) when the new text is already another
+    /// document's in the same store (the store's dedup key); 422 when the text normalises to
+    /// nothing; the leaf cap applies to the token **delta**.
     #[allow(clippy::too_many_arguments)]
     pub async fn replace_document_with(
         &self,
@@ -1377,14 +1385,17 @@ impl Engine {
 
         // 3. one transaction; retried once on a deadlock, like ingest and delete, and after each
         //    split its leaf needs before the longer text fits
+        let model = inf.embed_model_id()?;
         let mut splits = 0;
         let row = loop {
-            let failed =
-                match crate::db::retry_once(|| self.replace_tx(tenant, id, &draft, &vectors)).await
-                {
-                    Ok(row) => break row,
-                    Err(e) => e,
-                };
+            let failed = match crate::db::retry_once(|| {
+                self.replace_tx(tenant, id, model, &draft, &vectors)
+            })
+            .await
+            {
+                Ok(row) => break row,
+                Err(e) => e,
+            };
             let StrataError::LeafFull {
                 store_id: leaf,
                 adding: tokens,
@@ -1397,6 +1408,7 @@ impl Engine {
                 leaf,
                 tokens,
                 vector: None,
+                model: model.to_string(),
             };
             if splits == MAX_SPLITS_PER_WRITE || !self.make_room(tenant, room).await? {
                 return Err(failed);
@@ -1407,12 +1419,13 @@ impl Engine {
         Ok(row)
     }
 
-    /// Step 3's transaction: lock the leaf the document is in by now, then replace. The document is the
-    /// request's from now on, so an origin the request does not give is gone, like its metadata.
+    /// Step 3's transaction: lock the leaf the document is in by now, then replace. The document is
+    /// the request's from now on, so an origin the request does not give is gone, like its metadata.
     async fn replace_tx(
         &self,
         tenant: Tenant,
         id: Uuid,
+        model: &str,
         draft: &Draft,
         vectors: &Vectors,
     ) -> Result<DocumentRow> {
@@ -1422,6 +1435,9 @@ impl Engine {
         assert_live(&mut tx, id, store_id).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
+        // a re-embed may have given the tree another model while this waited for the leaf
+        self.check_lineage_embed_model(&mut tx, store_id, model)
+            .await?;
         let mut leaf_tokens = locked.token_count;
         documents::drop_origin(&mut tx, id, false).await?;
         let mut row = self
@@ -1447,9 +1463,10 @@ impl Engine {
     }
 
     /// Gives document `id` the draft's text, `title` and `fields`, under the leaf lock (`PUT`, and
-    /// an ingest of a known item key): re-checks the document, dedupe and cap, then swaps the
-    /// chunks and the row. The migration 0020 triggers keep the leaf's token and vector rollups in
-    /// step; the caller's `recompute_upwards` lifts them into the ancestors.
+    /// an ingest of a known item key): re-checks the document, dedupe and cap, then writes the
+    /// row and the chunks that differ (`documents::ChunkChanges`). The migration 0020 triggers keep
+    /// the leaf's token and vector rollups in step; the caller's `recompute_upwards` lifts them into
+    /// the ancestors.
     #[allow(clippy::too_many_arguments)]
     async fn replace_in_place(
         &self,
@@ -1492,15 +1509,12 @@ impl Engine {
                 retryable: false,
             });
         }
-        let chunks = chunk_vectors(draft, vectors)?;
+        let changes = documents::chunk_changes(conn, id, cut_chunks(draft)?).await?;
+        let added = chunk_vectors(&changes.added, vectors)?;
         let head = head_vectors(draft, title.as_deref(), vectors)?;
         let adding = i64::from(draft.tokens) - i64::from(old_tokens);
         check_cap(store_id, *leaf_tokens, adding, self.cfg.leaf_max_tokens)?;
 
-        sqlx::query("DELETE FROM chunks WHERE document_id = $1")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
         sqlx::query(
             "UPDATE documents SET source = $2, title = $3, content_hash = $4, token_count = $5, \
              source_id = $6, source_run = $7, metadata = $8, topic_keys = $9, supersedes = $10, \
@@ -1537,7 +1551,7 @@ impl Engine {
             }
             other => StrataError::from(other),
         })?;
-        documents::insert_chunks(conn, id, store_id, &draft.chunks, &chunks).await?;
+        documents::replace_chunks(conn, id, store_id, &changes, &added).await?;
         *leaf_tokens += adding;
         let origin = documents::origin_of(conn, id).await?;
         let fields = SourceFields { item_key, ..fields };

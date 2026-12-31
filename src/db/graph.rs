@@ -1,8 +1,8 @@
-//! Knowledge-graph storage (migration 0034): tenant-scoped entities, document -> entity links and
-//! the resumable graph build job. The extraction, statistics and analytics logic lives in
-//! `crate::graph`; this module owns the SQL.
+//! Knowledge-graph storage (migrations 0034 and 0063): tenant-scoped entities, document -> entity
+//! links, which documents they are current for, and the resumable graph build job. The extraction,
+//! statistics and analytics logic lives in `crate::graph`; this module owns the SQL.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use sqlx::postgres::PgRow;
@@ -22,12 +22,14 @@ fn rfc3339(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
-/// A document's extraction inputs: its id, `title` and `source`.
+/// A document's extraction inputs: its id, `title`, `source` and the hash of its text. A change to
+/// any of the last three makes the trigger of migration 0063 drop what was extracted.
 #[derive(Debug, Clone)]
 pub struct DocSource {
     pub id: Uuid,
     pub title: Option<String>,
     pub source: String,
+    pub content_hash: Vec<u8>,
 }
 
 /// One extracted entity of one document: its normalised key, display name, kind and weight.
@@ -166,11 +168,13 @@ pub async fn mark_stale_running_for_store(
     Ok(done)
 }
 
-/// Documents in `store_id`'s subtree (the store itself and every descendant of `tenant`).
-pub async fn subtree_document_count(
+/// Documents in `store_id`'s subtree (the store itself and every descendant of `tenant`) that
+/// `extractor` has not extracted since their last change.
+pub async fn pending_document_count(
     conn: &mut PgConnection,
     tenant: Tenant,
     store_id: Uuid,
+    extractor: i32,
 ) -> Result<i64> {
     let count: i64 = sqlx::query_scalar(
         "WITH RECURSIVE sub (id, depth) AS ( \
@@ -179,45 +183,57 @@ pub async fn subtree_document_count(
              SELECT s.id, sub.depth + 1 FROM stores s JOIN sub ON s.parent_id = sub.id \
              WHERE s.tenant = $2 AND sub.depth < 10000 \
          ) \
-         SELECT count(*) FROM documents d JOIN sub ON d.store_id = sub.id",
+         SELECT count(*) FROM documents d JOIN sub ON d.store_id = sub.id \
+         WHERE NOT EXISTS (SELECT 1 FROM graph_documents g \
+                           WHERE g.document_id = d.id AND g.extractor = $3)",
     )
     .bind(store_id)
     .bind(tenant.id())
+    .bind(extractor)
     .fetch_one(&mut *conn)
     .await?;
     Ok(count)
 }
 
-/// The next extraction batch of documents (id, title, source) in `store_id`'s subtree, ordered by
-/// `documents.id` ascending and strictly after `after` (the job's checkpoint).
-pub async fn next_document_batch(
+/// The next batch of the documents `pending_document_count` counts, ordered by `documents.id`
+/// ascending and strictly after `after` (the job's checkpoint).
+pub async fn next_pending_batch(
     pool: &PgPool,
     tenant: Tenant,
     store_id: Uuid,
+    extractor: i32,
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<DocSource>> {
-    let rows: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Option<String>, String, Vec<u8>)> = sqlx::query_as(
         "WITH RECURSIVE sub (id, depth) AS ( \
              SELECT id, 0 FROM stores WHERE id = $1 AND tenant = $2 \
              UNION ALL \
              SELECT s.id, sub.depth + 1 FROM stores s JOIN sub ON s.parent_id = sub.id \
              WHERE s.tenant = $2 AND sub.depth < 10000 \
          ) \
-         SELECT d.id, d.title, d.source \
+         SELECT d.id, d.title, d.source, d.content_hash \
          FROM documents d JOIN sub ON d.store_id = sub.id \
          WHERE ($3::uuid IS NULL OR d.id > $3) \
+           AND NOT EXISTS (SELECT 1 FROM graph_documents g \
+                           WHERE g.document_id = d.id AND g.extractor = $5) \
          ORDER BY d.id LIMIT $4",
     )
     .bind(store_id)
     .bind(tenant.id())
     .bind(after)
     .bind(limit)
+    .bind(extractor)
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, title, source)| DocSource { id, title, source })
+        .map(|(id, title, source, content_hash)| DocSource {
+            id,
+            title,
+            source,
+            content_hash,
+        })
         .collect())
 }
 
@@ -240,14 +256,100 @@ pub async fn document_chunk_texts(
     Ok(rows.into_iter().collect())
 }
 
-/// Upserts the batch's entities (`ON CONFLICT (tenant, norm) DO NOTHING`), reads their ids back
-/// and inserts the document -> entity links (`ON CONFLICT DO NOTHING`) with batched `unnest`
-/// arrays, all on the caller's connection/transaction.
-pub async fn upsert_document_entities(
+/// Keeps `tenant`'s entities in place for the rest of the transaction, so that a link can be
+/// written to one that no document had until now. `lock_entities` waits for it.
+pub async fn share_entities(conn: &mut PgConnection, tenant: Tenant) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, 8))")
+        .bind(tenant.id().to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Makes this transaction the only one that adds links to `tenant`'s entities, removes entities or
+/// writes their statistics. Document writes do not wait for it.
+pub async fn lock_entities(conn: &mut PgConnection, tenant: Tenant) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 8))")
+        .bind(tenant.id().to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Locks `docs` against a change for the rest of the transaction and returns the ids of those that
+/// are still as they were read. The text is read and extracted without a lock, so a document may
+/// have been replaced or deleted since, and links of its old text must not be written.
+///
+/// A document that another transaction holds is left out too, not waited for: a delete or a move of
+/// many documents locks them in its own order, and waiting for one while holding others could
+/// deadlock with it.
+pub async fn lock_unchanged(conn: &mut PgConnection, docs: &[DocSource]) -> Result<HashSet<Uuid>> {
+    let ids: Vec<Uuid> = docs.iter().map(|doc| doc.id).collect();
+    let rows: Vec<(Uuid, Option<String>, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, title, source, content_hash FROM documents WHERE id = ANY($1) \
+         FOR NO KEY UPDATE SKIP LOCKED",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let read: HashMap<Uuid, &DocSource> = docs.iter().map(|doc| (doc.id, doc)).collect();
+    Ok(rows
+        .into_iter()
+        .filter(|(id, title, source, content_hash)| {
+            read.get(id).is_some_and(|doc| {
+                doc.title == *title && doc.source == *source && doc.content_hash == *content_hash
+            })
+        })
+        .map(|(id, ..)| id)
+        .collect())
+}
+
+/// Records that the links of `document_ids` are what `extractor` finds in their current text.
+pub async fn mark_extracted(
+    conn: &mut PgConnection,
+    document_ids: &[Uuid],
+    extractor: i32,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO graph_documents (document_id, extractor) \
+         SELECT u.document_id, $2 FROM unnest($1::uuid[]) AS u(document_id) \
+         ON CONFLICT (document_id) DO UPDATE SET extractor = EXCLUDED.extractor",
+    )
+    .bind(document_ids)
+    .bind(extractor)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Removes `tenant`'s entities that no document mentions any more. The caller holds
+/// `lock_entities`: the links of an extraction that is about to commit are not visible here.
+pub async fn delete_unmentioned_entities(conn: &mut PgConnection, tenant: Tenant) -> Result<u64> {
+    let deleted = sqlx::query(
+        "DELETE FROM entities e WHERE e.tenant = $1 \
+           AND NOT EXISTS (SELECT 1 FROM document_entities de WHERE de.entity_id = e.id)",
+    )
+    .bind(tenant.id())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(deleted)
+}
+
+/// Makes `docs`' links exactly the given entities: removes the links they have, upserts the
+/// entities (`ON CONFLICT (tenant, norm) DO NOTHING`), reads their ids back and inserts the new
+/// links with batched `unnest` arrays, all on the caller's transaction. The caller holds
+/// `share_entities` and the documents' locks.
+pub async fn replace_document_entities(
     conn: &mut PgConnection,
     tenant: Tenant,
     docs: &[DocumentEntities],
 ) -> Result<()> {
+    let replaced: Vec<Uuid> = docs.iter().map(|doc| doc.document_id).collect();
+    sqlx::query("DELETE FROM document_entities WHERE document_id = ANY($1)")
+        .bind(&replaced)
+        .execute(&mut *conn)
+        .await?;
     let mut unique: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     for doc in docs {
         for entity in &doc.entities {
@@ -317,11 +419,11 @@ pub async fn upsert_document_entities(
     Ok(())
 }
 
-/// Advances a running job's extraction checkpoint by `processed` documents and `last_document_id`.
+/// Advances a running job's extraction checkpoint by `extracted` documents and `last_document_id`.
 pub async fn advance_extraction_checkpoint(
     conn: &mut PgConnection,
     job: Uuid,
-    processed: i64,
+    extracted: i64,
     last_document_id: Uuid,
 ) -> Result<()> {
     let updated = sqlx::query(
@@ -331,7 +433,7 @@ pub async fn advance_extraction_checkpoint(
          WHERE id = $1 AND state = 'running'",
     )
     .bind(job)
-    .bind(processed)
+    .bind(extracted)
     .bind(last_document_id)
     .execute(&mut *conn)
     .await?
