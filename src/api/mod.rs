@@ -304,6 +304,9 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
             }
         }
     });
+    if let Some(lexical) = &engine.lexical {
+        tokio::spawn(Arc::clone(lexical).run(engine.pool.clone()));
+    }
     if let Some(url) = &engine.cfg.license_introspect_url {
         tracing::info!(
             introspect_url = %url,

@@ -1246,6 +1246,32 @@ impl Engine {
             )
             .await?
         };
+        // Whole-document BM25 refines the ranking of a tenant's own leaves. A search that also
+        // reads platform leaves keeps the order platform precedence gave it.
+        let hits = match &self.lexical {
+            Some(lexical) if owners.platform.is_none() && !leaves.is_empty() => {
+                let fusion = crate::lexical_index::Fusion {
+                    tenant,
+                    question: text,
+                    groups: &dense_groups,
+                    filter: &filter,
+                    top_k: req.top_k,
+                    min_rerank_score: req.min_rerank_score.unwrap_or(self.cfg.min_rerank_score),
+                    doc_prefix: self.cfg.llm_rerank_doc_prefix,
+                    rerank_concurrency: self.cfg.rerank_batch_concurrency,
+                };
+                match crate::lexical_index::fuse(lexical, &self.pool, &inf, hits.clone(), fusion)
+                    .await
+                {
+                    Ok(fused) => fused,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "BM25 fusion failed; keeping the base ranking");
+                        hits
+                    }
+                }
+            }
+            _ => hits,
+        };
         // search_groups_ef skips groups with no leaves: its timings follow the non-empty ones
         let mut searches = searches.into_iter();
         let timings_by_model = groups

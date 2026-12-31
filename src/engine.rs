@@ -49,6 +49,8 @@ pub struct Engine {
     pub metering: Option<Arc<Metering>>,
     /// Query vectors by (tenant, model, text) (`STRATA_QUERY_EMBED_CACHE`).
     pub query_cache: crate::query_cache::QueryEmbedCache,
+    /// Whole-document BM25 indexes (`STRATA_LEXICAL_INDEX_DIR`); kept current by `strata serve`.
+    pub lexical: Option<Arc<crate::lexical_index::LexicalIndexes>>,
     pub cfg: Config,
     /// One `POST /api/eval` at a time PER TENANT (each runs a query per question per mode, laya
     /// calls included); a second concurrent request of the same tenant is refused, not queued, and
@@ -539,6 +541,10 @@ impl Engine {
             laya_health: None,
             metering: None,
             query_cache: crate::query_cache::QueryEmbedCache::new(cfg.query_embed_cache),
+            lexical: cfg
+                .lexical_index_dir
+                .clone()
+                .map(|dir| Arc::new(crate::lexical_index::LexicalIndexes::new(dir))),
             ingest_slots: Arc::new(tokio::sync::Semaphore::new(cfg.ingest_concurrency)),
             reembed_slots: Arc::new(tokio::sync::Semaphore::new(cfg.reembed_copy_concurrency)),
             hierarchy_slots: Arc::new(tokio::sync::Semaphore::new(cfg.hierarchy_concurrency)),

@@ -120,6 +120,10 @@ pub struct Config {
     /// EXCLUSIVE on a populated table). Off until a measurement shows a recall gain; enabling it
     /// costs no rewrite. See `search::search_groups_ef`.
     pub lexical_stem: bool,
+    /// Writable directory for the per-tenant whole-document BM25 indexes
+    /// (`STRATA_LEXICAL_INDEX_DIR`; unset = no index and no BM25 fusion). Derived data: it can be
+    /// ephemeral storage, `strata serve` rebuilds what is missing. See `crate::lexical_index`.
+    pub lexical_index_dir: Option<PathBuf>,
     /// `METERING_REDIS_URL`: billing's Redis, and the one metering switch: set = every process
     /// records cost events in `metering_outbox` and `strata serve` drains them to this Redis;
     /// unset = off (`crate::metering`). May carry a password, so it is a `Secret`.
@@ -515,6 +519,7 @@ impl fmt::Debug for Config {
             .field("exact_scan_max_chunks", &self.exact_scan_max_chunks)
             .field("ivfflat_probes", &self.ivfflat_probes)
             .field("lexical_stem", &self.lexical_stem)
+            .field("lexical_index_dir", &self.lexical_index_dir)
             .field("metering_redis_url", &self.metering_redis_url)
             .field("metering_stream", &self.metering_stream)
             .field("query_embed_cache", &self.query_embed_cache)
@@ -696,6 +701,7 @@ impl Config {
             exact_scan_max_chunks: parse(env, "STRATA_EXACT_SCAN_MAX_CHUNKS", "5000")?,
             ivfflat_probes: parse(env, "STRATA_IVFFLAT_PROBES", "0")?,
             lexical_stem: parse(env, "STRATA_LEXICAL_STEM", "false")?,
+            lexical_index_dir: get(env, "STRATA_LEXICAL_INDEX_DIR").map(PathBuf::from),
             metering_redis_url: get(env, "METERING_REDIS_URL").map(Secret::new),
             metering_stream: get(env, "METERING_STREAM")
                 .unwrap_or(crate::metering::DEFAULT_STREAM)

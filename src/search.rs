@@ -2630,7 +2630,7 @@ struct LlmCandidate {
 }
 
 /// True for question words that must not anchor an evidence window (the phrase stopword list).
-fn is_question_stopword(word: &str) -> bool {
+pub(crate) fn is_question_stopword(word: &str) -> bool {
     PHRASE_STOPWORDS.contains(&word)
 }
 

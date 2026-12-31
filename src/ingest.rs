@@ -910,25 +910,53 @@ impl Engine {
         }
         let doc_tokens = i32::try_from(self.tc.count(&normalized))
             .map_err(|_| StrataError::InvalidInput("document exceeds 2^31 tokens".to_string()))?;
+        // A chunk whose text the document already had keeps its vector: the leaf has one embedding
+        // model, so the same text embeds to the same vector. An edit costs its own chunks only.
+        let known: HashMap<String, Vec<f32>> = sqlx::query_as::<_, (String, pgvector::Vector)>(
+            "SELECT text, embedding FROM chunks WHERE document_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|(text, v)| (text, v.to_vec()))
+        .collect();
+        // The profile vector covers the title and the leading text, so it is refreshed with them.
         let title_text = title_embed_text(title, source);
-        let has_title = title_text.is_some();
-        let mut embed_texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-        if let Some(text) = &title_text {
-            embed_texts.push(text.clone());
-        }
-        let mut embeddings = inf.embed(embed_texts).await?;
-        let title_embedding = if has_title {
-            if embeddings.len() != chunks.len() + 1 {
-                return Err(StrataError::Model(format!(
-                    "{} embeddings for {} chunks and 1 document title",
-                    embeddings.len(),
-                    chunks.len()
-                )));
-            }
-            embeddings.pop()
+        let profile_text = profile_embed_text(title, source, &normalized);
+        let mut embed_texts: Vec<String> = chunks
+            .iter()
+            .filter(|c| !known.contains_key(&c.text))
+            .map(|c| c.text.clone())
+            .collect();
+        embed_texts.extend(title_text.iter().cloned());
+        embed_texts.extend(profile_text.iter().cloned());
+        let expected = embed_texts.len();
+        let vectors = if expected == 0 {
+            Vec::new()
         } else {
-            None
+            inf.embed(embed_texts).await?
         };
+        if vectors.len() != expected {
+            return Err(StrataError::Model(format!(
+                "{} embeddings for {expected} texts",
+                vectors.len()
+            )));
+        }
+        let mut vectors = vectors.into_iter();
+        let mut next = || {
+            vectors
+                .next()
+                .ok_or_else(|| StrataError::Model("too few embeddings".to_string()))
+        };
+        let embeddings = chunks
+            .iter()
+            .map(|c| known.get(&c.text).cloned().map_or_else(&mut next, Ok))
+            .collect::<Result<Vec<_>>>()?;
+        let title_embedding = title_text.as_ref().map(|_| next()).transpose()?;
+        let profile = profile_text
+            .map(|text| next().map(|vector| (text, vector)))
+            .transpose()?;
 
         // 3. one transaction; retried once on a deadlock, like ingest and delete
         let row = crate::db::retry_once(|| {
@@ -943,6 +971,7 @@ impl Engine {
                 &chunks,
                 &embeddings,
                 title_embedding.as_deref(),
+                profile.as_ref(),
                 &origin,
             )
         })
@@ -967,6 +996,7 @@ impl Engine {
         chunks: &[Chunk],
         embeddings: &[Vec<f32>],
         title_embedding: Option<&[f32]>,
+        profile: Option<&(String, Vec<f32>)>,
         origin: &SourceFields,
     ) -> Result<DocumentRow> {
         let mut tx = self.pool.begin().await?;
@@ -1008,7 +1038,7 @@ impl Engine {
         sqlx::query(
             "UPDATE documents SET source = $2, title = $3, content_hash = $4, token_count = $5, \
              source_id = $6, source_run = $7, metadata = $8, topic_keys = $9, supersedes = $10, \
-             title_embedding = $11 \
+             title_embedding = $11, profile_text = $12, profile_embedding = $13::vector::halfvec \
              WHERE id = $1",
         )
         .bind(id)
@@ -1024,6 +1054,8 @@ impl Engine {
         .bind(origin.topic_keys.as_deref().unwrap_or_default())
         .bind(origin.supersedes.as_deref().unwrap_or_default())
         .bind(title_embedding.map(|v| pgvector::Vector::from(v.to_vec())))
+        .bind(profile.map(|(text, _)| text.as_str()))
+        .bind(profile.map(|(_, v)| pgvector::Vector::from(v.clone())))
         .execute(&mut *tx)
         .await
         .map_err(|e| match e {

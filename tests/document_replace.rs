@@ -12,7 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
-use strata_rag::ingest::IngestOutcome;
+use strata_rag::ingest::{IngestOutcome, KnowledgeTag, SourceTag};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -191,4 +191,71 @@ async fn empty_text_is_422_and_changes_nothing() {
     let v = body_json(resp).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert_eq!(v["error"]["code"], "invalid_input");
+}
+
+/// An edit costs the edited chunks only: a chunk whose text did not change keeps its stored vector.
+/// The stored vector is replaced by a marker first, so a re-embedded chunk cannot pass.
+#[tokio::test]
+async fn an_unchanged_chunk_keeps_its_vector_and_the_profile_follows_the_text() {
+    let (engine, db) = common::test_engine().await;
+    let store = leaf(&engine).await;
+    let words = |prefix: &str| {
+        (0..32)
+            .map(|i| format!("{prefix}{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let before = format!("{}\n\n{}", words("keep"), words("old"));
+    let id = ingest(&engine, store, "a.md", &before).await;
+    let first: String =
+        sqlx::query_scalar("SELECT text FROM chunks WHERE document_id = $1 ORDER BY ord LIMIT 1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("first chunk");
+    let mut marker = vec![0.0f32; strata_rag::vecmath::DIM];
+    marker[7] = 1.0;
+    sqlx::query("UPDATE chunks SET embedding = $2 WHERE document_id = $1 AND ord = 0")
+        .bind(id)
+        .bind(pgvector::Vector::from(marker.clone()))
+        .execute(&db.pool)
+        .await
+        .expect("mark");
+
+    let after = format!("{}\n\n{}", words("keep"), words("new"));
+    engine
+        .replace_document_with(
+            tn(),
+            id,
+            "a.md",
+            None,
+            &after,
+            SourceTag::default(),
+            KnowledgeTag::default(),
+        )
+        .await
+        .expect("replace");
+
+    let rows: Vec<(String, pgvector::Vector)> =
+        sqlx::query_as("SELECT text, embedding FROM chunks WHERE document_id = $1 ORDER BY ord")
+            .bind(id)
+            .fetch_all(&db.pool)
+            .await
+            .expect("chunks");
+    assert_eq!(rows[0].0, first, "the first chunk's text is unchanged");
+    assert_eq!(rows[0].1.to_vec(), marker, "its vector was reused");
+    assert!(rows.iter().any(|(t, _)| t.contains("new0")));
+    assert!(
+        rows[1..].iter().all(|(_, v)| v.to_vec() != marker),
+        "changed chunks have their own vectors"
+    );
+    let (profile, has_vector): (Option<String>, bool) = sqlx::query_as(
+        "SELECT profile_text, profile_embedding IS NOT NULL FROM documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("profile");
+    assert!(has_vector);
+    assert!(profile.expect("profile text").contains("new0"));
 }

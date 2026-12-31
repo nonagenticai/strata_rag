@@ -89,8 +89,11 @@ fn pick_bridge_chunk(chunks: Vec<ChunkText>, terms: &HashSet<String>) -> Option<
 /// - at most `bridge_cap` and at most `room` bridges are appended; the highest-scoring bridges
 ///   win and the lowest-scoring bridge rows are dropped first.
 ///
-/// The merged list is ordered by rerank score (stable, base results ahead on ties, rows without
-/// a rerank score below every reranked row).
+/// The base order is final and is never re-sorted: it may come from the document-level
+/// cross-encoder, the grader or the BM25 fusion, none of which the chunk scores in
+/// `scores.rerank` reflect. A bridge is inserted below as many base rows as score at least as high
+/// as it does (an unscored base row counts as higher), so over a base that IS in score order this
+/// is a plain merge by score.
 fn merge_bridge_results(
     results: Vec<QueryResult>,
     bridges: Vec<(QueryResult, f32)>,
@@ -141,20 +144,21 @@ fn merge_bridge_results(
     if accepted.is_empty() {
         return base;
     }
+    let positions: Vec<usize> = accepted
+        .iter()
+        .map(|(_, score)| {
+            base.iter()
+                .filter(|r| r.scores.rerank.is_none_or(|s| s >= *score))
+                .count()
+        })
+        .collect();
     let mut merged = base;
-    for (mut row, score) in accepted {
+    // `accepted` is best first, so positions never decrease and each earlier insertion shifts the
+    // later ones by one.
+    for (inserted, ((mut row, score), at)) in accepted.into_iter().zip(positions).enumerate() {
         row.scores.rerank = Some(score);
-        merged.push(row);
+        merged.insert(at + inserted, row);
     }
-    // Stable: rerank ties keep the base results ahead of bridge rows, and rows without a rerank
-    // score sort below every reranked row.
-    merged.sort_by(|a, b| {
-        let (a, b) = (
-            a.scores.rerank.unwrap_or(f32::MIN),
-            b.scores.rerank.unwrap_or(f32::MIN),
-        );
-        b.total_cmp(&a)
-    });
     if merged.len() > top_k {
         merged.truncate(top_k);
     }
@@ -511,6 +515,18 @@ mod tests {
         assert!(out.iter().any(|r| r.document_id.as_u128() == 10));
         assert!(out.iter().any(|r| r.document_id.as_u128() == 11));
         assert!(!out.iter().any(|r| r.document_id.as_u128() == 12));
+    }
+
+    #[test]
+    fn the_final_base_order_survives_a_bridge_that_enters() {
+        // Document-level order 1, 2, 3 with chunk scores that disagree with it.
+        let base = vec![
+            result(1, Some(0.2), "base a"),
+            result(2, Some(0.9), "base b"),
+            result(3, Some(0.4), "base c"),
+        ];
+        let out = merge_bridge_results(base, vec![(result(9, None, "bridge"), 0.5)], 4, 8);
+        assert_eq!(doc_ids(&out), vec![1, 9, 2, 3]);
     }
 
     #[test]
