@@ -777,12 +777,12 @@ impl Engine {
         description: Option<String>,
     ) -> Result<StoreView> {
         let inf = self.inference_for(tenant, Some(id)).await?;
+        let model = inf.embed_model_id()?;
         let current = {
             let mut conn = self.pool.acquire().await?;
             let current = stores::get_store(&mut conn, tenant, id).await?;
             // the new desc_vec comes from the resolved model; it rolls up into the ancestors
-            self.check_lineage_embed_model(&mut conn, id, inf.embed_model_id()?)
-                .await?;
+            self.check_lineage_embed_model(&mut conn, id, model).await?;
             current
         };
         let name = match name {
@@ -807,7 +807,7 @@ impl Engine {
         };
         let inherited = (name.is_none(), description.is_none());
         crate::db::retry_once(|| {
-            self.update_store_tx(tenant, id, &meta, &desc_vec, &expect, inherited)
+            self.update_store_tx(tenant, id, model, &meta, &desc_vec, &expect, inherited)
         })
         .await?;
         self.cache.invalidate(tenant).await;
@@ -816,10 +816,12 @@ impl Engine {
 
     /// `update_store`'s transaction. Locks the store row first, then `recompute_upwards` walks to
     /// the root: child before parent, the order every writer uses.
+    #[allow(clippy::too_many_arguments)]
     async fn update_store_tx(
         &self,
         tenant: Tenant,
         id: Uuid,
+        model: &str,
         meta: &StoreMeta,
         desc_vec: &[f32],
         expect: &StoreMeta,
@@ -829,6 +831,8 @@ impl Engine {
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, id).await?;
         crate::db::platform::assert_writable(&mut *tx, id).await?;
+        // a re-embed may have given the tree another model while this waited for the store
+        self.check_lineage_embed_model(&mut tx, id, model).await?;
         if (name_inherited && locked.name != expect.name)
             || (description_inherited && locked.description != expect.description)
         {

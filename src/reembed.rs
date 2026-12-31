@@ -13,22 +13,26 @@
 //! re-embedded in its own model does take writes: the final transaction compares each document with
 //! what its vectors were made from, and one that was added, changed or renamed since is embedded by
 //! another pass, at most [`REEMBED_MAX_PASSES`]. A store deleted, or a summary changed, meanwhile
-//! fails the run with a retryable conflict.
+//! fails the run with a retryable conflict; the next run of the tree in the same model goes on with
+//! the vectors that one staged.
 //!
 //! Memory is bounded by one batch, whatever the tree holds: chunks are read and embedded `batch`
-//! at a time (so are the documents' title and profile texts) and each batch of vectors is staged in `reembed_staging` (migration 0021) under this
-//! run's id; the transaction then copies them into `chunks` `batch` rows per UPDATE. Only the
+//! at a time (so are the documents' title and profile texts) and each batch of vectors is staged in `reembed_staging` (migration 0021) under the
+//! ids of this tree and model; the transaction then copies them into `chunks` `batch` rows per UPDATE. Only the
 //! chunk and document ids (16 bytes each) and the store descriptions' vectors are held for the whole run.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use pgvector::Vector;
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::backfill::current_profile_text;
 use crate::db::documents::{leading_text, made_from};
 use crate::db::stores::{self, StoreRow};
+use crate::db::{begin_within, stop_after};
 use crate::engine::{Engine, desc_text};
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
@@ -43,7 +47,13 @@ pub const DEFAULT_REEMBED_BATCH: usize = 256;
 /// changing gives up.
 pub const REEMBED_MAX_PASSES: usize = 8;
 
-/// The ids under which one run stages its three kinds of vectors in `reembed_staging`.
+/// What one statement over the whole tree may take. The pool's limit is for requests; adding up
+/// the vectors of a few million chunks takes longer than that.
+const WHOLE_TREE_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// The ids under which the three kinds of vectors of one tree in one model are staged in
+/// `reembed_staging`. A run finds there what an earlier one left. Vectors are used only while they
+/// match the current rows, so two runs at once cannot spoil each other's result.
 #[derive(Debug, Clone, Copy)]
 struct Runs {
     chunks: Uuid,
@@ -52,6 +62,20 @@ struct Runs {
 }
 
 impl Runs {
+    fn of(root: Uuid, model: &str) -> Runs {
+        let id = |kind: &str| {
+            let digest = Sha256::digest(format!("{kind} {root} {model}"));
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&digest[..16]);
+            Uuid::from_bytes(bytes)
+        };
+        Runs {
+            chunks: id("chunks"),
+            titles: id("titles"),
+            profiles: id("profiles"),
+        }
+    }
+
     fn all(self) -> Vec<Uuid> {
         vec![self.chunks, self.titles, self.profiles]
     }
@@ -150,7 +174,7 @@ pub(crate) fn subtree_depths(rows: &[StoreRow], root: Uuid) -> Vec<(Uuid, i32)> 
 }
 
 /// The tree changed between the embed pass and the transaction (a store or document deleted).
-/// Nothing was written; a fresh run starts over from the current rows, so it is retryable.
+/// Nothing was written; a fresh run starts from the current rows, so it is retryable.
 fn changed_meanwhile(what: String) -> StrataError {
     StrataError::Conflict {
         message: format!("{what} changed during the re-embed; nothing was written, run it again"),
@@ -191,27 +215,23 @@ impl Engine {
 
         let members = subtree_depths(&rows, root);
         let by_id: HashMap<Uuid, &StoreRow> = rows.iter().map(|r| (r.id, r)).collect();
-        let runs = Runs {
-            chunks: Uuid::now_v7(),
-            titles: Uuid::now_v7(),
-            profiles: Uuid::now_v7(),
-        };
-        // rows of a run whose process died before it could clean up
+        let runs = Runs::of(root, &model);
+        // rows that no later run came to use
+        let mut tx = begin_within(&self.pool, WHOLE_TREE_LIMIT).await?;
         sqlx::query("DELETE FROM reembed_staging WHERE created_at < now() - interval '7 days'")
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         let done = self
             .reembed_staged(tenant, root, batch, runs, &members, &by_id, &model, &inf)
             .await;
-        if done.is_err() {
-            // the transaction rolled back; drop this run's staged vectors (best effort)
-            if let Err(e) = sqlx::query("DELETE FROM reembed_staging WHERE run = ANY($1)")
-                .bind(runs.all())
-                .execute(&self.pool)
-                .await
-            {
-                tracing::warn!(run = %runs.chunks, error = %e, "reembed: staged vectors not removed");
-            }
+        // The transaction rolled back. A run that was only overtaken by writers is to be run again,
+        // and then needs its vectors; after any other failure they go (best effort).
+        if let Err(failed) = &done
+            && !failed.is_retryable()
+            && let Err(e) = self.drop_staged(runs).await
+        {
+            tracing::warn!(run = %runs.chunks, error = %e, "reembed: staged vectors not removed");
         }
         let chunks = done?;
         self.cache.invalidate(tenant).await;
@@ -221,6 +241,16 @@ impl Engine {
             chunks,
             embed_model: model,
         })
+    }
+
+    async fn drop_staged(&self, runs: Runs) -> Result<()> {
+        let mut tx = begin_within(&self.pool, WHOLE_TREE_LIMIT).await?;
+        sqlx::query("DELETE FROM reembed_staging WHERE run = ANY($1)")
+            .bind(runs.all())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// The two phases of `reembed_tree`: embed and stage every document and chunk batch by batch,
@@ -308,7 +338,7 @@ impl Engine {
     }
 
     /// Embeds and stages, `batch` at a time, the documents and chunks of `member_ids` that `runs`
-    /// has no current vectors of: all of them in the first pass.
+    /// has no current vectors of: in the first pass all of them, but for what an earlier run left.
     async fn stage_pending(
         &self,
         tenant: Tenant,
@@ -318,10 +348,10 @@ impl Engine {
         inf: &InferenceHandle,
     ) -> Result<()> {
         type Head = (Uuid, String, Option<String>, Option<String>, String, String);
-        let mut conn = self.pool.acquire().await?;
-        let documents = pending_documents(&mut conn, member_ids, runs).await?;
-        let chunk_ids = pending_chunks(&mut conn, member_ids, runs).await?;
-        drop(conn);
+        let mut tx = begin_within(&self.pool, WHOLE_TREE_LIMIT).await?;
+        let documents = pending_documents(&mut tx, member_ids, runs).await?;
+        let chunk_ids = pending_chunks(&mut tx, member_ids, runs).await?;
+        tx.commit().await?;
         for ids in documents.chunks(batch) {
             let part: Vec<Head> = sqlx::query_as(concat!(
                 "SELECT d.id, d.source, d.title, d.profile_text, ",
@@ -382,7 +412,8 @@ impl Engine {
             let vecs = as_vectors(embed_present(inf, texts).await?);
             sqlx::query(
                 "INSERT INTO reembed_staging (run, chunk_id, embedding) \
-                 SELECT $1, u.id, u.v FROM unnest($2::uuid[], $3::vector[]) AS u(id, v)",
+                 SELECT $1, u.id, u.v FROM unnest($2::uuid[], $3::vector[]) AS u(id, v) \
+                 ON CONFLICT (run, chunk_id) DO NOTHING",
             )
             .bind(runs.chunks)
             .bind(ids)
@@ -441,6 +472,8 @@ impl Engine {
                 return Err(changed_meanwhile(format!("store {id}")));
             }
         }
+        // the wait for the locks had the pool's limit
+        stop_after(&mut tx, WHOLE_TREE_LIMIT).await?;
         // Every writer of a document holds its leaf, so what is current now stays so.
         if !pending_documents(&mut tx, &member_ids, runs)
             .await?

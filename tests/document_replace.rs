@@ -479,10 +479,24 @@ async fn of_two_replacements_at_once_the_later_one_is_stored_whole() {
         text_of(&["x", "a", "b", "d"]),
         text_of(&["d", "b", "y", "y", "a"]),
     ];
-    for _ in 0..5 {
+    for _ in 0..3 {
+        // Both have read the document and opened their transaction before either may write: one
+        // waits for the leaf held here, the other for the first.
+        let mut held = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM stores WHERE id = $1 FOR UPDATE")
+            .bind(store)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let holder = common::backend_pid(&mut held).await;
         tokio::join!(
             replace(&engine, id, &texts[0]),
-            replace(&engine, id, &texts[1])
+            replace(&engine, id, &texts[1]),
+            async {
+                let first = common::wait_until_blocked_by(&db.pool, holder).await;
+                common::wait_until_blocked_by(&db.pool, first).await;
+                held.commit().await.unwrap();
+            }
         );
         let stored = rows(&db, id).await;
         let text = stored

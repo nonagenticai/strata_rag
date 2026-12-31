@@ -7,14 +7,15 @@ mod common;
 use std::time::Duration;
 
 use sqlx::PgPool;
-use strata_rag::db::graph::{lock_unchanged, next_pending_batch, relation_facts};
+use strata_rag::db::graph::{lock_entities, relation_facts, share_entities};
 use strata_rag::db::stores::{NewStore, StoreKind};
+use strata_rag::db::{PoolSettings, connect_with};
 use strata_rag::engine::Engine;
-use strata_rag::graph::{EXTRACTOR, GraphJob, extract_entities};
+use strata_rag::graph::{GraphJob, extract_entities};
 use strata_rag::ingest::{KnowledgeTag, SourceTag};
 use uuid::Uuid;
 
-use common::{other, test_engine, tn};
+use common::{backend_pid, other, test_config, test_engine, tn, wait_until_blocked_by};
 
 async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, title: &str, text: &str) -> Uuid {
     engine
@@ -631,8 +632,10 @@ async fn a_deleted_document_takes_its_links_and_its_own_entities_with_it() {
     assert_eq!(doc_freq, 1);
 }
 
+/// The job has read and extracted four documents when it waits here for the entities; then one is
+/// replaced, one deleted and one held by a writer.
 #[tokio::test]
-async fn a_document_that_changes_while_it_is_read_is_not_written() {
+async fn a_document_that_changes_while_a_job_reads_it_gets_none_of_its_old_links() {
     let (engine, _db) = test_engine().await;
     let root = store(&engine, None, StoreKind::Router, "root").await;
     let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
@@ -640,19 +643,15 @@ async fn a_document_that_changes_while_it_is_read_is_not_written() {
     let held = ingest_page(&engine, leaf, "held", "Omar Diaz manages Initech Ltd.").await;
     let page = ingest_page(&engine, leaf, "account", OWNER_KIM).await;
     let gone = ingest_page(&engine, leaf, "gone", OWNER_LEE).await;
-    let read = next_pending_batch(&engine.pool, tn(), leaf, EXTRACTOR, None, 10)
-        .await
-        .expect("batch");
-    assert_eq!(read.len(), 4);
 
-    replace_page(
-        &engine,
-        page,
-        "account",
-        None,
-        "Ada Moss manages Acme Corp.",
-    )
-    .await;
+    let mut entities = engine.pool.begin().await.expect("begin");
+    lock_entities(&mut entities, tn()).await.expect("lock");
+    let holder = backend_pid(&mut entities).await;
+    let job = engine.start_graph(tn(), leaf).await.expect("start");
+    assert_eq!(job.documents_total, 4);
+    wait_until_blocked_by(&engine.pool, holder).await;
+
+    replace_page(&engine, page, "account", None, OWNER_LEE).await;
     engine.delete_document(tn(), gone).await.expect("delete");
     let mut writer = engine.pool.begin().await.expect("begin");
     sqlx::query("UPDATE documents SET title = 'Held' WHERE id = $1")
@@ -660,8 +659,101 @@ async fn a_document_that_changes_while_it_is_read_is_not_written() {
         .execute(&mut *writer)
         .await
         .expect("hold");
+    entities.commit().await.expect("commit");
 
-    let mut tx = engine.pool.begin().await.expect("begin");
-    let unchanged = lock_unchanged(&mut tx, &read).await.expect("lock");
-    assert_eq!(unchanged.into_iter().collect::<Vec<_>>(), [same]);
+    let done = wait_job(&engine, leaf, job.id).await;
+    assert_eq!((done.state.as_str(), done.documents_done), ("done", 1));
+    assert_eq!(
+        linked(&engine.pool, same).await,
+        ["dana cole", "globex inc"]
+    );
+    for doc in [held, page, gone] {
+        assert!(linked(&engine.pool, doc).await.is_empty());
+        assert!(related(&engine.pool, doc).await.is_empty());
+    }
+    writer.commit().await.expect("commit");
+
+    // they stayed pending, and get the links of what they are now
+    assert_eq!(build(&engine, leaf).await, 2);
+    assert_eq!(linked(&engine.pool, page).await, ["acme corp", "lee chen"]);
+    assert!(!linked(&engine.pool, held).await.is_empty());
+}
+
+/// An entity nobody mentions gets a link in a transaction that is still open. The cleanup of
+/// another store's job cannot see that link, and deleting the entity would take the link with it.
+#[tokio::test]
+async fn the_cleanup_waits_for_links_that_are_about_to_be_committed() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
+    let empty = store(&engine, Some(root), StoreKind::Leaf, "empty").await;
+    let page = ingest_page(&engine, leaf, "account", OWNER_KIM).await;
+    build(&engine, leaf).await;
+    replace_page(&engine, page, "account", None, "nothing to see in here").await;
+    assert!(entity_exists(&engine.pool, "kim park").await);
+
+    let mut extraction = engine.pool.begin().await.expect("begin");
+    share_entities(&mut extraction, tn()).await.expect("share");
+    // two extractions do not wait for each other
+    let mut second = engine.pool.begin().await.expect("begin");
+    tokio::time::timeout(Duration::from_secs(10), share_entities(&mut second, tn()))
+        .await
+        .expect("shared")
+        .expect("share");
+    second.rollback().await.expect("rollback");
+    sqlx::query(
+        "INSERT INTO document_entities (document_id, entity_id) \
+         SELECT $1, id FROM entities WHERE tenant = $2 AND norm = 'kim park'",
+    )
+    .bind(page)
+    .bind(tn().id())
+    .execute(&mut *extraction)
+    .await
+    .expect("link");
+    let holder = backend_pid(&mut extraction).await;
+    let job = engine.start_graph(tn(), empty).await.expect("start");
+    wait_until_blocked_by(&engine.pool, holder).await;
+    extraction.commit().await.expect("commit");
+
+    assert_eq!(wait_job(&engine, empty, job.id).await.state, "done");
+    assert_eq!(linked(&engine.pool, page).await, ["kim park"]);
+}
+
+/// Both phases, on a pool whose statements may take less long than the wait.
+#[tokio::test]
+async fn a_job_waits_for_another_one_longer_than_a_request_may_take() {
+    let (engine, db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
+    ingest_page(&engine, leaf, "account", OWNER_KIM).await;
+    let limit = Duration::from_secs(2);
+    let pool = connect_with(
+        &db.url,
+        PoolSettings {
+            statement_timeout: limit,
+            ..PoolSettings::default()
+        },
+    )
+    .await
+    .expect("pool");
+    let hurried = Engine::new(
+        pool,
+        strata_rag::inference::InferenceHandle::fake(),
+        std::sync::Arc::new(strata_rag::text::WhitespaceCounter),
+        test_config(),
+    );
+    // the first job waits before it writes links; the second has none to write and waits to
+    // clean up
+    for pending in [1, 0] {
+        let mut other_job = engine.pool.begin().await.expect("begin");
+        lock_entities(&mut other_job, tn()).await.expect("lock");
+        let holder = backend_pid(&mut other_job).await;
+        let job = hurried.start_graph(tn(), leaf).await.expect("start");
+        assert_eq!(job.documents_total, pending);
+        wait_until_blocked_by(&engine.pool, holder).await;
+        tokio::time::sleep(limit + Duration::from_secs(1)).await;
+        other_job.commit().await.expect("commit");
+        let done = wait_job(&engine, leaf, job.id).await;
+        assert_eq!(done.state, "done", "{done:?}");
+    }
 }

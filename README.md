@@ -900,6 +900,8 @@ strata backfill-titles --tenant <uuid> [--store <uuid-or-path>] [--batch-size 25
 
 `strata backfill-profiles` takes the same options and does the same for the profile vectors. It also
 repairs a profile that was made for an earlier title or label; `--refresh` recomputes all of them.
+Both stop with `embed_model_mismatch` when `strata reembed` gives the tree another model while they
+run; what they had written by then has been re-embedded with the rest.
 
 Ensure the dense HNSW indexes exist (creating missing ones concurrently — run it outside a
 transaction; a large table takes a while) and optionally drop legacy IVFFlat chunk-embedding
@@ -940,7 +942,9 @@ restart is needed after a CLI run or a write on another replica. Only the root i
 accepted: re-embedding a subtree under an ancestor in the old model would mix vector spaces in the
 ancestor's rollup. A tree re-embedded in its own model keeps taking writes: documents added or
 changed meanwhile are embedded by another pass before the switch, at most 8 passes. The vectors wait
-in `reembed_staging`, not in memory.
+in `reembed_staging`, not in memory. A run that writers overtook every time ends with a retryable
+`conflict`; its vectors stay for 7 days, and the next run of the same tree in the same model embeds
+only what is missing or changed.
 
 ### Query-embedding cache
 
