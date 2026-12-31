@@ -13,7 +13,9 @@ Contract relied on (the same endpoints eval/hotpotqa uses):
 * ``POST /api/stores/{id}/documents/batch`` ``{documents: [{text, source, title, source_id}]}``
   -> ``{documents: [{status: created|existing, id, ...}]}`` (one outcome per document, in order).
 * ``POST /api/ask`` ``{query, top_k, route_mode, root_id, max_tokens, strategy?, instructions?}``
-  -> ``{answer, citations, results, routing, timings_ms}``.
+  -> ``{answer, citations, results, documents, routing, timings_ms, trace?}``. ``documents`` are
+  the numbered prompt sources. ``trace`` (``src/funnel/trace.rs``) comes only when the request says
+  ``trace: true``; a server that predates it ignores the field and sends none.
 * ``POST /api/query`` the same retrieval without generation.
 * ``DELETE /api/stores/{id}`` -> 204 (404 when already gone).
 * Auth: ``Authorization: Bearer <token>`` when a token is set, and always ``X-Tenant-Id`` when a
@@ -179,6 +181,7 @@ class StrataClient:
         research: bool = False,
         graph: bool = False,
         max_leaves: int | None = None,
+        trace: bool = False,
         instructions: str | None = None,
         strategy: str | None = None,
         answer_mode: str | None = None,
@@ -212,6 +215,8 @@ class StrataClient:
             body["research"] = True
         if graph:
             body["graph"] = True
+        if trace:
+            body["trace"] = True
         if instructions is not None:
             body["instructions"] = instructions
         if strategy is not None:
@@ -238,6 +243,7 @@ class StrataClient:
         research: bool = False,
         graph: bool = False,
         max_leaves: int | None = None,
+        trace: bool = False,
         sources: list[str] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -267,6 +273,8 @@ class StrataClient:
             body["research"] = True
         if graph:
             body["graph"] = True
+        if trace:
+            body["trace"] = True
         return (await self._req("POST", "/api/query", json=body)).json()
 
     async def update_store(

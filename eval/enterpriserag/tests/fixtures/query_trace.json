@@ -1,0 +1,97 @@
+{
+ "version": 1,
+ "intent": "set",
+ "documents": [
+  "00000000-0000-0000-0000-000000000007",
+  "00000000-0000-0000-0000-000000000008",
+  "00000000-0000-0000-0000-000000000009"
+ ],
+ "signals": [
+  {
+   "signal": "chunk",
+   "variant": 0,
+   "found": 2,
+   "documents": [
+    0,
+    1
+   ]
+  },
+  {
+   "signal": "lexical",
+   "variant": 1,
+   "found": 2,
+   "documents": [
+    1,
+    2
+   ]
+  }
+ ],
+ "candidates": [
+  1,
+  0,
+  2
+ ],
+ "passages": [
+  {
+   "document": 1,
+   "chunk": "00000000-0000-0000-0000-000000000080"
+  },
+  {
+   "document": 0,
+   "chunk": "00000000-0000-0000-0000-000000000070"
+  }
+ ],
+ "scored": [
+  {
+   "document": 0,
+   "chunk": "00000000-0000-0000-0000-000000000070",
+   "score": 0.5,
+   "fused": 0.25
+  },
+  {
+   "document": 1,
+   "chunk": null,
+   "score": null,
+   "fused": 0.125
+  }
+ ],
+ "judged": {
+  "shown": [
+   0,
+   1
+  ],
+  "kept": [
+   1,
+   0
+  ]
+ },
+ "prompt": [
+  {
+   "document": 1,
+   "placement": "whole",
+   "chars": 900
+  },
+  {
+   "document": 0,
+   "placement": "left_out",
+   "chars": 0
+  }
+ ],
+ "degraded": [
+  {
+   "stage": "judge",
+   "reason": "reply cut short"
+  }
+ ],
+ "times": [
+  {
+   "step": "candidates",
+   "us": 2000
+  },
+  {
+   "step": "answer",
+   "us": 4000
+  }
+ ],
+ "total_us": 6000
+}
