@@ -98,8 +98,8 @@ fn tag(id: Option<&str>, run: Option<&str>, metadata: Option<Value>) -> SourceTa
     SourceTag {
         source_id: id.map(str::to_string),
         source_run: run.map(str::to_string),
-        item_key: None,
         metadata,
+        ..SourceTag::default()
     }
 }
 
@@ -180,7 +180,7 @@ fn assert_vec_close(a: Option<&[f32]>, b: Option<&[f32]>, what: &str) {
 // ---------- engine: dedupe refresh ----------
 
 #[tokio::test]
-async fn same_source_reingest_refreshes_run_metadata_and_title_without_embedding() {
+async fn same_source_reingest_refreshes_its_fields_and_embeds_only_a_new_title() {
     let (engine, _db, calls) = counting_engine().await;
     let t = build_tree(&engine).await;
     let text = words("alpha", 80);
@@ -261,6 +261,17 @@ async fn same_source_reingest_refreshes_run_metadata_and_title_without_embedding
             .await
             .unwrap(),
     );
+    let renamed = embeds + 1;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        renamed,
+        "one call for the new title and profile vectors"
+    );
+    assert_eq!(
+        chunk_ids(&engine.pool, first.id).await,
+        chunks,
+        "the chunks keep their vectors"
+    );
     assert_eq!(titled.title.as_deref(), Some("T2"));
     assert_eq!(titled.source, "renamed.md");
     assert_eq!(titled.source_run.as_deref(), Some("r2"));
@@ -287,6 +298,10 @@ async fn same_source_reingest_refreshes_run_metadata_and_title_without_embedding
             json!({"v": 2, "url": "u"})
         )
     );
+    // back to the label the later deliveries carry
+    ingest(&engine, t.leaf, None, &text, tag(Some("web-1"), None, None)).await;
+    let relabelled = renamed + 1;
+    assert_eq!(calls.load(Ordering::SeqCst), relabelled, "a new label");
     // metadata given is a full replace (no merge); an empty object clears it
     let replaced = existing(
         ingest(
@@ -313,7 +328,11 @@ async fn same_source_reingest_refreshes_run_metadata_and_title_without_embedding
     assert!(cleared.metadata.is_empty());
     assert_eq!(cleared.source_run.as_deref(), Some("r3"));
     assert_eq!(stored().await.3, json!({}));
-    assert_eq!(calls.load(Ordering::SeqCst), embeds, "still no embed call");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        relabelled,
+        "still no embed call"
+    );
 }
 
 #[tokio::test]

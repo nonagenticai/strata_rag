@@ -70,9 +70,7 @@ async fn ingest_with_source_id(
                 text,
                 tag: SourceTag {
                     source_id: Some(source_id.to_string()),
-                    source_run: None,
-                    item_key: None,
-                    metadata: None,
+                    ..SourceTag::default()
                 },
             },
         )

@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ask::{AskRequest, AskResponse, StreamedAnswer};
-use crate::db::documents::{self, DocumentListItem, DocumentRow, decode_cursor, encode_cursor};
+use crate::db::documents::{
+    self, DocumentListItem, DocumentRow, Origin, decode_cursor, encode_cursor,
+};
 use crate::db::stores::{self, NewStore, StoreKind};
 use crate::db::summaries::StoreSummary;
 use crate::engine::{Engine, HealthReport, StoreView, TenantPurge};
@@ -159,6 +161,12 @@ struct IngestJson {
     #[serde(default)]
     #[schema(value_type = Object)]
     provenance: Option<Provenance>,
+    /// `{kind, origin_at, author, container_key, thread_key, parent_item_key, sequence}`, all
+    /// optional: where the document sits in its own system. Replaced as a whole; absent, a repeat
+    /// keeps the stored one.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    origin: Option<Origin>,
 }
 
 /// The request body of `POST /api/stores/{id}/documents/batch`: up to
@@ -510,9 +518,10 @@ pub(crate) struct IngestBody {
 
 /// The request body of `POST /api/stores/{id}/documents` (and its `/async` twin): `text/plain` (or
 /// `text/markdown`, or no content type) with `?source=&title=&source_id=&source_run=`, or
-/// `application/json` `{text, source?, title?, source_id?, source_run?, metadata?, topic_keys?,
-/// supersedes?, provenance?: {source_url, license, retrieved_at}}` (JSON fields win over query
-/// params; `metadata` and the platform-knowledge fields are JSON-only).
+/// `application/json` `{text, source?, title?, source_id?, source_run?, item_key?, metadata?,
+/// topic_keys?, supersedes?, provenance?: {source_url, license, retrieved_at}, origin?}` (JSON
+/// fields win over query params; `metadata`, `origin` and the platform-knowledge fields are
+/// JSON-only).
 pub(crate) fn parse_ingest_body(
     params: IngestParams,
     headers: &HeaderMap,
@@ -534,6 +543,7 @@ pub(crate) fn parse_ingest_body(
                 source_run: j.source_run.or(params.source_run),
                 item_key: j.item_key.or(params.item_key),
                 metadata: j.metadata,
+                origin: j.origin,
             };
             let knowledge = KnowledgeTag {
                 topic_keys: j.topic_keys,
@@ -556,6 +566,7 @@ pub(crate) fn parse_ingest_body(
                 source_run: params.source_run,
                 item_key: params.item_key,
                 metadata: None,
+                origin: None,
             };
             (
                 text,
@@ -581,8 +592,8 @@ pub(crate) fn parse_ingest_body(
 }
 
 /// `POST /api/stores/{id}/documents`: ingest one document. A document already in the store under
-/// the same `source_id` takes the new `source_run` / `metadata` / keys / title and is answered 200
-/// `existing`, not re-embedded. A platform store requires `provenance` with an allow-listed
+/// the same `source_id` takes the new `source_run` / `metadata` / keys / title / origin and is
+/// answered 200 `existing`; its text is not re-embedded. A platform store requires `provenance` with an allow-listed
 /// licence (422); a store of a published pack is 409.
 #[utoipa::path(
     post,
@@ -602,7 +613,7 @@ pub(crate) fn parse_ingest_body(
             (String = "text/plain"),
             (String = "text/markdown")
         ),
-        description = "`text/plain`/`text/markdown`: the raw text, with `?source=&title=&source_id=&source_run=`. `application/json`: {text, source?, title?, source_id?, source_run?, metadata?, topic_keys?, supersedes?, provenance?}; JSON fields win over the query."
+        description = "`text/plain`/`text/markdown`: the raw text, with `?source=&title=&source_id=&source_run=&item_key=`. `application/json`: {text, source?, title?, source_id?, source_run?, item_key?, metadata?, topic_keys?, supersedes?, provenance?, origin?}; JSON fields win over the query."
     ),
     responses(
         (status = 201, description = "A new document was ingested", body = serde_json::Value),
@@ -660,8 +671,8 @@ pub async fn ingest_document(
 
 /// `POST /api/stores/{id}/documents/batch`: ingest up to 128 documents into one leaf with one
 /// batched embed pass, one transaction and one ancestor roll-up. Answers 200 with one outcome per
-/// document in request order (`status` `created` or `existing`, carrying `id` and the document's
-/// fields). Any invalid document rejects the whole batch before a row is written.
+/// document in request order (`status` `created`, `existing` or `replaced`, carrying `id` and the
+/// document's fields). Any invalid document rejects the whole batch before a row is written.
 #[utoipa::path(
     post,
     path = "/api/stores/{id}/documents/batch",
@@ -669,7 +680,7 @@ pub async fn ingest_document(
     params(("id" = Uuid, Path, description = "leaf store id")),
     request_body(
         content((BatchIngestJson = "application/json")),
-        description = "`{documents: [{text, source?, title?, source_id?, source_run?, metadata?, topic_keys?, supersedes?, provenance?}]}` (1..=128 documents)."
+        description = "`{documents: [{text, source?, title?, source_id?, source_run?, item_key?, metadata?, topic_keys?, supersedes?, provenance?, origin?}]}` (1..=128 documents). A known item_key is replaced in place, as in the single ingest."
     ),
     responses(
         (status = 200, description = "One ingest outcome per document, in request order", body = serde_json::Value),
@@ -706,6 +717,7 @@ pub async fn ingest_documents_batch(
                 source_run: j.source_run,
                 item_key: j.item_key,
                 metadata: j.metadata,
+                origin: j.origin,
             },
             knowledge: KnowledgeTag {
                 topic_keys: j.topic_keys,
