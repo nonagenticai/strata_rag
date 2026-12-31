@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use common::{TestDb, other, test_engine, tn};
@@ -15,8 +16,13 @@ use strata_rag::db::search::{ChunkFilter, Owners};
 use strata_rag::db::siblings::siblings;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
+use strata_rag::funnel::budget::Budget;
+use strata_rag::funnel::judge::{Asked, judge};
 use strata_rag::funnel::passages::{Request, Selection, Shape, select};
-use strata_rag::funnel::{Candidate, Stage};
+use strata_rag::funnel::retrieve::documents_about;
+use strata_rag::funnel::{Candidate, Intent, Scored, Stage, context};
+use strata_rag::inference::InferenceHandle;
+use strata_rag::routing::RoutingCache;
 use strata_rag::search::DenseGroup;
 use strata_rag::vecmath::DIM;
 use uuid::Uuid;
@@ -418,7 +424,7 @@ async fn the_database_itself_stops_a_read_that_takes_too_long() {
     let chunk = chunk_at(&db, doc, 0).await;
     let mut held = db.pool.begin().await.expect("transaction");
     let pid = common::backend_pid(&mut held).await;
-    sqlx::query("LOCK TABLE chunks, document_origins IN ACCESS EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE chunks, documents, stores, document_origins IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *held)
         .await
         .expect("lock");
@@ -432,15 +438,35 @@ async fn the_database_itself_stops_a_read_that_takes_too_long() {
     assert!(bodies.is_err());
     let related = siblings(&db.pool, tn(), &leaf, &[doc], 5, &any, within).await;
     assert!(related.is_err());
+    let owners = Owners::from(tn());
+    let sources = context::build(&db.pool, owners, &[doc], &HashMap::new(), 1_000, within).await;
+    assert!(sources.is_err());
+    let topics = ["berths".to_string()];
+    let about = documents_about(&db.pool, tn(), &leaf, &topics, within).await;
+    assert!(about.is_err());
+    let tree = RoutingCache::default();
+    let tree = tree.get_within(&db.pool, tn(), Budget::new(within)).await;
+    assert!(tree.is_err());
+    let asked = Asked {
+        question: QUESTION,
+        intent: Intent::Single,
+        parts: &[],
+    };
+    let scored = [Scored {
+        document: doc,
+        best: None,
+        retrieval_rank: 0,
+        fused: 1.0,
+    }];
+    let inf = InferenceHandle::fake();
+    let judged = judge(&inf, &db.pool, owners, asked, &scored, &[], 40, within).await;
+    assert_eq!(judged.documents[0].document, doc);
+    assert_eq!(
+        judged.degraded.expect("the loss is named").reason,
+        "the documents could not be read in time"
+    );
     assert!(started.elapsed() < Duration::from_secs(15));
-    let waiting: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))",
-    )
-    .bind(pid)
-    .fetch_one(&db.pool)
-    .await
-    .expect("waiting statements");
-    assert_eq!(waiting, 0);
+    common::wait_until_none_blocked_by(&db.pool, pid).await;
     held.rollback().await.expect("rollback");
 
     // the limit went with its transaction

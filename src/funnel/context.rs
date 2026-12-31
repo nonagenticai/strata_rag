@@ -11,11 +11,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::time::Duration;
 
 use uuid::Uuid;
 
 use super::{Degraded, Passage, Scored, Stage};
-use crate::db::search::{ChunkText, Owners, fetch_document_chunks};
+use crate::db::search::{ChunkText, Owners, fetch_document_chunks_within};
 use crate::error::Result;
 
 /// Stands where text of a reduced document is missing.
@@ -89,14 +90,16 @@ pub struct Context {
 /// `passages` are the best passages per document ([`best_passages`]).
 ///
 /// An error when they cannot be read: an answer without its sources would say that there are none.
+/// The database stops reading after `within`.
 pub async fn build(
     pool: &sqlx::PgPool,
     owners: Owners,
     chosen: &[Uuid],
     passages: &HashMap<Uuid, Vec<&Passage>>,
     max_chars: usize,
+    within: Duration,
 ) -> Result<Context> {
-    let chunks = fetch_document_chunks(pool, owners, chosen).await?;
+    let chunks = fetch_document_chunks_within(pool, owners, chosen, within).await?;
     Ok(assemble(chosen, passages, chunks, max_chars))
 }
 
@@ -955,7 +958,8 @@ mod tests {
             .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
             .expect("lazy pool");
         let owners = crate::tenant::Tenant::new(id(1)).unwrap().into();
-        let context = build(&pool, owners, &[id(7)], &HashMap::new(), 1_000).await;
+        let second = Duration::from_secs(1);
+        let context = build(&pool, owners, &[id(7)], &HashMap::new(), 1_000, second).await;
         assert!(context.is_err());
     }
 }

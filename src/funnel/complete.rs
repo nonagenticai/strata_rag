@@ -163,7 +163,7 @@ async fn search(
                 Ok(list)
             })
             .collect();
-        let Ok((mut candidates, _)) = candidates::fuse(own, depth) else {
+        let Ok((mut candidates, _)) = candidates::fuse(own, depth, &found.platform) else {
             continue; // every search for it failed and is in `degraded`
         };
         candidates.retain(|c| !before.shown.contains(&c.document));
@@ -217,7 +217,7 @@ async fn search(
     }
     let share = DOCUMENTS / lines.len().max(1);
     for line in &mut lines {
-        candidates::cut(&mut line.candidates, share);
+        candidates::cut(&mut line.candidates, share, &found.platform);
     }
     lines
 }
