@@ -7,7 +7,10 @@
 -- and the running sums of both leaves (0020). The change log of 0038 already records it, so the
 -- BM25 indexes follow.
 --
--- Locks: replacing a function only writes the catalog. No existing row is rewritten.
+-- Locks: replacing a function only writes the catalog. No existing row is rewritten. The ALTER at the
+-- end gives up after 3 s rather than block every reader behind a long transaction; `db::connect`
+-- then runs the migration again.
+SET LOCAL lock_timeout = '3s';
 
 -- A move stays inside one owner and one vector space: a chunk keeps its vector.
 CREATE OR REPLACE FUNCTION documents_store_must_be_leaf() RETURNS trigger

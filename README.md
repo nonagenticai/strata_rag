@@ -769,6 +769,23 @@ embedding provider of its own takes deliveries only under its own id.
 `strata store merge`) split a leaf, or join small leaves that strata made, on request. The
 descriptions of the stores strata made are renewed in the background from their documents' titles.
 
+A leaf a caller made becomes a router when it is split: `DELETE /api/stores/{id}` then needs
+`recursive=true` (else `409 has_children`), and in `leaf_ids` its id stands for its present leaves.
+Such a split is one transaction, in which the tenant's other writes wait: measured 9 s for a full
+default leaf of 2,000 documents (3,000 chunks of 1024 dimensions, indexes over 21,000 chunks), and
+longer in larger indexes. A split of a leaf that strata made commits about every 2 s, so writes go
+on in between. A write that waits longer than `STRATA_DB_STATEMENT_TIMEOUT_MS` gets a `409 conflict`
+with `retryable: true`.
+
+A search that documents moved under runs once more when there is time for it; otherwise, or when they
+move again, its answer has an entry in `degraded` that says some may be missing. This costs a search
+one read by primary key.
+
+During a rolling deploy across migrations 0061 and 0062, a server of the version before can leave a
+store's totals wrong when it deletes while a new one splits (the next split or merge of that leaf
+counts them again), and a tree it rebuilds is not marked as strata's own: old ids do not lead to it,
+and its leaves are neither split into neighbours nor merged. Rebuild and split after the deploy.
+
 Re-sync recipe for a source `S`:
 
 1. Pick a new run id `R`, then ingest every current document of `S` with `source_id=S`,

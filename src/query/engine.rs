@@ -9,17 +9,19 @@ use crate::db::platform::{PlatformPack, readable_packs};
 use crate::db::search::{
     ChunkFilter, ChunkText, Owners, fetch_chunks, fetch_document_chunks_within,
 };
-use crate::db::stores::StoreKind;
+use crate::db::stores::{self, StoreKind};
 use crate::db::{begin_within, stopped};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::{EXPAND_TIMEOUT, ExpansionInfo, expand};
+use crate::funnel::Degraded;
 use crate::funnel::budget::Budget;
 use crate::funnel::retrieve::{Group, Reader, documents_about, own_connections};
 use crate::funnel::run::{self, Found, Options};
 use crate::funnel::trace::Tracer;
 use crate::inference::InferenceHandle;
 use crate::ingest::{source_field, valid_topic_key};
+use crate::lexical_index::MovedFrom;
 use crate::precedence::{DEFAULT_DEDUP_JACCARD, Layer, PrecedenceOpts};
 use crate::routing::{RouteMode, RouteParams, Tree, TreeNode, route_with_budget};
 use crate::search::{
@@ -73,6 +75,40 @@ pub(super) fn descendant_leaf_ids(tree: &Tree, node: Uuid) -> Vec<Uuid> {
         } else if let Some(kids) = tree.children.get(&id) {
             // push in reverse so the sorted child order is visited first
             stack.extend(kids.iter().rev().copied());
+        }
+    }
+    out
+}
+
+/// The check for moved documents reads a few rows by their keys; it may not hold up an answer that is
+/// ready.
+const MOVES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Where a BM25 index that is behind may still have documents of `leaves`.
+pub(super) fn moved_from(tree: &Tree, leaves: &[Uuid]) -> Vec<MovedFrom> {
+    leaves
+        .iter()
+        .filter_map(|leaf| tree.nodes.get(leaf))
+        .flat_map(|n| {
+            n.filled_from.iter().map(|store| MovedFrom {
+                store: *store,
+                xid: n.moved_xid,
+            })
+        })
+        .collect()
+}
+
+/// The leaves strata made below `node`, which hold what `node` held before it was split.
+fn split_leaves(tree: &Tree, node: Uuid) -> Vec<Uuid> {
+    let mut out = Vec::new();
+    let mut stack = vec![node];
+    while let Some(id) = stack.pop() {
+        for kid in tree.children.get(&id).into_iter().flatten() {
+            match tree.nodes.get(kid) {
+                Some(n) if n.managed && n.kind == StoreKind::Leaf => out.push(*kid),
+                Some(n) if n.managed => stack.push(*kid),
+                _ => {}
+            }
         }
     }
     out
@@ -436,6 +472,14 @@ impl Readable {
         self.tree(self.layer(id).unwrap_or(Layer::Tenant))
     }
 
+    /// The moves (`Tree::moves`) of every tree in it, by tenant.
+    fn moves(&self, tenant: Tenant) -> Vec<(Uuid, i64)> {
+        let platform = self.platform.as_ref();
+        std::iter::once((tenant.id(), self.own.moves))
+            .chain(platform.map(|p| (p.owner.id(), p.tree.moves)))
+            .collect()
+    }
+
     /// The platform owner when platform stores were granted to this query.
     fn platform_owner(&self) -> Option<Tenant> {
         self.platform.as_ref().map(|p| p.owner)
@@ -473,21 +517,26 @@ impl Readable {
 /// The leaves among `ids` the caller may read (`Readable`), deduplicated, in request order; any
 /// other id fails the whole request (never silently dropped). Another tenant's store, a store of
 /// a pack the caller is not granted (draft, excluded) or an unknown id is 404, as everywhere (it
-/// does not exist for the caller); a router is 400.
+/// does not exist for the caller). A leaf that was split since the caller learnt its id stands for
+/// its present leaves; any other router is 400.
 pub(crate) fn readable_leaves(r: &Readable, ids: &[Uuid]) -> Result<Vec<Uuid>> {
-    let ids = dedup(ids);
-    for id in &ids {
-        match r.node(*id) {
+    let mut leaves = Vec::with_capacity(ids.len());
+    for id in dedup(ids) {
+        match r.node(id) {
             None => return Err(StrataError::NotFound(format!("store {id}"))),
-            Some(node) if node.kind != StoreKind::Leaf => {
-                return Err(StrataError::InvalidInput(format!(
-                    "leaf_ids: store {id} is a router, not a leaf"
-                )));
+            Some(node) if node.kind == StoreKind::Leaf => leaves.push(id),
+            Some(_) => {
+                let parts = split_leaves(r.tree_of(id), id);
+                if parts.is_empty() {
+                    return Err(StrataError::InvalidInput(format!(
+                        "leaf_ids: store {id} is a router, not a leaf"
+                    )));
+                }
+                leaves.extend(parts);
             }
-            Some(_) => {}
         }
     }
-    Ok(ids)
+    Ok(dedup(&leaves))
 }
 
 /// What one query searches, resolved against the caller's tree.
@@ -696,6 +745,27 @@ impl Engine {
         }
     }
 
+    /// Whether a split or merge moved documents out of the leaves that a search has read, so that it
+    /// may have missed them: it chose its leaves on `searched`, before the move, and read them after.
+    /// Costs one read of one row by its key (two rows with platform knowledge). Only after a move the
+    /// searched leaves are looked at too, because one elsewhere in the tenant does not matter. What
+    /// cannot be read counts as moved.
+    async fn moved_since(&self, tenant: Tenant, searched: &Readable, resp: &QueryResponse) -> bool {
+        let counts = searched.moves(tenant);
+        let tenants: Vec<Uuid> = counts.iter().map(|(tenant, _)| *tenant).collect();
+        let before: i64 = counts.iter().map(|(_, moves)| moves).sum();
+        let look = async {
+            Ok::<_, StrataError>(
+                stores::moves(&self.pool, &tenants).await? != before
+                    && stores::moved_since(&self.pool, &resp.routing.leaves, &counts).await?,
+            )
+        };
+        match tokio::time::timeout(MOVES_TIMEOUT, look).await {
+            Ok(Ok(moved)) => moved,
+            _ => true,
+        }
+    }
+
     /// The providers that embed the question for target `store`: the caller's (its nearest store
     /// binding, else its own), or for a platform store the platform owner's, metered to the caller
     /// and funded by the platform (`Engine::platform_inference_for`).
@@ -848,6 +918,36 @@ impl Engine {
         Ok(resp)
     }
 
+    /// [`Self::funnel_once`], and once more when documents moved under it and the time that is left
+    /// is enough for another round like the first. The budget runs on, so both rounds together
+    /// never take longer than one may.
+    pub(crate) async fn funnel(
+        &self,
+        tenant: Tenant,
+        req: &QueryRequest,
+        budget: Budget,
+        tracer: &mut Tracer,
+    ) -> Result<FunnelRun> {
+        let started = Instant::now();
+        let mut run = self.funnel_once(tenant, req, budget, tracer).await?;
+        if !self.moved_since(tenant, &run.readable, &run.resp).await {
+            return Ok(run);
+        }
+        if budget.left() > started.elapsed() {
+            let mut second = Tracer::new(req.trace);
+            // the first answer is worth more than the error of the second round
+            if let Ok(again) = self.funnel_once(tenant, req, budget, &mut second).await {
+                *tracer = second;
+                run = again;
+                if !self.moved_since(tenant, &run.readable, &run.resp).await {
+                    return Ok(run);
+                }
+            }
+        }
+        run.resp.degraded.push(Degraded::moved());
+        Ok(run)
+    }
+
     /// Runs the funnel over every leaf below the request's targets. The response lacks its results,
     /// trace and total time, which depend on what the caller does with the documents.
     ///
@@ -856,7 +956,7 @@ impl Engine {
     /// `llm_rerank`, `research`, `graph`, `max_chunks_per_document` and the candidate and index
     /// knobs) does not. Neither does `min_rerank_score`: it was set for scores of whole chunks, and
     /// a passage of 60 tokens scores differently.
-    pub(crate) async fn funnel(
+    async fn funnel_once(
         &self,
         tenant: Tenant,
         req: &QueryRequest,
@@ -934,6 +1034,7 @@ impl Engine {
                 owner: g.owner,
                 inf: g.inf,
                 leaves: Vec::new(),
+                moved_from: Vec::new(),
             })
             .collect();
         let mut seen: HashSet<Uuid> = HashSet::new();
@@ -941,6 +1042,8 @@ impl Engine {
             for leaf in descendant_leaf_ids(r.tree_of(*store), *store) {
                 if seen.insert(leaf) {
                     groups[group].leaves.push(leaf);
+                    let origins = moved_from(r.tree_of(*store), &[leaf]);
+                    groups[group].moved_from.extend(origins);
                     run.resp.routing.leaves.push(leaf);
                 }
             }
@@ -1018,6 +1121,34 @@ impl Engine {
         if self.cfg.funnel {
             return self.funnel_query(tenant, req).await;
         }
+        let started = Instant::now();
+        let (mut resp, searched) = self.query_once(tenant, req).await?;
+        if !self.moved_since(tenant, &searched, &resp).await {
+            return Ok(resp);
+        }
+        // Once more, when the request's time allows for another round like the first.
+        let limit = std::time::Duration::from_millis(self.cfg.request_timeout_ms) * 9 / 10;
+        let left = limit.saturating_sub(started.elapsed());
+        if left > started.elapsed()
+            && let Ok(Ok((again, searched))) =
+                tokio::time::timeout(left, self.query_once(tenant, req)).await
+        {
+            resp = again;
+            resp.timings_ms.total = elapsed_ms(started);
+            if !self.moved_since(tenant, &searched, &resp).await {
+                return Ok(resp);
+            }
+        }
+        resp.degraded.push(Degraded::moved());
+        Ok(resp)
+    }
+
+    /// One search without the funnel, and the stores it was planned on.
+    async fn query_once(
+        &self,
+        tenant: Tenant,
+        req: &QueryRequest,
+    ) -> Result<(QueryResponse, Readable)> {
         let t_total = Instant::now();
         validate(req)?;
         let filter = chunk_filter(req)?;
@@ -1030,7 +1161,7 @@ impl Engine {
             None => {
                 let mut empty = no_results(Some(req.route_mode));
                 empty.timings_ms.total = elapsed_ms(t_total);
-                return Ok(empty);
+                return Ok((empty, r));
             }
         };
         let stores = targets.stores();
@@ -1486,7 +1617,9 @@ impl Engine {
         // reads platform leaves keeps the order platform precedence gave it.
         let hits = match &self.lexical {
             Some(lexical) if owners.platform.is_none() && !leaves.is_empty() => {
+                let moved_from = moved_from(&r.own, &leaves);
                 let fusion = crate::lexical_index::Fusion {
+                    moved_from: &moved_from,
                     tenant,
                     question: text,
                     groups: &dense_groups,
@@ -1568,7 +1701,7 @@ impl Engine {
         }
         routing.leaves = leaves;
 
-        Ok(QueryResponse {
+        let resp = QueryResponse {
             results,
             routing,
             timings_ms: Timings {
@@ -1583,6 +1716,7 @@ impl Engine {
             expansion,
             degraded: Vec::new(),
             trace: None,
-        })
+        };
+        Ok((resp, r))
     }
 }

@@ -15,6 +15,10 @@ pub struct TreeNode {
     pub profile_vec: Vec<f32>,
     /// `stores.embed_model` (`"{model}@{dims}"`).
     pub embed_model: String,
+    /// As `RoutingRow`'s.
+    pub managed: bool,
+    pub filled_from: Vec<Uuid>,
+    pub moved_xid: i64,
 }
 
 #[derive(Debug, Default)]
@@ -25,6 +29,8 @@ pub struct Tree {
     /// How many stores have no parent (D90: more than one makes a query without `root_id`
     /// ambiguous).
     pub root_count: usize,
+    /// `RoutingRow::moves`: a later value means that documents may be in other leaves by now.
+    pub moves: i64,
 }
 
 impl Tree {
@@ -33,6 +39,7 @@ impl Tree {
     pub fn from_rows(rows: Vec<RoutingRow>) -> Tree {
         let mut tree = Tree::default();
         for row in rows {
+            tree.moves = row.moves;
             match row.parent_id {
                 Some(parent) => tree.children.entry(parent).or_default().push(row.id),
                 None => {
@@ -52,6 +59,9 @@ impl Tree {
                     description: row.description,
                     profile_vec: row.profile_vec,
                     embed_model: row.embed_model,
+                    managed: row.managed,
+                    filled_from: row.filled_from,
+                    moved_xid: row.moved_xid,
                 },
             );
         }

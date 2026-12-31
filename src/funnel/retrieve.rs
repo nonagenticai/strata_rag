@@ -28,7 +28,7 @@ use crate::db::vectors::{nearest_documents, nearest_titles_and_profiles};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::inference::InferenceHandle;
-use crate::lexical_index::LexicalIndexes;
+use crate::lexical_index::{LexicalIndexes, MovedFrom};
 use crate::search::DenseGroup;
 use crate::tenant::Tenant;
 
@@ -95,6 +95,8 @@ pub struct Group {
     pub owner: Tenant,
     pub inf: InferenceHandle,
     pub leaves: Vec<Uuid>,
+    /// Where a BM25 index that is behind may still have documents of `leaves`.
+    pub moved_from: Vec<MovedFrom>,
 }
 
 /// Everything one question may read.
@@ -355,7 +357,8 @@ impl Reader<'_> {
             .budget
             .stage(self.search_limit())
             .ok_or_else(|| late("BM25"))?;
-        let found = match timeout(limit, index.search(owner, leaves, text, read)).await {
+        let search = index.search(owner, leaves, &group.moved_from, text, read);
+        let found = match timeout(limit, search).await {
             Ok(Ok(Some(found))) => found,
             Ok(Ok(None)) => return Err(degraded("the BM25 index is not built yet")),
             Ok(Err(err)) => return Err(lost("BM25", &err)),

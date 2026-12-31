@@ -358,7 +358,7 @@ pub async fn update_store(
         (status = 403, description = "forbidden (tenant mismatch, or licence app not allowed)", body = super::openapi::ApiError),
         (status = 404, description = "store not found", body = super::openapi::ApiError),
         (status = 408, description = "request exceeded the server's time budget", body = super::openapi::ApiError),
-        (status = 409, description = "the router still has children (recursive=false)", body = super::openapi::ApiError),
+        (status = 409, description = "the store is a router with children, which a leaf that was split is too (recursive=false)", body = super::openapi::ApiError),
         (status = 422, description = "invalid store id or query", body = super::openapi::ApiError),
         (status = 500, description = "internal error", body = super::openapi::ApiError),
         (status = 503, description = "licence auth is temporarily unavailable", body = super::openapi::ApiError)

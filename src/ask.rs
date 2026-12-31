@@ -5966,6 +5966,7 @@ impl Engine {
                 let query_base = req.query.clone();
                 let step_top_k = self.cfg.ask_agg_step_top_k;
                 let base_results = resp.results.clone();
+                let degraded: std::sync::Mutex<Vec<Degraded>> = std::sync::Mutex::default();
                 let opts = AggRetrievalOpts {
                     max_documents: self.cfg.ask_agg_max_documents,
                     score_delta: self.cfg.ask_agg_score_delta,
@@ -5986,10 +5987,20 @@ impl Engine {
                         sub.rerank_candidates = Some(MULTI_HOP_STEP_RERANK_CANDIDATES);
                         sub.candidate_pool = Some(MULTI_HOP_STEP_CANDIDATE_POOL);
                         let engine = self;
-                        async move { engine.query(tenant, &sub).await.map(|r| r.results) }
+                        let degraded = &degraded;
+                        async move {
+                            let r = engine.query(tenant, &sub).await?;
+                            degraded
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .extend(r.degraded);
+                            Ok(r.results)
+                        }
                     },
                 )
                 .await;
+                resp.degraded
+                    .extend(degraded.into_inner().unwrap_or_else(|p| p.into_inner()));
                 let changed = selected.len() != base_results.len()
                     || selected
                         .iter()
@@ -6204,6 +6215,7 @@ impl Engine {
                                     merge_step_results(merged, &r.results, MULTI_HOP_MAX_DOCUMENTS);
                                 merged = next;
                                 retrieved += added;
+                                prepared.resp.degraded.extend(r.degraded);
                             }
                             Err(e) => {
                                 tracing::warn!(

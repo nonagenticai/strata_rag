@@ -168,8 +168,18 @@ impl TenantIndex {
         Handle {
             reader: self.reader.clone(),
             fields: self.fields,
+            horizon: self.position.horizon,
         }
     }
+}
+
+/// A store that documents of a searched leaf came from, and the transaction that brought the last of
+/// them (`stores.filled_from`, `stores.moved_xid`). An index that has not applied it yet has them
+/// under this store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedFrom {
+    pub store: Uuid,
+    pub xid: i64,
 }
 
 /// One document as it is indexed.
@@ -186,6 +196,8 @@ struct IndexedDocument {
 struct Handle {
     reader: IndexReader,
     fields: Fields,
+    /// `Position::horizon`: the changes before it are in the index.
+    horizon: u64,
 }
 
 /// Every tenant's index under one directory.
@@ -333,10 +345,16 @@ impl LexicalIndexes {
 
     /// `tenant`'s documents in `leaves` ranked by BM25 for `text`, best first; `None` while the
     /// tenant has no index. A question without a searchable term answers an empty list.
+    ///
+    /// The index is a few seconds behind the database. Documents that moved into `leaves` since are
+    /// found where it still has them, in a store of `moved_from`; documents of that store that did
+    /// not move come with them, so twice `limit` are answered then. The caller checks in the
+    /// database where a document is.
     pub async fn search(
         &self,
         tenant: Tenant,
         leaves: &[Uuid],
+        moved_from: &[MovedFrom],
         text: &str,
         limit: usize,
     ) -> Result<Option<Vec<(Uuid, f32)>>> {
@@ -346,8 +364,18 @@ impl LexicalIndexes {
         if leaves.is_empty() || limit == 0 {
             return Ok(Some(Vec::new()));
         }
-        let (leaves, text) = (leaves.to_vec(), text.to_string());
-        blocking(move || search_index(&handle, &leaves, &text, limit))
+        let (mut stores, text) = (leaves.to_vec(), text.to_string());
+        let behind = moved_from
+            .iter()
+            .filter(|m| u64::try_from(m.xid).is_ok_and(|xid| xid >= handle.horizon))
+            .map(|m| m.store);
+        stores.extend(behind);
+        let limit = if stores.len() > leaves.len() {
+            limit * 2
+        } else {
+            limit
+        };
+        blocking(move || search_index(&handle, &stores, &text, limit))
             .await
             .map(Some)
     }
@@ -649,6 +677,8 @@ pub struct Fusion<'a> {
     pub tenant: Tenant,
     pub question: &'a str,
     pub groups: &'a [DenseGroup<'a>],
+    /// For [`LexicalIndexes::search`].
+    pub moved_from: &'a [MovedFrom],
     pub filter: &'a ChunkFilter,
     pub top_k: usize,
     pub min_rerank_score: f32,
@@ -677,7 +707,10 @@ pub async fn fuse(
     } else {
         FUSE_DOCS * FILTER_OVERFETCH
     };
-    let Some(ranked) = indexes.search(f.tenant, &leaves, f.question, limit).await? else {
+    let Some(ranked) = indexes
+        .search(f.tenant, &leaves, f.moved_from, f.question, limit)
+        .await?
+    else {
         return Ok(hits);
     };
     if ranked.is_empty() {

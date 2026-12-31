@@ -1217,16 +1217,37 @@ impl Engine {
         crate::db::platform::assert_writable(&mut *tx, live.id).await?;
         let mut scope = stores::delivery_scope(&mut tx, &live).await?;
         let model = inf.embed_model_id()?;
+        // Every leaf this will write to is chosen and locked before the first write. A document
+        // that meets an earlier one of this call goes to that one's leaf instead.
+        let mut touched = Vec::new();
+        let mut nearest: Vec<Option<Uuid>> = Vec::with_capacity(drafts.len());
+        for draft in drafts.iter() {
+            let homes = homes_in(&mut tx, &scope, draft).await?;
+            let mut leaf = None;
+            if homes.is_empty()
+                && let Ok(v) = draft_vector(draft, vectors)
+            {
+                leaf = stores::nearest_leaf(&mut tx, &scope.leaves, &v).await?;
+            }
+            touched.extend(homes.into_iter().chain(leaf));
+            nearest.push(leaf);
+        }
+        stores::lock_stores(&mut tx, tenant, &touched).await?;
         let mut tokens: HashMap<Uuid, i64> = HashMap::new();
         let mut outcomes = Vec::with_capacity(drafts.len());
         let mut written: Option<i64> = None;
         let mut changed: Vec<Uuid> = Vec::new();
-        for draft in drafts.iter() {
+        for (draft, nearest) in drafts.iter().zip(nearest) {
             let mut homes = homes_in(&mut tx, &scope, draft).await?;
             let mut vector = None;
             if homes.is_empty() {
                 let v = draft_vector(draft, vectors)?;
-                let leaf = match stores::nearest_leaf(&mut tx, &scope.leaves, &v).await? {
+                let leaf = match nearest {
+                    // the tree had no leaf, but an earlier document may have opened one
+                    None => stores::nearest_leaf(&mut tx, &scope.leaves, &v).await?,
+                    chosen => chosen,
+                };
+                let leaf = match leaf {
                     Some(leaf) => leaf,
                     None => {
                         stores::get_store_for_update(&mut tx, tenant, live.id).await?;
@@ -1679,8 +1700,8 @@ impl Engine {
         }
         for leaf in &leaves {
             crate::db::platform::assert_writable(&mut *tx, *leaf).await?;
-            stores::get_store_for_update(&mut tx, tenant, *leaf).await?;
         }
+        stores::lock_stores(&mut tx, tenant, &leaves).await?;
         if prune.guard_empty && prune.except_run.is_some() {
             let (_, carrying) = documents::source_counts(
                 &mut tx,

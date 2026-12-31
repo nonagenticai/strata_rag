@@ -26,7 +26,7 @@ use crate::routing::{RouteMode, RouteParams, Tree, route_with_budget};
 use crate::search::{DenseGroup, title_dense_lists};
 use crate::tenant::Tenant;
 
-use super::engine::{ancestor_node_ids, descendant_leaf_ids, subtree_node_ids};
+use super::engine::{ancestor_node_ids, descendant_leaf_ids, moved_from, subtree_node_ids};
 
 /// Leaves read when the request sets no `max_leaves`: about 45,000 chunks of a large corpus, which
 /// an exact scan reads in some 20 ms.
@@ -165,6 +165,7 @@ impl Engine {
                 Vec::new()
             })
         };
+        let moved_from = moved_from(scope.tree, all);
         let lexical = async {
             let Some(index) = self.lexical.as_ref().filter(|_| scope.own) else {
                 return Vec::new();
@@ -173,7 +174,8 @@ impl Engine {
                 std::iter::once(scope.question).chain(scope.rewrites.iter().map(String::as_str));
             let mut out = Vec::new();
             for query in queries {
-                match index.search(scope.tenant, all, query, DOCUMENT_VOTES).await {
+                let search = index.search(scope.tenant, all, &moved_from, query, DOCUMENT_VOTES);
+                match search.await {
                     Ok(Some(hits)) => out.push(hits),
                     Ok(None) => break,
                     Err(e) => {

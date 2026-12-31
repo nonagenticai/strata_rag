@@ -4,10 +4,19 @@
 //! **Moving.** A document moves with its id, chunks and vectors by one `UPDATE documents SET
 //! store_id`; the triggers of migration 0061 carry `chunks`, `chunk_vectors`, `document_origins`
 //! and the leaves' running sums along, and the change log tells the BM25 indexes. Nothing is
-//! embedded. A split or merge is one transaction under the tenant's write lock: a crash leaves the
-//! tree as it was, and any statement of a search sees every document exactly once. A search made of
-//! several statements can choose its leaves before a move and read them after; [`Engine::unmoved`]
-//! notices that and runs it again.
+//! embedded. Every transaction that moves some holds the tenant's write lock and ends with a valid
+//! tree and exact totals: a crash loses only the last one, and any statement of a search sees every
+//! document exactly once. A search made of several statements can choose its leaves before a move and
+//! read them after: [`Engine::query`] notices that by `stores.last_move`, searches once more, and
+//! else says in its answer that something may be missing.
+//!
+//! **How long writers wait.** Each moved chunk enters the vector indexes again; a full leaf of
+//! 2000 documents took 9 s in an index of 21,000 chunks. A split into neighbours therefore gives the
+//! lock back every [`STEP`]: between two steps a document is in one leaf or the other, and both are
+//! below the same router. A caller's leaf cannot be emptied in steps, because until it is empty it is
+//! no router and its new leaves would lie outside it, where neither a search nor a delivery that
+//! names it would look. That one transaction happens once in the life of such a leaf; a writer
+//! that waits longer than its statement timeout gets a retryable conflict.
 //!
 //! **Whose store it is.** A caller holds the ids of the stores it created: it delivers to them,
 //! searches them and binds providers to them. So such a leaf is split by becoming a router, with
@@ -30,7 +39,7 @@
 //! descriptions of managed stores that changed since. No language model is called.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pgvector::Vector;
 use serde::Serialize;
@@ -53,8 +62,11 @@ const MOVE_BATCH: usize = 64;
 const DESCRIPTION_TITLES: i64 = 32;
 /// Stores redescribed per pass.
 const DESCRIBE_BATCH: i64 = 64;
-/// How often a search that documents moved under is run again before its answer stands.
-const MOVED_RETRIES: usize = 3;
+/// How long one transaction of a split into neighbours moves documents before it commits.
+const STEP: Duration = Duration::from_secs(2);
+/// What one statement of a split or merge may take once it has its locks. Under the pool's limit a
+/// slow disk could make every split of a full leaf, and so every write to it, fail for ever.
+const MOVE_LIMIT: Duration = Duration::from_secs(600);
 
 /// The room a write needs in `leaf`.
 pub(crate) struct Room {
@@ -194,15 +206,93 @@ fn centre(docs: &[&DocVector]) -> Vec<f32> {
     mean_normalized(&vectors)
 }
 
-async fn move_documents(conn: &mut PgConnection, ids: &[Uuid], to: Uuid) -> Result<()> {
+/// Moves the first documents of `ids` from one leaf to another, all of them or, with `until`, as many
+/// as the time allows and at least one batch. Returns how many.
+async fn move_documents(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+    from: Uuid,
+    to: Uuid,
+    until: Option<Instant>,
+) -> Result<usize> {
+    let mut moved = 0;
     for batch in ids.chunks(MOVE_BATCH) {
+        if moved > 0 && until.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
         sqlx::query("UPDATE documents SET store_id = $1 WHERE id = ANY($2)")
             .bind(to)
             .bind(batch)
             .execute(&mut *conn)
             .await?;
+        moved += batch.len();
     }
-    Ok(())
+    stores::note_origin(conn, from, to).await?;
+    Ok(moved)
+}
+
+/// Goes on with a split into neighbours whose first transaction moved a part of `ids`: one
+/// transaction per [`STEP`], with the tenant's other writers in between. It looks at everything
+/// again each time and stops when the leaves are no longer what the split left; the tree is valid
+/// wherever it stops. Returns how many documents it moved.
+async fn move_rest(
+    pool: &PgPool,
+    tenant: Tenant,
+    from: Uuid,
+    to: Uuid,
+    ids: &[Uuid],
+    cap: i64,
+    alpha: f32,
+) -> Result<usize> {
+    let mut moved = 0;
+    loop {
+        let mut tx = pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
+        stores::lock_stores(&mut tx, tenant, &[from, to]).await?;
+        let mut leaves = Vec::new();
+        for id in [from, to] {
+            match stores::get_store(&mut tx, tenant, id).await {
+                Ok(leaf) if leaf.kind == StoreKind::Leaf => leaves.push(leaf),
+                Ok(_) | Err(StrataError::NotFound(_)) => return Ok(moved),
+                Err(e) => return Err(e),
+            }
+        }
+        if leaves[0].parent_id != leaves[1].parent_id
+            || leaves[0].embed_model != leaves[1].embed_model
+        {
+            return Ok(moved);
+        }
+        crate::db::platform::assert_writable(&mut *tx, from).await?;
+        crate::db::stop_after(&mut tx, MOVE_LIMIT).await?;
+        let left: Vec<(Uuid, i32)> = sqlx::query_as(
+            "SELECT id, token_count FROM documents WHERE id = ANY($1) AND store_id = $2 \
+             ORDER BY id",
+        )
+        .bind(ids)
+        .bind(from)
+        .fetch_all(&mut *tx)
+        .await?;
+        // writes may have filled the new leaf in the meantime
+        let mut room = cap - leaves[1].token_count;
+        let fit: Vec<Uuid> = left
+            .iter()
+            .take_while(|(_, tokens)| {
+                room -= i64::from(*tokens);
+                room >= 0
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if fit.is_empty() {
+            return Ok(moved);
+        }
+        let step = move_documents(&mut tx, &fit, from, to, Some(Instant::now() + STEP)).await?;
+        finish(&mut tx, tenant, &[from, to], &[], alpha).await?;
+        tx.commit().await?;
+        moved += step;
+        if step == left.len() {
+            return Ok(moved);
+        }
+    }
 }
 
 /// A new, empty leaf of strata's own under `parent`, in its embedding model. `centre` stands in for
@@ -315,6 +405,7 @@ async fn split(
         return Ok(Split::Changed);
     }
     crate::db::platform::assert_writable(&mut *tx, leaf_id).await?;
+    crate::db::stop_after(&mut tx, MOVE_LIMIT).await?;
     let docs = document_vectors(&mut tx, leaf_id).await?;
     // A document larger than half a leaf may fit in neither half: it gets a leaf of its own.
     let newcomer = room
@@ -367,12 +458,12 @@ async fn split(
     };
     let opened = insert_leaf(&mut tx, tenant, leaf.parent_id, model, &smaller_centre).await?;
     let leaves = vec![kept, opened];
-    let mut moved = smaller.len();
-    move_documents(&mut tx, &ids(&smaller), opened).await?;
+    let smaller = ids(&smaller);
+    let until = beside.then(|| Instant::now() + STEP);
+    let mut moved = move_documents(&mut tx, &smaller, leaf_id, opened, until).await?;
     copy_passages(&mut tx, leaf_id, opened).await?;
     if !beside {
-        moved += larger.len();
-        move_documents(&mut tx, &ids(&larger), kept).await?;
+        moved += move_documents(&mut tx, &ids(&larger), leaf_id, kept, None).await?;
         copy_passages(&mut tx, leaf_id, kept).await?;
         sqlx::query(
             "UPDATE stores SET kind = 'router', content_sum = NULL, content_chunks = 0, \
@@ -389,8 +480,18 @@ async fn split(
     }
     sketch_leaf(&mut tx, kept, &larger_centre).await?;
     sketch_leaf(&mut tx, opened, &smaller_centre).await?;
-    finish(&mut tx, tenant, &leaves, alpha).await?;
+    finish(&mut tx, tenant, &leaves, &[leaf_id], alpha).await?;
     tx.commit().await?;
+    let rest = &smaller[moved.min(smaller.len())..];
+    if !rest.is_empty() {
+        match move_rest(&pool, tenant, leaf_id, opened, rest, cap, alpha).await {
+            Ok(more) => moved += more,
+            // what is committed is a valid, if lopsided, split
+            Err(e) => {
+                tracing::warn!(%tenant, store = %leaf_id, error = %e, "a split stopped early")
+            }
+        }
+    }
     tracing::info!(%tenant, store = %leaf_id, ?leaves, moved, "leaf split");
     Ok(Split::Done(SplitReport {
         store_id: leaf_id,
@@ -399,17 +500,18 @@ async fn split(
     }))
 }
 
-/// The end of every transaction that moved documents. The triggers add and subtract; summing the
-/// chunks again leaves no rounding behind.
+/// The end of every transaction that moved documents, into or out of `leaves` and out of `left`. The
+/// triggers add and subtract; summing the chunks again leaves no rounding behind.
 async fn finish(
     conn: &mut PgConnection,
     tenant: Tenant,
     leaves: &[Uuid],
+    left: &[Uuid],
     alpha: f32,
 ) -> Result<()> {
     stores::rebuild_content_sums(conn, leaves).await?;
     stores::recompute_all(conn, tenant, leaves, alpha).await?;
-    stores::count_move(conn, tenant).await
+    stores::count_move(conn, tenant, &[leaves, left].concat()).await
 }
 
 #[derive(sqlx::FromRow)]
@@ -550,9 +652,8 @@ impl Engine {
         let Some((from, into)) = next_merge(&leaves, self.cfg.leaf_max_tokens, &skip) else {
             return Ok(None);
         };
-        for id in [from.min(into), from.max(into)] {
-            stores::get_store_for_update(&mut tx, tenant, id).await?;
-        }
+        stores::lock_stores(&mut tx, tenant, &[from, into]).await?;
+        crate::db::stop_after(&mut tx, MOVE_LIMIT).await?;
         let twice: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM documents a JOIN documents b \
                ON b.store_id = $2 AND a.item_key IS NOT DISTINCT FROM b.item_key \
@@ -572,8 +673,9 @@ impl Engine {
                 .bind(from)
                 .fetch_all(&mut *tx)
                 .await?;
-        move_documents(&mut tx, &ids, into).await?;
-        // finished jobs stay readable: they go with the documents, not with the leaf
+        move_documents(&mut tx, &ids, from, into, None).await?;
+        // A finished job would go with the leaf; `Engine::ingest_job` still finds it by the leaf's
+        // old id.
         sqlx::query("UPDATE ingest_jobs SET store_id = $2 WHERE store_id = $1")
             .bind(from)
             .bind(into)
@@ -585,7 +687,7 @@ impl Engine {
             let docs: Vec<&DocVector> = docs.iter().collect();
             sketch_leaf(&mut tx, into, &centre(&docs)).await?;
         }
-        finish(&mut tx, tenant, &[into], self.cfg.profile_alpha).await?;
+        finish(&mut tx, tenant, &[into], &[], self.cfg.profile_alpha).await?;
         tx.commit().await?;
         tracing::info!(%tenant, %from, %into, documents = ids.len(), "leaves merged");
         Ok(Some(Ok(Merge {
@@ -593,23 +695,6 @@ impl Engine {
             into,
             documents: ids.len(),
         })))
-    }
-
-    /// Runs `search` again when documents of `tenant` moved between leaves while it ran: it may
-    /// have chosen its leaves before the move and read them after.
-    pub async fn unmoved<T, F: Future<Output = Result<T>>>(
-        &self,
-        tenant: Tenant,
-        search: impl Fn() -> F,
-    ) -> Result<T> {
-        for _ in 0..MOVED_RETRIES {
-            let before = stores::moves(&self.pool, tenant).await?;
-            let found = search().await;
-            if stores::moves(&self.pool, tenant).await? == before {
-                return found;
-            }
-        }
-        search().await
     }
 
     /// Makes the descriptions of managed stores right again: those a split or merge only sketched,

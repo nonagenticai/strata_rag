@@ -401,7 +401,8 @@ impl Engine {
         .await?;
         let row: Option<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {JOB_COLS} FROM ingest_jobs \
-             WHERE id = $1 AND tenant = $2 AND store_id = $3 AND kind = $4"
+             WHERE id = $1 AND tenant = $2 AND kind = $4 AND (store_id = $3 \
+                 OR NOT EXISTS (SELECT 1 FROM stores WHERE id = $3))"
         )))
         .bind(job)
         .bind(tenant.id())

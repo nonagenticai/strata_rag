@@ -88,8 +88,29 @@ async fn migrate(url: &str) -> Result<()> {
     sqlx::query("SET statement_timeout = 0")
         .execute(&mut conn)
         .await?;
-    sqlx::migrate!("./migrations").run(&mut conn).await?;
-    Ok(())
+    // A migration that alters a table in use sets a `lock_timeout`: waiting for its lock, it would
+    // hold up every later reader of the table. It rolled back, so it is simply run again.
+    let mut tries = 1;
+    loop {
+        match sqlx::migrate!("./migrations").run(&mut conn).await {
+            Err(e) if tries < MIGRATE_TRIES && lock_timed_out(&e) => {
+                tracing::warn!(error = %e, tries, "a migration did not get its lock; trying again");
+                tries += 1;
+                tokio::time::sleep(MIGRATE_PAUSE).await;
+            }
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// How often, and how far apart, a migration that did not get its lock is tried: about a minute and
+/// a half in all, after which the process exits and is started again.
+const MIGRATE_TRIES: usize = 20;
+const MIGRATE_PAUSE: Duration = Duration::from_secs(2);
+
+fn lock_timed_out(e: &sqlx::migrate::MigrateError) -> bool {
+    matches!(e, sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(db), _)
+        if db.code().as_deref() == Some("55P03"))
 }
 
 /// A transaction for reads that the database itself stops after `within`. Giving up on a future does

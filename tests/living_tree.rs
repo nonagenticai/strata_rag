@@ -4,8 +4,8 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pgvector::Vector;
@@ -16,6 +16,7 @@ use strata_rag::db::stores::{self, NewStore, StoreKind, StoreRow};
 use strata_rag::engine::Engine;
 use strata_rag::error::StrataError;
 use strata_rag::hierarchy::HierarchyBuildRequest;
+use strata_rag::inference::{Embedder, FakeEmbedder, FakeReranker, InferenceHandle, Reranker};
 use strata_rag::ingest::{IngestOutcome, IngestRequest, KnowledgeTag, PruneRequest, SourceTag};
 use strata_rag::query::QueryRequest;
 use tower::ServiceExt;
@@ -470,15 +471,7 @@ async fn a_split_that_stops_halfway_leaves_the_tree_as_it_was() {
     let t = tree(&engine).await;
     mixed_leaf(&engine, t.sea).await;
     let before = snapshot(&engine.pool).await;
-    sqlx::raw_sql(
-        "CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS \
-           $$ BEGIN RAISE EXCEPTION 'stop'; END; $$; \
-         CREATE TRIGGER stop BEFORE UPDATE OF moves ON store_generations \
-           FOR EACH ROW EXECUTE FUNCTION stop();",
-    )
-    .execute(&engine.pool)
-    .await
-    .unwrap();
+    stop_moves(&engine.pool).await;
     engine.split_leaf(tn(), t.sea).await.unwrap_err();
     assert_eq!(engine.store_tree(tn()).await.unwrap().len(), 3);
     assert_eq!(row(&engine, t.sea).await.kind, StoreKind::Leaf);
@@ -486,50 +479,500 @@ async fn a_split_that_stops_halfway_leaves_the_tree_as_it_was() {
     assert_sound(&engine).await;
 }
 
+/// What happens to the tree while a search runs.
+#[derive(Clone, Copy)]
+enum Step {
+    /// Splits the leaf with the most documents.
+    Split,
+    /// Merges what is small below this store.
+    Merge(Uuid),
+    /// An ordinary write to this store.
+    Write(Uuid),
+}
+
+/// The model of a search under which the tree changes: `at_question` once the question is embedded,
+/// which is after the tree was read, and `at_rerank` once there are candidates to score.
+#[derive(Clone)]
+struct Changing {
+    engine: Arc<Engine>,
+    handle: tokio::runtime::Handle,
+    at_question: Arc<Mutex<Vec<Step>>>,
+    at_rerank: Arc<Mutex<Vec<Step>>>,
+    reranks: Arc<AtomicUsize>,
+}
+
+const QUESTION: &str = "where whale ship violin";
+
+impl Changing {
+    fn take(&self, steps: &Mutex<Vec<Step>>) {
+        let step = steps.lock().unwrap().pop();
+        let Some(step) = step else { return };
+        self.handle.block_on(async {
+            match step {
+                Step::Split => {
+                    let leaf = leaf_of(&self.engine).await;
+                    self.engine.split_leaf(tn(), leaf).await.unwrap();
+                }
+                Step::Merge(root) => {
+                    let merged = self.engine.merge_leaves(tn(), root).await.unwrap();
+                    assert!(!merged.is_empty());
+                }
+                Step::Write(to) => {
+                    let words = text("sea", 900, 8);
+                    deliver(&self.engine, to, "w", &words, SourceTag::default())
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+    }
+}
+
+impl Embedder for Changing {
+    fn embed(&mut self, texts: &[String]) -> strata_rag::Result<Vec<Vec<f32>>> {
+        if texts.iter().any(|t| t.contains(QUESTION)) {
+            self.take(&self.at_question);
+        }
+        FakeEmbedder.embed(texts)
+    }
+}
+
+impl Reranker for Changing {
+    fn score(&mut self, query: &str, passages: &[String]) -> strata_rag::Result<Vec<f32>> {
+        if !passages.is_empty() {
+            self.reranks.fetch_add(1, Ordering::SeqCst);
+            self.take(&self.at_rerank);
+        }
+        FakeReranker.score(query, passages)
+    }
+}
+
+/// An engine beside `engine` whose first search meets these steps, the last of each list first.
+fn searching(
+    engine: &Arc<Engine>,
+    funnel: bool,
+    at_question: Vec<Step>,
+    at_rerank: Vec<Step>,
+) -> (Engine, Arc<AtomicUsize>) {
+    let model = Changing {
+        engine: Arc::clone(engine),
+        handle: tokio::runtime::Handle::current(),
+        at_question: Arc::new(Mutex::new(at_question)),
+        at_rerank: Arc::new(Mutex::new(at_rerank)),
+        reranks: Arc::default(),
+    };
+    let reranks = Arc::clone(&model.reranks);
+    let mut cfg = common::test_config();
+    cfg.funnel = funnel;
+    let searching = Engine::new(
+        engine.pool.clone(),
+        InferenceHandle::in_process(Box::new(model.clone()), Box::new(model)),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        cfg,
+    );
+    (searching, reranks)
+}
+
+/// The documents a search finds, each as often as it finds it, and whether it says that some may
+/// be missing.
+async fn search(engine: &Engine, target: serde_json::Value) -> (Vec<Uuid>, bool) {
+    let mut request = serde_json::json!({
+        "query": QUESTION, "top_k": 20, "route_mode": "flat", "min_score": -1.0
+    });
+    for (key, value) in target.as_object().unwrap() {
+        request[key] = value.clone();
+    }
+    let request: QueryRequest = serde_json::from_value(request).unwrap();
+    let found = engine.query(tn(), &request).await.unwrap();
+    let mut documents: Vec<Uuid> = found.results.iter().map(|h| h.document_id).collect();
+    documents.sort();
+    let moved = found.degraded.iter().any(|d| d.reason.contains("moved"));
+    (documents, moved)
+}
+
+/// The leaves a search chose are emptied, or merged away, before it reads them: it still finds every
+/// document, and each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_finds_each_document_once_while_they_move() {
+    for funnel in [false, true] {
+        let (engine, _db) = test_engine().await;
+        let t = tree(&engine).await;
+        mixed_leaf(&engine, t.sea).await;
+        let engine = Arc::new(engine);
+        let all: Vec<Uuid> = snapshot(&engine.pool).await.into_keys().collect();
+        let below_root = serde_json::json!({"root_id": t.root});
+        let (quiet, _) = searching(&engine, funnel, vec![], vec![]);
+        assert_eq!(
+            search(&quiet, below_root.clone()).await,
+            (all.clone(), false)
+        );
+
+        for step in [Step::Split, Step::Split, Step::Merge(t.root)] {
+            let (searching, _) = searching(&engine, funnel, vec![step], vec![]);
+            let found = search(&searching, below_root.clone()).await;
+            assert_eq!(found, (all.clone(), false), "funnel {funnel}");
+        }
+        // the split leaf's id still names what it held
+        engine
+            .split_leaf(tn(), leaf_of(&engine).await)
+            .await
+            .unwrap();
+        let (quiet, _) = searching(&engine, funnel, vec![], vec![]);
+        let by_leaf = serde_json::json!({"leaf_ids": [t.sea]});
+        assert_eq!(search(&quiet, by_leaf).await, (all, false));
+        assert_sound(&engine).await;
+    }
+}
+
+/// The leaf with the most documents.
+async fn leaf_of(engine: &Engine) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT store_id FROM documents GROUP BY 1 ORDER BY count(*) DESC, store_id LIMIT 1",
+    )
+    .fetch_one(&engine.pool)
+    .await
+    .unwrap()
+}
+
+/// Documents move again during the second round: there is no third, and the answer says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_that_documents_keep_moving_under_says_so() {
+    for funnel in [false, true] {
+        let (engine, _db) = test_engine().await;
+        let t = tree(&engine).await;
+        mixed_leaf(&engine, t.sea).await;
+        let engine = Arc::new(engine);
+        let target = serde_json::json!({"root_id": t.root});
+        // the first round finds its leaf empty, so only the second one has candidates to score
+        let steps = (vec![Step::Split], vec![Step::Split]);
+        let (searching, _) = searching(&engine, funnel, steps.0, steps.1);
+        let (found, moved) = search(&searching, target).await;
+        assert!(moved, "funnel {funnel}");
+        let distinct: BTreeSet<Uuid> = found.iter().copied().collect();
+        assert_eq!(distinct.len(), found.len());
+        assert!(!found.is_empty());
+    }
+}
+
+/// A write, or a move in leaves that are not searched, does not make a search run twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_runs_once_when_its_own_leaves_keep_their_documents() {
+    for funnel in [false, true] {
+        let (engine, _db) = test_engine().await;
+        let t = tree(&engine).await;
+        mixed_leaf(&engine, t.sea).await;
+        deliver(
+            &engine,
+            t.music,
+            "m",
+            &text("hall", 50, 8),
+            keyed("m", "r1"),
+        )
+        .await
+        .unwrap();
+        let engine = Arc::new(engine);
+        let target = serde_json::json!({"leaf_ids": [t.music]});
+        let (quiet, reranks) = searching(&engine, funnel, vec![], vec![]);
+        let found = search(&quiet, target.clone()).await;
+        let once = reranks.load(Ordering::SeqCst);
+        for step in [Step::Split, Step::Write(t.sea)] {
+            // the split makes a router of `sea`; the write then goes to one of its parts
+            let (searching, reranks) = searching(&engine, funnel, vec![step], vec![]);
+            assert_eq!(search(&searching, target.clone()).await, found);
+            assert_eq!(reranks.load(Ordering::SeqCst), once, "funnel {funnel}");
+        }
+    }
+}
+
+/// The last statement of a merge fails: both leaves are as they were.
 #[tokio::test]
-async fn a_search_that_documents_moved_under_runs_again() {
+async fn a_merge_that_stops_halfway_leaves_the_tree_as_it_was() {
     let (engine, _db) = test_engine().await;
     let t = tree(&engine).await;
     mixed_leaf(&engine, t.sea).await;
-    let request = || -> QueryRequest {
-        serde_json::from_value(serde_json::json!({
-            "query": "whale ship", "root_id": t.root, "top_k": 20
-        }))
+    engine.split_leaf(tn(), t.sea).await.unwrap();
+    let before = snapshot(&engine.pool).await;
+    let places = places(&engine).await;
+    stop_moves(&engine.pool).await;
+    engine.merge_leaves(tn(), t.root).await.unwrap_err();
+    assert_eq!(engine.store_tree(tn()).await.unwrap().len(), 5);
+    assert_eq!(snapshot(&engine.pool).await, before);
+    assert_eq!(self::places(&engine).await, places);
+    assert_sound(&engine).await;
+}
+
+/// The leaf of every document.
+async fn places(engine: &Engine) -> Vec<(Uuid, Uuid)> {
+    sqlx::query_as("SELECT id, store_id FROM documents ORDER BY id")
+        .fetch_all(&engine.pool)
+        .await
+        .unwrap()
+}
+
+/// Makes the last statement of every split and merge fail.
+async fn stop_moves(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'stop'; END; $$; \
+         CREATE TRIGGER stop BEFORE UPDATE OF moves ON store_generations \
+           FOR EACH ROW EXECUTE FUNCTION stop();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Texts without any content have no direction to group them by.
+#[tokio::test]
+async fn documents_without_a_direction_can_be_split_and_merged() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    mixed_leaf(&engine, t.sea).await;
+    sqlx::query("UPDATE chunks SET embedding = array_fill(0, ARRAY[1024])::vector")
+        .execute(&engine.pool)
+        .await
+        .unwrap();
+    let before = snapshot(&engine.pool).await;
+    let split = engine.split_leaf(tn(), t.sea).await.unwrap();
+    for leaf in &split.leaves {
+        assert!(row(&engine, *leaf).await.chunk_count > 0);
+    }
+    assert_sound(&engine).await;
+    engine.merge_leaves(tn(), t.root).await.unwrap();
+    assert_eq!(snapshot(&engine.pool).await, before);
+    assert_sound(&engine).await;
+}
+
+/// A split into neighbours that takes longer than a writer should wait commits in between, and every
+/// commit leaves a sound tree.
+#[tokio::test]
+async fn a_long_split_gives_the_lock_back_in_between() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    for i in 0..160 {
+        let subject = if i < 70 { "sea" } else { "hall" };
+        deliver(
+            &engine,
+            t.sea,
+            "x",
+            &text(subject, i, 8),
+            SourceTag::default(),
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(
+        "UPDATE stores SET managed = true WHERE name = 'whale ship ocean'; \
+         CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN PERFORM pg_sleep(2.1); RETURN NULL; END; $$; \
+         CREATE TRIGGER slow AFTER UPDATE OF store_id ON documents \
+           FOR EACH STATEMENT EXECUTE FUNCTION slow();",
+    )
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    let before = snapshot(&engine.pool).await;
+    let split = engine.split_leaf(tn(), t.sea).await.unwrap();
+    assert_eq!((split.leaves[0], split.moved), (t.sea, 70));
+    let moves: i64 = sqlx::query_scalar("SELECT moves FROM store_generations WHERE tenant = $1")
+        .bind(tn().id())
+        .fetch_one(&engine.pool)
+        .await
+        .unwrap();
+    assert_eq!(moves, 2, "one commit for each batch of 64");
+    assert_eq!(snapshot(&engine.pool).await, before);
+    assert_sound(&engine).await;
+}
+
+/// Runs `call` until it does not lose a race: what a client does with a retryable conflict.
+async fn insist<T, F: Future<Output = Result<T, StrataError>>>(call: impl Fn() -> F) -> T {
+    loop {
+        match call().await {
+            Ok(done) => return done,
+            Err(e) if e.is_retryable() => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+/// Splits every leaf that can be and merges again, `times` times. That a leaf is gone, a router or
+/// too small by the time its turn comes is part of the race.
+async fn split_and_merge(engine: &Engine, root: Uuid, times: usize) {
+    let fine = |e: &StrataError| ["conflict", "not_found", "invalid_target"].contains(&e.code());
+    for _ in 0..times {
+        let leaves: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT store_id FROM documents GROUP BY 1 HAVING count(*) > 1 ORDER BY 1",
+        )
+        .fetch_all(&engine.pool)
+        .await
+        .unwrap();
+        for leaf in leaves {
+            if let Err(e) = engine.split_leaf(tn(), leaf).await {
+                assert!(fine(&e), "{e:?}");
+            }
+        }
+        if let Err(e) = engine.merge_leaves(tn(), root).await {
+            assert!(fine(&e), "{e:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moves_beside_other_writes_lose_and_double_nothing() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    mixed_leaf(&engine, t.sea).await;
+    let mut doomed = Vec::new();
+    for i in 0..6 {
+        let tag = keyed(&format!("d{i}"), "r1");
+        let doc = deliver(&engine, t.sea, "d", &text("sea", 100 + i, 12), tag).await;
+        doomed.push(doc.unwrap().document().id);
+        let tag = keyed(&format!("p{i}"), "r1");
+        deliver(&engine, t.sea, "p", &text("hall", 200 + i, 12), tag)
+            .await
+            .unwrap();
+    }
+    let engine = &engine;
+    let moves = split_and_merge(engine, t.root, 6);
+    let replaces = async {
+        for i in 0..8 {
+            let (tag, words) = (keyed(&format!("k{i}"), "r2"), text("hall", 300 + i, 16));
+            insist(|| deliver(engine, t.sea, "again", &words, tag.clone())).await;
+        }
+    };
+    let creates = async {
+        for i in 0..8 {
+            let (tag, words) = (keyed(&format!("n{i}"), "r1"), text("sea", 400 + i, 16));
+            insist(|| deliver(engine, t.sea, "new", &words, tag.clone())).await;
+        }
+    };
+    let deletes = async {
+        for id in &doomed {
+            insist(|| engine.delete_document(tn(), *id)).await;
+        }
+    };
+    let prunes = async {
+        for i in 0..6 {
+            let key = format!("p{i}");
+            let report =
+                insist(|| engine.prune_source(tn(), prune(None, Some(&key), Some(t.sea)))).await;
+            assert_eq!(report.deleted, 1, "{key}");
+        }
+    };
+    let reembeds = async {
+        for _ in 0..2 {
+            insist(|| engine.reembed_tree(tn(), t.root, 4)).await;
+        }
+    };
+    tokio::join!(moves, replaces, creates, deletes, prunes, reembeds);
+    let left: Vec<String> = sqlx::query_scalar("SELECT item_key FROM documents ORDER BY 1")
+        .fetch_all(&engine.pool)
+        .await
+        .unwrap();
+    let mut wanted: Vec<String> = (0..8)
+        .flat_map(|i| [format!("k{i}"), format!("n{i}")])
+        .collect();
+    wanted.sort();
+    assert_eq!(left, wanted);
+    assert_sound(engine).await;
+}
+
+/// A copy or a rebuild that is made while documents move holds each of them once, or fails and
+/// leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_or_a_rebuild_beside_moves_is_complete_or_not_made() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    mixed_leaf(&engine, t.sea).await;
+    let engine = Arc::new(engine);
+    let texts = async |root: Uuid| -> Vec<String> {
+        sqlx::query_scalar(
+            "WITH RECURSIVE below (id) AS ( \
+                 SELECT $1::uuid UNION ALL \
+                 SELECT s.id FROM stores s JOIN below b ON s.parent_id = b.id) \
+             SELECT c.text FROM chunks c JOIN below b ON b.id = c.store_id ORDER BY 1",
+        )
+        .bind(root)
+        .fetch_all(&engine.pool)
+        .await
         .unwrap()
     };
-    let calls = AtomicUsize::new(0);
-    let found = engine
-        .unmoved(tn(), || async {
-            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
-            let found = engine.query(tn(), &request()).await?;
-            if first {
-                engine.split_leaf(tn(), t.sea).await?;
-            }
-            Ok(found)
-        })
-        .await
-        .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let ids: Vec<Uuid> = found.results.iter().map(|h| h.chunk_id).collect();
-    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
-    assert!(!ids.is_empty());
-    // an ordinary write moves nothing
-    let calls = AtomicUsize::new(0);
-    engine
-        .unmoved(tn(), || async {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            deliver(
-                &engine,
-                t.root,
-                "w",
-                &text("sea", 900 + n, 8),
-                SourceTag::default(),
-            )
+    let all = texts(t.root).await;
+
+    let target = store(&engine, None, StoreKind::Router, "copy").await;
+    let copy = async {
+        let job = engine
+            .start_reembed_copy(tn(), t.root, target, true)
             .await
-        })
+            .unwrap();
+        loop {
+            let now = engine
+                .reembed_copy_job(tn(), t.root, job.job)
+                .await
+                .unwrap();
+            if now.state != "running" {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (copy, ()) = tokio::join!(copy, split_and_merge(&engine, t.root, 3));
+    let copied = texts(target).await;
+    match copy.state.as_str() {
+        "done" => assert_eq!(copied, all),
+        _ => assert!(copied.is_empty(), "{copy:?}"),
+    }
+    assert_eq!(texts(t.root).await, all);
+
+    let build = async {
+        let job = Arc::clone(&engine)
+            .start_hierarchy(tn(), t.root, HierarchyBuildRequest::default())
+            .await
+            .unwrap();
+        loop {
+            let now = engine.hierarchy_job(tn(), t.root, job.job).await.unwrap();
+            if now.state != "running" {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (build, ()) = tokio::join!(build, split_and_merge(&engine, t.root, 3));
+    assert_eq!(texts(t.root).await, all);
+    if build.state == "done" {
+        assert_eq!(texts(build.target_root.unwrap()).await, all);
+    }
+    assert_sound(&engine).await;
+}
+
+/// A finished ingest job is still found by the store it was started on after that store is merged
+/// away, and the id of a store that exists finds no other store's job.
+#[tokio::test]
+async fn a_job_outlives_the_leaf_it_wrote_to() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    mixed_leaf(&engine, t.sea).await;
+    let parts = engine.split_leaf(tn(), t.sea).await.unwrap().leaves;
+    let job = Uuid::now_v7();
+    let merged = |id: Uuid| {
+        let engine = &engine;
+        async move { engine.ingest_job(tn(), id, job).await }
+    };
+    for (part, n) in [(parts[0], 0), (parts[1], 1)] {
+        sqlx::query(
+            "INSERT INTO ingest_jobs (id, tenant, store_id, source, state, finished_at) \
+             VALUES ($1, $2, $3, 'x', 'done', now())",
+        )
+        .bind(if n == 0 { job } else { Uuid::now_v7() })
+        .bind(tn().id())
+        .bind(part)
+        .execute(&engine.pool)
         .await
         .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    engine.merge_leaves(tn(), t.root).await.unwrap();
+    assert_eq!(merged(parts[0]).await.unwrap().job, job);
+    assert_eq!(merged(t.music).await.unwrap_err().code(), "not_found");
 }
 
 #[tokio::test]

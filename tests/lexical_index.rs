@@ -12,7 +12,7 @@ use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::inference::InferenceHandle;
 use strata_rag::ingest::{KnowledgeTag, SourceTag};
-use strata_rag::lexical_index::{LexicalIndexes, trim_changes};
+use strata_rag::lexical_index::{LexicalIndexes, MovedFrom, trim_changes};
 use strata_rag::query::QueryRequest;
 use strata_rag::tenant::Tenant;
 use uuid::Uuid;
@@ -91,7 +91,7 @@ async fn sync(ix: &LexicalIndexes, pool: &sqlx::PgPool, what: &str) {
 }
 
 async fn found(ix: &LexicalIndexes, tenant: Tenant, store: Uuid, text: &str) -> Vec<Uuid> {
-    ix.search(tenant, &[store], text, 10)
+    ix.search(tenant, &[store], &[], text, 10)
         .await
         .expect("search")
         .expect("index is ready")
@@ -108,7 +108,7 @@ async fn the_index_follows_creates_replacements_and_deletions() {
     let ix = LexicalIndexes::new(dir.0.clone());
     let a = ingest(&engine, tn(), store, "a.md", "the crane lifts cargo").await;
     assert!(
-        ix.search(tn(), &[store], "crane", 10)
+        ix.search(tn(), &[store], &[], "crane", 10)
             .await
             .expect("search")
             .is_none(),
@@ -383,4 +383,52 @@ async fn the_change_log_keeps_what_an_open_transaction_may_still_add_to() {
         .await
         .expect("count");
     assert!(kept >= 30, "{kept}");
+}
+
+/// A split leaves the index some seconds behind: it still has the documents under the old leaf.
+#[tokio::test]
+async fn documents_that_just_moved_are_found_before_the_index_follows() {
+    let (engine, db) = common::test_engine().await;
+    let (_, store) = leaf(&engine, tn()).await;
+    let dir = TempDir::new();
+    let ix = LexicalIndexes::new(dir.0.clone());
+    let mut all = Vec::new();
+    for text in [
+        "crane lifts cargo",
+        "crane harbour pilot",
+        "crane bird marsh",
+        "crane bird lake",
+    ] {
+        all.push(ingest(&engine, tn(), store, text, text).await);
+    }
+    all.sort();
+    sync(&ix, &db.pool, "build").await;
+    let parts = engine.split_leaf(tn(), store).await.expect("split").leaves;
+    let origins: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT DISTINCT unnest(filled_from), moved_xid::text::bigint FROM stores WHERE id = ANY($1)",
+    )
+    .bind(&parts)
+    .fetch_all(&db.pool)
+    .await
+    .expect("origins");
+    let origins: Vec<MovedFrom> = origins
+        .into_iter()
+        .map(|(store, xid)| MovedFrom { store, xid })
+        .collect();
+    assert_eq!(origins.len(), 1);
+    let search = async |leaves: &[Uuid], moved_from: &[MovedFrom]| {
+        let hits = ix.search(tn(), leaves, moved_from, "crane", 2).await;
+        let hits = hits.expect("search").expect("index is ready");
+        let mut ids: Vec<Uuid> = hits.into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        ids
+    };
+    assert!(search(&parts, &[]).await.is_empty(), "the index is behind");
+    assert_eq!(search(&parts, &origins).await, all);
+
+    sync(&ix, &db.pool, "follow the split").await;
+    let mut found = search(&parts[..1], &origins).await;
+    found.extend(search(&parts[1..], &origins).await);
+    found.sort();
+    assert_eq!(found, all, "each under its new leaf only");
 }
