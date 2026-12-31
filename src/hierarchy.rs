@@ -1573,6 +1573,7 @@ impl Engine {
                 &embeddings,
                 &job_row.embed_model,
                 Some(node.source_digest.as_slice()),
+                None,
             )
             .await?;
         }

@@ -5,6 +5,11 @@
 //! reads them through `db::summaries::search` (wired into the query planner in the multi-level
 //! search unit). Summaries do not change `stores.profile_vec` or the routing tree cache.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use sqlx::types::chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::db::stores;
@@ -20,10 +25,23 @@ pub const SUMMARY_KIND: &str = "summary";
 pub const MAX_STORE_SUMMARIES: usize = 32;
 /// Largest single passage, in bytes (UTF-8). Keeps an embed request bounded.
 pub const MAX_SUMMARY_BYTES: usize = 4096;
-/// Passages `generate_store_summaries` produces per store.
-pub const GENERATED_SUMMARIES: usize = 4;
+/// Passages `generate_store_summaries` produces per store: a leaf of thousands of chunks has many
+/// subjects, and each passage can be the one that names it.
+pub const GENERATED_SUMMARIES: usize = 12;
 /// Most leaf chunks sampled for deterministic passage selection.
 const SAMPLE_CHUNKS: i64 = 64;
+
+/// How often the server looks for stale generated passages, how many stores one pass takes, and
+/// how long a store's passages stand before they are read again.
+const REFRESH_EVERY: Duration = Duration::from_secs(60);
+const REFRESH_BATCH: i64 = 64;
+const REFRESH_MIN_AGE: Duration = Duration::from_secs(600);
+
+/// What marks passages as generated: the digest of their text, and when their content was read.
+struct Generated {
+    digest: Vec<u8>,
+    as_of: DateTime<Utc>,
+}
 
 /// Trim and validate one passage.
 fn clean_text(text: &str) -> Result<String> {
@@ -73,6 +91,17 @@ impl Engine {
         store_id: Uuid,
         texts: Vec<String>,
     ) -> Result<Vec<StoreSummary>> {
+        self.write_store_summaries(tenant, store_id, texts, None)
+            .await
+    }
+
+    async fn write_store_summaries(
+        &self,
+        tenant: Tenant,
+        store_id: Uuid,
+        texts: Vec<String>,
+        generated: Option<Generated>,
+    ) -> Result<Vec<StoreSummary>> {
         let texts = clean_all(texts)?;
         {
             let mut conn = self.pool.acquire().await?;
@@ -104,6 +133,7 @@ impl Engine {
                 texts.clone(),
                 embeddings.clone(),
                 model.clone(),
+                generated.as_ref(),
             )
         })
         .await
@@ -116,6 +146,7 @@ impl Engine {
         texts: Vec<String>,
         embeddings: Vec<Vec<f32>>,
         model: String,
+        generated: Option<&Generated>,
     ) -> Result<Vec<StoreSummary>> {
         let mut tx = self.pool.begin().await?;
         stores::get_store_for_update(&mut tx, tenant, store_id).await?;
@@ -130,7 +161,8 @@ impl Engine {
             &texts,
             &embeddings,
             &model,
-            None,
+            generated.map(|g| g.digest.as_slice()),
+            generated.map(|g| g.as_of),
         )
         .await?;
         tx.commit().await?;
@@ -141,12 +173,23 @@ impl Engine {
     /// its own content: for a leaf, up to [`GENERATED_SUMMARIES`] diverse representative chunks
     /// (farthest-point selection over an evenly strided chunk sample, each `title: text`); for a
     /// router, its children's `name: description` labels grouped into at most that many passages.
-    /// Embeddings and the atomic replace run through [`Self::put_store_summaries`].
+    /// The passages are marked as generated: [`Self::refresh_stale_summaries`] keeps them current.
     pub async fn generate_store_summaries(
         &self,
         tenant: Tenant,
         store_id: Uuid,
     ) -> Result<Vec<StoreSummary>> {
+        let (texts, generated) = self.generated_texts(tenant, store_id).await?;
+        self.write_store_summaries(tenant, store_id, texts, Some(generated))
+            .await
+    }
+
+    async fn generated_texts(
+        &self,
+        tenant: Tenant,
+        store_id: Uuid,
+    ) -> Result<(Vec<String>, Generated)> {
+        let as_of = summaries::read_mark(&self.pool).await?;
         let store = {
             let mut conn = self.pool.acquire().await?;
             stores::get_store(&mut conn, tenant, store_id).await?
@@ -155,7 +198,64 @@ impl Engine {
             StoreKind::Leaf => self.generate_leaf_summary_texts(tenant, &store).await?,
             StoreKind::Router => self.generate_router_summary_texts(tenant, store_id).await?,
         };
-        self.put_store_summaries(tenant, store_id, texts).await
+        let digest = Sha256::digest(texts.join("\0").as_bytes()).to_vec();
+        Ok((texts, Generated { digest, as_of }))
+    }
+
+    /// Rewrites the generated passages of stores whose documents or children changed since, and
+    /// writes them for new leaves of a summarised branch: a query chooses its leaves by them, so a
+    /// leaf that takes on a new subject must say so. Returns how many stores got new passages. A
+    /// store that fails is logged and tried again on a later pass.
+    pub async fn refresh_stale_summaries(&self, min_age: Duration) -> Result<usize> {
+        let stale = summaries::stale(
+            &self.pool,
+            SUMMARY_KIND,
+            min_age.as_secs_f64(),
+            REFRESH_BATCH,
+        )
+        .await?;
+        let mut rewritten = 0;
+        for store in stale {
+            match self.refresh_summaries(&store).await {
+                Ok(true) => rewritten += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(store = %store.id, error = %e, "summaries not refreshed"),
+            }
+        }
+        Ok(rewritten)
+    }
+
+    async fn refresh_summaries(&self, store: &summaries::StaleStore) -> Result<bool> {
+        let tenant = Tenant::new(store.tenant)?;
+        let (texts, generated) = self.generated_texts(tenant, store.id).await?;
+        if store.digest.as_deref() == Some(generated.digest.as_slice()) {
+            summaries::confirm(
+                &self.pool,
+                store.id,
+                SUMMARY_KIND,
+                &generated.digest,
+                generated.as_of,
+            )
+            .await?;
+            return Ok(false);
+        }
+        self.write_store_summaries(tenant, store.id, texts, Some(generated))
+            .await?;
+        Ok(true)
+    }
+
+    /// Runs [`Self::refresh_stale_summaries`] for the life of the server.
+    pub async fn keep_summaries_current(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(REFRESH_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match self.refresh_stale_summaries(REFRESH_MIN_AGE).await {
+                Ok(0) => {}
+                Ok(stores) => tracing::info!(stores, "store summaries refreshed"),
+                Err(e) => tracing::warn!(error = %e, "store summary refresh failed; retrying"),
+            }
+        }
     }
 
     async fn generate_leaf_summary_texts(

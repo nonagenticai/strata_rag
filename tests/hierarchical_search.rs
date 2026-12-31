@@ -389,3 +389,53 @@ async fn flat_searches_every_leaf_ignoring_beam_and_min_score() {
         "the music-only leaf is searched and its chunk returned"
     );
 }
+
+#[tokio::test]
+async fn a_document_names_its_leaf_when_the_leafs_summary_does_not() {
+    let (engine, _db) = test_engine().await;
+    let (root, sea, music) = tree(&engine).await;
+    let misc = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "misc".to_string(),
+                description: "misc".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    engine
+        .ingest(
+            tn(),
+            misc,
+            "minutes.txt".into(),
+            Some("harbour crane permit".into()),
+            "approved by the board in march",
+        )
+        .await
+        .unwrap();
+    // the summaries point at the sea leaf; nothing in the misc summary mentions a crane
+    for (leaf, text) in [
+        (sea, "harbour crane whale"),
+        (music, "violin orchestra"),
+        (misc, "assorted minutes"),
+    ] {
+        engine
+            .put_store_summaries(tn(), leaf, vec![text.into()])
+            .await
+            .unwrap();
+    }
+    let resp = engine
+        .query(tn(), &hier("harbour crane permit", 2))
+        .await
+        .unwrap();
+    assert!(
+        resp.routing.leaves.contains(&misc),
+        "the document's title names its leaf: {:?}",
+        resp.routing.leaves
+    );
+    assert!(!resp.routing.leaves.contains(&music));
+}

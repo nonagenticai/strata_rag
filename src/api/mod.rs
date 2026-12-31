@@ -304,6 +304,7 @@ pub async fn serve(engine: Arc<Engine>) -> Result<()> {
             }
         }
     });
+    tokio::spawn(Arc::clone(&engine).keep_summaries_current());
     if let Some(lexical) = &engine.lexical {
         tokio::spawn(Arc::clone(lexical).run(engine.pool.clone()));
     }

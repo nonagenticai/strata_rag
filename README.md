@@ -540,14 +540,22 @@ platform score penalty. The only cross-tenant read is a published pack (below).
 
 A routed query (`root_id`, `root_ids`, or the tenant's only root) may set `route_mode:
 "hierarchical"` (default remains `"hybrid"`). The server embeds the question in each target's
-model, searches the store-summary passages of every authorized node under the root
-(`db::summaries::search`, exact and owner-scoped), selects up to `max_leaves` leaves (default 10,
-capped at `MAX_QUERY_STORES`) from leaf-summary scores, expands top router-summary hits to their
-descendant leaves when the leaf budget is not full, and falls back to the existing vector/laya
-route for a root whose tree has no summaries. Selected leaves then run the normal leaf-scoped
-chunk search (exact buckets for bounded leaves, see [Search index](#search-index)), fusion and
-rerank. The response's `routing` carries `summary_hits` (matched node summaries, up to 16) and
-`bridge` (ancestor summaries on the selected leaves' paths, up to 16); both are omitted when empty.
+model and ranks the leaves under the root by every signal that can name one: the store-summary
+passages nearest to the question and each expansion query (a router's passage names the leaves below
+it), the leaves of the documents whose title or profile vector is nearest, and the leaves of the
+documents the whole-document BM25 index finds (`STRATA_LEXICAL_INDEX_DIR`). The best leaf of each
+signal gets a place, up to half the budget; reciprocal rank fills the rest, up to `max_leaves`
+(default 32, capped at `MAX_QUERY_STORES`). A root with no more leaves than that is read whole. A
+root without summaries uses the vector/laya route in their place. Selected leaves then run the
+normal leaf-scoped chunk search (exact buckets for bounded leaves, see
+[Search index](#search-index)), fusion and rerank. The response's `routing` carries `summary_hits`
+(matched node summaries, up to 16) and `bridge` (ancestor summaries on the selected leaves' paths,
+up to 16); both are omitted when empty.
+
+Generated summaries (`POST /api/stores/{id}/summaries/generate` and the hierarchy builder) follow
+their content: `strata serve` rewrites them for stores that changed, at most once per 10 minutes and
+store, and writes them for new leaves of a summarised branch. Summaries a caller `PUT` are left alone.
+
 `max_leaves` is ignored by non-hierarchical modes.
 
 `route_mode: "flat"` searches **every leaf under the root** with no routing at all (rank globally,
