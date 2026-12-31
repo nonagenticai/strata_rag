@@ -424,7 +424,8 @@ mod tests {
     struct ScriptedChat {
         deltas: Vec<&'static str>,
         end: End,
-        seen: Arc<Mutex<Vec<(Vec<ChatMessage>, u32)>>>,
+        /// The output bound of every call.
+        seen: Arc<Mutex<Vec<u32>>>,
     }
 
     #[derive(Clone, Copy)]
@@ -461,16 +462,13 @@ mod tests {
 
         fn complete_stream_outcome<'a>(
             &'a self,
-            messages: &'a [ChatMessage],
+            _messages: &'a [ChatMessage],
             max_tokens: u32,
             _routed: Option<&'a RouterIdentity>,
             on_delta: &'a mut (dyn FnMut(&str) -> crate::Result<()> + Send),
         ) -> BoxFut<'a, crate::Result<ChatReply>> {
             Box::pin(async move {
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .push((messages.to_vec(), max_tokens));
+                self.seen.lock().unwrap().push(max_tokens);
                 for delta in &self.deltas {
                     on_delta(delta)?;
                 }
@@ -640,9 +638,7 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
         let shown = [excerpt(1, "text")];
         judge_excerpts(&inf, single("q"), &ids(&[1]), &shown, JUDGE_TIMEOUT).await;
-        let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1, 96);
+        assert_eq!(*seen.lock().unwrap(), [96]);
     }
 
     #[test]
