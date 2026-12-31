@@ -495,7 +495,7 @@ async fn a_search_that_documents_moved_under_runs_again() {
     let found = engine
         .unmoved(tn(), || async {
             let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
-            let found = engine.query(tn(), request()).await?;
+            let found = engine.query(tn(), &request()).await?;
             if first {
                 engine.split_leaf(tn(), t.sea).await?;
             }
