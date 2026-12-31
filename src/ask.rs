@@ -6073,9 +6073,9 @@ impl Engine {
         let budget = Budget::new(std::time::Duration::from_millis(self.cfg.funnel_budget_ms));
         let mut run = self.funnel(tenant, &req.query, budget, &mut tracer).await?;
         let limits = self.cfg.funnel_limits;
-        let sources = run
-            .found
-            .context(&self.pool, run.owners, limits, &mut tracer);
+        let sources =
+            run.found
+                .context(&self.pool, run.owners, limits, budget.result(), &mut tracer);
         let context = in_time(budget.result(), "reading the sources", sources).await?;
         let results: Vec<QueryResult> = context
             .documents

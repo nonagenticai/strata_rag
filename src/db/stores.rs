@@ -233,13 +233,16 @@ pub struct RoutingRow {
 }
 
 /// `tenant`'s stores as [`RoutingRow`]s, uuid v7 order.
-pub async fn list_routing_rows(pool: &PgPool, tenant: Tenant) -> Result<Vec<RoutingRow>> {
+pub async fn list_routing_rows<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    tenant: Tenant,
+) -> Result<Vec<RoutingRow>> {
     let rows = sqlx::query(
         "SELECT id, parent_id, kind, name, description, profile_vec, embed_model \
          FROM stores WHERE tenant = $1 ORDER BY id",
     )
     .bind(tenant.id())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     rows.iter()
         .map(|row| -> Result<RoutingRow> {

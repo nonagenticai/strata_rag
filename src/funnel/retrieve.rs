@@ -530,16 +530,19 @@ async fn readable_documents(
     Ok(ids.into_iter().collect())
 }
 
-/// The documents of `owner` in `leaves` about one of `topics`.
+/// The documents of `owner` in `leaves` about one of `topics`. The database stops the statement
+/// after `within`.
 pub async fn documents_about(
     pool: &PgPool,
     owner: Tenant,
     leaves: &[Uuid],
     topics: &[String],
+    within: Duration,
 ) -> Result<HashSet<Uuid>> {
     if leaves.is_empty() || topics.is_empty() {
         return Ok(HashSet::new());
     }
+    let mut tx = begin_within(pool, within).await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT d.id FROM documents d JOIN stores s ON s.id = d.store_id \
          WHERE d.topic_keys && $1::text[] AND d.store_id = ANY($2) AND s.tenant = $3",
@@ -547,7 +550,8 @@ pub async fn documents_about(
     .bind(topics)
     .bind(leaves)
     .bind(owner.id())
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(ids.into_iter().collect())
 }

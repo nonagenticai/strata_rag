@@ -6,7 +6,7 @@ use std::time::Duration;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 
-use crate::error::Result;
+use crate::error::{Result, StrataError};
 
 pub mod documents;
 pub mod eval;
@@ -112,6 +112,12 @@ pub async fn stop_after(conn: &mut PgConnection, within: Duration) -> Result<()>
     Ok(())
 }
 
+/// Whether the database stopped the statement of [`stop_after`] at its limit. The caller's own clock
+/// runs out at the same moment, and either may be first.
+pub(crate) fn stopped(err: &StrataError) -> bool {
+    matches!(err, StrataError::Db(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014"))
+}
+
 /// `within` as Postgres reads it. Never 0, which would switch the timeout off.
 pub(crate) fn statement_timeout(within: Duration) -> String {
     within.as_millis().clamp(1, i32::MAX as u128).to_string()
@@ -139,7 +145,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::error::StrataError;
 
     fn conflict(retryable: bool) -> StrataError {
         StrataError::Conflict {

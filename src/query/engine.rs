@@ -4,9 +4,13 @@ use std::time::Instant;
 
 use uuid::Uuid;
 
-use crate::db::platform::PlatformPack;
-use crate::db::search::{ChunkFilter, ChunkText, Owners, fetch_chunks, fetch_document_chunks};
+use crate::db::documents::shadow_keys;
+use crate::db::platform::{PlatformPack, readable_packs};
+use crate::db::search::{
+    ChunkFilter, ChunkText, Owners, fetch_chunks, fetch_document_chunks_within,
+};
 use crate::db::stores::StoreKind;
+use crate::db::{begin_within, stopped};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::{EXPAND_TIMEOUT, ExpansionInfo, expand};
@@ -621,12 +625,14 @@ pub(crate) async fn in_time<T>(
     what: &str,
     read: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::time::timeout(limit, read).await.unwrap_or_else(|_| {
-        Err(StrataError::Upstream {
+    match tokio::time::timeout(limit, read).await {
+        Ok(Err(err)) if !stopped(&err) => Err(err),
+        Ok(Ok(found)) => Ok(found),
+        _ => Err(StrataError::Upstream {
             service: "database",
             message: format!("{what} took too long"),
-        })
-    })
+        }),
+    }
 }
 
 /// The documents the funnel found for one request, and what a response needs to show them.
@@ -654,19 +660,40 @@ impl Engine {
     /// The stores `tenant` may read for `req` (see [`Readable`]): its own tree, plus the granted
     /// platform packs whenever platform knowledge is on. The packs are resolved for every query
     /// (not only when the request names a foreign store) so a plan can include both layers by
-    /// default; an explicit leaf set still searches exactly what it names.
-    pub(crate) async fn readable(&self, tenant: Tenant, _req: &QueryRequest) -> Result<Readable> {
-        let own = self.cache.get(&self.pool, tenant).await?;
+    /// default; an explicit leaf set still searches exactly what it names. With a `budget` the
+    /// database stops every read when it is used up.
+    pub(crate) async fn readable(
+        &self,
+        tenant: Tenant,
+        _req: &QueryRequest,
+        budget: Option<Budget>,
+    ) -> Result<Readable> {
+        let own = self.tree(tenant, budget).await?;
         let platform = match self.cfg.platform_owner {
             Some(owner) if owner != tenant => {
                 // the platform owner's tree is cached and invalidated like any tenant's
-                let tree = self.cache.get(&self.pool, owner).await?;
-                let packs = crate::db::platform::readable_packs(&self.pool, owner, tenant).await?;
+                let tree = self.tree(owner, budget).await?;
+                let packs = match budget {
+                    Some(budget) => {
+                        let mut tx = begin_within(&self.pool, budget.left()).await?;
+                        let packs = readable_packs(&mut *tx, owner, tenant).await?;
+                        tx.commit().await?;
+                        packs
+                    }
+                    None => readable_packs(&self.pool, owner, tenant).await?,
+                };
                 Some(PlatformStores::new(owner, tree, packs))
             }
             _ => None,
         };
         Ok(Readable { own, platform })
+    }
+
+    async fn tree(&self, tenant: Tenant, budget: Option<Budget>) -> Result<Arc<Tree>> {
+        match budget {
+            Some(budget) => self.cache.get_within(&self.pool, tenant, budget).await,
+            None => self.cache.get(&self.pool, tenant).await,
+        }
     }
 
     /// The providers that embed the question for target `store`: the caller's (its nearest store
@@ -693,7 +720,7 @@ impl Engine {
     /// or ambiguous target.
     pub async fn query_start(&self, tenant: Tenant, req: &QueryRequest) -> Result<Option<Uuid>> {
         validate(req)?;
-        let r = self.readable(tenant, req).await?;
+        let r = self.readable(tenant, req, None).await?;
         Ok(targets(&r, req)?.and_then(|t| {
             t.stores()
                 .iter()
@@ -771,13 +798,15 @@ impl Engine {
 
     /// The topics on which the caller's knowledge replaces the platform's (spec platform-knowledge
     /// §6): the stored `supersedes` of its documents in the searched leaves plus the request's.
-    /// `None` when no platform leaf is searched.
+    /// `None` when no platform leaf is searched. With a `budget` the database stops the read when it
+    /// is used up.
     async fn shadow_topics(
         &self,
         tenant: Tenant,
         r: &Readable,
         req: &QueryRequest,
         leaves: &[Uuid],
+        budget: Option<Budget>,
     ) -> Result<Option<HashSet<String>>> {
         if !leaves.iter().any(|l| r.layer(*l) == Some(Layer::Platform)) {
             return Ok(None);
@@ -787,11 +816,16 @@ impl Engine {
             .copied()
             .filter(|l| r.layer(*l) == Some(Layer::Tenant))
             .collect();
-        let mut shadow: HashSet<String> =
-            crate::db::documents::shadow_keys(&self.pool, tenant, &own_leaves)
-                .await?
-                .into_iter()
-                .collect();
+        let keys = match budget {
+            Some(budget) => {
+                let mut tx = begin_within(&self.pool, budget.left()).await?;
+                let keys = shadow_keys(&mut *tx, tenant, &own_leaves).await?;
+                tx.commit().await?;
+                keys
+            }
+            None => shadow_keys(&self.pool, tenant, &own_leaves).await?,
+        };
+        let mut shadow: HashSet<String> = keys.into_iter().collect();
         shadow.extend(req.supersedes.iter().flatten().cloned());
         Ok(Some(shadow))
     }
@@ -805,7 +839,7 @@ impl Engine {
         let timeout = std::time::Duration::from_millis(self.cfg.request_timeout_ms);
         let budget = Budget::within_request(timeout);
         let run = self.funnel(tenant, req, budget, &mut tracer).await?;
-        let rows = self.best_rows(&run, req.top_k);
+        let rows = self.best_rows(&run, req.top_k, budget);
         let results = in_time(budget.result(), "reading the results", rows).await?;
         let mut resp = run.resp;
         resp.results = results;
@@ -829,7 +863,7 @@ impl Engine {
         budget: Budget,
         tracer: &mut Tracer,
     ) -> Result<FunnelRun> {
-        let scope = self.funnel_scope(tenant, req);
+        let scope = self.funnel_scope(tenant, req, budget);
         let (mut run, scope) = in_time(budget.left(), "reading the stores", scope).await?;
         let Some(scope) = scope else {
             return Ok(run);
@@ -861,10 +895,11 @@ impl Engine {
         &self,
         tenant: Tenant,
         req: &QueryRequest,
+        budget: Budget,
     ) -> Result<(FunnelRun, Option<FunnelScope>)> {
         validate(req)?;
         let filter = chunk_filter(req)?;
-        let readable = self.readable(tenant, req).await?;
+        let readable = self.readable(tenant, req, Some(budget)).await?;
         let owners = Owners {
             caller: tenant,
             platform: readable.platform_owner(),
@@ -916,11 +951,13 @@ impl Engine {
         }
 
         let leaves = &run.resp.routing.leaves;
-        let topics = self.shadow_topics(tenant, r, req, leaves).await?;
+        let topics = self
+            .shadow_topics(tenant, r, req, leaves, Some(budget))
+            .await?;
         let replaced = match (owners.platform, topics) {
             (Some(owner), Some(topics)) => {
                 let topics: Vec<String> = topics.into_iter().collect();
-                documents_about(&self.pool, owner, leaves, &topics).await?
+                documents_about(&self.pool, owner, leaves, &topics, budget.left()).await?
             }
             _ => HashSet::new(),
         };
@@ -934,7 +971,12 @@ impl Engine {
     }
 
     /// The first `top_k` documents of `run`, each as its best chunk.
-    async fn best_rows(&self, run: &FunnelRun, top_k: usize) -> Result<Vec<QueryResult>> {
+    async fn best_rows(
+        &self,
+        run: &FunnelRun,
+        top_k: usize,
+        budget: Budget,
+    ) -> Result<Vec<QueryResult>> {
         let documents: Vec<Uuid> = run
             .found
             .ranked
@@ -945,8 +987,10 @@ impl Engine {
         let best: Vec<(Option<Uuid>, Option<f32>)> =
             documents.iter().map(|d| run.found.best_chunk(*d)).collect();
         let chunks: Vec<Uuid> = best.iter().filter_map(|(chunk, _)| *chunk).collect();
-        let mut rows: HashMap<Uuid, ChunkText> = fetch_chunks(&self.pool, run.owners, &chunks)
-            .await?
+        let mut tx = begin_within(&self.pool, budget.result()).await?;
+        let found = fetch_chunks(&mut *tx, run.owners, &chunks).await?;
+        tx.commit().await?;
+        let mut rows: HashMap<Uuid, ChunkText> = found
             .into_iter()
             .map(|chunk| (chunk.document_id, chunk))
             .collect();
@@ -956,7 +1000,8 @@ impl Engine {
             .copied()
             .filter(|d| !rows.contains_key(d))
             .collect();
-        for chunk in fetch_document_chunks(&self.pool, run.owners, &without).await? {
+        let within = budget.result();
+        for chunk in fetch_document_chunks_within(&self.pool, run.owners, &without, within).await? {
             rows.entry(chunk.document_id).or_insert(chunk);
         }
         Ok(documents
@@ -978,7 +1023,7 @@ impl Engine {
         let filter = chunk_filter(req)?;
         let text = req.query.trim();
 
-        let r = self.readable(tenant, req).await?;
+        let r = self.readable(tenant, req, None).await?;
         let targets = match targets(&r, req)? {
             Some(targets) => targets,
             // empty tree: 200 with no results (Review Focus #3)
@@ -1196,7 +1241,7 @@ impl Engine {
         let route_ms = elapsed_ms(t);
 
         let precedence = self
-            .shadow_topics(tenant, &r, req, &leaves)
+            .shadow_topics(tenant, &r, req, &leaves, None)
             .await?
             .map(|shadow| Precedence {
                 shadow,
