@@ -1268,6 +1268,103 @@ async fn reembed_copy_takes_documents_ingested_mid_copy() {
     assert_eq!(done["chunks_done"], copied.len(), "{done}");
 }
 
+/// A source document renamed, or given new text, while the copy embeds is copied as it is at the
+/// end; its profile comes along, in the target's model.
+#[tokio::test]
+async fn reembed_copy_takes_documents_changed_mid_copy() {
+    let s = setup().await;
+    let (main, _) = main_tree(&s.engine).await;
+    let gen2 = gen2_root(&s).await;
+    let ids: std::collections::HashMap<String, Uuid> =
+        sqlx::query_as::<_, (String, Uuid)>("SELECT source, id FROM documents")
+            .fetch_all(&s.db.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    let (reached, release) = s.b.arm_hold();
+    let (st, v) = api(
+        &s.app,
+        "POST",
+        &format!("/api/stores/{main}/reembed-copy"),
+        TENANT,
+        Some(json!({"target_store": gen2})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    let job = v["job"].as_str().unwrap().to_string();
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+        .await
+        .expect("the copy reached the snapshot embed")
+        .unwrap();
+    for (source, title, text) in [("sea.txt", "Whaling", SEA), ("reef.txt", "Reef", BAY)] {
+        s.engine
+            .replace_document_with(
+                tn(),
+                ids[source],
+                source,
+                Some(title),
+                text,
+                strata_rag::ingest::SourceTag::default(),
+                strata_rag::ingest::KnowledgeTag::default(),
+            )
+            .await
+            .unwrap();
+    }
+    release.send(()).unwrap();
+    let done = wait_done(&s.app, main, &job).await;
+    assert_eq!(done["state"], "done", "{done}");
+
+    type Copied = (
+        String,
+        Option<String>,
+        String,
+        Vector,
+        Vector,
+        String,
+        Vector,
+    );
+    let copied: Vec<Copied> = sqlx::query_as(
+        "SELECT d.source, d.title, c.text, c.embedding, d.title_embedding, d.profile_text, \
+                d.profile_embedding::vector \
+         FROM documents d JOIN stores st ON st.id = d.store_id \
+         JOIN chunks c ON c.document_id = d.id \
+         WHERE st.embed_model = $1 ORDER BY d.source",
+    )
+    .bind(MODEL_B)
+    .fetch_all(&s.db.pool)
+    .await
+    .unwrap();
+    let rows: Vec<(&str, Option<&str>, &str)> = copied
+        .iter()
+        .map(|c| (c.0.as_str(), c.1.as_deref(), c.2.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("abyss.txt", None, ABYSS),
+            ("reef.txt", Some("Reef"), BAY),
+            ("sea.txt", Some("Whaling"), SEA),
+        ]
+    );
+    for (source, title, text, chunk_vec, title_vec, profile, profile_vec) in &copied {
+        let title = title.as_deref();
+        let want_title = strata_rag::ingest::title_embed_text(title, source).unwrap();
+        let want_profile = strata_rag::ingest::profile_embed_text(title, source, text).unwrap();
+        assert_eq!(*profile, want_profile);
+        for (got, want) in [
+            (chunk_vec, text),
+            (title_vec, &want_title),
+            (profile_vec, &want_profile),
+        ] {
+            assert!(
+                cosine(&got.to_vec(), &reversed(want)) > 0.999,
+                "B made {want:?}"
+            );
+        }
+    }
+}
+
 /// `copy_vectors` with a target in a DIFFERENT model is 409 `embed_model_mismatch`, and stores no
 /// job: copied vectors only mean something in the model that made them.
 #[tokio::test]
@@ -1391,4 +1488,11 @@ async fn copy_vectors_copies_the_source_vectors_without_embedding() {
     // the copy answers queries from its own root
     let hits = s.engine.query(tn(), &query(Some(draft))).await.unwrap();
     assert!(hits.results.iter().any(|r| r.text.contains("harpoon")));
+    let without: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents WHERE title_embedding IS NULL OR profile_embedding IS NULL",
+    )
+    .fetch_one(&s.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(without, 0, "the documents' own vectors came along");
 }

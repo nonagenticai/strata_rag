@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::db::documents::Origin;
+use crate::db::documents::{Origin, leading_text};
 use crate::db::stores;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
@@ -88,6 +88,19 @@ fn profile_is_stale(title: Option<&str>, source: &str, profile_text: &str) -> bo
         .take(PROFILE_EMBED_MAX_CHARS)
         .collect();
     !profile_text.starts_with(&head) && profile_text != head.trim_end()
+}
+
+/// The profile text of a document as it is now: the stored one, or one from its leading chunks when
+/// there is none or it was made for another title or label.
+pub(crate) fn current_profile_text(
+    title: Option<&str>,
+    source: &str,
+    stored: Option<String>,
+    leading: &str,
+) -> Option<String> {
+    stored
+        .filter(|text| !profile_is_stale(title, source, text))
+        .or_else(|| profile_embed_text(title, source, leading))
 }
 
 /// A page row of the origin backfill.
@@ -323,13 +336,11 @@ impl Engine {
         skipped: &mut usize,
     ) -> Result<usize> {
         type Body = (Uuid, Vec<u8>, String, Option<String>, String);
-        let rows: Vec<Body> = sqlx::query_as(
-            "SELECT d.id, d.content_hash, d.source, d.title, COALESCE(( \
-                SELECT string_agg(c.text, ' ' ORDER BY c.ord) \
-                FROM (SELECT text, ord FROM chunks WHERE document_id = d.id \
-                      ORDER BY ord, id LIMIT 4) c), '') \
-             FROM documents d WHERE d.id = ANY($1) ORDER BY d.id",
-        )
+        let rows: Vec<Body> = sqlx::query_as(concat!(
+            "SELECT d.id, d.content_hash, d.source, d.title, ",
+            leading_text!("d"),
+            " FROM documents d WHERE d.id = ANY($1) ORDER BY d.id"
+        ))
         .bind(documents)
         .fetch_all(&self.pool)
         .await?;

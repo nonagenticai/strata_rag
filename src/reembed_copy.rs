@@ -15,8 +15,8 @@
 //! there is no schedule.
 //!
 //! The source keeps taking writes while the copy embeds (D91). So the copy runs in passes: the
-//! first embeds the snapshot, each next one only what the source gained since (new documents, new
-//! or renamed stores). After each pass the writing transaction locks the target and the source
+//! first embeds the snapshot, each next one only what the source gained since (new, changed or
+//! renamed documents, new or renamed stores). After each pass the writing transaction locks the target and the source
 //! subtree and reads the source again: when it holds nothing the passes have not embedded, that
 //! transaction writes the copy and marks the job `done`; otherwise it rolls back and another pass
 //! runs, at most [`REEMBED_COPY_MAX_PASSES`], after which the job fails `conflict` ("did not
@@ -33,12 +33,13 @@ use sqlx::types::Json;
 use sqlx::types::chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::db::documents::{self, SourceFields};
+use crate::backfill::current_profile_text;
+use crate::db::documents::{self, DocumentVectors, SourceFields, leading_text, made_from};
 use crate::db::stores::{self, NewStore, StoreRow};
 use crate::engine::{Engine, desc_text};
 use crate::error::{Result, StrataError};
 use crate::ingest::title_embed_text;
-use crate::reembed::{DEFAULT_REEMBED_BATCH, subtree_depths};
+use crate::reembed::{DEFAULT_REEMBED_BATCH, embed_present, subtree_depths};
 use crate::tenant::Tenant;
 use crate::text::Chunk;
 
@@ -141,6 +142,7 @@ struct SourceDoc {
     metadata: Map<String, Value>,
     topic_keys: Vec<String>,
     supersedes: Vec<String>,
+    made_from: String,
 }
 
 /// One chunk of the source snapshot (its text; the vector is the target's).
@@ -477,9 +479,9 @@ impl Engine {
     }
 
     /// One pass outside any transaction (no row lock held during inference): reads the source
-    /// subtree as it is now, forgets documents deleted from it since the last pass, embeds the
-    /// descriptions of stores new (or renamed) since then and the chunks of documents new since
-    /// then, by the target's providers. Returns how many new stores and documents it found.
+    /// subtree as it is now, forgets documents deleted from it or changed since the last pass, embeds
+    /// the descriptions of stores new (or renamed) since then and the texts of documents new or
+    /// changed since then, by the target's providers. Returns how many of both it found.
     async fn copy_pass(
         &self,
         tenant: Tenant,
@@ -609,19 +611,23 @@ impl Engine {
             }
         }
 
-        // documents: a deleted one is mirrored by not being copied, a new one is embedded
-        let present: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM documents WHERE store_id = ANY($1)")
-                .bind(member_ids.as_slice())
-                .fetch_all(&self.pool)
-                .await?;
-        let present_set: std::collections::HashSet<Uuid> = present.iter().copied().collect();
-        state.docs.retain(|id, _| present_set.contains(id));
-        let new_docs: Vec<Uuid> = present
-            .iter()
-            .copied()
-            .filter(|id| !state.docs.contains_key(id))
-            .collect();
+        // documents: a deleted one is mirrored by not being copied, a new or changed one is
+        // embedded. `made_from` is read before the texts: a change in between shows at the end.
+        let mut present: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(concat!(
+            "SELECT d.id, ",
+            made_from!("d"),
+            " FROM documents d WHERE d.store_id = ANY($1)"
+        ))
+        .bind(member_ids.as_slice())
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect();
+        state
+            .docs
+            .retain(|id, d| present.get(id) == Some(&d.made_from));
+        present.retain(|id, _| !state.docs.contains_key(id));
+        let new_docs: Vec<Uuid> = present.keys().copied().collect();
         if !new_docs.is_empty() {
             type ChunkTuple = (
                 Uuid,
@@ -703,56 +709,77 @@ impl Engine {
                     chunks.len()
                 )));
             }
-            // document title vectors: copied with the source in copy_vectors mode, else embedded
-            // with the target's providers from the same title || source text ingest uses
-            let doc_meta: Vec<(Uuid, String, Option<String>, Option<pgvector::Vector>)> =
-                sqlx::query_as(
-                    "SELECT id, source, title, \
-                            CASE WHEN $2 THEN title_embedding END AS title_embedding \
-                     FROM documents WHERE id = ANY($1) ORDER BY id",
-                )
-                .bind(new_docs.as_slice())
-                .bind(state.copy_vectors)
-                .fetch_all(&self.pool)
-                .await?;
-            let mut title_vecs: HashMap<Uuid, Option<Vec<f32>>> =
-                HashMap::with_capacity(doc_meta.len());
+            // the documents' own vectors: the source's in copy_vectors mode, else made by the
+            // target's providers from the texts ingest uses
+            #[derive(sqlx::FromRow)]
+            struct HeadRow {
+                id: Uuid,
+                source: String,
+                title: Option<String>,
+                profile_text: Option<String>,
+                leading: Option<String>,
+                title_embedding: Option<pgvector::Vector>,
+                profile_embedding: Option<pgvector::Vector>,
+            }
+            let heads: Vec<HeadRow> = sqlx::query_as(concat!(
+                "SELECT d.id, d.source, d.title, d.profile_text, \
+                        CASE WHEN NOT $2 THEN ",
+                leading_text!("d"),
+                " END AS leading, \
+                        CASE WHEN $2 THEN d.title_embedding END AS title_embedding, \
+                        CASE WHEN $2 THEN d.profile_embedding::vector END AS profile_embedding \
+                 FROM documents d WHERE d.id = ANY($1) ORDER BY d.id"
+            ))
+            .bind(new_docs.as_slice())
+            .bind(state.copy_vectors)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut head_vecs: HashMap<Uuid, DocumentVectors> = HashMap::with_capacity(heads.len());
             if state.copy_vectors {
-                for (id, _, _, v) in doc_meta {
-                    title_vecs.insert(id, v.map(|v| v.to_vec()));
+                for h in heads {
+                    let profile = h.profile_embedding.map(|v| v.to_vec());
+                    head_vecs.insert(
+                        h.id,
+                        DocumentVectors {
+                            title: h.title_embedding.map(|v| v.to_vec()),
+                            profile: h.profile_text.zip(profile),
+                        },
+                    );
                 }
             } else {
-                let mut need: Vec<(Uuid, String)> = Vec::new();
-                for (id, source, title, _) in &doc_meta {
-                    match title_embed_text(title.as_deref(), source) {
-                        Some(text) => need.push((*id, text)),
-                        None => {
-                            title_vecs.insert(*id, None);
-                        }
-                    }
-                }
-                for part in need.chunks(DEFAULT_REEMBED_BATCH) {
-                    let vecs = inf
-                        .embed(part.iter().map(|(_, text)| text.clone()).collect())
-                        .await?;
-                    if vecs.len() != part.len() {
-                        return Err(StrataError::Model(format!(
-                            "{} embeddings for {} document titles",
-                            vecs.len(),
-                            part.len()
-                        )));
-                    }
-                    for ((id, _), v) in part.iter().zip(vecs) {
-                        title_vecs.insert(*id, Some(v));
+                for part in heads.chunks(DEFAULT_REEMBED_BATCH) {
+                    let titles = part
+                        .iter()
+                        .map(|h| title_embed_text(h.title.as_deref(), &h.source))
+                        .collect();
+                    let profiles: Vec<Option<String>> = part
+                        .iter()
+                        .map(|h| {
+                            current_profile_text(
+                                h.title.as_deref(),
+                                &h.source,
+                                h.profile_text.clone(),
+                                h.leading.as_deref().unwrap_or_default(),
+                            )
+                        })
+                        .collect();
+                    let title_vecs = embed_present(inf, titles).await?;
+                    let profile_vecs = embed_present(inf, profiles.clone()).await?;
+                    for (((h, title), text), vec) in
+                        part.iter().zip(title_vecs).zip(profiles).zip(profile_vecs)
+                    {
+                        let profile = text.zip(vec);
+                        head_vecs.insert(h.id, DocumentVectors { title, profile });
                     }
                 }
             }
             // a document without chunks (none is written so) is known, and skipped at the write
-            for id in &new_docs {
+            for (id, made_from) in present {
                 state.docs.insert(
-                    *id,
+                    id,
                     DocCopy {
-                        title_embedding: title_vecs.remove(id).flatten(),
+                        vectors: head_vecs.remove(&id).unwrap_or_default(),
+                        made_from,
                         ..DocCopy::default()
                     },
                 );
@@ -852,7 +879,7 @@ impl Engine {
                 return Ok(None);
             }
         }
-        // every document embedded
+        // every document embedded as it is now
         type DocTuple = (
             Uuid,
             Uuid,
@@ -866,13 +893,16 @@ impl Engine {
             Vec<String>,
             Vec<String>,
             Option<String>,
+            String,
         );
         let member_ids: Vec<Uuid> = members.iter().map(|(id, _)| *id).collect();
-        let docs: Vec<DocTuple> = sqlx::query_as(
-            "SELECT id, store_id, source, title, content_hash, token_count, source_id, \
-                    source_run, metadata, topic_keys, supersedes, item_key \
-             FROM documents WHERE store_id = ANY($1) ORDER BY store_id, created_at, id",
-        )
+        let docs: Vec<DocTuple> = sqlx::query_as(concat!(
+            "SELECT d.id, d.store_id, d.source, d.title, d.content_hash, d.token_count, \
+                    d.source_id, d.source_run, d.metadata, d.topic_keys, d.supersedes, \
+                    d.item_key, ",
+            made_from!("d"),
+            " FROM documents d WHERE d.store_id = ANY($1) ORDER BY d.store_id, d.created_at, d.id"
+        ))
         .bind(member_ids.as_slice())
         .fetch_all(&mut *tx)
         .await?;
@@ -891,9 +921,14 @@ impl Engine {
                 topic_keys: d.9,
                 supersedes: d.10,
                 item_key: d.11,
+                made_from: d.12,
             })
             .collect();
-        if docs.iter().any(|d| !state.docs.contains_key(&d.id)) {
+        let embedded = |d: &SourceDoc| {
+            let copy = state.docs.get(&d.id);
+            copy.is_some_and(|c| c.made_from == d.made_from)
+        };
+        if !docs.iter().all(embedded) {
             return Ok(None);
         }
         // every summary embedded as it is now (deleted ones are not mirrored)
@@ -962,10 +997,7 @@ impl Engine {
                 d.title.as_deref(),
                 &d.content_hash,
                 d.token_count,
-                &documents::DocumentVectors {
-                    title: copy.title_embedding.clone(),
-                    profile: None,
-                },
+                &copy.vectors,
                 &SourceFields {
                     source_id: d.source_id.clone(),
                     source_run: d.source_run.clone(),
@@ -1052,7 +1084,7 @@ struct CopyState {
     copy_vectors: bool,
     /// Source store (not the source itself) → its description text and that text's vector.
     descs: HashMap<Uuid, (String, Vec<f32>)>,
-    /// Source document → its chunks and their vectors.
+    /// Source document → its chunks and all its vectors.
     docs: HashMap<Uuid, DocCopy>,
     /// Source summary id → its text and target-model vector.
     summaries: HashMap<Uuid, SummaryCopy>,
@@ -1068,7 +1100,9 @@ impl CopyState {
 struct DocCopy {
     chunks: Vec<Chunk>,
     vecs: Vec<Vec<f32>>,
-    title_embedding: Option<Vec<f32>>,
+    vectors: DocumentVectors,
+    /// What the vectors were made from (`documents::made_from!`).
+    made_from: String,
 }
 
 /// The source never held still: after [`REEMBED_COPY_MAX_PASSES`] passes the source still had

@@ -106,6 +106,37 @@ fn origin_column(r: &PgRow) -> Result<Option<Origin>> {
     Ok(origin.map(|Json(o)| o).filter(|o| *o != Origin::default()))
 }
 
+/// A digest of what the vectors of a document, its chunks' included, are made from: its text, title
+/// and source label. `$d` is the alias of `documents`.
+macro_rules! made_from {
+    ($d:literal) => {
+        concat!(
+            "md5(jsonb_build_array(encode(",
+            $d,
+            ".content_hash, 'hex'), ",
+            $d,
+            ".source, ",
+            $d,
+            ".title)::text)"
+        )
+    };
+}
+pub(crate) use made_from;
+
+/// The first chunks of a document as one text, enough for a profile text
+/// (`crate::ingest::profile_embed_text`). `$d` is the alias of `documents`.
+macro_rules! leading_text {
+    ($d:literal) => {
+        concat!(
+            "COALESCE((SELECT string_agg(c.text, ' ' ORDER BY c.ord) \
+              FROM (SELECT text, ord FROM chunks WHERE document_id = ",
+            $d,
+            ".id ORDER BY ord LIMIT 4) c), '')"
+        )
+    };
+}
+pub(crate) use leading_text;
+
 /// The `DocumentRow` columns of `documents d`, plus its chunk count. A macro so `concat!` keeps
 /// the SQL a `&'static str` literal (sqlx refuses runtime-built SQL).
 macro_rules! document_row_cols {

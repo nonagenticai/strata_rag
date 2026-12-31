@@ -33,6 +33,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - Replacing a document's text keeps the rows of its unchanged chunks: their ids and vectors stay, only their position and page numbers move.
+- `strata reembed` and `reembed-copy` write every document's profile vector (no `backfill-profiles` afterwards), and a document renamed or changed while they run ends with the vectors of what it is now (migration 0060). A write that embedded its text before a model switch and commits after it is refused with `embed_model_mismatch`.
 - `POST /api/stores/{id}/documents/batch` honours `item_key`: a known item is replaced in place and answers `replaced`, as in the single ingest.
 - A re-delivery with a new title or source label embeds the title and profile again in the same write (they stayed stale or were cleared before), and `strata backfill-profiles` also repairs profiles made for an earlier title or label.
 - The BM25 index follows a source-label change, and `document_changes` is bounded by size on every server, with or without an index (migration 0051). The index format changed: each server rebuilds its BM25 indexes once in the background after the upgrade.

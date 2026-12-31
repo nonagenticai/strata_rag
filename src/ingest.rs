@@ -1028,6 +1028,9 @@ impl Engine {
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
+        // a re-embed may have given the tree another model while this waited for the leaf
+        self.check_lineage_embed_model(&mut tx, store_id, inf.embed_model_id()?)
+            .await?;
         let mut leaf_tokens = locked.token_count;
         let mut outcomes = Vec::with_capacity(drafts.len());
         let mut written: Option<i64> = None;
@@ -1200,8 +1203,11 @@ impl Engine {
         embed_missing(&inf, texts, &mut vectors).await?;
 
         // 3. one transaction; retried once on a deadlock, like ingest and delete
-        let row = crate::db::retry_once(|| self.replace_tx(tenant, id, store_id, &draft, &vectors))
-            .await?;
+        let model = inf.embed_model_id()?;
+        let row = crate::db::retry_once(|| {
+            self.replace_tx(tenant, id, store_id, model, &draft, &vectors)
+        })
+        .await?;
         self.cache.invalidate(tenant).await;
         Ok(row)
     }
@@ -1213,6 +1219,7 @@ impl Engine {
         tenant: Tenant,
         id: Uuid,
         store_id: Uuid,
+        model: &str,
         draft: &Draft,
         vectors: &Vectors,
     ) -> Result<DocumentRow> {
@@ -1220,6 +1227,9 @@ impl Engine {
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
+        // a re-embed may have given the tree another model while this waited for the leaf
+        self.check_lineage_embed_model(&mut tx, store_id, model)
+            .await?;
         let mut leaf_tokens = locked.token_count;
         documents::drop_origin(&mut tx, id, false).await?;
         let mut row = self
