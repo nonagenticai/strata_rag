@@ -10,7 +10,8 @@
 //! All are resumable and idempotent: they walk the documents in keyset order and write only what
 //! is missing or differs, so a killed run leaves the finished rows done. The embedding ones use each
 //! leaf's own resolved provider (its store binding, else the tenant's) and check the tree's
-//! embed-model lineage first, like ingest.
+//! embed-model lineage like ingest: first, and again under the leaf lock with every batch they
+//! write, so a run that a re-embed overtakes stops instead of storing the old model's vectors.
 
 mod origin;
 
@@ -19,6 +20,7 @@ use std::collections::BTreeMap;
 use pgvector::Vector;
 use serde_json::{Map, Value};
 use sqlx::types::Json;
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::documents::{Origin, leading_text};
@@ -103,6 +105,25 @@ pub(crate) fn current_profile_text(
         .or_else(|| profile_embed_text(title, source, leading))
 }
 
+/// A title vector to store, with what it was made from: a document that has a vector by now, or
+/// changed, is left alone.
+struct NewTitle {
+    id: Uuid,
+    source: String,
+    title: Option<String>,
+    vector: Vector,
+}
+
+/// A profile to store, with what it was made from: a document that changed since is left alone.
+struct NewProfile {
+    id: Uuid,
+    hash: Vec<u8>,
+    source: String,
+    title: Option<String>,
+    text: String,
+    vector: Vector,
+}
+
 /// A page row of the origin backfill.
 #[derive(sqlx::FromRow)]
 struct StoredDocument {
@@ -162,6 +183,81 @@ impl Engine {
         self.check_lineage_embed_model(&mut conn, leaf, inf.embed_model_id()?)
             .await?;
         Ok(inf)
+    }
+
+    /// The transaction for one batch of `model`'s vectors in `leaf`. It holds the leaf, so the tree
+    /// cannot get another model before the batch is committed; one that has another by now is refused.
+    async fn begin_backfill_batch(
+        &self,
+        tenant: Tenant,
+        leaf: Uuid,
+        model: &str,
+    ) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        stores::lock_tenant_writes(&mut tx, tenant).await?;
+        stores::get_store_for_update(&mut tx, tenant, leaf).await?;
+        crate::db::platform::assert_writable(&mut *tx, leaf).await?;
+        self.check_lineage_embed_model(&mut tx, leaf, model).await?;
+        Ok(tx)
+    }
+
+    /// Stores one batch of title vectors; returns how many were written.
+    async fn store_titles(
+        &self,
+        tenant: Tenant,
+        leaf: Uuid,
+        model: &str,
+        titles: &[NewTitle],
+    ) -> Result<usize> {
+        let mut tx = self.begin_backfill_batch(tenant, leaf, model).await?;
+        let mut written = 0u64;
+        for new in titles {
+            written += sqlx::query(
+                "UPDATE documents SET title_embedding = $1 \
+                 WHERE id = $2 AND title_embedding IS NULL AND source = $3 \
+                   AND title IS NOT DISTINCT FROM $4",
+            )
+            .bind(&new.vector)
+            .bind(new.id)
+            .bind(&new.source)
+            .bind(&new.title)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(usize::try_from(written).unwrap_or(usize::MAX))
+    }
+
+    /// Stores one batch of profiles; returns how many were written. One transaction per batch:
+    /// 511k profile rows are written with ~1k commits rather than one fsync per document.
+    async fn store_profiles(
+        &self,
+        tenant: Tenant,
+        leaf: Uuid,
+        model: &str,
+        profiles: &[NewProfile],
+    ) -> Result<usize> {
+        let mut tx = self.begin_backfill_batch(tenant, leaf, model).await?;
+        let mut written = 0u64;
+        for new in profiles {
+            written += sqlx::query(
+                "UPDATE documents SET profile_text = $1, profile_embedding = $2::vector::halfvec \
+                 WHERE id = $3 AND content_hash = $4 AND source = $5 \
+                   AND title IS NOT DISTINCT FROM $6",
+            )
+            .bind(&new.text)
+            .bind(&new.vector)
+            .bind(new.id)
+            .bind(&new.hash)
+            .bind(&new.source)
+            .bind(&new.title)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(usize::try_from(written).unwrap_or(usize::MAX))
     }
 
     /// Backfills `title_embedding` for `tenant`'s documents in `store`'s subtree (`None` = the
@@ -226,24 +322,22 @@ impl Engine {
                             pending.len()
                         )));
                     }
-                    for ((id, source, title, _), vec) in pending.into_iter().zip(vecs) {
-                        // not over a vector, or a title, that an ingest wrote meanwhile
-                        let changed = sqlx::query(
-                            "UPDATE documents SET title_embedding = $1 \
-                             WHERE id = $2 AND title_embedding IS NULL AND source = $3 \
-                               AND title IS NOT DISTINCT FROM $4",
-                        )
-                        .bind(Vector::from(vec))
-                        .bind(id)
-                        .bind(source)
-                        .bind(title)
-                        .execute(&self.pool)
-                        .await?
-                        .rows_affected();
-                        let changed = usize::try_from(changed).unwrap_or(usize::MAX);
-                        documents += changed;
-                        written_here += changed;
-                    }
+                    let titles: Vec<NewTitle> = pending
+                        .into_iter()
+                        .zip(vecs)
+                        .map(|((id, source, title, _), vec)| NewTitle {
+                            id,
+                            source,
+                            title,
+                            vector: Vector::from(vec),
+                        })
+                        .collect();
+                    let model = inf.embed_model_id()?;
+                    let written =
+                        crate::db::retry_once(|| self.store_titles(tenant, leaf, model, &titles))
+                            .await?;
+                    documents += written;
+                    written_here += written;
                 }
                 if n < batch_size {
                     break;
@@ -368,28 +462,20 @@ impl Engine {
                 pending.len()
             )));
         }
-        // One transaction per batch: 511k profile rows are written with ~1k commits rather than
-        // one fsync per document. A document an ingest changed meanwhile has its own new vector.
-        let mut written = 0u64;
-        let mut tx = self.pool.begin().await?;
-        for (((id, hash, source, title, _), text), vec) in pending.into_iter().zip(vecs) {
-            written += sqlx::query(
-                "UPDATE documents SET profile_text = $1, profile_embedding = $2::vector::halfvec \
-                 WHERE id = $3 AND content_hash = $4 AND source = $5 \
-                   AND title IS NOT DISTINCT FROM $6",
-            )
-            .bind(&text)
-            .bind(Vector::from(vec))
-            .bind(id)
-            .bind(hash)
-            .bind(source)
-            .bind(title)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        }
-        tx.commit().await?;
-        Ok(usize::try_from(written).unwrap_or(usize::MAX))
+        let profiles: Vec<NewProfile> = pending
+            .into_iter()
+            .zip(vecs)
+            .map(|(((id, hash, source, title, _), text), vec)| NewProfile {
+                id,
+                hash,
+                source,
+                title,
+                text,
+                vector: Vector::from(vec),
+            })
+            .collect();
+        let model = inf.embed_model_id()?;
+        crate::db::retry_once(|| self.store_profiles(tenant, leaf, model, &profiles)).await
     }
 
     /// Reads the origin of `tenant`'s documents in `store`'s subtree (`None` = whole tenant) from

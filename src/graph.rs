@@ -21,6 +21,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::db::begin_within;
 use crate::db::graph::{self, DocumentEntities, EntityInput};
 use crate::db::stores;
 use crate::engine::Engine;
@@ -56,6 +57,11 @@ const PR_DAMPING: f64 = 0.85;
 const PR_MAX_ITERS: usize = 30;
 /// Weighted PageRank convergence tolerance.
 const PR_TOLERANCE: f64 = 1e-6;
+
+/// What one statement of a job may take, waiting for a lock included. The pool's limit is for
+/// requests: the statistics of a large tenant take longer than that, and so does waiting for the
+/// job of another store that writes them.
+const GRAPH_STATEMENT_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// A graph build job as `start_graph`, `graph_job` and `resume_graph_job` answer it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -441,7 +447,7 @@ async fn extract_documents(pool: &PgPool, tenant: Tenant, job: &GraphJob) -> Res
         let Some(last_document_id) = after else {
             break;
         };
-        let mut tx = pool.begin().await?;
+        let mut tx = begin_within(pool, GRAPH_STATEMENT_LIMIT).await?;
         graph::share_entities(&mut tx, tenant).await?;
         let unchanged = graph::lock_unchanged(&mut tx, &docs).await?;
         batch.retain(|doc| unchanged.contains(&doc.document_id));
@@ -477,7 +483,7 @@ async fn extract_documents(pool: &PgPool, tenant: Tenant, job: &GraphJob) -> Res
 /// the analytics back atomically with the job's terminal state.
 async fn analyze_graph(pool: &PgPool, tenant: Tenant, job: Uuid) -> Result<()> {
     let ids = {
-        let mut tx = pool.begin().await?;
+        let mut tx = begin_within(pool, GRAPH_STATEMENT_LIMIT).await?;
         graph::lock_entities(&mut tx, tenant).await?;
         graph::delete_unmentioned_entities(&mut tx, tenant).await?;
         let ndocs = graph::tenant_document_count(&mut tx, tenant).await?;
@@ -490,8 +496,8 @@ async fn analyze_graph(pool: &PgPool, tenant: Tenant, job: Uuid) -> Result<()> {
     let links = if ids.is_empty() {
         Vec::new()
     } else {
-        let mut conn = pool.acquire().await?;
-        graph::load_entity_links(&mut conn, &ids).await?
+        let mut tx = begin_within(pool, GRAPH_STATEMENT_LIMIT).await?;
+        graph::load_entity_links(&mut tx, &ids).await?
     };
     let index: HashMap<Uuid, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let mut edges: HashMap<(usize, usize), f64> = HashMap::new();
@@ -575,7 +581,7 @@ async fn analyze_graph(pool: &PgPool, tenant: Tenant, job: Uuid) -> Result<()> {
         graph::count_tenant_entities(&mut conn, tenant).await?
     };
     let edges_total = i64::try_from(edges.len()).unwrap_or(i64::MAX);
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_within(pool, GRAPH_STATEMENT_LIMIT).await?;
     graph::lock_entities(&mut tx, tenant).await?;
     graph::reset_entity_analytics(&mut tx, tenant).await?;
     if n > 0 {

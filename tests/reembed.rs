@@ -20,6 +20,7 @@ use strata_rag::ingest::{
 };
 use strata_rag::providers::Providers;
 use strata_rag::query::QueryRequest;
+use strata_rag::reembed::REEMBED_MAX_PASSES;
 use strata_rag::vecmath::cosine;
 use uuid::Uuid;
 
@@ -459,9 +460,10 @@ fn model_a(text: &str) -> Vec<f32> {
     FakeEmbedder.embed(&[text.to_string()]).unwrap().remove(0)
 }
 
-/// Model A, stopping the first time it is given exactly `ABYSS` (a chunk, not a title or profile):
-/// it says so on `reached` and goes on after `release`. `seen` keeps every text it embeds.
+/// Model A, stopping the first time it is given exactly the text `at`: it says so on `reached` and
+/// goes on after `release`. `seen` keeps every text it embeds.
 struct Gated {
+    at: String,
     gate: Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>,
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -469,7 +471,7 @@ struct Gated {
 impl Embedder for Gated {
     fn embed(&mut self, texts: &[String]) -> strata_rag::Result<Vec<Vec<f32>>> {
         self.seen.lock().unwrap().extend_from_slice(texts);
-        if texts.iter().any(|t| t == ABYSS)
+        if texts.contains(&self.at)
             && let Some((reached, release)) = self.gate.take()
         {
             let _ = reached.send(());
@@ -486,11 +488,12 @@ struct Gate {
     seen: Arc<Mutex<Vec<String>>>,
 }
 
-fn gated(pool: &sqlx::PgPool) -> Gate {
+fn gated(pool: &sqlx::PgPool, at: &str) -> Gate {
     let (reached_tx, reached) = tokio::sync::oneshot::channel();
     let (release, release_rx) = mpsc::channel();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let embedder = Gated {
+        at: at.to_string(),
         gate: Some((reached_tx, release_rx)),
         seen: Arc::clone(&seen),
     };
@@ -594,7 +597,7 @@ async fn documents_changed_during_a_reembed_end_with_their_own_vectors() {
         reached,
         release,
         seen,
-    } = gated(&db.pool);
+    } = gated(&db.pool, ABYSS);
     let (report, ()) = tokio::join!(reembedder.reembed_tree(tn(), t.root, 2), async {
         reached.await.expect("the chunks are being embedded");
         deliver("a", "Anchor", "the anchor holds").await.unwrap();
@@ -707,7 +710,7 @@ async fn a_write_that_outlives_a_model_switch_is_refused() {
             reached,
             release,
             ..
-        } = gated(&db.pool);
+        } = gated(&db.pool, ABYSS);
         let write = async {
             if replace {
                 let tag = SourceTag::default();
@@ -743,4 +746,173 @@ async fn a_write_that_outlives_a_model_switch_is_refused() {
         assert_eq!(sources, ["sea.txt"]);
         assert_all_vectors(&db.pool, model_b).await;
     }
+}
+
+/// A backfill that embedded a batch before the switch must not store it after it. The leaf's first
+/// document is written before the switch, its second is the batch in between.
+#[tokio::test]
+async fn a_backfill_that_outlives_a_model_switch_stops() {
+    for profiles in [false, true] {
+        let (mut engine, db) = test_engine().await;
+        let t = tree(&engine).await;
+        engine
+            .ingest(tn(), t.sea, "late.txt".into(), None, "The tide turns late.")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE documents SET title_embedding = NULL, profile_text = NULL, \
+                                  profile_embedding = NULL WHERE store_id = $1",
+        )
+        .bind(t.sea)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let at = if profiles {
+            profile_embed_text(None, "late.txt", "The tide turns late.")
+        } else {
+            title_embed_text(None, "late.txt")
+        };
+        switch_to_b(&mut engine);
+        let Gate {
+            engine: old,
+            reached,
+            release,
+            ..
+        } = gated(&db.pool, &at.unwrap());
+        let backfill = async {
+            if profiles {
+                old.backfill_profiles(tn(), Some(t.sea), 1, true).await
+            } else {
+                old.backfill_titles(tn(), Some(t.sea), 1).await
+            }
+        };
+        let (report, ()) = tokio::join!(backfill, async {
+            reached.await.expect("the second batch is being embedded");
+            let written: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM documents WHERE source = 'sea.txt' \
+                   AND (title_embedding IS NOT NULL OR profile_embedding IS NOT NULL)",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(written, 1, "the first batch is stored");
+            engine.reembed_tree(tn(), t.root, 8).await.unwrap();
+            release.send(()).unwrap();
+        });
+        assert_eq!(report.unwrap_err().code(), "embed_model_mismatch");
+        assert_all_vectors(&db.pool, model_b).await;
+    }
+}
+
+/// A store's new description that was embedded before the switch must not be stored after it.
+#[tokio::test]
+async fn a_store_update_that_outlives_a_model_switch_is_refused() {
+    let (mut engine, db) = test_engine().await;
+    let t = tree(&engine).await;
+    switch_to_b(&mut engine);
+    let Gate {
+        engine: writer,
+        reached,
+        release,
+        ..
+    } = gated(&db.pool, &desc_text("sea", "old ships"));
+    let update = writer.update_store(tn(), t.sea, None, Some("old ships".to_string()));
+    let (updated, ()) = tokio::join!(update, async {
+        reached.await.expect("the description is being embedded");
+        engine.reembed_tree(tn(), t.root, 8).await.unwrap();
+        release.send(()).unwrap();
+    });
+    assert_eq!(updated.unwrap_err().code(), "embed_model_mismatch");
+    let stores: Vec<(String, String, Vector)> =
+        sqlx::query_as("SELECT name, description, desc_vec FROM stores")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stores.len(), 4);
+    for (name, description, desc_vec) in stores {
+        assert_ne!(description, "old ships");
+        let want = model_b(&desc_text(&name, &description));
+        assert!(close(&desc_vec.to_vec(), &want), "{name}");
+    }
+}
+
+/// Model A, saying so on `reached` each time it is given the title of a draft of `sea.txt`, and
+/// going on after a message on `release`, or at once when nobody can send one any more.
+struct Overtaken {
+    reached: tokio::sync::mpsc::UnboundedSender<()>,
+    release: mpsc::Receiver<()>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Embedder for Overtaken {
+    fn embed(&mut self, texts: &[String]) -> strata_rag::Result<Vec<Vec<f32>>> {
+        self.seen.lock().unwrap().extend_from_slice(texts);
+        if texts
+            .iter()
+            .any(|t| t.starts_with("Draft ") && t.ends_with(" sea.txt"))
+        {
+            let _ = self.reached.send(());
+            let _ = self.release.recv();
+        }
+        FakeEmbedder.embed(texts)
+    }
+}
+
+#[tokio::test]
+async fn a_reembed_gives_up_on_steady_writers_and_the_next_run_uses_its_vectors() {
+    let (engine, db) = test_engine().await;
+    let t = tree(&engine).await;
+    let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let embedder = Overtaken {
+        reached: reached_tx,
+        release: release_rx,
+        seen: Arc::clone(&seen),
+    };
+    let reembedder = Engine::new(
+        db.pool.clone(),
+        InferenceHandle::in_process(Box::new(embedder), Box::new(FakeReranker)),
+        Arc::new(strata_rag::text::WhitespaceCounter),
+        common::test_config(),
+    );
+    let rename = |n: usize| {
+        sqlx::query("UPDATE documents SET title = $1 WHERE source = 'sea.txt'")
+            .bind(format!("Draft {n}"))
+            .execute(&db.pool)
+    };
+    rename(0).await.unwrap();
+    let before: Vec<(Uuid, Vector)> =
+        sqlx::query_as("SELECT id, title_embedding FROM documents ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+
+    let (failed, ()) = tokio::join!(reembedder.reembed_tree(tn(), t.root, 8), async {
+        for n in 1..=REEMBED_MAX_PASSES {
+            reached.recv().await.expect("a pass embeds the title");
+            rename(n).await.unwrap();
+            release.send(()).unwrap();
+        }
+    });
+    let failed = failed.unwrap_err();
+    assert_eq!((failed.code(), failed.is_retryable()), ("conflict", true));
+    let after: Vec<(Uuid, Vector)> =
+        sqlx::query_as("SELECT id, title_embedding FROM documents ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after, "nothing was written");
+
+    drop(release);
+    reembedder.reembed_tree(tn(), t.root, 8).await.unwrap();
+    assert_all_vectors(&db.pool, model_a).await;
+    let embedded = |text: &str| seen.lock().unwrap().iter().filter(|t| *t == text).count();
+    assert_eq!(embedded(ABYSS), 1, "in the first pass of the first run");
+    assert_eq!(embedded("abyss.txt"), 1);
+    let staged: i64 = sqlx::query_scalar("SELECT count(*) FROM reembed_staging")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(staged, 0);
 }
