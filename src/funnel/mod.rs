@@ -51,6 +51,8 @@ pub struct DocumentHit {
 pub struct RankedList {
     pub signal: Signal,
     pub variant: usize,
+    /// The group of leaves it searched, by position in [`retrieve::Reader::groups`].
+    pub group: usize,
     pub hits: Vec<DocumentHit>,
 }
 
@@ -66,7 +68,10 @@ pub struct SignalRank {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub document: Uuid,
-    /// The fused retrieval score the candidates are ordered by.
+    /// The group of the lists that found it. Only the cross-encoder and the judge can say which of
+    /// two documents of different groups is the better one.
+    pub group: usize,
+    /// The fused retrieval score that orders the candidates of its group.
     pub retrieval: f32,
     pub ranks: Vec<SignalRank>,
     /// The nearest chunk any list named.

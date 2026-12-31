@@ -201,6 +201,7 @@ async fn search(
                 .filter(|document| !before.shown.contains(document))
                 .enumerate()
                 .map(|(place, document)| Candidate {
+                    group: 0, // one list already, whatever leaves they are in
                     document,
                     retrieval: 1.0 / (place + 1) as f32,
                     ranks: Vec::new(),
@@ -219,7 +220,7 @@ async fn search(
     }
     let share = DOCUMENTS / lines.len().max(1);
     for line in &mut lines {
-        line.candidates.truncate(share);
+        candidates::cut(&mut line.candidates, share);
     }
     lines
 }

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 
 use crate::error::Result;
 
@@ -90,6 +90,31 @@ async fn migrate(url: &str) -> Result<()> {
         .await?;
     sqlx::migrate!("./migrations").run(&mut conn).await?;
     Ok(())
+}
+
+/// A transaction for reads that the database itself stops after `within`. Giving up on a future does
+/// not stop its statement, which would go on holding the connection.
+pub async fn begin_within(
+    pool: &PgPool,
+    within: Duration,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    stop_after(&mut tx, within).await?;
+    Ok(tx)
+}
+
+/// Every further statement of the open transaction may take `within`.
+pub async fn stop_after(conn: &mut PgConnection, within: Duration) -> Result<()> {
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(statement_timeout(within))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// `within` as Postgres reads it. Never 0, which would switch the timeout off.
+pub(crate) fn statement_timeout(within: Duration) -> String {
+    within.as_millis().clamp(1, i32::MAX as u128).to_string()
 }
 
 /// Runs a whole transaction `run` and, if it lost a deadlock or serialization race

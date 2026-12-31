@@ -3,6 +3,7 @@
 //! text or vectors finds them.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use sqlx::types::Json;
 use sqlx::types::chrono::{DateTime, Utc};
@@ -159,7 +160,8 @@ type Row = (Uuid, Uuid, Option<i64>, Option<DateTime<Utc>>);
 ///
 /// Scoped like the searches of [`crate::db::search`]: both ends lie in `leaves` and in a store of
 /// one of `owners`, a sibling belongs to the same owner as its document, and it passes `filter`
-/// (`exclude_chunks` names passages, not documents, and does not apply).
+/// (`exclude_chunks` names passages, not documents, and does not apply). The database stops the
+/// statements after `within`.
 pub async fn siblings(
     pool: &sqlx::PgPool,
     owners: impl Into<Owners>,
@@ -167,7 +169,9 @@ pub async fn siblings(
     documents: &[Uuid],
     limit: usize,
     filter: &ChunkFilter,
+    within: Duration,
 ) -> Result<Vec<Sibling>> {
+    let started = Instant::now();
     let owners = owners.into().ids();
     let mut wanted: Vec<Uuid> = Vec::with_capacity(documents.len());
     for id in documents {
@@ -177,6 +181,10 @@ pub async fn siblings(
     }
     let mut found: HashMap<Uuid, Vec<Sibling>> = HashMap::new();
     let mut seen: HashSet<(Uuid, Uuid)> = HashSet::new();
+    if wanted.is_empty() || leaves.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = pool.begin().await?;
     for (relation, sql) in [
         (Relation::Thread, THREAD_SQL),
         (Relation::Parent, PARENT_SQL),
@@ -187,9 +195,10 @@ pub async fn siblings(
             .copied()
             .filter(|d| found.get(d).map_or(0, Vec::len) < limit)
             .collect();
-        if open.is_empty() || leaves.is_empty() {
+        if open.is_empty() {
             break;
         }
+        super::stop_after(&mut tx, within.saturating_sub(started.elapsed())).await?;
         // `$1` also keeps the given documents out of the result, so all of them are bound; the
         // rows of a full one are dropped below.
         let rows: Vec<Row> = sqlx::query_as(sql)
@@ -200,7 +209,7 @@ pub async fn siblings(
             .bind(filter.source_ids.as_deref())
             .bind(filter.metadata.as_ref().map(Json))
             .bind(filter.sources.as_deref())
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
         for (of, document, sequence, origin_at) in rows {
             let list = found.entry(of).or_default();
@@ -215,6 +224,7 @@ pub async fn siblings(
             }
         }
     }
+    tx.commit().await?;
     let mut out = Vec::new();
     for id in wanted {
         let mut list = found.remove(&id).unwrap_or_default();

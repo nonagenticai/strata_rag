@@ -22,6 +22,7 @@ use crate::inference::InferenceHandle;
 use crate::precedence::Layer;
 use crate::query::{
     QueryRequest, QueryResponse, QueryResult, RoutingInfo, StageProvider, StageProviders, Timings,
+    in_time,
 };
 use crate::scaffold;
 use crate::search::{Scores, elapsed_ms};
@@ -6071,10 +6072,11 @@ impl Engine {
         let mut tracer = Tracer::new(req.query.trace);
         let budget = Budget::new(std::time::Duration::from_millis(self.cfg.funnel_budget_ms));
         let mut run = self.funnel(tenant, &req.query, budget, &mut tracer).await?;
-        let context = run
+        let limits = self.cfg.funnel_limits;
+        let sources = run
             .found
-            .context(&self.pool, run.owners, self.cfg.funnel_limits, &mut tracer)
-            .await?;
+            .context(&self.pool, run.owners, limits, &mut tracer);
+        let context = in_time(budget.result(), "reading the sources", sources).await?;
         let results: Vec<QueryResult> = context
             .documents
             .iter()

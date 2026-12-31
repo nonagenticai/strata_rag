@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use sqlx::PgPool;
@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::budget::Budget;
 use super::passages::{self, Selection, Shape};
 use super::{Candidate, Degraded, DocumentHit, RankedList, Signal, Stage};
+use crate::db::begin_within;
 use crate::db::search::{ChunkFilter, Owners};
 use crate::db::siblings::{Sibling, siblings};
 use crate::db::vectors::{nearest_documents, nearest_titles_and_profiles};
@@ -37,10 +38,12 @@ const NEAR_LEAVES: usize = 8;
 const LEAF_DEPTH: usize = 200;
 /// The BM25 index does not know the request's filter, so a filtered search reads this much deeper.
 const FILTERED_DEPTH: usize = 10;
-/// Longest time for one search, waiting for a connection included.
+/// Longest time for one search, waiting for a connection included, or this part of a large budget.
 const SEARCH_LIMIT: Duration = Duration::from_secs(30);
-/// Longest time for choosing the passages.
+const SEARCH_SHARE: u32 = 3;
+/// The same for choosing the passages.
 const PASSAGES_LIMIT: Duration = Duration::from_secs(20);
+const PASSAGES_SHARE: u32 = 5;
 /// Database connections one question holds at a time; the passages are read over as many.
 const CONNECTIONS: usize = 4;
 
@@ -131,10 +134,14 @@ impl Reader<'_> {
         &self.engine.pool
     }
 
+    fn search_limit(&self) -> Duration {
+        self.budget.stretch(SEARCH_LIMIT, SEARCH_SHARE)
+    }
+
     /// Waits for `connections` of this question's and of all questions' connections.
     async fn turn(&self, what: &str, connections: usize, limit: Duration) -> Reading<Turn<'_>> {
         let limit = self.budget.stage(limit).ok_or_else(|| late(what))?;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let all = &self.engine.funnel_connections;
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let permits = async {
@@ -174,8 +181,8 @@ impl Reader<'_> {
         }
         let groups = self.groups.iter();
         let searched = join_all(groups.map(|g| self.by_vector(g, texts, first, depth))).await;
-        for (group, (searches, vectors)) in self.groups.iter().zip(searched) {
-            found.extend(self, group.owner, searches);
+        for (group, (searches, vectors)) in searched.into_iter().enumerate() {
+            found.extend(self, group, searches);
             found.vectors.push(vectors);
         }
         found
@@ -188,7 +195,7 @@ impl Reader<'_> {
         first: usize,
         depth: usize,
     ) -> (Vec<Search>, Vec<Vec<f32>>) {
-        let Some(limit) = self.budget.stage(SEARCH_LIMIT) else {
+        let Some(limit) = self.budget.stage(self.search_limit()) else {
             return (vec![Err(late("vector"))], Vec::new());
         };
         let embedding = self.engine.query_cache.embed_queries_for(
@@ -204,7 +211,7 @@ impl Reader<'_> {
         };
         let question = if first == 0 { vectors.first() } else { None };
         let chunks = async {
-            let turn = self.turn("chunk", 1, SEARCH_LIMIT).await?;
+            let turn = self.turn("chunk", 1, self.search_limit()).await?;
             let within = turn.within;
             let (pool, leaves) = (self.pool(), &group.leaves);
             let read = nearest_documents(
@@ -220,7 +227,7 @@ impl Reader<'_> {
         };
         let documents = async {
             let what = "title and profile";
-            let turn = self.turn(what, 1, SEARCH_LIMIT).await?;
+            let turn = self.turn(what, 1, self.search_limit()).await?;
             let within = turn.within;
             let (pool, leaves) = (self.pool(), &group.leaves);
             let read = nearest_titles_and_profiles(
@@ -253,7 +260,7 @@ impl Reader<'_> {
     async fn by_leaf(&self, group: &Group, question: Option<&Vec<f32>>) -> Option<Search> {
         let question = question.filter(|_| group.leaves.len() > NEAR_LEAVES)?;
         let found = async {
-            let turn = self.turn("leaf", 1, SEARCH_LIMIT).await?;
+            let turn = self.turn("leaf", 1, self.search_limit()).await?;
             let within = turn.within;
             turn.run("leaf", self.near_leaves(group, question, within))
                 .await
@@ -263,6 +270,7 @@ impl Reader<'_> {
             Ok(hits) => Some(Ok(RankedList {
                 signal: Signal::Leaf,
                 variant: 0,
+                group: 0,
                 hits,
             })),
             Err(lost) => Some(Err(lost)),
@@ -275,9 +283,11 @@ impl Reader<'_> {
         question: &[f32],
         within: Duration,
     ) -> Result<Vec<DocumentHit>> {
+        let started = Instant::now();
+        let mut tx = begin_within(self.pool(), within).await?;
         // a leaf has a few summaries, and any of them may be the near one
         let summaries = crate::db::summaries::search(
-            self.pool(),
+            &mut *tx,
             self.owners,
             &group.leaves,
             question,
@@ -285,6 +295,7 @@ impl Reader<'_> {
             4 * NEAR_LEAVES as i64,
         )
         .await?;
+        tx.commit().await?;
         let mut near: Vec<Uuid> = Vec::new();
         for summary in summaries {
             if near.len() < NEAR_LEAVES && !near.contains(&summary.store_id) {
@@ -299,13 +310,13 @@ impl Reader<'_> {
             &question,
             LEAF_DEPTH,
             &self.filter,
-            within,
+            within.saturating_sub(started.elapsed()),
         )
         .await?;
         Ok(lists.into_iter().next().unwrap_or_default())
     }
 
-    /// Whole-document BM25: one search per text in the index of every owner in scope.
+    /// Whole-document BM25: one search per text for every group, in the index of its owner.
     pub async fn by_words(&self, texts: &[String], first: usize, depth: usize) -> Searched {
         let mut found = Searched::default();
         if texts.is_empty() {
@@ -316,18 +327,12 @@ impl Reader<'_> {
             found.searches.push(Err(degraded(off)));
             return found;
         };
-        let mut leaves: Vec<(Tenant, Vec<Uuid>)> = Vec::new();
-        for group in &self.groups {
-            match leaves.iter_mut().find(|(owner, _)| *owner == group.owner) {
-                Some((_, all)) => all.extend(&group.leaves),
-                None => leaves.push((group.owner, group.leaves.clone())),
-            }
-        }
-        for (owner, leaves) in &leaves {
-            let texts = texts.iter().enumerate();
-            let searches =
-                texts.map(|(i, text)| self.bm25(index, *owner, leaves, text, first + i, depth));
-            found.extend(self, *owner, join_all(searches).await);
+        for (at, group) in self.groups.iter().enumerate() {
+            let searches = texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| self.bm25(index, group, text, first + i, depth));
+            found.extend(self, at, join_all(searches).await);
         }
         found
     }
@@ -335,12 +340,12 @@ impl Reader<'_> {
     async fn bm25(
         &self,
         index: &LexicalIndexes,
-        owner: Tenant,
-        leaves: &[Uuid],
+        group: &Group,
         text: &str,
         variant: usize,
         depth: usize,
     ) -> Search {
+        let (owner, leaves) = (group.owner, &group.leaves);
         let read = if self.filter.is_empty() {
             depth
         } else {
@@ -348,7 +353,7 @@ impl Reader<'_> {
         };
         let limit = self
             .budget
-            .stage(SEARCH_LIMIT)
+            .stage(self.search_limit())
             .ok_or_else(|| late("BM25"))?;
         let found = match timeout(limit, index.search(owner, leaves, text, read)).await {
             Ok(Ok(Some(found))) => found,
@@ -359,13 +364,15 @@ impl Reader<'_> {
         // The index follows the database a few seconds behind, and it does not know the filter. The
         // database has the last word on what may be read.
         let documents: Vec<Uuid> = found.iter().map(|(document, _)| *document).collect();
-        let turn = self.turn("BM25", 1, SEARCH_LIMIT).await?;
+        let turn = self.turn("BM25", 1, self.search_limit()).await?;
         let owners = self.owners.ids();
-        let read = readable_documents(self.pool(), owners, leaves, &documents, &self.filter);
+        let (filter, within) = (&self.filter, turn.within);
+        let read = readable_documents(self.pool(), owners, leaves, &documents, filter, within);
         let readable = turn.run("BM25", read).await?;
         Ok(RankedList {
             signal: Signal::Lexical,
             variant,
+            group: 0,
             hits: found
                 .into_iter()
                 .filter(|(document, _)| readable.contains(document))
@@ -388,10 +395,8 @@ impl Reader<'_> {
         vectors: &[Vec<Vec<f32>>],
         candidates: &[Candidate],
     ) -> Option<Selection> {
-        let turn = self
-            .turn("passage", CONNECTIONS, PASSAGES_LIMIT)
-            .await
-            .ok()?;
+        let limit = self.budget.stretch(PASSAGES_LIMIT, PASSAGES_SHARE);
+        let turn = self.turn("passage", CONNECTIONS, limit).await.ok()?;
         let groups: Vec<DenseGroup<'_>> = self
             .groups
             .iter()
@@ -408,6 +413,7 @@ impl Reader<'_> {
             question,
             rewrites,
             shape: Shape::default(),
+            until: Instant::now() + turn.within,
         };
         timeout(
             turn.within,
@@ -423,14 +429,15 @@ impl Reader<'_> {
             return Ok(Vec::new());
         }
         let what = "related documents";
-        let turn = self.turn(what, 1, SEARCH_LIMIT).await?;
+        let turn = self.turn(what, 1, self.search_limit()).await?;
         let leaves: Vec<Uuid> = self
             .groups
             .iter()
             .flat_map(|group| group.leaves.iter().copied())
             .collect();
         let (pool, filter) = (self.pool(), &self.filter);
-        let read = siblings(pool, self.owners, &leaves, documents, limit, filter);
+        let within = turn.within;
+        let read = siblings(pool, self.owners, &leaves, documents, limit, filter, within);
         let mut found = turn.run(what, read).await?;
         found.retain(|s| !self.replaced.contains(&s.document));
         Ok(found)
@@ -438,9 +445,11 @@ impl Reader<'_> {
 }
 
 impl Searched {
-    /// Adds the searches of one owner's leaves, without the documents the caller has replaced.
-    fn extend(&mut self, reader: &Reader<'_>, owner: Tenant, mut searches: Vec<Search>) {
+    /// Adds the searches of the group at `group`, whose number its lists get here, without the documents the caller has replaced.
+    fn extend(&mut self, reader: &Reader<'_>, group: usize, mut searches: Vec<Search>) {
+        let owner = reader.groups[group].owner;
         for list in searches.iter_mut().flatten() {
+            list.group = group;
             list.hits.retain(|h| !reader.replaced.contains(&h.document));
             if reader.owners.platform == Some(owner) && owner != reader.caller {
                 self.platform.extend(list.hits.iter().map(|h| h.document));
@@ -466,6 +475,7 @@ fn lists(signal: Signal, first: usize, found: Reading<Vec<Vec<DocumentHit>>>) ->
                 Ok(RankedList {
                     signal,
                     variant: first + i,
+                    group: 0,
                     hits,
                 })
             })
@@ -498,7 +508,9 @@ async fn readable_documents(
     leaves: &[Uuid],
     documents: &[Uuid],
     filter: &ChunkFilter,
+    within: Duration,
 ) -> Result<HashSet<Uuid>> {
+    let mut tx = begin_within(pool, within).await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT d.id FROM documents d JOIN stores s ON s.id = d.store_id \
          WHERE d.id = ANY($1) AND d.store_id = ANY($2) AND s.tenant = ANY($3) \
@@ -512,8 +524,9 @@ async fn readable_documents(
     .bind(filter.source_ids.as_deref())
     .bind(filter.metadata.as_ref().map(Json))
     .bind(filter.sources.as_deref())
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(ids.into_iter().collect())
 }
 

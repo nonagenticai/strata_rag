@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use sqlx::PgPool;
@@ -75,6 +76,14 @@ pub struct Request<'a> {
     pub question: &'a str,
     pub rewrites: &'a [String],
     pub shape: Shape,
+    /// The database stops every read at this moment.
+    pub until: Instant,
+}
+
+impl Request<'_> {
+    fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
+    }
 }
 
 /// The passages in the candidates' order, a document's best guess first, and what went unread.
@@ -177,6 +186,7 @@ async fn read_matches(
                 &batch.named,
                 group.q_vecs,
                 &texts,
+                request.left(),
             )
         }))
         .await;
@@ -225,7 +235,7 @@ async fn read_bodies(
     for wave in reads.chunks(READS_AT_ONCE) {
         let results = join_all(
             wave.iter()
-                .map(|(_, chunks)| chunk_bodies(pool, scope, chunks)),
+                .map(|(_, chunks)| chunk_bodies(pool, scope, chunks, request.left())),
         )
         .await;
         for ((documents, _), result) in wave.iter().zip(results) {

@@ -607,6 +607,28 @@ fn result_row(r: &Readable, layer: Layer, chunk: ChunkText, scores: Scores) -> Q
     }
 }
 
+/// The leaves a funnel request may search and how.
+struct FunnelScope {
+    groups: Vec<Group>,
+    inf: InferenceHandle,
+    filter: ChunkFilter,
+    replaced: HashSet<Uuid>,
+}
+
+/// `read`, or after `limit` an error that names it.
+pub(crate) async fn in_time<T>(
+    limit: std::time::Duration,
+    what: &str,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, read).await.unwrap_or_else(|_| {
+        Err(StrataError::Upstream {
+            service: "database",
+            message: format!("{what} took too long"),
+        })
+    })
+}
+
 /// The documents the funnel found for one request, and what a response needs to show them.
 pub(crate) struct FunnelRun {
     readable: Readable,
@@ -783,7 +805,8 @@ impl Engine {
         let timeout = std::time::Duration::from_millis(self.cfg.request_timeout_ms);
         let budget = Budget::within_request(timeout);
         let run = self.funnel(tenant, req, budget, &mut tracer).await?;
-        let results = self.best_rows(&run, req.top_k).await?;
+        let rows = self.best_rows(&run, req.top_k);
+        let results = in_time(budget.result(), "reading the results", rows).await?;
         let mut resp = run.resp;
         resp.results = results;
         resp.trace = tracer.finish();
@@ -806,6 +829,39 @@ impl Engine {
         budget: Budget,
         tracer: &mut Tracer,
     ) -> Result<FunnelRun> {
+        let scope = self.funnel_scope(tenant, req);
+        let (mut run, scope) = in_time(budget.left(), "reading the stores", scope).await?;
+        let Some(scope) = scope else {
+            return Ok(run);
+        };
+        let reader = Reader {
+            engine: self,
+            caller: tenant,
+            owners: run.owners,
+            groups: scope.groups,
+            filter: scope.filter,
+            replaced: scope.replaced,
+            budget,
+            connections: own_connections(),
+        };
+        let options = Options {
+            limits: self.cfg.funnel_limits,
+            concurrency: self.cfg.rerank_batch_concurrency,
+            platform_penalty: req.platform_penalty.unwrap_or(self.cfg.platform_penalty),
+            platform_min_score: req.platform_min_score,
+        };
+        run.found = run::run(&reader, &scope.inf, req.query.trim(), &options, tracer).await?;
+        run.resp.timings_ms = run.found.timings;
+        run.resp.degraded = run.found.degraded.clone();
+        Ok(run)
+    }
+
+    /// What the funnel searches for this request; `None` when there is no leaf to search.
+    async fn funnel_scope(
+        &self,
+        tenant: Tenant,
+        req: &QueryRequest,
+    ) -> Result<(FunnelRun, Option<FunnelScope>)> {
         validate(req)?;
         let filter = chunk_filter(req)?;
         let readable = self.readable(tenant, req).await?;
@@ -824,7 +880,7 @@ impl Engine {
             found: Found::default(),
         };
         let Some(targets) = targets else {
-            return Ok(run);
+            return Ok((run, None));
         };
         let r = &run.readable;
         let stores = targets.stores();
@@ -856,7 +912,7 @@ impl Engine {
         }
         groups.retain(|g| !g.leaves.is_empty());
         if groups.is_empty() {
-            return Ok(run);
+            return Ok((run, None));
         }
 
         let leaves = &run.resp.routing.leaves;
@@ -868,26 +924,13 @@ impl Engine {
             }
             _ => HashSet::new(),
         };
-        let reader = Reader {
-            engine: self,
-            caller: tenant,
-            owners,
+        let scope = FunnelScope {
             groups,
+            inf,
             filter,
             replaced,
-            budget,
-            connections: own_connections(),
         };
-        let options = Options {
-            limits: self.cfg.funnel_limits,
-            concurrency: self.cfg.rerank_batch_concurrency,
-            platform_penalty: req.platform_penalty.unwrap_or(self.cfg.platform_penalty),
-            platform_min_score: req.platform_min_score,
-        };
-        run.found = run::run(&reader, &inf, req.query.trim(), &options, tracer).await?;
-        run.resp.timings_ms = run.found.timings;
-        run.resp.degraded = run.found.degraded.clone();
-        Ok(run)
+        Ok((run, Some(scope)))
     }
 
     /// The first `top_k` documents of `run`, each as its best chunk.

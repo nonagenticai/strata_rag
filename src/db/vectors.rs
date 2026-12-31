@@ -210,8 +210,7 @@ async fn scope(
          set_config('parallel_tuple_cost', '0', true), \
          set_config('statement_timeout', $1, true)",
     )
-    // 0 would switch the timeout off
-    .bind(within.as_millis().clamp(1, i32::MAX as u128).to_string())
+    .bind(super::statement_timeout(within))
     .execute(&mut *conn)
     .await?;
     let (leaves, wide, compact): (Vec<Uuid>, bool, bool) = sqlx::query_as(

@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use common::{other, tn};
 
+/// Longer than any search here takes.
+const SOON: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn leaf(engine: &Engine, tenant: Tenant, name: &str) -> Uuid {
     engine
         .create_store(
@@ -108,6 +111,7 @@ async fn a_thread_comes_first_and_in_order_then_the_parent_then_the_container() 
         &[base, unrelated],
         20,
         &ChunkFilter::default(),
+        SOON,
     )
     .await
     .unwrap();
@@ -130,6 +134,7 @@ async fn a_thread_comes_first_and_in_order_then_the_parent_then_the_container() 
         &[base],
         2,
         &ChunkFilter::default(),
+        SOON,
     )
     .await
     .unwrap();
@@ -143,6 +148,7 @@ async fn a_thread_comes_first_and_in_order_then_the_parent_then_the_container() 
         &[base, second],
         20,
         &ChunkFilter::default(),
+        SOON,
     )
     .await
     .unwrap();
@@ -164,7 +170,7 @@ async fn only_readable_leaves_the_callers_tenant_and_the_filter_count() {
     let hidden = add(&engine, tn(), closed, "hidden", in_yard()).await;
     let foreign = add(&engine, other(), theirs, "foreign", in_yard()).await;
     let found = async |tenant: Tenant, leaves: &[Uuid], of: Uuid, filter: &ChunkFilter| {
-        let mut found: Vec<Uuid> = siblings(&db.pool, tenant, leaves, &[of], 10, filter)
+        let mut found: Vec<Uuid> = siblings(&db.pool, tenant, leaves, &[of], 10, filter, SOON)
             .await
             .unwrap()
             .iter()
@@ -235,6 +241,7 @@ async fn a_large_container_gives_the_nearest_documents_from_its_index() {
         &[base],
         4,
         &ChunkFilter::default(),
+        SOON,
     )
     .await
     .unwrap();

@@ -11,6 +11,13 @@ const MIN_STAGE: Duration = Duration::from_millis(100);
 pub struct Budget {
     started: Instant,
     total: Duration,
+    /// Beyond `total`, for reading the documents of the result.
+    margin: Duration,
+}
+
+/// Part of `whole` that is not for the funnel.
+fn margin(whole: Duration) -> Duration {
+    (whole / 10).max(Duration::from_secs(2)).min(whole / 2)
 }
 
 impl Budget {
@@ -19,14 +26,18 @@ impl Budget {
         Self {
             started: Instant::now(),
             total,
+            margin: margin(total),
         }
     }
 
     /// The budget of a request that is cut off after `timeout`. What the funnel leaves is for
     /// reading the request and the rows of the response.
     pub fn within_request(timeout: Duration) -> Self {
-        let margin = (timeout / 10).max(Duration::from_secs(2)).min(timeout / 2);
-        Self::new(timeout - margin)
+        let margin = margin(timeout);
+        Self {
+            margin,
+            ..Self::new(timeout - margin)
+        }
     }
 
     pub fn total(&self) -> Duration {
@@ -41,6 +52,18 @@ impl Budget {
     pub fn stage(&self, own: Duration) -> Option<Duration> {
         let time = own.min(self.left());
         (time >= MIN_STAGE).then_some(time)
+    }
+
+    /// The own limit of a database stage: `own`, or one `share`th of a budget so large that this is
+    /// more. Who gives a question an hour does not want to lose a signal after half a minute.
+    pub fn stretch(&self, own: Duration, share: u32) -> Duration {
+        own.max(self.total / share)
+    }
+
+    /// The time for reading the result once the documents are chosen. It ends before the request
+    /// does, so that a read that hangs still gives an answer that says so.
+    pub fn result(&self) -> Duration {
+        (self.total + self.margin * 3 / 4).saturating_sub(self.started.elapsed())
     }
 
     /// Like [`Self::stage`], for a stage that others wait for: at most one `share`th of the whole
@@ -83,5 +106,16 @@ mod tests {
         assert_eq!(of(60_000), Duration::from_secs(54));
         assert_eq!(of(10_000), Duration::from_secs(8));
         assert_eq!(of(1_000), Duration::from_millis(500));
+        let result = Budget::within_request(Duration::from_secs(60)).result();
+        assert!(result > Duration::from_secs(54) && result < Duration::from_secs(59));
+    }
+
+    #[test]
+    fn a_large_budget_stretches_the_limit_of_a_scan() {
+        let own = Duration::from_secs(30);
+        let of = |s| Budget::new(Duration::from_secs(s)).stretch(own, 3);
+        assert_eq!(of(10), own);
+        assert_eq!(of(90), own);
+        assert_eq!(of(3_600), Duration::from_secs(1_200));
     }
 }

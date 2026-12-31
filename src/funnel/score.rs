@@ -236,6 +236,7 @@ mod tests {
     fn candidates(n: usize) -> Vec<Candidate> {
         (0..n)
             .map(|i| Candidate {
+                group: 0,
                 document: id(i),
                 retrieval: 1.0 / (i + 1) as f32,
                 ranks: Vec::new(),

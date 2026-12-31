@@ -11,6 +11,8 @@
 //! under a second of database time and some 180,000 page reads; the caller splits them over a few
 //! concurrent statements. Pages that must come from disk cost more; that was not measured.
 
+use std::time::Duration;
+
 use pgvector::Vector;
 use sqlx::PgPool;
 use sqlx::types::Json;
@@ -119,7 +121,8 @@ pub struct ChunkBody {
 
 /// Compares the chunks of `documents` with every one of `vectors` and `terms` (at most
 /// [`MAX_TERMS`]; later ones are ignored). `named` chunks are compared wherever they stand in their
-/// document. A document that is out of scope, filtered out, gone or without chunks has no row.
+/// document. A document that is out of scope, filtered out, gone or without chunks has no row. The
+/// database stops the statement after `within`.
 pub async fn match_chunks(
     pool: &PgPool,
     scope: Scope<'_>,
@@ -127,11 +130,13 @@ pub async fn match_chunks(
     named: &[Uuid],
     vectors: &[Vec<f32>],
     terms: &[String],
+    within: Duration,
 ) -> Result<Vec<ChunkMatch>> {
     if documents.is_empty() || scope.leaves.is_empty() {
         return Ok(Vec::new());
     }
     let vectors: Vec<Vector> = vectors.iter().cloned().map(Vector::from).collect();
+    let mut tx = super::begin_within(pool, within).await?;
     let rows = sqlx::query_as(MATCH_SQL)
         .bind(documents)
         .bind(scope.leaves)
@@ -144,20 +149,24 @@ pub async fn match_chunks(
         .bind(MAX_CHUNKS)
         .bind(vectors)
         .bind(&terms[..terms.len().min(MAX_TERMS)])
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(rows)
 }
 
-/// The text of `chunks`, in no particular order; a chunk out of scope has no row.
+/// The text of `chunks`, in no particular order; a chunk out of scope has no row. The database stops
+/// the statement after `within`.
 pub async fn chunk_bodies(
     pool: &PgPool,
     scope: Scope<'_>,
     chunks: &[Uuid],
+    within: Duration,
 ) -> Result<Vec<ChunkBody>> {
     if chunks.is_empty() || scope.leaves.is_empty() {
         return Ok(Vec::new());
     }
+    let mut tx = super::begin_within(pool, within).await?;
     let rows = sqlx::query_as(TEXT_SQL)
         .bind(chunks)
         .bind(scope.leaves)
@@ -166,8 +175,9 @@ pub async fn chunk_bodies(
         .bind(scope.filter.metadata.as_ref().map(Json))
         .bind(scope.filter.sources.as_deref())
         .bind(scope.filter.exclude_chunks.as_slice())
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(rows)
 }
 

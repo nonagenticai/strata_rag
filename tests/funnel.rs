@@ -1029,3 +1029,37 @@ async fn a_failed_chunk_scan_costs_only_its_signal() {
         assert!(found.contains_key(&(signal.to_string(), 0)), "{found:?}");
     }
 }
+
+#[tokio::test]
+async fn a_database_that_hangs_ends_in_an_error_and_not_in_a_timeout() {
+    let (w, root, _, _) = valve_world(valve_script()).await;
+    for (table, what) in [
+        ("stores", "reading the stores took too long"),
+        ("chunks", "reading the results took too long"),
+    ] {
+        let mut cfg = w.engine.cfg.clone();
+        cfg.request_timeout_ms = 6_000;
+        // a new engine has not read the stores yet
+        let engine = Engine::new(
+            w.db.pool.clone(),
+            InferenceHandle::fake(),
+            Arc::new(WhitespaceCounter),
+            cfg,
+        );
+        let mut engine = engine.with_chat(w.script.clone());
+        engine.lexical = w.engine.lexical.clone();
+        let mut held = w.db.pool.begin().await.expect("transaction");
+        let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::query(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *held)
+            .await
+            .expect("lock");
+        let started = std::time::Instant::now();
+        let request = request(VALVE_QUESTION, root);
+        let err = engine.query(tn(), &request).await.err().expect(table);
+        assert!(started.elapsed() < Duration::from_secs(6), "{table}");
+        assert_eq!(err.status(), 502, "{table}: {err}");
+        assert!(err.to_string().contains(what), "{table}: {err}");
+        held.rollback().await.expect("rollback");
+    }
+}

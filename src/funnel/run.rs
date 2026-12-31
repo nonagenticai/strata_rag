@@ -135,7 +135,7 @@ pub async fn run(
     let (mut candidates, lost) = candidates::fuse(searches, limits.retrieve)?;
     found.degraded.extend(lost);
     tracer.candidates(candidates.iter().map(|c| c.document));
-    candidates.truncate(limits.score);
+    candidates::cut(&mut candidates, limits.score);
     found.nearest = candidates
         .iter()
         .filter_map(|c| Some((c.document, c.chunk?)))
@@ -459,6 +459,7 @@ mod tests {
     fn candidates(n: usize) -> Vec<Candidate> {
         (0..n)
             .map(|i| Candidate {
+                group: 0,
                 document: id(i),
                 retrieval: 1.0 / (i + 1) as f32,
                 ranks: Vec::new(),

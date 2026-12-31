@@ -5,7 +5,7 @@
 //! signals' own scores (a cosine, a BM25 score) have no common scale. The sum is what makes
 //! agreement count: place 40 in ten lists beats place 39 in one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use uuid::Uuid;
 
@@ -34,12 +34,13 @@ fn signal_weight(signal: Signal) -> f32 {
 /// the loss. It comes back in the second value next to the candidates. An error when no search
 /// answered; a search that answered with no hits did answer.
 ///
-/// The result does not depend on the order of `searches`. Lists of the same signal and variant are
-/// parts of one list, one for each group of leaves, and are merged by the hits' own scores before
-/// places are counted: the best of five documents must not stand beside the best of a million just
-/// because its list is short. The scores of two groups come from the same formula; that their
-/// embedding models or word statistics may differ makes the merge rough, not one-sided by size. A
-/// document counts once in a list, at its best place.
+/// The result does not depend on the order of `searches`. A document counts once per signal and
+/// variant, at its best place.
+///
+/// Each group of leaves is fused by itself. Its place in a list says how a document compares with
+/// its own neighbours only, and scores do not help across groups: every owner's BM25 index has its
+/// own word statistics, and every embedding model its own range of cosines. [`cut`] then gives each
+/// group its share.
 ///
 /// `keep` needs no share per signal. The places of a list add up slowly (at most about 5.3 for
 /// 12,000 hits), and the weights of all lists add up to at most 6.75, so fewer than 2,400 documents
@@ -65,7 +66,20 @@ pub fn fuse(
         });
     }
 
-    let lists = merge_groups(lists);
+    let mut groups: BTreeMap<usize, Vec<RankedList>> = BTreeMap::new();
+    for list in lists {
+        groups.entry(list.group).or_default().push(list);
+    }
+    let mut candidates = Vec::new();
+    for (group, lists) in groups {
+        candidates.extend(fuse_group(group, &lists));
+    }
+    cut(&mut candidates, keep);
+    Ok((candidates, degraded))
+}
+
+/// The documents of one group's lists, best first.
+fn fuse_group(group: usize, lists: &[RankedList]) -> Vec<Candidate> {
     let variants: BTreeSet<(Signal, usize)> = lists.iter().map(|l| (l.signal, l.variant)).collect();
     let weight = |signal: Signal, variant: usize| {
         let share = if variant == 0 {
@@ -82,7 +96,7 @@ pub fn fuse(
         .collect();
 
     let mut found: HashMap<Uuid, Found> = HashMap::new();
-    for list in &lists {
+    for list in lists {
         for (rank, hit) in list.hits.iter().enumerate() {
             let entry = found.entry(hit.document).or_default();
             entry.ranks.push(SignalRank {
@@ -109,6 +123,7 @@ pub fn fuse(
                 .sum();
             Candidate {
                 document,
+                group,
                 retrieval,
                 ranks,
                 chunk: chunk.map(|c| c.3),
@@ -120,50 +135,35 @@ pub fn fuse(
             .total_cmp(&a.retrieval)
             .then(a.document.cmp(&b.document))
     });
-    candidates.truncate(keep);
-    Ok((candidates, degraded))
+    candidates
 }
 
-/// One list per signal and variant. Every list keeps its own order; between lists the better score
-/// goes first.
-fn merge_groups(lists: Vec<RankedList>) -> Vec<RankedList> {
-    let mut parts: BTreeMap<(Signal, usize), Vec<RankedList>> = BTreeMap::new();
-    for list in lists {
-        let key = (list.signal, list.variant);
-        parts.entry(key).or_default().push(list);
+/// Keeps `keep` of `candidates`, which are in order within each group. With one group these are the
+/// first `keep`.
+///
+/// Every group gets an equal share, and what a small group leaves goes to the others. Each group is
+/// then spread evenly over the result, so a pack of five neither leads because its lists are short
+/// nor falls behind a large corpus: its documents are read by the cross-encoder, which decides.
+pub fn cut(candidates: &mut Vec<Candidate>, keep: usize) {
+    let mut groups: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
+    for candidate in candidates.drain(..) {
+        groups.entry(candidate.group).or_default().push(candidate);
     }
-    let merge = |((signal, variant), parts): ((Signal, usize), Vec<RankedList>)| {
-        let mut parts: Vec<_> = parts
-            .into_iter()
-            .map(|list| list.hits.into_iter().peekable())
-            .collect();
-        let mut seen = HashSet::new();
-        let mut hits = Vec::new();
-        loop {
-            // ties end in the ids, so the order of the lists does not show
-            let next = parts
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(at, part)| Some((*part.peek()?, at)))
-                .min_by(|(a, _), (b, _)| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then(a.document.cmp(&b.document))
-                        .then(a.chunk.cmp(&b.chunk))
-                });
-            let Some((hit, at)) = next else { break };
-            parts[at].next();
-            if seen.insert(hit.document) {
-                hits.push(hit);
-            }
-        }
-        RankedList {
-            signal,
-            variant,
-            hits,
-        }
-    };
-    parts.into_iter().map(merge).collect()
+    let mut groups: Vec<Vec<Candidate>> = groups.into_values().collect();
+    groups.sort_by_key(Vec::len); // so that what is left over is known when it is given out
+    let (mut left, mut waiting) = (keep, groups.len());
+    let mut placed: Vec<(f64, Candidate)> = Vec::new();
+    for mut group in groups {
+        group.truncate(left / waiting);
+        left -= group.len();
+        waiting -= 1;
+        let size = group.len() as f64;
+        let place = |(i, candidate): (usize, Candidate)| ((i + 1) as f64 / size, candidate);
+        placed.extend(group.into_iter().enumerate().map(place));
+    }
+    // stable, so a group keeps its order; equal places go to the smaller group
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    candidates.extend(placed.into_iter().map(|(_, candidate)| candidate));
 }
 
 /// What the lists say about one document.
@@ -179,7 +179,7 @@ struct Found {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::funnel::{DocumentHit, Stage};
+    use crate::funnel::{DocumentHit, Passage, Stage};
 
     const CONTENT: [Signal; 4] = [
         Signal::Chunk,
@@ -211,6 +211,7 @@ mod tests {
         RankedList {
             signal,
             variant,
+            group: 0,
             hits,
         }
     }
@@ -310,28 +311,87 @@ mod tests {
         assert_eq!(again[0].retrieval, twice[0].retrieval);
     }
 
-    #[test]
-    fn a_small_pack_does_not_rank_high_because_its_lists_are_short() {
-        let scored = |document: usize, score: f32| DocumentHit {
-            score,
-            ..hit(document)
+    /// Every content signal for a group of `documents`, whose scores lie around `scale`.
+    fn group(at: usize, documents: std::ops::Range<usize>, scale: f32) -> Vec<RankedList> {
+        let hits = |documents: std::ops::Range<usize>| -> Vec<DocumentHit> {
+            let scored = |(i, d): (usize, usize)| DocumentHit {
+                score: scale / (i + 1) as f32,
+                ..hit(d)
+            };
+            documents.enumerate().map(scored).collect()
         };
-        // 2,000 documents of the caller from 0.9 down, and a pack of five around 0.6, one of
-        // which fits the question better than anything the caller has
-        let mut lists = Vec::new();
-        for signal in CONTENT {
-            let own = (0..2_000).map(|d| scored(d, 0.9 - d as f32 / 4_000.0));
-            lists.push(list(signal, 0, own.collect()));
-            let mut pack = vec![scored(9_000, 0.95)];
-            pack.extend((1..5).map(|d| scored(9_000 + d, 0.6 - d as f32 / 1_000.0)));
-            lists.push(list(signal, 0, pack));
+        let list = |signal| RankedList {
+            group: at,
+            ..list(signal, 0, hits(documents.clone()))
+        };
+        CONTENT.into_iter().map(list).collect()
+    }
+
+    /// Whichever of the two is the caller's, and whatever the scale of its scores: a BM25 index of
+    /// its own and an embedding model of its own both come down to that.
+    #[test]
+    fn five_documents_beside_two_thousand_neither_lead_nor_sink() {
+        let large = 0..2_000;
+        let small = 9_000..9_005;
+        let mut seen: Option<Vec<Uuid>> = None;
+        for (large_at, small_at) in [(0, 1), (1, 0)] {
+            for scale in [0.001, 1.0, 1_000.0] {
+                let mut lists = group(large_at, large.clone(), 1.0);
+                lists.extend(group(small_at, small.clone(), scale));
+                let mut candidates = fused(lists);
+                assert_eq!(candidates.len(), 2_005);
+                cut(&mut candidates, 600);
+                let got = order(&candidates);
+                assert_eq!(got.len(), 600);
+                let place = |d| got.iter().position(|x| *x == id(d));
+                for d in small.clone() {
+                    let place = place(d).expect("the cross-encoder reads all five");
+                    assert!(place >= 100, "{d} leads at {place}");
+                }
+                assert_eq!(place(0), Some(0));
+                assert_eq!(seen.get_or_insert_with(|| got.clone()), &got);
+
+                // then the text decides: one of the five answers, the others are the worst
+                let score = |c: &Candidate| match c.document {
+                    d if d == id(9_004) => 0.99,
+                    d if small.clone().any(|s| d == id(s)) => 0.0,
+                    _ => 0.5 / (1.0 + c.retrieval.recip()),
+                };
+                let passages: Vec<(Passage, f32)> = candidates
+                    .iter()
+                    .map(|c| {
+                        let passage = Passage {
+                            document: c.document,
+                            chunk: c.document,
+                            text: String::new(),
+                        };
+                        (passage, score(c))
+                    })
+                    .collect();
+                let scores: Vec<(&Passage, f32)> = passages.iter().map(|(p, s)| (p, *s)).collect();
+                let ranked = crate::funnel::score::order(&candidates, &scores);
+                let place = |d| ranked.iter().position(|s| s.document == id(d)).unwrap();
+                assert!(place(9_004) < 40, "the judge does not see it");
+                for weak in 9_000..9_004 {
+                    assert!(place(weak) >= 100, "{weak} at {}", place(weak));
+                }
+            }
         }
-        let got = order(&fused(lists));
-        let place = |d| got.iter().position(|x| *x == id(d)).unwrap();
-        assert_eq!(place(9_000), 0);
-        for weak in 9_001..9_005 {
-            assert!(place(weak) > 1_000, "{weak} at {}", place(weak));
-        }
+    }
+
+    #[test]
+    fn large_groups_share_the_cut_and_one_group_is_only_shortened() {
+        let mut lists = group(0, 0..500, 1.0);
+        lists.extend(group(1, 1_000..1_500, 1.0));
+        let mut both = fused(lists);
+        cut(&mut both, 100);
+        assert_eq!(both.iter().filter(|c| c.group == 0).count(), 50);
+        assert_eq!(both.len(), 100);
+
+        let one = fused(group(0, 0..500, 1.0));
+        let mut shortened = one.clone();
+        cut(&mut shortened, 100);
+        assert_eq!(shortened, one[..100]);
     }
 
     #[test]

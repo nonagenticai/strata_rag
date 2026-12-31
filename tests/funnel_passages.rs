@@ -4,12 +4,15 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::{TestDb, other, test_engine, tn};
 
 use pgvector::Vector;
 use strata_rag::Tenant;
 use strata_rag::db::passages::{MAX_CHUNKS, Scope, chunk_bodies, match_chunks};
 use strata_rag::db::search::{ChunkFilter, Owners};
+use strata_rag::db::siblings::siblings;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::funnel::passages::{Request, Selection, Shape, select};
@@ -17,6 +20,9 @@ use strata_rag::funnel::{Candidate, Stage};
 use strata_rag::search::DenseGroup;
 use strata_rag::vecmath::DIM;
 use uuid::Uuid;
+
+/// Longer than any read here takes.
+const SOON: Duration = Duration::from_secs(30);
 
 const QUESTION: &str = "When does berth PORT-4821 reopen?";
 const ANSWER: &str = "Berth PORT-4821 reopens on 14 March.";
@@ -108,6 +114,7 @@ fn candidates(documents: &[Uuid]) -> Vec<Candidate> {
     documents
         .iter()
         .map(|document| Candidate {
+            group: 0,
             document: *document,
             retrieval: 0.0,
             ranks: Vec::new(),
@@ -137,6 +144,7 @@ async fn run(
         question,
         rewrites: &[],
         shape: one_each(),
+        until: Instant::now() + SOON,
     };
     select(&db.pool, request, candidates).await
 }
@@ -214,7 +222,7 @@ async fn text_stays_in_the_callers_scope_and_the_order_is_the_candidates() {
         chunk_at(&db, foreign, 0).await,
         chunk_at(&db, unread, 0).await,
     ];
-    assert_eq!(chunk_bodies(&db.pool, scope, &ids).await.unwrap(), []);
+    assert_eq!(chunk_bodies(&db.pool, scope, &ids, SOON).await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -321,7 +329,7 @@ async fn chunks_report_their_distances_and_terms() {
         filter: &any,
     };
     let vectors = [axis(0), axis(1)];
-    let rows = match_chunks(&db.pool, scope, &[doc], &[], &vectors, &terms)
+    let rows = match_chunks(&db.pool, scope, &[doc], &[], &vectors, &terms, SOON)
         .await
         .expect("match");
     assert_eq!(rows.len(), 1);
@@ -329,7 +337,7 @@ async fn chunks_report_their_distances_and_terms() {
     assert_eq!(rows[0].terms, 0b0001_1111);
     assert!(!rows[0].cut);
 
-    let rows = match_chunks(&db.pool, scope, &[doc], &[], &[], &[])
+    let rows = match_chunks(&db.pool, scope, &[doc], &[], &[], &[], SOON)
         .await
         .expect("match without vectors or terms");
     assert_eq!((rows[0].distances.len(), rows[0].terms), (0, 0));
@@ -394,4 +402,51 @@ async fn a_failed_read_is_reported_for_its_documents() {
         got.degraded[0].reason,
         "1 of 1 documents were not read completely: a read failed"
     );
+}
+
+#[tokio::test]
+async fn the_database_itself_stops_a_read_that_takes_too_long() {
+    let (engine, db) = test_engine().await;
+    let leaf = leaves(&engine, tn(), &["harbour"]).await;
+    let doc = ingest(&engine, tn(), leaf[0], "log.md", &eight_paragraphs()).await;
+    let any = ChunkFilter::default();
+    let scope = Scope {
+        owners: Owners::from(tn()),
+        leaves: &leaf,
+        filter: &any,
+    };
+    let chunk = chunk_at(&db, doc, 0).await;
+    let mut held = db.pool.begin().await.expect("transaction");
+    let pid = common::backend_pid(&mut held).await;
+    sqlx::query("LOCK TABLE chunks, document_origins IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .expect("lock");
+
+    // the pool's own statement timeout is 30 s
+    let within = Duration::from_millis(300);
+    let started = Instant::now();
+    let matched = match_chunks(&db.pool, scope, &[doc], &[], &[], &[], within).await;
+    assert!(matched.is_err());
+    let bodies = chunk_bodies(&db.pool, scope, &[chunk], within).await;
+    assert!(bodies.is_err());
+    let related = siblings(&db.pool, tn(), &leaf, &[doc], 5, &any, within).await;
+    assert!(related.is_err());
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))",
+    )
+    .bind(pid)
+    .fetch_one(&db.pool)
+    .await
+    .expect("waiting statements");
+    assert_eq!(waiting, 0);
+    held.rollback().await.expect("rollback");
+
+    // the limit went with its transaction
+    let setting: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&db.pool)
+        .await
+        .expect("setting");
+    assert_eq!(setting, "30s");
 }
