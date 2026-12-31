@@ -1,13 +1,17 @@
 //! Knowledge-graph builder: deterministic entity extraction, extraction/statistics/analytics job
-//! lifecycle, tenant isolation, stale-job interruption and resumability.
+//! lifecycle, tenant isolation, stale-job interruption and resumability, and a graph that follows
+//! every change to its documents.
 
 mod common;
 
 use std::time::Duration;
 
+use sqlx::PgPool;
+use strata_rag::db::graph::{lock_unchanged, next_pending_batch, relation_facts};
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
-use strata_rag::graph::{GraphJob, extract_entities};
+use strata_rag::graph::{EXTRACTOR, GraphJob, extract_entities};
+use strata_rag::ingest::{KnowledgeTag, SourceTag};
 use uuid::Uuid;
 
 use common::{other, test_engine, tn};
@@ -310,7 +314,9 @@ async fn builds_entities_stats_and_analytics_with_tenant_isolation() {
         .expect_err("unknown resume");
     assert_eq!(err.code(), "not_found", "{err}");
 
-    // A stale running job reads interrupted and resumes from its checkpoint to done.
+    // A stale running job reads interrupted and resumes from its checkpoint to done. It has one
+    // document to extract: the others did not change since the first job.
+    ingest_doc(&engine, leaf, "late", "Late", "Glacier-7 moved again.").await;
     let stale_job = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO graph_jobs (id, tenant, store_id, state, phase, documents_total, \
@@ -321,7 +327,7 @@ async fn builds_entities_stats_and_analytics_with_tenant_isolation() {
     .bind(stale_job)
     .bind(tn().id())
     .bind(leaf)
-    .bind(3_i64)
+    .bind(1_i64)
     .execute(&engine.pool)
     .await
     .expect("insert stale job");
@@ -340,7 +346,7 @@ async fn builds_entities_stats_and_analytics_with_tenant_isolation() {
     let redone = wait_job(&engine, leaf, stale_job).await;
     assert_eq!(redone.state, "done", "{redone:?}");
     assert_eq!(redone.phase, "done");
-    assert_eq!(redone.documents_done, 3);
+    assert_eq!(redone.documents_done, 1);
 
     // A second running job of the same store is a conflict; a fresh build after done works.
     let blocking = Uuid::now_v7();
@@ -371,4 +377,291 @@ async fn builds_entities_stats_and_analytics_with_tenant_isolation() {
         .expect("repeat build after done");
     let repeated_done = wait_job(&engine, leaf, repeated.id).await;
     assert_eq!(repeated_done.state, "done", "{repeated_done:?}");
+}
+
+const OWNER_KIM: &str = "Kim Park manages Acme Corp.";
+const OWNER_LEE: &str = "Lee Chen manages Acme Corp.";
+
+async fn store(engine: &Engine, parent: Option<Uuid>, kind: StoreKind, name: &str) -> Uuid {
+    engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: parent,
+                kind,
+                name: name.to_string(),
+                description: name.to_string(),
+            },
+        )
+        .await
+        .expect("store")
+        .id
+}
+
+async fn ingest_page(engine: &Engine, leaf: Uuid, source: &str, text: &str) -> Uuid {
+    engine
+        .ingest(tn(), leaf, source.to_string(), None, text)
+        .await
+        .expect("ingest")
+        .document()
+        .id
+}
+
+async fn replace_page(engine: &Engine, id: Uuid, source: &str, title: Option<&str>, text: &str) {
+    engine
+        .replace_document_with(
+            tn(),
+            id,
+            source,
+            title,
+            text,
+            SourceTag::default(),
+            KnowledgeTag::default(),
+        )
+        .await
+        .expect("replace");
+}
+
+/// Runs a graph job of `store_id` to its end and returns how many documents it extracted.
+async fn build(engine: &Engine, store_id: Uuid) -> i64 {
+    let started = engine.start_graph(tn(), store_id).await.expect("start");
+    let done = wait_job(engine, store_id, started.id).await;
+    assert_eq!(done.state, "done", "{done:?}");
+    assert_eq!(done.documents_done, started.documents_total, "{done:?}");
+    done.documents_done
+}
+
+/// The entities linked to `doc`, by name.
+async fn linked(pool: &PgPool, doc: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT e.norm FROM document_entities de JOIN entities e ON e.id = de.entity_id \
+         WHERE de.document_id = $1 ORDER BY e.norm",
+    )
+    .bind(doc)
+    .fetch_all(pool)
+    .await
+    .expect("links")
+}
+
+/// `source relation target` of every relation of `doc`.
+async fn related(pool: &PgPool, doc: Uuid) -> Vec<String> {
+    relation_facts(pool, tn(), &[doc], 10)
+        .await
+        .expect("facts")
+        .into_iter()
+        .map(|f| format!("{} {} {}", f.source, f.relation, f.target))
+        .collect()
+}
+
+async fn entity_exists(pool: &PgPool, norm: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM entities WHERE tenant = $1 AND norm = $2)")
+        .bind(tn().id())
+        .bind(norm)
+        .fetch_one(pool)
+        .await
+        .expect("entity")
+}
+
+#[tokio::test]
+async fn a_replaced_text_takes_its_links_with_it() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
+    let page = ingest_page(&engine, leaf, "account", OWNER_KIM).await;
+    build(&engine, leaf).await;
+    assert_eq!(linked(&engine.pool, page).await, ["acme corp", "kim park"]);
+    assert_eq!(
+        related(&engine.pool, page).await,
+        ["Kim Park manages Acme Corp"]
+    );
+
+    // No job has run on the new text yet: nothing of the old one may be followed.
+    replace_page(&engine, page, "account", None, OWNER_LEE).await;
+    assert!(linked(&engine.pool, page).await.is_empty());
+    assert!(related(&engine.pool, page).await.is_empty());
+
+    assert_eq!(build(&engine, leaf).await, 1);
+    assert_eq!(linked(&engine.pool, page).await, ["acme corp", "lee chen"]);
+    assert_eq!(
+        related(&engine.pool, page).await,
+        ["Lee Chen manages Acme Corp"]
+    );
+    assert!(!entity_exists(&engine.pool, "kim park").await);
+}
+
+#[tokio::test]
+async fn links_go_with_every_input_of_the_extraction_and_with_nothing_else() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
+    let second = store(&engine, Some(root), StoreKind::Leaf, "more accounts").await;
+    let page = ingest_page(&engine, leaf, "account", OWNER_KIM).await;
+    build(&engine, root).await;
+
+    // It refuses a move to another store; what is tested here is what a move does to the links.
+    sqlx::query("DROP TRIGGER IF EXISTS documents_store_must_be_leaf ON documents")
+        .execute(&engine.pool)
+        .await
+        .expect("allow moves");
+
+    // The change and the removal are one transaction, and a move keeps the links.
+    for (change, kept) in [
+        ("content_hash = '\\x00'", 0),
+        ("title = 'Lee Chen'", 0),
+        ("source = 'account-9'", 0),
+        ("source_run = 'run-2', metadata = '{\"a\": 1}'", 2),
+        ("title_embedding = NULL", 2),
+        ("store_id = $2", 2),
+    ] {
+        let mut tx = engine.pool.begin().await.expect("begin");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE documents SET {change} WHERE id = $1 AND $2::uuid IS NOT NULL"
+        )))
+        .bind(page)
+        .bind(second)
+        .execute(&mut *tx)
+        .await
+        .expect(change);
+        let links: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM document_entities WHERE document_id = $1")
+                .bind(page)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("links");
+        assert_eq!(links, kept, "{change}");
+        tx.rollback().await.expect("rollback");
+        assert_eq!(linked(&engine.pool, page).await.len(), 2, "{change}");
+    }
+
+    // The moved document is not extracted again, from the leaf it moved to or from above.
+    sqlx::query("UPDATE documents SET store_id = $2 WHERE id = $1")
+        .bind(page)
+        .bind(second)
+        .execute(&engine.pool)
+        .await
+        .expect("move");
+    assert_eq!(build(&engine, second).await, 0);
+    assert_eq!(build(&engine, root).await, 0);
+    assert_eq!(linked(&engine.pool, page).await, ["acme corp", "kim park"]);
+}
+
+#[tokio::test]
+async fn a_job_extracts_only_what_changed_since_the_last_one() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
+    let same = ingest_page(&engine, leaf, "same", "Dana Cole manages Globex Inc.").await;
+    let page = ingest_page(&engine, leaf, "account", OWNER_KIM).await;
+    // It has no entity, and is not pending for that.
+    ingest_page(&engine, leaf, "plain", "nothing to see in here").await;
+    assert_eq!(build(&engine, leaf).await, 3);
+    assert_eq!(build(&engine, leaf).await, 0);
+
+    // A weight no extraction gives: it survives a job that leaves the document alone.
+    let weights = "SELECT DISTINCT weight FROM document_entities WHERE document_id = $1";
+    sqlx::query("UPDATE document_entities SET weight = 9 WHERE document_id = $1")
+        .bind(same)
+        .execute(&engine.pool)
+        .await
+        .expect("mark");
+    replace_page(&engine, page, "account", None, OWNER_LEE).await;
+    ingest_page(&engine, leaf, "new", "Omar Diaz manages Initech Ltd.").await;
+    assert_eq!(build(&engine, leaf).await, 2);
+    let kept: Vec<f32> = sqlx::query_scalar(weights)
+        .bind(same)
+        .fetch_all(&engine.pool)
+        .await
+        .expect("weights");
+    assert_eq!(kept, [9.0]);
+
+    // Links of other extraction rules, or from before migration 0063, are replaced.
+    sqlx::query("UPDATE graph_documents SET extractor = -1 WHERE document_id = $1")
+        .bind(same)
+        .execute(&engine.pool)
+        .await
+        .expect("other rules");
+    sqlx::query("DELETE FROM graph_documents WHERE document_id = $1")
+        .bind(page)
+        .execute(&engine.pool)
+        .await
+        .expect("no row");
+    sqlx::query(
+        "INSERT INTO document_entities (document_id, entity_id) \
+         SELECT $1, id FROM entities WHERE tenant = $2 AND norm = 'omar diaz'",
+    )
+    .bind(page)
+    .bind(tn().id())
+    .execute(&engine.pool)
+    .await
+    .expect("stale link");
+    assert_eq!(build(&engine, leaf).await, 2);
+    let replaced: Vec<f32> = sqlx::query_scalar(weights)
+        .bind(same)
+        .fetch_all(&engine.pool)
+        .await
+        .expect("weights");
+    assert!(!replaced.contains(&9.0), "{replaced:?}");
+    assert_eq!(linked(&engine.pool, page).await, ["acme corp", "lee chen"]);
+}
+
+#[tokio::test]
+async fn a_deleted_document_takes_its_links_and_its_own_entities_with_it() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
+    let kim = ingest_page(&engine, leaf, "kim", OWNER_KIM).await;
+    let lee = ingest_page(&engine, leaf, "lee", OWNER_LEE).await;
+    build(&engine, leaf).await;
+
+    engine.delete_document(tn(), kim).await.expect("delete");
+    assert!(linked(&engine.pool, kim).await.is_empty());
+    assert!(related(&engine.pool, kim).await.is_empty());
+
+    assert_eq!(build(&engine, leaf).await, 0);
+    assert!(!entity_exists(&engine.pool, "kim park").await);
+    // the other document still supports the shared one
+    assert_eq!(linked(&engine.pool, lee).await, ["acme corp", "lee chen"]);
+    let doc_freq: i64 =
+        sqlx::query_scalar("SELECT doc_freq FROM entities WHERE tenant = $1 AND norm = $2")
+            .bind(tn().id())
+            .bind("acme corp")
+            .fetch_one(&engine.pool)
+            .await
+            .expect("shared entity");
+    assert_eq!(doc_freq, 1);
+}
+
+#[tokio::test]
+async fn a_document_that_changes_while_it_is_read_is_not_written() {
+    let (engine, _db) = test_engine().await;
+    let root = store(&engine, None, StoreKind::Router, "root").await;
+    let leaf = store(&engine, Some(root), StoreKind::Leaf, "accounts").await;
+    let same = ingest_page(&engine, leaf, "same", "Dana Cole manages Globex Inc.").await;
+    let held = ingest_page(&engine, leaf, "held", "Omar Diaz manages Initech Ltd.").await;
+    let page = ingest_page(&engine, leaf, "account", OWNER_KIM).await;
+    let gone = ingest_page(&engine, leaf, "gone", OWNER_LEE).await;
+    let read = next_pending_batch(&engine.pool, tn(), leaf, EXTRACTOR, None, 10)
+        .await
+        .expect("batch");
+    assert_eq!(read.len(), 4);
+
+    replace_page(
+        &engine,
+        page,
+        "account",
+        None,
+        "Ada Moss manages Acme Corp.",
+    )
+    .await;
+    engine.delete_document(tn(), gone).await.expect("delete");
+    let mut writer = engine.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE documents SET title = 'Held' WHERE id = $1")
+        .bind(held)
+        .execute(&mut *writer)
+        .await
+        .expect("hold");
+
+    let mut tx = engine.pool.begin().await.expect("begin");
+    let unchanged = lock_unchanged(&mut tx, &read).await.expect("lock");
+    assert_eq!(unchanged.into_iter().collect::<Vec<_>>(), [same]);
 }
