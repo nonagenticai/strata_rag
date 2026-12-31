@@ -244,7 +244,7 @@ uv run python run.py <all the arguments of the real run> --dry-run
 # 2. Tune on the development questions only.
 uv run python run.py ... --ids data/sets/quick_development.json --out runs/funnel_dev
 uv run python funnel_report.py runs/funnel_dev
-# 3. Prove the chosen settings on questions no setting was chosen on.
+# 3. Prove the chosen settings on the held-out questions.
 uv run python run.py ... --ids data/sets/quick_held_out.json --out runs/funnel_held_out
 uv run python funnel_report.py runs/funnel_held_out --baseline runs/baseline_held_out
 ```
@@ -270,8 +270,8 @@ the files with the draw.
   last five.
 - The hard questions were chosen because v11 failed on them. Any rerun gains there by chance, so
   never compare them with v11 itself: run the baseline again.
-- The 20 held-out hard questions were part of the 2026-12-31 loss diagnosis. No setting was fixed
-  on them, but they are not unseen.
+- The 20 held-out hard questions are not unseen: retrieval replays and the 2026-12-31 loss
+  diagnosis covered all 50. They are held out from here on.
 
 **Reading the report.** A gold document is charged to the first cut it did not pass after the last
 one it did. `unknown id` means the run never learned the document's id; it is not a loss. `search,
