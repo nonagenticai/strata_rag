@@ -492,6 +492,22 @@ fn parses_reembed() {
 }
 
 #[test]
+fn parses_backfill_chunk_vectors() {
+    let batch = |args: &[&str]| match parse(args).command {
+        Command::BackfillChunkVectors { batch_size } => batch_size,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(
+        batch(&["strata", "backfill-chunk-vectors"]),
+        crate::db::vectors::DEFAULT_CHUNK_VECTOR_BATCH
+    );
+    assert_eq!(
+        batch(&["strata", "backfill-chunk-vectors", "--batch-size", "64"]),
+        64
+    );
+}
+
+#[test]
 fn parses_backfill_titles() {
     match parse(&[
         "strata",

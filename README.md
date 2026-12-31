@@ -786,9 +786,9 @@ Chunk embeddings carry an HNSW index (`vector_cosine_ops`, migration 0009). A da
 from a dump whose index set does not match the migrations can miss it — the 2026-12-17 EnterpriseRAG
 bench store recorded migration 0009 while serving dense search from a low-probe IVFFlat index
 (`chunks_embedding_ivfflat`), and the HNSW query settings have no effect on that index. Run
-`strata ensure-indexes --drop-ivfflat` on such a database: it creates any missing
+`strata ensure-indexes --drop-ivfflat` on such a database: it creates any missing or invalid
 `chunks_embedding_hnsw` / `documents_title_embedding_hnsw` concurrently and drops legacy IVFFlat
-chunk-embedding indexes once HNSW exists (see [Title embeddings](#title-embeddings) for the command
+chunk-embedding indexes once a valid HNSW index exists (see [Title embeddings](#title-embeddings) for the command
 line). The dense search runs in
 a short transaction with `SET LOCAL hnsw.iterative_scan = relaxed_order` and `hnsw.ef_search =
 STRATA_HNSW_EF_SEARCH`: the index returns neighbours before the tenant / store / document filters,
@@ -851,6 +851,15 @@ indexes so the planner uses HNSW:
 
 ```bash
 strata ensure-indexes [--drop-ivfflat]
+```
+
+Migration 0040 adds `chunk_vectors`, a compact half-precision copy of the chunk vectors for exact
+scans; triggers keep it current. On a database that already holds chunks, fill it once (resumable,
+safe while others write; needs about 2.8 KB of disk per chunk). Until then exact searches read
+`chunks`, with equal results but slower:
+
+```bash
+strata backfill-chunk-vectors [--batch-size 2000]
 ```
 
 ### Re-embedding after a provider switch

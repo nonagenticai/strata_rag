@@ -511,3 +511,82 @@ async fn ensure_vector_indexes_rebuilds_missing_hnsw_and_drops_legacy_ivfflat() 
     assert!(!again.chunks_hnsw_created);
     assert!(again.ivfflat_dropped.is_empty());
 }
+
+async fn vector_index_names(pool: &PgPool, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE tablename = $1 \
+         AND indexdef ~ 'USING (hnsw|ivfflat)' ORDER BY 1",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// What an interrupted `CREATE INDEX CONCURRENTLY` leaves behind: the index is in the catalog, and
+/// no search uses it.
+#[tokio::test]
+async fn ensure_vector_indexes_rebuilds_an_invalid_index() {
+    let (engine, _db) = test_engine().await;
+    sqlx::query(
+        "UPDATE pg_index SET indisvalid = false \
+         WHERE indexrelid = 'chunks_embedding_hnsw'::regclass",
+    )
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    let report = ensure_vector_indexes(&engine.pool, false).await.unwrap();
+    assert!(report.chunks_hnsw_created);
+    assert!(!report.titles_hnsw_created);
+    assert_eq!(report.invalid_dropped, ["chunks_embedding_hnsw"]);
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = 'chunks_embedding_hnsw'::regclass",
+    )
+    .fetch_one(&engine.pool)
+    .await
+    .unwrap();
+    assert!(valid);
+}
+
+/// HNSW indexes that cannot answer `ORDER BY embedding <=> $1` do not count as the one that can,
+/// and the IVFFlat index goes only after that one exists.
+#[tokio::test]
+async fn ensure_vector_indexes_is_not_satisfied_by_an_index_no_statement_can_use() {
+    let (engine, _db) = test_engine().await;
+    sqlx::raw_sql(
+        "DROP INDEX chunks_embedding_hnsw; \
+         CREATE INDEX by_half ON chunks USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops); \
+         CREATE INDEX by_l2 ON chunks USING hnsw (embedding vector_l2_ops); \
+         CREATE INDEX by_ivf ON chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 1)",
+    )
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    let report = ensure_vector_indexes(&engine.pool, true).await.unwrap();
+    assert!(report.chunks_hnsw_created);
+    assert_eq!(report.ivfflat_dropped, ["by_ivf"]);
+    assert_eq!(
+        vector_index_names(&engine.pool, "chunks").await,
+        ["by_half", "by_l2", "chunks_embedding_hnsw"]
+    );
+}
+
+/// When the HNSW index cannot be built, the IVFFlat index is the only one that works: it stays.
+#[tokio::test]
+async fn ensure_vector_indexes_keeps_ivfflat_when_the_build_fails() {
+    let (engine, _db) = test_engine().await;
+    sqlx::raw_sql(
+        "DROP INDEX chunks_embedding_hnsw; \
+         CREATE INDEX chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_l2_ops); \
+         CREATE INDEX by_ivf ON chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 1)",
+    )
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    // the name is taken by an index of another kind
+    assert!(ensure_vector_indexes(&engine.pool, true).await.is_err());
+    assert_eq!(
+        vector_index_names(&engine.pool, "chunks").await,
+        ["by_ivf", "chunks_embedding_hnsw"]
+    );
+}
