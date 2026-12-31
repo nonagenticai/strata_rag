@@ -8,13 +8,12 @@ use std::time::Duration;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::graph::{GraphJob, extract_entities};
-use strata_rag::ingest::IngestOutcome;
 use uuid::Uuid;
 
 use common::{other, test_engine, tn};
 
 async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, title: &str, text: &str) -> Uuid {
-    match engine
+    engine
         .ingest(
             tn(),
             leaf,
@@ -24,9 +23,8 @@ async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, title: &str, text: 
         )
         .await
         .expect("ingest")
-    {
-        IngestOutcome::Created(doc) | IngestOutcome::Existing(doc) => doc.id,
-    }
+        .document()
+        .id
 }
 
 async fn leaf_with_docs(engine: &Engine) -> Uuid {

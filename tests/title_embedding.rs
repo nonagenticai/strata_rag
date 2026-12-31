@@ -59,9 +59,7 @@ async fn tree() -> (Engine, TestDb, Uuid) {
 }
 
 fn doc_id(out: IngestOutcome) -> Uuid {
-    match out {
-        IngestOutcome::Created(d) | IngestOutcome::Existing(d) => d.id,
-    }
+    out.document().id
 }
 
 fn assert_close(got: &[f32], want: &[f32]) {
@@ -359,6 +357,11 @@ async fn backfill_profiles_writes_halfvec_profile_and_refresh_is_idempotent() {
         )
         .await
         .expect("ingest");
+    // Simulate a document ingested before ingest wrote profile vectors.
+    sqlx::query("UPDATE documents SET profile_text = NULL, profile_embedding = NULL")
+        .execute(&db.pool)
+        .await
+        .expect("clear profile vectors");
     let first = engine
         .backfill_profiles(tn(), Some(leaf), 8, false)
         .await

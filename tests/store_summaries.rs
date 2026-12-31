@@ -277,3 +277,75 @@ async fn generate_summaries_derives_leaf_and_router_passages() {
     let resp = app.oneshot(req).await.expect("infallible");
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn generated_summaries_follow_their_documents_and_supplied_ones_stay() {
+    let (engine, _db) = common::test_engine().await;
+    let leaf = leaf(&engine).await;
+    let root = engine
+        .get_store(tn(), leaf)
+        .await
+        .unwrap()
+        .parent_id
+        .unwrap();
+    let ingest = async |store: Uuid, name: &str, text: &str| {
+        engine
+            .ingest(tn(), store, name.to_string(), None, text)
+            .await
+            .unwrap();
+    };
+    let texts = async |store: Uuid| -> Vec<String> {
+        engine
+            .list_store_summaries(tn(), store)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    };
+    let refresh = async || {
+        engine
+            .refresh_stale_summaries(std::time::Duration::ZERO)
+            .await
+            .unwrap()
+    };
+    ingest(leaf, "a.txt", "ocean currents and tides").await;
+    engine.generate_store_summaries(tn(), root).await.unwrap();
+    engine.generate_store_summaries(tn(), leaf).await.unwrap();
+    assert_eq!(refresh().await, 0, "unchanged content keeps its passages");
+
+    ingest(leaf, "b.txt", "violin concertos in minor keys").await;
+    assert_eq!(refresh().await, 1);
+    assert!(
+        texts(leaf).await.iter().any(|t| t.contains("violin")),
+        "the leaf now names its new subject"
+    );
+
+    // a new leaf of a summarised branch gets passages of its own
+    let second = engine
+        .create_store(
+            tn(),
+            NewStore {
+                parent_id: Some(root),
+                kind: StoreKind::Leaf,
+                name: "second".to_string(),
+                description: "second leaf".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    ingest(second, "c.txt", "glacier melt rates").await;
+    refresh().await;
+    assert!(texts(second).await.iter().any(|t| t.contains("glacier")));
+    assert!(texts(root).await.iter().any(|t| t.contains("second")));
+
+    // what a caller wrote is the caller's
+    engine
+        .put_store_summaries(tn(), leaf, vec!["my own words".to_string()])
+        .await
+        .unwrap();
+    ingest(leaf, "d.txt", "volcanic ash layers").await;
+    refresh().await;
+    assert_eq!(texts(leaf).await, ["my own words"]);
+}

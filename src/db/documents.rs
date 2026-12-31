@@ -24,6 +24,8 @@ const CHUNK_INSERT_BATCH: usize = 1000;
 pub struct SourceFields {
     pub source_id: Option<String>,
     pub source_run: Option<String>,
+    /// The document's identity within `source_id` (migration 0039); a re-delivery replaces it.
+    pub item_key: Option<String>,
     /// `None`: not given (a new document stores `{}`, a refreshed one keeps its own).
     pub metadata: Option<Map<String, Value>>,
     /// Topic keys this document covers (platform documents; migration 0022). `None` like
@@ -45,6 +47,7 @@ pub struct DocumentRow {
     pub chunk_count: i64,
     pub source_id: Option<String>,
     pub source_run: Option<String>,
+    pub item_key: Option<String>,
     pub metadata: Map<String, Value>,
     pub topic_keys: Vec<String>,
     pub supersedes: Vec<String>,
@@ -55,7 +58,7 @@ pub struct DocumentRow {
 macro_rules! document_row_cols {
     () => {
         "d.id, d.store_id, d.source, d.title, d.token_count, d.source_id, d.source_run, \
-         d.metadata, d.topic_keys, d.supersedes, \
+         d.item_key, d.metadata, d.topic_keys, d.supersedes, \
          (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count"
     };
 }
@@ -71,12 +74,15 @@ fn document_row(r: &PgRow) -> Result<DocumentRow> {
         chunk_count: r.try_get("chunk_count")?,
         source_id: r.try_get("source_id")?,
         source_run: r.try_get("source_run")?,
+        item_key: r.try_get("item_key")?,
         metadata,
         topic_keys: r.try_get("topic_keys")?,
         supersedes: r.try_get("supersedes")?,
     })
 }
 
+/// The document holding this text in the leaf. Several items may carry the same text; the document
+/// without an item key, whose identity the text is, comes first.
 pub(crate) async fn find_document_by_hash(
     conn: &mut PgConnection,
     store_id: Uuid,
@@ -85,10 +91,60 @@ pub(crate) async fn find_document_by_hash(
     let row = sqlx::query(concat!(
         "SELECT ",
         document_row_cols!(),
-        " FROM documents d WHERE d.store_id = $1 AND d.content_hash = $2"
+        " FROM documents d WHERE d.store_id = $1 AND d.content_hash = $2 \
+          ORDER BY (d.item_key IS NOT NULL), d.id LIMIT 1"
     ))
     .bind(store_id)
     .bind(hash)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(document_row).transpose()
+}
+
+/// The document delivered in this leaf as `item_key` of `source_id`, whatever its text.
+pub(crate) async fn find_item(
+    conn: &mut PgConnection,
+    store_id: Uuid,
+    source_id: &str,
+    item_key: &str,
+) -> Result<Option<DocumentRow>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        document_row_cols!(),
+        " FROM documents d WHERE d.store_id = $1 AND d.source_id = $2 AND d.item_key = $3"
+    ))
+    .bind(store_id)
+    .bind(source_id)
+    .bind(item_key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(document_row).transpose()
+}
+
+/// The document an ingest of this text would repeat. Without an item key: any document with the
+/// text. With one: the item itself when its text is unchanged, or the same source's document with
+/// this text and no key yet, which the delivery then names.
+pub(crate) async fn find_same(
+    conn: &mut PgConnection,
+    store_id: Uuid,
+    hash: &[u8],
+    origin: &SourceFields,
+) -> Result<Option<DocumentRow>> {
+    let (Some(source_id), Some(item_key)) = (&origin.source_id, &origin.item_key) else {
+        return find_document_by_hash(conn, store_id, hash).await;
+    };
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        document_row_cols!(),
+        " FROM documents d WHERE d.store_id = $1 AND d.content_hash = $2 AND d.source_id = $3 \
+            AND (d.item_key = $4 OR (d.item_key IS NULL AND NOT EXISTS ( \
+              SELECT 1 FROM documents i \
+              WHERE i.store_id = $1 AND i.source_id = $3 AND i.item_key = $4)))"
+    ))
+    .bind(store_id)
+    .bind(hash)
+    .bind(source_id)
+    .bind(item_key)
     .fetch_optional(&mut *conn)
     .await?;
     row.as_ref().map(document_row).transpose()
@@ -119,7 +175,8 @@ pub(crate) async fn update_document_source(
            d.title IS DISTINCT FROM COALESCE($4, d.title) OR d.source IS DISTINCT FROM $5 \
            THEN NULL ELSE d.title_embedding END), \
          topic_keys = COALESCE($7::text[], d.topic_keys), \
-         supersedes = COALESCE($8::text[], d.supersedes) \
+         supersedes = COALESCE($8::text[], d.supersedes), \
+         item_key = COALESCE($10, d.item_key) \
          FROM stores s WHERE d.id = $1 AND s.id = d.store_id AND s.tenant = $6 RETURNING ",
         document_row_cols!()
     ))
@@ -132,9 +189,19 @@ pub(crate) async fn update_document_source(
     .bind(origin.topic_keys.as_deref())
     .bind(origin.supersedes.as_deref())
     .bind(title_embedding.map(|v| Vector::from(v.to_vec())))
+    .bind(origin.item_key.as_deref())
     .fetch_optional(&mut *conn)
     .await?;
     row.as_ref().map(document_row).transpose()
+}
+
+/// The document-level vectors stored on its row: they let a query find the document, and its leaf,
+/// without a chunk that matches.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DocumentVectors {
+    pub title: Option<Vec<f32>>,
+    /// The profile text and its vector.
+    pub profile: Option<(String, Vec<f32>)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,15 +212,17 @@ pub(crate) async fn insert_document(
     title: Option<&str>,
     hash: &[u8],
     token_count: i32,
-    title_embedding: Option<&[f32]>,
+    vectors: &DocumentVectors,
     origin: &SourceFields,
 ) -> Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO documents \
            (id, store_id, source, title, content_hash, token_count, title_embedding, source_id, \
-            source_run, metadata, topic_keys, supersedes) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            source_run, metadata, topic_keys, supersedes, item_key, profile_text, \
+            profile_embedding) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
+                 $15::vector::halfvec)",
     )
     .bind(id)
     .bind(store_id)
@@ -161,12 +230,20 @@ pub(crate) async fn insert_document(
     .bind(title)
     .bind(hash)
     .bind(token_count)
-    .bind(title_embedding.map(|v| Vector::from(v.to_vec())))
+    .bind(vectors.title.clone().map(Vector::from))
     .bind(origin.source_id.as_deref())
     .bind(origin.source_run.as_deref())
     .bind(Json(origin.metadata.clone().unwrap_or_default()))
     .bind(origin.topic_keys.as_deref().unwrap_or_default())
     .bind(origin.supersedes.as_deref().unwrap_or_default())
+    .bind(origin.item_key.as_deref())
+    .bind(vectors.profile.as_ref().map(|(text, _)| text.as_str()))
+    .bind(
+        vectors
+            .profile
+            .as_ref()
+            .map(|(_, v)| Vector::from(v.clone())),
+    )
     .execute(&mut *conn)
     .await
     .map_err(|e| {
@@ -308,11 +385,13 @@ pub(crate) async fn source_prune_leaves(
     source_id: &str,
     store_id: Option<Uuid>,
     except_run: Option<&str>,
+    item_key: Option<&str>,
 ) -> Result<Vec<Uuid>> {
     let leaves: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT d.store_id FROM documents d JOIN stores s ON s.id = d.store_id \
          WHERE d.source_id = $1 AND ($2::uuid IS NULL OR d.store_id = $2) \
            AND ($3::text IS NULL OR d.source_run IS DISTINCT FROM $3) \
+           AND ($5::text IS NULL OR d.item_key = $5) \
            AND s.tenant = $4 \
          ORDER BY d.store_id",
     )
@@ -320,6 +399,7 @@ pub(crate) async fn source_prune_leaves(
     .bind(store_id)
     .bind(except_run)
     .bind(tenant.id())
+    .bind(item_key)
     .fetch_all(&mut *conn)
     .await?;
     Ok(leaves)
@@ -334,17 +414,20 @@ pub(crate) async fn delete_source_documents(
     store_id: Uuid,
     source_id: &str,
     except_run: Option<&str>,
+    item_key: Option<&str>,
 ) -> Result<u64> {
     let done = sqlx::query(
         "DELETE FROM documents d USING stores s \
          WHERE d.store_id = $1 AND d.source_id = $2 \
            AND ($3::text IS NULL OR d.source_run IS DISTINCT FROM $3) \
+           AND ($5::text IS NULL OR d.item_key = $5) \
            AND s.id = d.store_id AND s.tenant = $4",
     )
     .bind(store_id)
     .bind(source_id)
     .bind(except_run)
     .bind(tenant.id())
+    .bind(item_key)
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected())
@@ -364,6 +447,7 @@ pub struct DocumentListItem {
     pub chunk_count: i64,
     pub source_id: Option<String>,
     pub source_run: Option<String>,
+    pub item_key: Option<String>,
     pub metadata: Map<String, Value>,
     /// Topic keys the document covers; `[]` when unset (same as on `DocumentRow`).
     pub topic_keys: Vec<String>,
@@ -394,7 +478,7 @@ pub(crate) async fn list_documents(
     let rows = sqlx::query(
         "WITH page AS ( \
            SELECT d.id, d.store_id, d.source, d.title, d.content_hash, d.token_count, d.created_at, \
-                  d.source_id, d.source_run, d.metadata, d.topic_keys, d.supersedes \
+                  d.source_id, d.source_run, d.item_key, d.metadata, d.topic_keys, d.supersedes \
            FROM documents d \
            WHERE d.store_id = $1 \
              AND ($5::text IS NULL OR d.source_id = $5) \
@@ -430,6 +514,7 @@ pub(crate) async fn list_documents(
                 chunk_count: r.try_get("chunk_count")?,
                 source_id: r.try_get("source_id")?,
                 source_run: r.try_get("source_run")?,
+                item_key: r.try_get("item_key")?,
                 metadata,
                 topic_keys: r.try_get("topic_keys")?,
                 supersedes: r.try_get("supersedes")?,
@@ -465,6 +550,7 @@ pub struct DocumentDetail {
     pub chunk_count: i64,
     pub source_id: Option<String>,
     pub source_run: Option<String>,
+    pub item_key: Option<String>,
     pub metadata: Map<String, Value>,
     pub topic_keys: Vec<String>,
     pub supersedes: Vec<String>,
@@ -483,7 +569,7 @@ pub(crate) async fn get_document(
 ) -> Result<DocumentDetail> {
     let head = sqlx::query(
         "SELECT d.id, d.store_id, d.source, d.title, d.token_count, d.created_at, \
-                d.source_id, d.source_run, d.metadata, d.topic_keys, d.supersedes, \
+                d.source_id, d.source_run, d.item_key, d.metadata, d.topic_keys, d.supersedes, \
                 (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count \
          FROM documents d JOIN stores s ON s.id = d.store_id \
          WHERE d.id = $1 AND s.tenant = $2",
@@ -525,6 +611,7 @@ pub(crate) async fn get_document(
         chunk_count,
         source_id: head.try_get("source_id")?,
         source_run: head.try_get("source_run")?,
+        item_key: head.try_get("item_key")?,
         metadata,
         topic_keys: head.try_get("topic_keys")?,
         supersedes: head.try_get("supersedes")?,

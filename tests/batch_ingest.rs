@@ -65,13 +65,12 @@ async fn batch_creates_documents_rolls_up_once_and_answers_duplicates() {
     let (engine, _db) = test_engine().await;
     let (root, leaf) = tree(&engine).await;
     // one pre-existing document
-    let pre_id = match engine
+    let pre_id = engine
         .ingest(tn(), leaf, "pre".to_string(), None, "already here")
         .await
         .unwrap()
-    {
-        IngestOutcome::Created(d) | IngestOutcome::Existing(d) => d.id,
-    };
+        .document()
+        .id;
     let out = engine
         .ingest_batch(
             tn(),
@@ -88,18 +87,18 @@ async fn batch_creates_documents_rolls_up_once_and_answers_duplicates() {
     assert_eq!(out.len(), 4);
     let first_id = match &out[0] {
         IngestOutcome::Created(d) => d.id,
-        IngestOutcome::Existing(_) => panic!("a must be created"),
+        _ => panic!("a must be created"),
     };
     assert!(matches!(&out[1], IngestOutcome::Created(_)));
     match &out[2] {
         IngestOutcome::Existing(d) => {
             assert_eq!(d.id, first_id, "duplicate in batch maps to the first")
         }
-        IngestOutcome::Created(_) => panic!("duplicate must be existing"),
+        _ => panic!("duplicate must be existing"),
     }
     match &out[3] {
         IngestOutcome::Existing(d) => assert_eq!(d.id, pre_id, "pre-existing maps to its id"),
-        IngestOutcome::Created(_) => panic!("pre-existing must be existing"),
+        _ => panic!("pre-existing must be existing"),
     }
     let leaf_view = engine.get_store(tn(), leaf).await.unwrap();
     assert_eq!(leaf_view.token_count, 2 + 3 + 3, "three unique documents");

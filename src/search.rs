@@ -2630,7 +2630,7 @@ struct LlmCandidate {
 }
 
 /// True for question words that must not anchor an evidence window (the phrase stopword list).
-fn is_question_stopword(word: &str) -> bool {
+pub(crate) fn is_question_stopword(word: &str) -> bool {
     PHRASE_STOPWORDS.contains(&word)
 }
 
@@ -5615,7 +5615,7 @@ fn phrase_queries(text: &str) -> Vec<String> {
 /// titles even when the original question's words do not). Empty lists are dropped so a database
 /// with no title embeddings adds no list to the fusion.
 #[allow(clippy::too_many_arguments)]
-async fn title_dense_lists(
+pub(crate) async fn title_dense_lists(
     pool: &sqlx::PgPool,
     owners: Owners,
     groups: &[DenseGroup<'_>],

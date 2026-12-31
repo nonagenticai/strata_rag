@@ -12,7 +12,7 @@ use strata_rag::config::Config;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::inference::{FakeEmbedder, InferenceHandle, Reranker};
-use strata_rag::ingest::{IngestOutcome, IngestRequest, SourceTag};
+use strata_rag::ingest::{IngestRequest, SourceTag};
 use strata_rag::precedence::Layer;
 use strata_rag::query::QueryRequest;
 use strata_rag::text::WhitespaceCounter;
@@ -71,15 +71,14 @@ async fn ingest_with_source_id(
                 tag: SourceTag {
                     source_id: Some(source_id.to_string()),
                     source_run: None,
+                    item_key: None,
                     metadata: None,
                 },
             },
         )
         .await
         .expect("ingest");
-    match outcome {
-        IngestOutcome::Created(doc) | IngestOutcome::Existing(doc) => doc.id,
-    }
+    outcome.document().id
 }
 
 async fn link_entity(pool: &PgPool, entity_tenant: Uuid, entity: Uuid, docs: &[Uuid]) {

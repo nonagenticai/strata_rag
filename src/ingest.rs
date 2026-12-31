@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::documents::{self, DocumentRow, SourceFields};
+use crate::db::documents::{self, DocumentRow, DocumentVectors, SourceFields};
 use crate::db::stores::{self, StoreKind};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
@@ -19,6 +19,8 @@ use crate::text::{Chunk, chunk_text, normalize};
 
 /// Longest `source_id` / `source_run`, in chars (after trimming).
 pub const MAX_SOURCE_FIELD_CHARS: usize = 200;
+/// Longest `item_key`: a URL fits.
+const MAX_ITEM_KEY_CHARS: usize = 2000;
 /// Largest `metadata`, serialised as compact JSON.
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
 /// Longest topic key (`topic_keys`, `supersedes`), in chars.
@@ -74,6 +76,18 @@ pub fn title_embed_text(title: Option<&str>, source: &str) -> Option<String> {
 pub enum IngestOutcome {
     Created(DocumentRow),
     Existing(DocumentRow),
+    /// The document already delivered under this item key, now holding the new text.
+    Replaced(DocumentRow),
+}
+
+impl IngestOutcome {
+    pub fn document(&self) -> &DocumentRow {
+        match self {
+            IngestOutcome::Created(d) | IngestOutcome::Existing(d) | IngestOutcome::Replaced(d) => {
+                d
+            }
+        }
+    }
 }
 
 /// Caller-supplied provenance of a document, as received (see `validate`).
@@ -81,6 +95,9 @@ pub enum IngestOutcome {
 pub struct SourceTag {
     pub source_id: Option<String>,
     pub source_run: Option<String>,
+    /// The item's stable name at the source (a page's URL, a record's primary key). Ingesting a
+    /// known key replaces that document in place.
+    pub item_key: Option<String>,
     /// Must be a JSON object; absent = `{}`.
     pub metadata: Option<Value>,
 }
@@ -97,6 +114,12 @@ impl SourceTag {
                 "source_run is only allowed together with source_id".to_string(),
             ));
         }
+        let item_key = key_field(self.item_key)?;
+        if item_key.is_some() && source_id.is_none() {
+            return Err(StrataError::InvalidInput(
+                "item_key is only allowed together with source_id".to_string(),
+            ));
+        }
         let metadata = match self.metadata {
             None => None,
             Some(Value::Object(m)) => Some(m),
@@ -111,6 +134,7 @@ impl SourceTag {
         Ok(SourceFields {
             source_id,
             source_run,
+            item_key,
             metadata,
             topic_keys: None,
             supersedes: None,
@@ -290,6 +314,15 @@ fn json_type(v: &Value) -> &'static str {
 /// An optional source identifier (`source_id`, `source_run`, `except_run`): trimmed, then
 /// 1..=`MAX_SOURCE_FIELD_CHARS` chars. Absent stays absent; blank is a 422.
 pub fn source_field(name: &str, value: Option<String>) -> Result<Option<String>> {
+    bounded_field(name, value, MAX_SOURCE_FIELD_CHARS)
+}
+
+/// `item_key`: like a source field, but long enough for a URL.
+fn key_field(value: Option<String>) -> Result<Option<String>> {
+    bounded_field("item_key", value, MAX_ITEM_KEY_CHARS)
+}
+
+fn bounded_field(name: &str, value: Option<String>, max: usize) -> Result<Option<String>> {
     let Some(v) = value else { return Ok(None) };
     let v = v.trim();
     if v.is_empty() {
@@ -298,9 +331,9 @@ pub fn source_field(name: &str, value: Option<String>) -> Result<Option<String>>
         )));
     }
     let chars = v.chars().count();
-    if chars > MAX_SOURCE_FIELD_CHARS {
+    if chars > max {
         return Err(StrataError::InvalidInput(format!(
-            "{name} must be at most {MAX_SOURCE_FIELD_CHARS} characters, got {chars}"
+            "{name} must be at most {max} characters, got {chars}"
         )));
     }
     Ok(Some(v.to_string()))
@@ -335,10 +368,13 @@ pub struct IngestRequest<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct PruneRequest {
     pub source_id: String,
-    /// Keep the documents of this run. Exactly one of `except_run` and `all` is required.
+    /// Keep the documents of this run. Exactly one of `except_run`, `all` and `item_key` is
+    /// required.
     pub except_run: Option<String>,
     /// Delete every document of the source (no run kept).
     pub all: bool,
+    /// Delete this one item: the origin says it is gone.
+    pub item_key: Option<String>,
     /// Only this leaf's documents.
     pub store_id: Option<Uuid>,
     /// Prune a leaf even when none of the source's documents there carries `except_run`.
@@ -372,6 +408,7 @@ enum LeafDelete<'a> {
     Source {
         source_id: &'a str,
         except_run: Option<&'a str>,
+        item_key: Option<&'a str>,
         /// Refuse the leaf when the source has documents there but none of run `except_run`.
         guard_empty: bool,
     },
@@ -527,19 +564,27 @@ impl Engine {
             chunks: Vec<Chunk>,
             origin: SourceFields,
             embeddings: Vec<Vec<f32>>,
-            title_embedding: Option<Vec<f32>>,
+            vectors: DocumentVectors,
         }
         let mut prepared: Vec<Prepared> = Vec::with_capacity(docs.len());
         let mut first_of: HashMap<Vec<u8>, usize> = HashMap::new();
-        // Chunk texts and title texts are collected separately and concatenated (chunks first,
-        // titles second) before the single embed call, so the response slices at `owners.len()`
+        // Chunk, title and profile texts are collected separately and concatenated (in that order)
+        // before the single embed call, so the response slices at `owners.len()`
         // align with their owners even with several documents in one batch.
         let mut chunk_texts: Vec<String> = Vec::new();
         let mut title_texts: Vec<String> = Vec::new();
+        let mut profile_texts: Vec<String> = Vec::new();
         let mut owners: Vec<usize> = Vec::new();
         let mut title_owners: Vec<usize> = Vec::new();
+        let mut profile_owners: Vec<usize> = Vec::new();
         for doc in docs {
             let mut origin = doc.tag.validate()?;
+            if origin.item_key.is_some() {
+                return Err(StrataError::InvalidInput(
+                    "item_key is not supported in a batch; ingest the document on its own"
+                        .to_string(),
+                ));
+            }
             let provenance = doc.knowledge.apply(&mut origin)?;
             check_platform_license(
                 self.cfg.platform_owner,
@@ -581,6 +626,12 @@ impl Engine {
                     title_texts.push(text);
                     title_owners.push(idx);
                 }
+                if let Some(text) =
+                    profile_embed_text(doc.title.as_deref(), &doc.source, &normalized)
+                {
+                    profile_texts.push(text);
+                    profile_owners.push(idx);
+                }
             }
             prepared.push(Prepared {
                 source: doc.source,
@@ -590,27 +641,38 @@ impl Engine {
                 chunks,
                 origin,
                 embeddings: Vec::new(),
-                title_embedding: None,
+                vectors: DocumentVectors::default(),
             });
         }
         if !chunk_texts.is_empty() || !title_texts.is_empty() {
             let mut texts = chunk_texts;
             texts.extend(title_texts);
+            texts.extend(profile_texts.iter().cloned());
             let mut vectors = inf.embed(texts).await?;
             let chunk_vectors = owners.len();
-            if vectors.len() != chunk_vectors + title_owners.len() {
+            if vectors.len() != chunk_vectors + title_owners.len() + profile_owners.len() {
                 return Err(StrataError::Model(format!(
-                    "{} embeddings for {chunk_vectors} chunks and {} document titles",
+                    "{} embeddings for {chunk_vectors} chunks, {} document titles and {} \
+                     profiles",
                     vectors.len(),
-                    title_owners.len()
+                    title_owners.len(),
+                    profile_owners.len()
                 )));
             }
+            let profile_vectors = vectors.split_off(chunk_vectors + title_owners.len());
             let title_vectors = vectors.split_off(chunk_vectors);
             for (vector, &idx) in vectors.into_iter().zip(&owners) {
                 prepared[idx].embeddings.push(vector);
             }
             for (vector, &idx) in title_vectors.into_iter().zip(&title_owners) {
-                prepared[idx].title_embedding = Some(vector);
+                prepared[idx].vectors.title = Some(vector);
+            }
+            for ((vector, text), &idx) in profile_vectors
+                .into_iter()
+                .zip(profile_texts)
+                .zip(&profile_owners)
+            {
+                prepared[idx].vectors.profile = Some((text, vector));
             }
         }
 
@@ -658,7 +720,7 @@ impl Engine {
                         &p.source,
                         p.title.as_deref(),
                         &p.origin,
-                        p.title_embedding.as_deref(),
+                        p.vectors.title.as_deref(),
                     )
                     .await?;
                     seen.insert(p.hash.clone(), row.clone());
@@ -676,7 +738,7 @@ impl Engine {
                 p.title.as_deref(),
                 &p.hash,
                 p.doc_tokens,
-                p.title_embedding.as_deref(),
+                &p.vectors,
                 &p.origin,
             )
             .await?;
@@ -690,6 +752,7 @@ impl Engine {
                 chunk_count: p.chunks.len() as i64,
                 source_id: p.origin.source_id.clone(),
                 source_run: p.origin.source_run.clone(),
+                item_key: None,
                 metadata: p.origin.metadata.clone().unwrap_or_default(),
                 topic_keys: p.origin.topic_keys.clone().unwrap_or_default(),
                 supersedes: p.origin.supersedes.clone().unwrap_or_default(),
@@ -755,8 +818,36 @@ impl Engine {
         //    document is refreshed (label, run, metadata, title) under the leaf lock; if it vanished
         //    meanwhile (a prune), it is ingested afresh below.
         let hash = Sha256::digest(normalized.as_bytes()).to_vec();
-        let found = documents::find_document_by_hash(&mut conn, store_id, &hash).await?;
+        let found = documents::find_same(&mut conn, store_id, &hash, &origin).await?;
+        let item = match (&found, &origin.source_id, &origin.item_key) {
+            (None, Some(source_id), Some(key)) => {
+                documents::find_item(&mut conn, store_id, source_id, key).await?
+            }
+            _ => None,
+        };
         drop(conn);
+        // the origin's item has new text: the same document, replaced
+        if let Some(item) = item {
+            origin.metadata = origin.metadata.or(Some(item.metadata));
+            origin.topic_keys = origin.topic_keys.or(Some(item.topic_keys));
+            origin.supersedes = origin.supersedes.or(Some(item.supersedes));
+            origin.source_run = origin.source_run.or(item.source_run);
+            let title = title.or(item.title);
+            let row = self
+                .replace_text(
+                    tenant,
+                    item.id,
+                    store_id,
+                    &inf,
+                    &source,
+                    title.as_deref(),
+                    &normalized,
+                    &origin,
+                    job,
+                )
+                .await?;
+            return Ok(IngestOutcome::Replaced(row));
+        }
         if let Some(doc) = found {
             if !same_source(&doc, &origin) {
                 return Ok(IngestOutcome::Existing(doc));
@@ -790,25 +881,24 @@ impl Engine {
         check_cap(store_id, leaf.token_count, adding, self.cfg.leaf_max_tokens)?;
 
         // 6. embed BEFORE the transaction: no row lock held during inference. The document title
-        //    vector rides in the same provider call as the chunks (InputType::Document).
+        //    and profile vectors ride in the same provider call as the chunks
+        //    (InputType::Document).
         let title_text = title_embed_text(title.as_deref(), &source);
-        let has_title = title_text.is_some();
+        let profile_text = profile_embed_text(title.as_deref(), &source, &normalized);
         let mut embed_texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-        if let Some(text) = &title_text {
-            embed_texts.push(text.clone());
-        }
+        embed_texts.extend(title_text.iter().chain(&profile_text).cloned());
+        let expected = embed_texts.len();
         let mut embeddings = inf.embed(embed_texts).await?;
-        let title_embedding = if has_title {
-            if embeddings.len() != chunks.len() + 1 {
-                return Err(StrataError::Model(format!(
-                    "{} embeddings for {} chunks and 1 document title",
-                    embeddings.len(),
-                    chunks.len()
-                )));
-            }
-            embeddings.pop()
-        } else {
-            None
+        if embeddings.len() != expected {
+            return Err(StrataError::Model(format!(
+                "{} embeddings for {expected} texts",
+                embeddings.len()
+            )));
+        }
+        let mut row_vectors = embeddings.split_off(chunks.len()).into_iter();
+        let vectors = DocumentVectors {
+            title: title_text.and_then(|_| row_vectors.next()),
+            profile: profile_text.zip(row_vectors.next()),
         };
 
         // 7. one transaction; the leaf row lock serialises concurrent ingests
@@ -823,7 +913,7 @@ impl Engine {
                 doc_tokens,
                 &chunks,
                 &embeddings,
-                title_embedding.as_deref(),
+                &vectors,
                 &origin,
                 job,
             )
@@ -845,6 +935,7 @@ impl Engine {
             chunk_count: chunks.len() as i64,
             source_id: origin.source_id,
             source_run: origin.source_run,
+            item_key: origin.item_key,
             metadata: origin.metadata.unwrap_or_default(),
             topic_keys: origin.topic_keys.unwrap_or_default(),
             supersedes: origin.supersedes.unwrap_or_default(),
@@ -888,17 +979,44 @@ impl Engine {
         self.check_lineage_embed_model(&mut conn, store_id, inf.embed_model_id()?)
             .await?;
         drop(conn);
-
-        // 2. normalise + chunk + embed, all before any row lock
         let normalized = normalize(text);
         if normalized.is_empty() {
             return Err(StrataError::InvalidInput(
                 "document is empty after normalisation".to_string(),
             ));
         }
+        self.replace_text(
+            tenant,
+            id,
+            store_id,
+            &inf,
+            source,
+            title,
+            &normalized,
+            &origin,
+            None,
+        )
+        .await
+    }
+
+    /// Gives document `id` the text `normalized` (`PUT`, and an ingest of a known item key).
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_text(
+        &self,
+        tenant: Tenant,
+        id: Uuid,
+        store_id: Uuid,
+        inf: &crate::inference::InferenceHandle,
+        source: &str,
+        title: Option<&str>,
+        normalized: &str,
+        origin: &SourceFields,
+        job: Option<Uuid>,
+    ) -> Result<DocumentRow> {
+        // 2. chunk + embed, all before any row lock
         let hash = Sha256::digest(normalized.as_bytes()).to_vec();
         let chunks = chunk_text(
-            &normalized,
+            normalized,
             self.tc.as_ref(),
             self.cfg.chunk_target,
             self.cfg.chunk_overlap,
@@ -908,27 +1026,55 @@ impl Engine {
                 "document produced no chunks".to_string(),
             ));
         }
-        let doc_tokens = i32::try_from(self.tc.count(&normalized))
+        let doc_tokens = i32::try_from(self.tc.count(normalized))
             .map_err(|_| StrataError::InvalidInput("document exceeds 2^31 tokens".to_string()))?;
+        // A chunk whose text the document already had keeps its vector: the leaf has one embedding
+        // model, so the same text embeds to the same vector. An edit costs its own chunks only.
+        let known: HashMap<String, Vec<f32>> = sqlx::query_as::<_, (String, pgvector::Vector)>(
+            "SELECT text, embedding FROM chunks WHERE document_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|(text, v)| (text, v.to_vec()))
+        .collect();
+        // The profile vector covers the title and the leading text, so it is refreshed with them.
         let title_text = title_embed_text(title, source);
-        let has_title = title_text.is_some();
-        let mut embed_texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-        if let Some(text) = &title_text {
-            embed_texts.push(text.clone());
-        }
-        let mut embeddings = inf.embed(embed_texts).await?;
-        let title_embedding = if has_title {
-            if embeddings.len() != chunks.len() + 1 {
-                return Err(StrataError::Model(format!(
-                    "{} embeddings for {} chunks and 1 document title",
-                    embeddings.len(),
-                    chunks.len()
-                )));
-            }
-            embeddings.pop()
+        let profile_text = profile_embed_text(title, source, normalized);
+        let mut embed_texts: Vec<String> = chunks
+            .iter()
+            .filter(|c| !known.contains_key(&c.text))
+            .map(|c| c.text.clone())
+            .collect();
+        embed_texts.extend(title_text.iter().cloned());
+        embed_texts.extend(profile_text.iter().cloned());
+        let expected = embed_texts.len();
+        let vectors = if expected == 0 {
+            Vec::new()
         } else {
-            None
+            inf.embed(embed_texts).await?
         };
+        if vectors.len() != expected {
+            return Err(StrataError::Model(format!(
+                "{} embeddings for {expected} texts",
+                vectors.len()
+            )));
+        }
+        let mut vectors = vectors.into_iter();
+        let mut next = || {
+            vectors
+                .next()
+                .ok_or_else(|| StrataError::Model("too few embeddings".to_string()))
+        };
+        let embeddings = chunks
+            .iter()
+            .map(|c| known.get(&c.text).cloned().map_or_else(&mut next, Ok))
+            .collect::<Result<Vec<_>>>()?;
+        let title_embedding = title_text.as_ref().map(|_| next()).transpose()?;
+        let profile = profile_text
+            .map(|text| next().map(|vector| (text, vector)))
+            .transpose()?;
 
         // 3. one transaction; retried once on a deadlock, like ingest and delete
         let row = crate::db::retry_once(|| {
@@ -943,7 +1089,9 @@ impl Engine {
                 &chunks,
                 &embeddings,
                 title_embedding.as_deref(),
-                &origin,
+                profile.as_ref(),
+                origin,
+                job,
             )
         })
         .await?;
@@ -967,23 +1115,33 @@ impl Engine {
         chunks: &[Chunk],
         embeddings: &[Vec<f32>],
         title_embedding: Option<&[f32]>,
+        profile: Option<&(String, Vec<f32>)>,
         origin: &SourceFields,
+        job: Option<Uuid>,
     ) -> Result<DocumentRow> {
         let mut tx = self.pool.begin().await?;
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
         // it may have been deleted while we embedded
-        let old_tokens: i32 = sqlx::query_scalar("SELECT token_count FROM documents WHERE id = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| match e {
-                sqlx::Error::RowNotFound => StrataError::NotFound(format!("document {id}")),
-                other => StrataError::from(other),
-            })?;
-        if let Some(other) = documents::find_document_by_hash(&mut tx, store_id, hash).await?
+        let (old_tokens, old_source, old_key): (i32, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT token_count, source_id, item_key FROM documents WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| match e {
+                    sqlx::Error::RowNotFound => StrataError::NotFound(format!("document {id}")),
+                    other => StrataError::from(other),
+                })?;
+        // an item stays that item while it stays with its source
+        let item_key = origin
+            .item_key
+            .clone()
+            .or_else(|| old_key.filter(|_| old_source == origin.source_id));
+        if item_key.is_none()
+            && let Some(other) = documents::find_document_by_hash(&mut tx, store_id, hash).await?
             && other.id != id
+            && other.item_key.is_none()
         {
             return Err(StrataError::Conflict {
                 message: format!(
@@ -1008,7 +1166,8 @@ impl Engine {
         sqlx::query(
             "UPDATE documents SET source = $2, title = $3, content_hash = $4, token_count = $5, \
              source_id = $6, source_run = $7, metadata = $8, topic_keys = $9, supersedes = $10, \
-             title_embedding = $11 \
+             title_embedding = $11, profile_text = $12, profile_embedding = $13::vector::halfvec, \
+             item_key = $14 \
              WHERE id = $1",
         )
         .bind(id)
@@ -1024,13 +1183,16 @@ impl Engine {
         .bind(origin.topic_keys.as_deref().unwrap_or_default())
         .bind(origin.supersedes.as_deref().unwrap_or_default())
         .bind(title_embedding.map(|v| pgvector::Vector::from(v.to_vec())))
+        .bind(profile.map(|(text, _)| text.as_str()))
+        .bind(profile.map(|(_, v)| pgvector::Vector::from(v.clone())))
+        .bind(item_key.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(|e| match e {
             sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
                 StrataError::Conflict {
                     message: format!(
-                        "another document in store {store_id} already has this content"
+                        "another document in store {store_id} already has this content or item key"
                     ),
                     retryable: false,
                 }
@@ -1039,6 +1201,17 @@ impl Engine {
         })?;
         documents::insert_chunks(&mut tx, id, store_id, chunks, embeddings).await?;
         stores::recompute_upwards(&mut tx, tenant, store_id, self.cfg.profile_alpha).await?;
+        // like `write_document`: the job ends with the text it delivered, or neither happens
+        if let Some(job) = job {
+            crate::ingest_jobs::finish_job_in_tx(
+                &mut tx,
+                job,
+                tenant,
+                store_id,
+                i32::try_from(chunks.len()).unwrap_or(i32::MAX),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(DocumentRow {
             id,
@@ -1049,6 +1222,7 @@ impl Engine {
             chunk_count: chunks.len() as i64,
             source_id: origin.source_id.clone(),
             source_run: origin.source_run.clone(),
+            item_key,
             metadata: origin.metadata.clone().unwrap_or_default(),
             topic_keys: origin.topic_keys.clone().unwrap_or_default(),
             supersedes: origin.supersedes.clone().unwrap_or_default(),
@@ -1070,7 +1244,7 @@ impl Engine {
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
-        let Some(doc) = documents::find_document_by_hash(&mut tx, store_id, hash).await? else {
+        let Some(doc) = documents::find_same(&mut tx, store_id, hash, origin).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -1093,7 +1267,7 @@ impl Engine {
         doc_tokens: i32,
         chunks: &[Chunk],
         embeddings: &[Vec<f32>],
-        title_embedding: Option<&[f32]>,
+        vectors: &DocumentVectors,
         origin: &SourceFields,
         job: Option<Uuid>,
     ) -> Result<std::result::Result<Uuid, DocumentRow>> {
@@ -1101,12 +1275,29 @@ impl Engine {
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let locked = stores::get_store_for_update(&mut tx, tenant, store_id).await?;
         crate::db::platform::assert_writable(&mut *tx, store_id).await?;
-        if let Some(doc) = documents::find_document_by_hash(&mut tx, store_id, hash).await? {
-            let doc =
-                reconcile_existing(&mut tx, tenant, doc, source, title, origin, title_embedding)
-                    .await?;
+        if let Some(doc) = documents::find_same(&mut tx, store_id, hash, origin).await? {
+            let doc = reconcile_existing(
+                &mut tx,
+                tenant,
+                doc,
+                source,
+                title,
+                origin,
+                vectors.title.as_deref(),
+            )
+            .await?;
             tx.commit().await?;
             return Ok(Err(doc));
+        }
+        if let (Some(source_id), Some(key)) = (&origin.source_id, &origin.item_key)
+            && documents::find_item(&mut tx, store_id, source_id, key)
+                .await?
+                .is_some()
+        {
+            return Err(StrataError::Conflict {
+                message: format!("item `{key}` was delivered twice at the same time; retry"),
+                retryable: true,
+            });
         }
         check_cap(
             store_id,
@@ -1115,14 +1306,7 @@ impl Engine {
             self.cfg.leaf_max_tokens,
         )?;
         let doc_id = documents::insert_document(
-            &mut tx,
-            store_id,
-            source,
-            title,
-            hash,
-            doc_tokens,
-            title_embedding,
-            origin,
+            &mut tx, store_id, source, title, hash, doc_tokens, vectors, origin,
         )
         .await?;
         documents::insert_chunks(&mut tx, doc_id, store_id, chunks, embeddings).await?;
@@ -1196,6 +1380,7 @@ impl Engine {
             LeafDelete::Source {
                 source_id,
                 except_run,
+                item_key,
                 guard_empty,
             } => {
                 if guard_empty && let Some(run) = except_run {
@@ -1212,8 +1397,10 @@ impl Engine {
                         return Ok(LeafOutcome::Refused);
                     }
                 }
-                documents::delete_source_documents(&mut tx, tenant, store_id, source_id, except_run)
-                    .await?
+                documents::delete_source_documents(
+                    &mut tx, tenant, store_id, source_id, except_run, item_key,
+                )
+                .await?
             }
         };
         if deleted == 0 {
@@ -1249,11 +1436,17 @@ impl Engine {
         let source_id = source_field("source_id", Some(req.source_id))?
             .ok_or_else(|| StrataError::InvalidInput("source_id is required".to_string()))?;
         let except_run = source_field("except_run", req.except_run)?;
+        let item_key = key_field(req.item_key)?;
         match (&except_run, req.all) {
-            (None, false) => {
+            (Some(_), _) | (_, true) if item_key.is_some() => {
                 return Err(StrataError::InvalidInput(
-                    "give except_run=<run> to keep that run, or all=true to delete every \
-                     document of the source"
+                    "item_key deletes one item; it excludes except_run and all=true".to_string(),
+                ));
+            }
+            (None, false) if item_key.is_none() => {
+                return Err(StrataError::InvalidInput(
+                    "give except_run=<run> to keep that run, item_key=<key> to delete one item, \
+                     or all=true to delete every document of the source"
                         .to_string(),
                 ));
             }
@@ -1280,6 +1473,7 @@ impl Engine {
             &source_id,
             req.store_id,
             except_run.as_deref(),
+            item_key.as_deref(),
         )
         .await?;
         drop(conn);
@@ -1287,6 +1481,7 @@ impl Engine {
         let target = LeafDelete::Source {
             source_id: &source_id,
             except_run: except_run.as_deref(),
+            item_key: item_key.as_deref(),
             guard_empty: !req.allow_empty,
         };
         let mut deleted = 0_u64;
@@ -1342,6 +1537,7 @@ mod tests {
         SourceTag {
             source_id: id.map(str::to_string),
             source_run: run.map(str::to_string),
+            item_key: None,
             metadata,
         }
     }

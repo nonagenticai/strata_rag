@@ -173,6 +173,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             let tag = SourceTag {
                 source_id,
                 source_run,
+                item_key: None,
                 metadata,
             };
             cmd_ingest(&engine, tenant, &leaf, &path, source, title, tag).await
@@ -196,6 +197,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                         source_id,
                         except_run,
                         all,
+                        item_key: None,
                         store_id,
                         allow_empty,
                     },
@@ -455,6 +457,7 @@ fn describe_outcome(out: &IngestOutcome, label: &str) -> String {
             d.id, d.chunk_count, d.token_count
         ),
         IngestOutcome::Existing(d) => format!("existing {} {label}", d.id),
+        IngestOutcome::Replaced(d) => format!("replaced {} {label}", d.id),
     }
 }
 

@@ -43,6 +43,7 @@ pub const MAX_QUERY_SUPERSEDES: usize = 256;
 
 mod engine;
 mod graph;
+mod leaves;
 mod types;
 
 // `Readable` is named only by the doc links in `db::{platform,search}`, not by any code path.

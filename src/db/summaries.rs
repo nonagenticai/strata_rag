@@ -4,6 +4,7 @@
 
 use pgvector::Vector;
 use sqlx::postgres::PgRow;
+use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
@@ -63,7 +64,8 @@ pub async fn list(pool: &PgPool, tenant: Tenant, store_id: Uuid) -> Result<Vec<S
 
 /// Replaces `kind`'s passages for a store the caller has already locked and authorised. `ord` is
 /// assigned 0..n-1 in the input order. The caller owns the transaction, so a failure leaves the
-/// previous passages untouched.
+/// previous passages untouched. `source_digest` marks generated passages, which
+/// `Engine::refresh_stale_summaries` keeps current; `as_of` is when their content was read.
 #[allow(clippy::too_many_arguments)]
 pub async fn replace(
     conn: &mut PgConnection,
@@ -74,6 +76,7 @@ pub async fn replace(
     embeddings: &[Vec<f32>],
     embed_model: &str,
     source_digest: Option<&[u8]>,
+    as_of: Option<DateTime<Utc>>,
 ) -> Result<Vec<StoreSummary>> {
     if texts.len() != embeddings.len() {
         return Err(crate::error::StrataError::Model(format!(
@@ -107,8 +110,8 @@ pub async fn replace(
         let ord = i32::try_from(ord).unwrap_or(i32::MAX);
         sqlx::query(
             "INSERT INTO store_summaries \
-             (id, store_id, kind, ord, text, embedding, embed_model, source_digest) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (id, store_id, kind, ord, text, embedding, embed_model, source_digest, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, now()))",
         )
         .bind(id)
         .bind(store_id)
@@ -118,6 +121,7 @@ pub async fn replace(
         .bind(Vector::from(embedding.clone()))
         .bind(embed_model)
         .bind(source_digest)
+        .bind(as_of)
         .execute(&mut *conn)
         .await?;
         out.push(StoreSummary {
@@ -130,6 +134,76 @@ pub async fn replace(
         });
     }
     Ok(out)
+}
+
+/// A store whose generated passages no longer describe it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct StaleStore {
+    pub id: Uuid,
+    pub tenant: Uuid,
+    /// The digest of the passages it has; `None` when it has none yet.
+    pub digest: Option<Vec<u8>>,
+}
+
+/// Up to `limit` stores that changed after their generated passages were read, or that have none
+/// while their parent does (a new leaf of a summarised branch). Passages read less than
+/// `min_age_s` ago wait, so a busy leaf is summarised once per interval and not once per write.
+/// Caller-supplied passages (no digest) are never stale. The order is random, so that stores that
+/// keep failing cannot starve the rest.
+pub(crate) async fn stale(
+    pool: &PgPool,
+    kind: &str,
+    min_age_s: f64,
+    limit: i64,
+) -> Result<Vec<StaleStore>> {
+    let rows = sqlx::query_as(
+        "SELECT s.id, s.tenant, g.digest FROM stores s \
+         LEFT JOIN LATERAL ( \
+           SELECT count(*) AS passages, max(ss.source_digest) AS digest, \
+                  min(ss.updated_at) AS read_at \
+           FROM store_summaries ss WHERE ss.store_id = s.id AND ss.kind = $1) g ON true \
+         WHERE (g.digest IS NOT NULL AND s.updated_at > g.read_at \
+                AND g.read_at < now() - make_interval(secs => $2)) \
+            OR (g.passages = 0 AND s.chunk_count > 0 AND EXISTS ( \
+                SELECT 1 FROM store_summaries p WHERE p.store_id = s.parent_id \
+                  AND p.kind = $1 AND p.source_digest IS NOT NULL)) \
+         ORDER BY random() LIMIT $3",
+    )
+    .bind(kind)
+    .bind(min_age_s)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Records that a store's generated passages, read again at `as_of`, are still right.
+pub(crate) async fn confirm(
+    pool: &PgPool,
+    store_id: Uuid,
+    kind: &str,
+    digest: &[u8],
+    as_of: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE store_summaries SET updated_at = $4 \
+         WHERE store_id = $1 AND kind = $2 AND source_digest = $3",
+    )
+    .bind(store_id)
+    .bind(kind)
+    .bind(digest)
+    .bind(as_of)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The moment a read that starts now is good for: a minute back, because a write that began
+/// before it may commit after it, stamped with its own start.
+pub(crate) async fn read_mark(pool: &PgPool) -> Result<DateTime<Utc>> {
+    Ok(sqlx::query_scalar("SELECT now() - interval '1 minute'")
+        .fetch_one(pool)
+        .await?)
 }
 
 /// Deletes every summary passage of `kind` for a store the caller locked; returns the count.

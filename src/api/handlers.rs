@@ -125,6 +125,8 @@ pub struct IngestParams {
     pub source_id: Option<String>,
     #[serde(default)]
     pub source_run: Option<String>,
+    #[serde(default)]
+    pub item_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -139,6 +141,10 @@ struct IngestJson {
     source_id: Option<String>,
     #[serde(default)]
     source_run: Option<String>,
+    /// The item's stable name at the source (its URL or primary key); ingesting a known key
+    /// replaces that document in place.
+    #[serde(default)]
+    item_key: Option<String>,
     /// Any JSON; `SourceTag::validate` requires an object (422 otherwise).
     #[serde(default)]
     metadata: Option<serde_json::Value>,
@@ -526,6 +532,7 @@ pub(crate) fn parse_ingest_body(
             let tag = SourceTag {
                 source_id: j.source_id.or(params.source_id),
                 source_run: j.source_run.or(params.source_run),
+                item_key: j.item_key.or(params.item_key),
                 metadata: j.metadata,
             };
             let knowledge = KnowledgeTag {
@@ -547,6 +554,7 @@ pub(crate) fn parse_ingest_body(
             let tag = SourceTag {
                 source_id: params.source_id,
                 source_run: params.source_run,
+                item_key: params.item_key,
                 metadata: None,
             };
             (
@@ -585,7 +593,8 @@ pub(crate) fn parse_ingest_body(
         ("source" = Option<String>, Query, description = "document source (default `api`)"),
         ("title" = Option<String>, Query, description = "document title"),
         ("source_id" = Option<String>, Query, description = "stable id: a repeat updates the existing document"),
-        ("source_run" = Option<String>, Query, description = "sync run the document belongs to")
+        ("source_run" = Option<String>, Query, description = "sync run the document belongs to"),
+        ("item_key" = Option<String>, Query, description = "the item's stable name at the source (needs source_id); a known key is replaced in place")
     ),
     request_body(
         content(
@@ -644,7 +653,7 @@ pub async fn ingest_document(
         .await?;
     let status = match outcome {
         IngestOutcome::Created(_) => StatusCode::CREATED,
-        IngestOutcome::Existing(_) => StatusCode::OK,
+        IngestOutcome::Existing(_) | IngestOutcome::Replaced(_) => StatusCode::OK,
     };
     Ok((status, Json(outcome)))
 }
@@ -695,6 +704,7 @@ pub async fn ingest_documents_batch(
             tag: SourceTag {
                 source_id: j.source_id,
                 source_run: j.source_run,
+                item_key: j.item_key,
                 metadata: j.metadata,
             },
             knowledge: KnowledgeTag {
@@ -724,7 +734,8 @@ pub async fn ingest_documents_batch(
         ("source" = Option<String>, Query, description = "document source (default `api`)"),
         ("title" = Option<String>, Query, description = "document title"),
         ("source_id" = Option<String>, Query, description = "stable id: a repeat updates the existing document"),
-        ("source_run" = Option<String>, Query, description = "sync run the document belongs to")
+        ("source_run" = Option<String>, Query, description = "sync run the document belongs to"),
+        ("item_key" = Option<String>, Query, description = "the item's stable name at the source (needs source_id); a known key is replaced in place")
     ),
     request_body(
         content(
@@ -823,6 +834,8 @@ pub struct PruneParams {
     #[serde(default)]
     pub all: bool,
     #[serde(default)]
+    pub item_key: Option<String>,
+    #[serde(default)]
     pub store_id: Option<Uuid>,
     #[serde(default)]
     pub allow_empty: bool,
@@ -843,6 +856,7 @@ pub struct PruneParams {
         ("source_id" = String, Path, description = "source id, URL-encoded"),
         ("except_run" = Option<String>, Query, description = "keep this run's documents (one of except_run/all is required)"),
         ("all" = Option<bool>, Query, description = "remove every document of the source"),
+        ("item_key" = Option<String>, Query, description = "remove this one item of the source"),
         ("store_id" = Option<Uuid>, Query, description = "scope to one leaf store"),
         ("allow_empty" = Option<bool>, Query, description = "accept a leaf where no document carried except_run")
     ),
@@ -878,6 +892,7 @@ pub async fn prune_source(
                     source_id,
                     except_run: p.except_run,
                     all: p.all,
+                    item_key: p.item_key,
                     store_id: p.store_id,
                     allow_empty: p.allow_empty,
                 },
@@ -926,7 +941,8 @@ pub async fn delete_document(
         ("source" = Option<String>, Query, description = "document source (default: unchanged)"),
         ("title" = Option<String>, Query, description = "document title"),
         ("source_id" = Option<String>, Query, description = "stable id"),
-        ("source_run" = Option<String>, Query, description = "sync run the document belongs to")
+        ("source_run" = Option<String>, Query, description = "sync run the document belongs to"),
+        ("item_key" = Option<String>, Query, description = "the item's stable name at the source (needs source_id); a known key is replaced in place")
     ),
     request_body(
         content(

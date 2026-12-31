@@ -426,6 +426,7 @@ when full), reject a source whose leaf embed model differs from the tenant's res
 | `STRATA_SHORT_ANSWER_EXTRACT` | After `/api/ask` generates an answer, one bounded chat call re-extracts the trailing `Short answer:` span from the numbered sources and the prose answer using the source's full-noun-phrase conventions (default `false`; the prose body is always kept; a `NOT_FOUND`, empty, failed or timed-out reply keeps the original answer). Only the non-streaming `/api/ask` runs the pass. |
 | `STRATA_CANDIDATE_POOL` | Fused candidate-pool budget (default 50, 1–`MAX_CANDIDATES` = 1000). With `max_chunks_per_document: 1` a wide pool retrieves at document level: hundreds of distinct candidate documents are fused by RRF, and the best `rerank_candidates` are cross-encoder-scored. A request's `candidate_pool` clamps down to this value. |
 | `STRATA_MIN_RERANK_SCORE` | Drop results whose cross-encoder rerank score is below this value (default `0` = no cutoff, within [0, 1]). Applied before the `top_k` cut, so `top_k` stays a ceiling and a query may return fewer results. A request's `min_rerank_score` overrides it; the cutoff applies to the raw rerank score before platform precedence penalties. |
+| `STRATA_LEXICAL_INDEX_DIR` | Writable directory for the per-tenant whole-document BM25 indexes (unset = off). Derived from Postgres through `document_changes` (migration 0038) by `strata serve` every 5 s; ephemeral storage is fine, a missing index is rebuilt and queries keep the base ranking until it is ready. Its list is fused into the final ranking by reciprocal rank, for queries that read only the tenant's own leaves. |
 | `STRATA_LEXICAL_STEM` | Fuse an English-stemmed lexical list as a third RRF list (default `false`), so `cranes` matches `crane`. English-only; non-English text still matches through the `simple` `tsv`. Measured on the live corpus (1,949 chunks): five sample queries go 773 → 1,057 chunk-hits (+284, +37%); irregular plurals Snowball does not conflate (wolf/wolves) are not matched. Requires migrations 0027 (stored `chunks.tsv_english` column, a one-time heap rewrite) and 0028 (its GIN index). Enabling it later costs no rewrite. See [Search index](#search-index). |
 | `STRATA_QUERY_EMBED_CACHE` | Query vectors kept in the LRU (default 1024, ~4 KiB each; 0 = off). See [Query-embedding cache](#query-embedding-cache). |
 | `STRATA_ASK_STRATEGY` | The ask strategy a request that names none uses: `single` (default), `scaffold` or `multi_hop` (a planning completion, then the answer; see [Pages and citations](#pages-and-citations)). An unknown value is a startup error. |
@@ -539,14 +540,22 @@ platform score penalty. The only cross-tenant read is a published pack (below).
 
 A routed query (`root_id`, `root_ids`, or the tenant's only root) may set `route_mode:
 "hierarchical"` (default remains `"hybrid"`). The server embeds the question in each target's
-model, searches the store-summary passages of every authorized node under the root
-(`db::summaries::search`, exact and owner-scoped), selects up to `max_leaves` leaves (default 10,
-capped at `MAX_QUERY_STORES`) from leaf-summary scores, expands top router-summary hits to their
-descendant leaves when the leaf budget is not full, and falls back to the existing vector/laya
-route for a root whose tree has no summaries. Selected leaves then run the normal leaf-scoped
-chunk search (exact buckets for bounded leaves, see [Search index](#search-index)), fusion and
-rerank. The response's `routing` carries `summary_hits` (matched node summaries, up to 16) and
-`bridge` (ancestor summaries on the selected leaves' paths, up to 16); both are omitted when empty.
+model and ranks the leaves under the root by every signal that can name one: the store-summary
+passages nearest to the question and each expansion query (a router's passage names the leaves below
+it), the leaves of the documents whose title or profile vector is nearest, and the leaves of the
+documents the whole-document BM25 index finds (`STRATA_LEXICAL_INDEX_DIR`). The best leaf of each
+signal gets a place, up to half the budget; reciprocal rank fills the rest, up to `max_leaves`
+(default 32, capped at `MAX_QUERY_STORES`). A root with no more leaves than that is read whole. A
+root without summaries uses the vector/laya route in their place. Selected leaves then run the
+normal leaf-scoped chunk search (exact buckets for bounded leaves, see
+[Search index](#search-index)), fusion and rerank. The response's `routing` carries `summary_hits`
+(matched node summaries, up to 16) and `bridge` (ancestor summaries on the selected leaves' paths,
+up to 16); both are omitted when empty.
+
+Generated summaries (`POST /api/stores/{id}/summaries/generate` and the hierarchy builder) follow
+their content: `strata serve` rewrites them for stores that changed, at most once per 10 minutes and
+store, and writes them for new leaves of a summarised branch. Summaries a caller `PUT` are left alone.
+
 `max_leaves` is ignored by non-hierarchical modes.
 
 `route_mode: "flat"` searches **every leaf under the root** with no routing at all (rank globally,
@@ -658,6 +667,7 @@ Each document can carry its caller-side provenance. Send these fields in the JSO
 |---|---|
 | `source_id` | the source the document came from (for example a care-bus source). Trimmed, 1–200 chars |
 | `source_run` | the sync run that delivered it. Same limits; only allowed together with `source_id` (422 otherwise) |
+| `item_key` | the item's stable name at the source (a page URL, a record's primary key), 1–2000 chars; needs `source_id`. See "Item keys". Not accepted by the batch route |
 | `metadata` | the source's mapped fields. Must be a JSON object (422 otherwise), at most 64 KiB as JSON (413). Absent means `{}` |
 | `topic_keys` | JSON only. Topic keys the document covers (platform documents), at most 32 keys of 128 chars; stored sorted, deduplicated |
 | `supersedes` | JSON only. Topic keys the document overrides (tenant documents shadowing platform ones); same limits |
@@ -678,7 +688,15 @@ is re-embedded. The existing document takes the request's `source` label. It als
 field the request leaves out keeps its stored value, so a re-delivery never erases a run. The
 answer is `200 {"status":"existing",...}`.
 
-**Cross-source dedupe:** a store keeps one copy of any given content. If the text is already
+**Item keys:** with an `item_key`, a document is that item of the source, whatever its text says. A
+known key with new text replaces the document in place (`200 {"status":"replaced",...}`, same id);
+only chunks whose text changed are embedded. With unchanged text the answer is `existing`. Two items
+with the same text are two documents. The first keyed delivery of a text the source already stored
+without a key names that document. When the origin deletes one item,
+`DELETE /api/sources/{source_id}/documents?item_key=<key>` removes only that one, so a change feed
+needs no full re-sync.
+
+**Cross-source dedupe (documents without an item key):** a store keeps one copy of any given content. If the text is already
 stored there under a **different** source (or under no source), the answer is that existing
 document, unchanged, with **its own** `source_id`, `source_run` and `metadata`. It is not re-tagged
 to the new source. Callers should compare the `source_id` they get back with the one they sent. A

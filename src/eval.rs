@@ -514,7 +514,7 @@ pub async fn load_tree(engine: &Engine, tenant: Tenant, tree_path: &Path) -> Res
                         d.chunk_count, d.token_count
                     );
                 }
-                Ok(IngestOutcome::Existing(_)) => {
+                Ok(IngestOutcome::Existing(_) | IngestOutcome::Replaced(_)) => {
                     summary.existing += 1;
                     println!("  existing {file}");
                 }

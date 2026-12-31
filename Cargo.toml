@@ -62,6 +62,7 @@ utoipa-axum = "=0.2.0"
 # Knowledge-graph analytics: community detection over a petgraph undirected co-occurrence graph.
 petgraph = "0.8.3"
 leiden-rs = { version = "0.8.1", default-features = false, features = ["rayon"] }
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "stemmer", "lz4-compression"] }
 
 [dev-dependencies]
 testcontainers-modules = { version = "0.16.0", features = ["postgres", "redis"] }
