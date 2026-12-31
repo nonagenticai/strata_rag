@@ -509,6 +509,10 @@ pub async fn generate_store_summaries(
 /// `POST /api/stores/{id}/split`: divides a leaf in two by subject, now instead of when a write
 /// finds it full. Documents keep their ids. A leaf a caller created becomes the router above the
 /// two, so its id still names everything it held.
+///
+/// This works whatever `STRATA_SPLIT_FULL_LEAVES` says. Do not split a leaf that a client delivers to
+/// while that client accepts only stores of kind `leaf`, as older versions of strata_ingest do: its
+/// next sync fails, and a split leaf never becomes a leaf again.
 #[utoipa::path(
     post,
     path = "/api/stores/{id}/split",
@@ -933,7 +937,7 @@ pub struct PruneParams {
         ("source_id" = String, Path, description = "source id, URL-encoded"),
         ("except_run" = Option<String>, Query, description = "keep this run's documents (one of except_run/all is required)"),
         ("all" = Option<bool>, Query, description = "remove every document of the source"),
-        ("item_key" = Option<String>, Query, description = "remove this one item of the source"),
+        ("item_key" = Option<String>, Query, description = "remove this one item of the source; with store_id, wherever a delivery of it to that store would look, and its copy in a replaced tree that store_id names"),
         ("store_id" = Option<Uuid>, Query, description = "scope to this store and everything below it"),
         ("allow_empty" = Option<bool>, Query, description = "accept a leaf where no document carried except_run")
     ),

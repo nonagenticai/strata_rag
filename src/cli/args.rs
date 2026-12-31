@@ -249,7 +249,9 @@ pub enum StoreCommand {
         #[command(flatten)]
         tenant: TenantArg,
     },
-    /// Divide a leaf in two by subject (a full leaf is split by the write that needs room).
+    /// Divide a leaf in two by subject. A leaf you created becomes a router for good, whatever
+    /// STRATA_SPLIT_FULL_LEAVES says: a client that delivers to it and accepts only leaves, as older
+    /// versions of strata_ingest do, can no longer sync.
     Split {
         #[command(flatten)]
         tenant: TenantArg,

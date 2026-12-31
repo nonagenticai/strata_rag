@@ -665,11 +665,13 @@ async fn prune_leaves(
 ) -> Result<Option<Vec<Uuid>>> {
     if prune.named && prune.item_key.is_some() {
         // Where a delivery of the item would look for it, or a sync could not remove what it
-        // delivered. One item cannot widen into a mass delete.
+        // delivered. One item cannot widen into a mass delete. For a replaced tree that is the new
+        // one; the named tree's own copy goes too, because it stays searchable under its ids and
+        // takes over again when the new tree is deleted.
         let target = stores::delivery_target(&mut *conn, tenant, root).await?;
         let scope = stores::delivery_scope(&mut *conn, &target).await?;
         let (source, key) = (prune.source_id, prune.item_key);
-        let leaves = scope.leaves;
+        let mut leaves = scope.leaves;
         let found =
             documents::source_prune_leaves(&mut *conn, tenant, source, Some(&leaves), None, key)
                 .await?;
@@ -686,6 +688,10 @@ async fn prune_leaves(
             .first()
         {
             return Err(item_apart(*leaf));
+        }
+        if let Some((address, true)) = stores::addresses_of(&mut *conn, &[root]).await?.first() {
+            let archived = stores::get_store(&mut *conn, tenant, *address).await?;
+            leaves.extend(stores::leaves_below(&mut *conn, &archived).await?);
         }
         return Ok(Some(leaves));
     }
@@ -1738,7 +1744,7 @@ impl Engine {
     /// store a delivery can name is pruned in its own transaction: a leaf a caller made, or the
     /// whole tree strata made below one. With it, exactly that store and everything below it is one
     /// scope; unlike a delivery, it is not led to another store. Only `item_key` is: it reaches as far
-    /// as a delivery of that item to the same id.
+    /// as a delivery of that item to the same id, and in a replaced tree also to the copy there.
     /// The empty-sync guard is per scope and decided under the lock: a scope where the source has
     /// documents but none of run `except_run` is left untouched and listed in `refused_stores`
     /// (the sync that should have delivered them likely failed there). A tree that a rebuild

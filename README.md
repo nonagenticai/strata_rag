@@ -769,6 +769,11 @@ embedding provider of its own takes deliveries only under its own id.
 `strata store merge`) split a leaf, or join small leaves that strata made, on request. The
 descriptions of the stores strata made are renewed in the background from their documents' titles.
 
+**Before you split on request:** the route and the command work whatever `STRATA_SPLIT_FULL_LEAVES`
+says. A leaf you created becomes a router and never a leaf again, so a client that delivers to it and
+accepts only stores of kind `leaf`, as older versions of strata_ingest do, can no longer sync. Update
+such clients first.
+
 A leaf a caller made becomes a router when it is split: `DELETE /api/stores/{id}` then needs
 `recursive=true` (else `409 has_children`), and in `leaf_ids` its id stands for its present leaves.
 Such a split is one transaction, in which the tenant's other writes wait: measured 9 s for a full
@@ -804,8 +809,10 @@ guard off. `store_id=<uuid>` limits the prune to that store and everything below
 name the store you deliver to. Unlike a delivery, a prune never goes to another store than the one
 named: for a store of a tree that a rebuild replaced the answer is a 409 `conflict` that names the
 new tree. `item_key=<key>` instead removes one item, and with `store_id` it looks wherever a delivery
-of that item to the same store would, also in the new tree. Without `store_id` it removes the item
-from every store of the tenant, replaced trees included. To delete every document of a source, send `all=true` instead of `except_run`.
+of that item to the same store would. For a store of a replaced tree that is the new tree, and the
+copy in the replaced tree is removed too. Without `store_id` it removes the item from every store of
+the tenant, all replaced trees included. To delete every document of a source, send `all=true`
+instead of `except_run`.
 Exactly one of the two is required, otherwise the answer is 422. An unknown source answers
 `{"deleted":0,...}`.
 

@@ -1263,20 +1263,35 @@ async fn an_item_is_removed_where_a_delivery_put_it() {
     let kept = keys_in(&engine, &parts).await;
     assert_eq!(kept.len(), 8);
 
-    // after a rebuild the old id removes the live copy; the archive keeps its own
+    // after a rebuild the old id removes the live copy, and the one it named
     let engine = Arc::new(engine);
     let live = rebuild(&engine, t.root).await;
     let report = engine
         .prune_source(tn(), prune(None, Some("k0"), Some(t.sea)))
         .await
         .unwrap();
-    assert_eq!((report.deleted, report.kept), (1, 7));
-    assert_eq!(keys_in(&engine, &parts).await, kept);
+    assert_eq!((report.deleted, report.kept), (2, 14));
+    assert!(!keys_in(&engine, &parts).await.contains(&"k0".to_string()));
+    // a part's id reaches its neighbours, in the archive as it did before the rebuild
+    for (i, part) in parts.iter().enumerate() {
+        for key in [format!("k{}", 2 * i + 1), format!("k{}", 2 * i + 2)] {
+            let report = engine
+                .prune_source(tn(), prune(None, Some(&key), Some(*part)))
+                .await
+                .unwrap();
+            assert_eq!(report.deleted, 2, "{key}");
+        }
+    }
+
+    // the live id names no archived tree; with the live tree gone, what was removed stays gone
     let report = engine
-        .prune_source(tn(), prune(None, Some("k0"), Some(live)))
+        .prune_source(tn(), prune(None, Some("k5"), Some(live)))
         .await
         .unwrap();
-    assert_eq!(report.deleted, 0);
+    assert_eq!(report.deleted, 1);
+    assert_sound(&engine).await;
+    engine.delete_store(tn(), live, true).await.unwrap();
+    assert_eq!(listed(&engine, t.sea, "").await, ["k5", "k6", "k7"]);
     assert_sound(&engine).await;
 }
 

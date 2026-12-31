@@ -33,7 +33,14 @@ All notable changes to this project are documented here. The format follows
 - `/api/ask` and `/api/ask/stream` take an opt-in `strategy: "scaffold"` (default `STRATA_ASK_STRATEGY`, `single`): a planning completion lists and grounds the reasoning steps from the sources, then the answer completion receives them as non-citable notes. A planning failure falls back to the single-pass answer and is reported in `scaffold.fallback`; the response gains `scaffold` and `timings_ms.plan`.
 
 ### Changed
-- A `409 conflict` carries `error.retryable`; a store carries `managed` and `superseded_by`. `GET /api/stores/{id}/documents` lists everything below the store, and with `source_id` what a delivery to it would find. Removing one item by `item_key` follows a delivery in the same way; other prunes never leave the store they name.
+- Trees made by `POST /api/stores/{id}/hierarchy`, existing ones included, behave differently also with `STRATA_SPLIT_FULL_LEAVES` off:
+  - A delivery to the id of a leaf the builder made goes to the leaf of that tree nearest to the document, not always to the leaf named.
+  - A `DELETE /api/sources/{id}/documents?except_run=` without `store_id` treats the leaves the builder made below one store as one scope: the empty-sync guard counts once for the tree instead of once per leaf.
+  - Ids of a tree that a rebuild replaced lead deliveries to the new tree. `all` and `except_run` prunes that name such an id answer `409 conflict` with the new root; an `item_key` prune removes the item from both trees.
+  - The descriptions of the stores the builder made are renewed in the background when their content changes. Stores a caller created keep theirs.
+- `GET /api/stores/{id}/documents` of a router lists everything below it; it used to answer an empty page.
+- `POST /api/stores/{id}/split` and `strata store split` work whatever `STRATA_SPLIT_FULL_LEAVES` says and turn a leaf a caller created into a router for good. Clients that deliver to it must accept routers first; older versions of strata_ingest do not.
+- A `409 conflict` carries `error.retryable`; a store carries `managed` and `superseded_by`. With `source_id`, `GET /api/stores/{id}/documents` lists what a delivery to the store would find. Removing one item by `item_key` follows a delivery in the same way; other prunes never leave the store they name.
 - A search that documents moved under is repeated once, or says in `degraded` that some may be missing. `leaf_ids` accepts a leaf that was split since.
 - Replacing a document's text keeps the rows of its unchanged chunks: their ids and vectors stay, only their position and page numbers move.
 - `strata reembed` and `reembed-copy` write every document's profile vector (no `backfill-profiles` afterwards), and a document renamed or changed while they run ends with the vectors of what it is now (migration 0060). A document write, or a store's new name or description, that was embedded before a model switch and commits after it is refused with `embed_model_mismatch`, and `backfill-titles` and `backfill-profiles` stop with it. A re-embed that writers overtook 8 times keeps its vectors for the next run.
