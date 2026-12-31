@@ -12,7 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
-use strata_rag::ingest::{IngestOutcome, KnowledgeTag, SourceTag};
+use strata_rag::ingest::{KnowledgeTag, SourceTag};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -73,13 +73,12 @@ async fn leaf(engine: &Engine) -> Uuid {
 }
 
 async fn ingest(engine: &Engine, store: Uuid, source: &str, text: &str) -> Uuid {
-    match engine
+    engine
         .ingest(tn(), store, source.to_string(), None, text)
         .await
         .expect("ingest")
-    {
-        outcome => outcome.document().id,
-    }
+        .document()
+        .id
 }
 
 #[tokio::test]

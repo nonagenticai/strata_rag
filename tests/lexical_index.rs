@@ -10,7 +10,7 @@ use std::sync::Arc;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::inference::InferenceHandle;
-use strata_rag::ingest::{IngestOutcome, KnowledgeTag, SourceTag};
+use strata_rag::ingest::{KnowledgeTag, SourceTag};
 use strata_rag::lexical_index::LexicalIndexes;
 use strata_rag::query::QueryRequest;
 use strata_rag::tenant::Tenant;
@@ -56,13 +56,12 @@ async fn leaf(engine: &Engine, tenant: Tenant) -> (Uuid, Uuid) {
 }
 
 async fn ingest(engine: &Engine, tenant: Tenant, store: Uuid, source: &str, text: &str) -> Uuid {
-    match engine
+    engine
         .ingest(tenant, store, source.to_string(), None, text)
         .await
         .expect("ingest")
-    {
-        outcome => outcome.document().id,
-    }
+        .document()
+        .id
 }
 
 async fn found(ix: &LexicalIndexes, tenant: Tenant, store: Uuid, text: &str) -> Vec<Uuid> {

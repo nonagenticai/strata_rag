@@ -12,7 +12,7 @@ use strata_rag::config::Config;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::inference::{FakeEmbedder, InferenceHandle, Reranker};
-use strata_rag::ingest::{IngestOutcome, IngestRequest, SourceTag};
+use strata_rag::ingest::{IngestRequest, SourceTag};
 use strata_rag::precedence::Layer;
 use strata_rag::query::QueryRequest;
 use strata_rag::text::WhitespaceCounter;

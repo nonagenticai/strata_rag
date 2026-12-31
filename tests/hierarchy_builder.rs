@@ -19,7 +19,6 @@ use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::{Engine, StoreView};
 use strata_rag::hierarchy::{HierarchyBuildRequest, HierarchyJob};
 use strata_rag::inference::{Embedder, FakeEmbedder, FakeReranker, InferenceHandle};
-use strata_rag::ingest::IngestOutcome;
 use strata_rag::text::WhitespaceCounter;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -40,7 +39,7 @@ fn make_engine(
 }
 
 async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, title: &str, text: &str) -> Uuid {
-    match engine
+    engine
         .ingest(
             tn(),
             leaf,
@@ -50,9 +49,8 @@ async fn ingest_doc(engine: &Engine, leaf: Uuid, name: &str, title: &str, text: 
         )
         .await
         .expect("ingest")
-    {
-        outcome => outcome.document().id,
-    }
+        .document()
+        .id
 }
 
 struct Source {
