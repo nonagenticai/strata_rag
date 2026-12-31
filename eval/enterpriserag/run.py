@@ -16,6 +16,11 @@ each question through ``POST /api/ask`` (or ``POST /api/query`` with ``--retriev
 * ``score.json``    — ERB scorer summary (unless ``--no-score``; requires ``--erb-repo``)
 * ``--snapshot-out PATH`` — answer-prompt ``SnapshotRow`` JSONL (same shape as
   ``replay_retrieval.py --snapshot-out``) from each successful ask response's top-k results
+* ``traces/<question_id>.json.gz`` — what every retrieval stage saw and kept (``trace_store.py``),
+  for ``funnel_report.py``
+
+``--ids FILE`` asks only the questions of a committed set (``data/sets/``); ``--dry-run`` rehearses
+the same command against a small fake server first (``dry_run.py``).
 
 The store is DELETED at the end — also on error and Ctrl-C — unless ``--keep-store``: a leftover
 leaf under the root changes routing for every other strata query.
@@ -38,6 +43,7 @@ from typing import Any
 
 import httpx
 
+import paired
 import score
 from constants import QUESTIONS_FILE
 from corpus import (
@@ -47,7 +53,13 @@ from corpus import (
 )
 from questions import Question, load_questions
 from replay_retrieval import snapshot_from_results
-from snapshot import PgCorpus, SnapshotRow, write_snapshot
+from snapshot import (
+    PgCorpus,
+    SnapshotRow,
+    append_snapshot,
+    load_snapshot,
+    write_snapshot,
+)
 from strata_client import (
     ASK_STRATEGIES,
     ROUTE_MODES,
@@ -57,6 +69,7 @@ from strata_client import (
     delete_store_sync,
     map_results_to_dsids,
 )
+from trace_store import build_row, documents_of, save_trace, trace_path
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 STORE_DESCRIPTION = "EnterpriseRAG-Bench documents for benchmarking"
@@ -214,6 +227,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="seconds to wait before each retry (comma-separated; default 5,20,60)",
     )
     ap.add_argument("--limit", type=int, default=0, help="ask only the first N questions")
+    ap.add_argument(
+        "--ids",
+        type=Path,
+        action="append",
+        default=None,
+        metavar="FILE",
+        help="ask only the questions of this id list, e.g. data/sets/quick_development.json "
+        "(repeatable); the store stays the one of --data",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="rehearse this command against a small fake server on this machine: a clean run, an "
+        "interruption, a server restart and missing fields. Contacts nothing else",
+    )
     ap.add_argument(
         "--ingest",
         choices=("corpus", "gold"),
@@ -406,6 +434,23 @@ def _response_stage_errors(resp: dict[str, Any]) -> list[str]:
     if isinstance(scaffold, dict) and scaffold.get("fallback"):
         out.append(f"scaffold_fallback: {str(scaffold['fallback'])[:200]}")
     return out
+
+
+def _drop_torn_tail(path: Path) -> None:
+    """Cut a last line that a killed run left half written.
+
+    Reading it would fail the resume, and appending after it would spoil the next row too.
+    """
+    if not path.is_file():
+        return
+    with path.open("rb+") as fh:
+        end = fh.seek(0, os.SEEK_END)
+        tail = b""
+        while end > 0 and b"\n" not in tail:
+            step = min(end, 1 << 16)
+            end = fh.seek(end - step)
+            tail = fh.read(step) + tail
+        fh.truncate(end + tail.rfind(b"\n") + 1)
 
 
 def _load_checkpoint(path: Path) -> list[dict[str, str]]:
@@ -754,6 +799,7 @@ async def answer_one(
     args: argparse.Namespace,
     store_id: str,
     index: DocIndex,
+    gold_documents: dict[str, set[str]],
     snapshot_corpus: PgCorpus | None = None,
     snapshots: dict[str, SnapshotRow] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -791,6 +837,7 @@ async def answer_one(
                 "research": args.research,
                 "graph": args.graph,
                 "max_leaves": args.max_leaves,
+                "trace": True,
             }
             if args.retrieval_only:
                 resp = await client.query(
@@ -843,6 +890,17 @@ async def answer_one(
         snap = snapshot_from_results(question, results, doc_ids, snapshot_corpus, doc_dsids)
         if snap is not None:
             snapshots[question.question_id] = snap
+            append_snapshot(args.snapshot_out, snap)
+    # Before the row is written: a row in results.jsonl then always has its trace.
+    traced = build_row(
+        question,
+        resp,
+        gold_documents=gold_documents,
+        final_dsids=doc_dsids,
+        latency_ms_e2e=row["latency_ms_e2e"],
+        generated=not args.retrieval_only,
+    )
+    save_trace(args.out, traced)
     gold_set = set(gold)
     retrieved_set = set(doc_ids)
     # Pre-citation-filter recall: whether the gold document was in the retrieved results at all,
@@ -952,6 +1010,8 @@ async def answer_one(
             "n_documents_retrieved_prefilter": n_docs_prefilter,
             "attempts": attempts,
             "stage_errors": stage_errors,
+            # Whether the server sent a stage trace; the document lists are saved either way.
+            "traced": traced["trace"] is not None,
             "leaves_used": len(routing.get("leaves") or []) if routing else None,
             "laya_consulted": routing.get("laya_consulted") if routing else None,
             "latency_ms_query": _f(timings.get("total")),
@@ -1039,6 +1099,18 @@ def _resume_rows(
     return {qid: (row, answers[qid]) for qid, row in results.items() if qid in answers}
 
 
+def select_questions(args: argparse.Namespace, questions: list[Question]) -> list[Question]:
+    """The questions ``--ids`` and ``--limit`` leave, in file order."""
+    selected = questions
+    if args.ids:
+        wanted = {qid for path in args.ids for qid in paired.load_ids(path)}
+        unknown = wanted - {q.question_id for q in questions}
+        if unknown:
+            raise RuntimeError(f"--ids: not in {args.data}: {', '.join(sorted(unknown))}")
+        selected = [q for q in questions if q.question_id in wanted]
+    return selected[: args.limit] if args.limit > 0 else selected
+
+
 async def run_async(
     args: argparse.Namespace,
     state: RunState,
@@ -1047,7 +1119,7 @@ async def run_async(
     gold_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     questions = load_questions(args.data)
-    selected = questions[: args.limit] if args.limit > 0 else questions
+    selected = select_questions(args, questions)
     args.out.mkdir(parents=True, exist_ok=True)
     if not args.no_score:
         score.validate_erb_repo(args.erb_repo)
@@ -1086,6 +1158,7 @@ async def run_async(
         "retry_backoff": args.retry_backoff,
         "batch_size": args.batch_size,
         "limit": args.limit,
+        "ids": [str(path) for path in args.ids or []],
         "n_questions_total": len(questions),
         "n_questions_selected": len(selected),
         "erb_repo": str(args.erb_repo) if args.erb_repo and not args.no_score else None,
@@ -1163,6 +1236,7 @@ async def run_async(
             resume_map: dict[str, str] = {}
             active_checkpoint_resume = bool(args.resume and existing and checkpoint_path.is_file())
             if active_checkpoint_resume:
+                _drop_torn_tail(checkpoint_path)
                 for rec in _load_checkpoint(checkpoint_path):
                     if rec["dsid"] in resume_map:
                         continue
@@ -1235,8 +1309,22 @@ async def run_async(
             res_path = args.out / "results.jsonl"
             ans_path = args.out / "answers.jsonl"
             selected_ids = {q.question_id for q in selected}
-            resume_ok = _resume_rows(res_path, ans_path, selected_ids) if args.resume else {}
+            resume_ok: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+            if args.resume:
+                _drop_torn_tail(res_path)
+                _drop_torn_tail(ans_path)
+                resume_ok = _resume_rows(res_path, ans_path, selected_ids)
             remaining = [q for q in selected if q.question_id not in resume_ok]
+            for q in remaining:
+                # An earlier run in this directory must not speak for a question that now fails.
+                trace_path(args.out, q.question_id).unlink(missing_ok=True)
+            if args.snapshot_out is not None:
+                if args.resume and args.snapshot_out.is_file():
+                    _drop_torn_tail(args.snapshot_out)
+                    earlier = load_snapshot(args.snapshot_out)
+                    snapshots.update({q: s for q, s in earlier.items() if q in resume_ok})
+                write_snapshot(args.snapshot_out, snapshots.values())
+            gold_documents = documents_of(state.index.sources, selected_gold_ids)
             sem = asyncio.Semaphore(args.concurrency)
             n_errors = 0
             strategies_seen: set[str] = set()
@@ -1253,13 +1341,18 @@ async def run_async(
                         args=args,
                         store_id=state.store_id or "",
                         index=state.index,
+                        gold_documents=gold_documents,
                         snapshot_corpus=snapshot_corpus,
                         snapshots=snapshots,
                     )
 
+            # The resumed rows replace the old files in one step: a second interruption right here
+            # must not lose the answers of the first run.
+            res_part, ans_part = (p.with_suffix(".part") for p in (res_path, ans_path))
+            n_traced = 0
             with (
-                res_path.open("w", encoding="utf-8") as rf,
-                ans_path.open("w", encoding="utf-8") as af,
+                res_part.open("w", encoding="utf-8") as rf,
+                ans_part.open("w", encoding="utf-8") as af,
             ):
                 for q in selected:
                     pair = resume_ok.get(q.question_id)
@@ -1270,6 +1363,7 @@ async def run_async(
                     af.write(json.dumps(ans, ensure_ascii=False) + "\n")
                     if "error" in row:
                         n_errors += 1
+                    n_traced += bool(row.get("traced"))
                     if isinstance(row.get("strategy"), str):
                         strategies_seen.add(row["strategy"])
                     if isinstance(row.get("answer_mode"), str):
@@ -1284,6 +1378,9 @@ async def run_async(
                         checklist_seen.add(row["checklist"])
                 rf.flush()
                 af.flush()
+                # The answers first: a result row without its answer is asked again, never lost.
+                os.replace(ans_part, ans_path)
+                os.replace(res_part, res_path)
                 done_count = len(resume_ok)
                 tasks = [asyncio.create_task(one(q)) for q in remaining]
                 try:
@@ -1291,6 +1388,7 @@ async def run_async(
                         row, ans = await fut
                         done_count += 1
                         n_errors += "error" in row
+                        n_traced += bool(row.get("traced"))
                         if isinstance(row.get("strategy"), str):
                             strategies_seen.add(row["strategy"])
                         if isinstance(row.get("answer_mode"), str):
@@ -1319,6 +1417,12 @@ async def run_async(
             meta["n_rows"] = len(selected)
             meta["n_errors"] = n_errors
             meta["n_resumed_questions"] = len(resume_ok)
+            meta["n_traced"] = n_traced
+            if n_traced < len(selected) - n_errors:
+                log(
+                    f"WARNING: only {n_traced} of {len(selected) - n_errors} answers carried a "
+                    "stage trace; the server may predate it"
+                )
             if args.snapshot_out is not None:
                 n_snap = write_snapshot(
                     args.snapshot_out,
@@ -1373,10 +1477,19 @@ async def run_async(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.dry_run:
+        import dry_run  # it drives this module, so it cannot be imported at the top
+
+        return dry_run.rehearse(args)
+    return execute(args)
+
+
+def execute(args: argparse.Namespace, documents: Iterable[Document] | None = None) -> int:
+    """One run and its cleanup. ``documents`` stands in for ``--corpus`` in a rehearsal."""
     state = RunState()
     rc = 1
     try:
-        meta = asyncio.run(run_async(args, state))
+        meta = asyncio.run(run_async(args, state, documents=documents))
         log(f"done: {meta.get('n_rows')} rows, {meta.get('n_errors')} errors -> {args.out}")
         rc = 0
     except KeyboardInterrupt:

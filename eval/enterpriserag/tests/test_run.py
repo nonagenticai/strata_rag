@@ -15,6 +15,7 @@ import run
 from constants import QUESTIONS_FILE
 from questions import load_questions
 from snapshot import Chunk, Doc, load_snapshot
+from trace_store import load_traces, save_trace
 
 BASE = "http://strata.test"
 ROOT = "00000000-0000-7000-8000-000000000001"
@@ -1500,3 +1501,128 @@ def test_retry_arguments_are_validated() -> None:
     args = run.parse_args(["--corpus", "x.zip", "--no-score", "--out", "o"])
     assert args.retries == 3
     assert args.retry_backoff_s == (5.0, 20.0, 60.0)
+
+
+def test_every_question_saves_its_trace_and_document_lists(tmp_path: Path) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    gold = [d for r in rows for d in r["expected_doc_ids"]]
+    corpus = _make_corpus(tmp_path, gold)
+    out = tmp_path / "out"
+    ids: dict[str, str] = {}
+    bodies: list[dict[str, Any]] = []
+
+    def ask(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body["query"] == rows[1]["question"]:
+            return httpx.Response(200, json={"answer": "A.", "results": []})
+        document = ids[gold[0]]
+        return httpx.Response(
+            200,
+            json={
+                "answer": "A [2].",
+                "citations": ["c2"],
+                "results": [
+                    {"chunk_id": "c1", "document_id": document, "text": "never stored"},
+                    {"chunk_id": "c2", "document_id": "other"},
+                ],
+                "documents": [{"number": 1, "document_id": "other", "title": "never stored"}],
+                "trace": {"version": 1},
+            },
+        )
+
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        seen = _ingest_recorder(mock)
+        mock.post("/api/ask").mock(side_effect=ask)
+
+        class Ids(dict[str, str]):
+            def __missing__(self, dsid: str) -> str:
+                return f"doc-{[b['source_id'] for b in seen].index(dsid) + 1}"
+
+        ids = Ids()
+        assert run.main(_args(data, corpus, out, "--ingest", "gold", "--cited-docs-only")) == 0
+
+    assert all(body["trace"] is True for body in bodies)
+    traces = load_traces(out)
+    first, second = (traces[r["question_id"]] for r in rows)
+    assert first["gold_documents"] == {gold[0]: [ids[gold[0]]]}
+    # The whole final list, though only the second document was cited.
+    assert first["final_documents"] == [ids[gold[0]], "other"]
+    assert first["prompt_documents"] == ["other"]
+    assert first["cited_documents"] == ["other"]
+    assert first["trace"] == {"version": 1}
+    assert "never stored" not in json.dumps(first)
+    # A server that sends neither the trace nor the prompt documents is recorded as silent.
+    assert second["trace"] is None and second["prompt_documents"] is None
+    assert second["gold_documents"] == {gold[1]: [ids[gold[1]]]}
+    results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    assert [r["traced"] for r in results] == [True, False]
+    assert json.loads((out / "meta.json").read_text())["n_traced"] == 1
+
+
+def test_a_failed_question_does_not_keep_an_earlier_runs_trace(tmp_path: Path) -> None:
+    rows = _first_rows(1)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, rows[0]["expected_doc_ids"])
+    out = tmp_path / "out"
+    save_trace(out, {"question_id": rows[0]["question_id"]})
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        mock.post("/api/ask").respond(422, json={"error": {"code": "invalid_input"}})
+        assert run.main(_args(data, corpus, out, "--ingest", "gold")) == 0
+    assert load_traces(out) == {}
+
+
+def test_ids_select_questions_and_keep_the_store_of_the_data_file(tmp_path: Path) -> None:
+    rows = _first_rows(3)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, [d for r in rows for d in r["expected_doc_ids"]])
+    ids = tmp_path / "set.json"
+    ids.write_text(json.dumps([rows[2]["question_id"], rows[0]["question_id"]]))
+    args = _args(data, corpus, tmp_path / "out", "--ingest", "gold", "--ids", str(ids))
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        _mock_tree(mock)
+        _ingest_recorder(mock)
+        handler, bodies = _ask_responder(rows)
+        mock.post("/api/ask").mock(side_effect=handler)
+        assert run.main(args) == 0
+    assert [b["query"] for b in bodies] == [rows[0]["question"], rows[2]["question"]]
+    meta = json.loads((tmp_path / "out" / "meta.json").read_text())
+    assert meta["store_name"] == "enterpriserag-questions" and meta["ids"] == [str(ids)]
+
+    ids.write_text('["qst_9999"]')
+    with pytest.raises(RuntimeError, match="qst_9999"):
+        run.select_questions(run.parse_args(args), load_questions(data))
+
+
+def test_drop_torn_tail_keeps_every_complete_line(tmp_path: Path) -> None:
+    path = tmp_path / "rows.jsonl"
+    whole = "".join(json.dumps({"n": i, "pad": "x" * 50_000}) + "\n" for i in range(3))
+    for tail in ("", '{"n": 3', '{"n": 3, "pad": "' + "y" * 200_000):
+        path.write_text(whole + tail)
+        run._drop_torn_tail(path)
+        assert path.read_text() == whole
+    path.write_text('{"n": 0')
+    run._drop_torn_tail(path)
+    assert path.read_text() == ""
+    run._drop_torn_tail(tmp_path / "absent.jsonl")
+
+
+def test_resume_keeps_the_snapshot_rows_of_the_first_run(tmp_path: Path, monkeypatch: Any) -> None:
+    rows = _first_rows(2)
+    data = _subset_questions(tmp_path, rows)
+    corpus = _make_corpus(tmp_path, [d for r in rows for d in r["expected_doc_ids"]])
+    snap = tmp_path / "snapshot.jsonl"
+    monkeypatch.setattr(run.PgCorpus, "documents_by_source_id", lambda _self, _ids: {})
+    args = _args(data, corpus, tmp_path / "out", "--ingest", "gold", "--snapshot-out", str(snap))
+    for fail_on_call, extra in ((2, ["--retries", "0"]), (None, ["--resume"])):
+        with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+            _mock_tree(mock)
+            _ingest_recorder(mock)
+            handler, _ = _ask_responder(rows, fail_on_call=fail_on_call)
+            mock.post("/api/ask").mock(side_effect=handler)
+            assert run.main([*args, *extra]) == 0
+        assert len(load_snapshot(snap)) == (1 if fail_on_call else 2)

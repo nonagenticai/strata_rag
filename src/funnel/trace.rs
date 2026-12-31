@@ -344,57 +344,48 @@ mod tests {
         assert_eq!(tracer.finish(), None);
     }
 
+    /// The benchmark harness reads the same file, so neither side can change the layout alone.
     #[test]
-    fn every_list_names_a_document_by_its_one_place_in_the_table() {
+    fn a_trace_serialises_to_the_layout_the_harness_reads() {
         let mut tracer = Tracer::new(true);
         tracer.intent(Intent::Set);
         tracer.signal(Signal::Chunk, 0, [id(7), id(8)]);
         tracer.signal(Signal::Lexical, 1, [id(8), id(9)]);
         tracer.candidates([id(8), id(7), id(9)]);
-        tracer.passages([(id(8), id(80)), (id(7), id(70))]);
-        tracer.scored([(id(7), Some((id(70), 0.5)), 0.25), (id(8), None, 0.125)]);
-        tracer.judged([id(7), id(8)], [id(8)]);
+        tracer.passages([(id(8), id(0x80)), (id(7), id(0x70))]);
+        tracer.scored([(id(7), Some((id(0x70), 0.5)), 0.25), (id(8), None, 0.125)]);
+        tracer.judged([id(7), id(8)], [id(8), id(7)]);
         tracer.prompt([
             (id(8), Placement::Whole, 900),
             (id(7), Placement::LeftOut, 0),
         ]);
         tracer.degraded(&Degraded {
             stage: Stage::Judge,
-            reason: "x".repeat(REASON_CHARS + 1),
+            reason: "reply cut short".to_string(),
         });
-        let mut trace = tracer.finish().expect("requested");
-        trace.times.clear();
-        trace.total_us = 0;
+        let mut recording = tracer.0.expect("requested");
+        recording.lap(Stage::Candidates.into(), 2_000);
+        recording.lap(Step::Answer, 6_000);
 
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../eval/enterpriserag/tests/fixtures/query_trace.json"
+        ))
+        .expect("valid JSON");
         assert_eq!(
-            serde_json::to_value(&trace).expect("serialises"),
-            serde_json::json!({
-                "version": 1,
-                "intent": "set",
-                "documents": [id(7), id(8), id(9)],
-                "signals": [
-                    {"signal": "chunk", "variant": 0, "found": 2, "documents": [0, 1]},
-                    {"signal": "lexical", "variant": 1, "found": 2, "documents": [1, 2]},
-                ],
-                "candidates": [1, 0, 2],
-                "passages": [
-                    {"document": 1, "chunk": id(80)},
-                    {"document": 0, "chunk": id(70)},
-                ],
-                "scored": [
-                    {"document": 0, "chunk": id(70), "score": 0.5, "fused": 0.25},
-                    {"document": 1, "chunk": null, "score": null, "fused": 0.125},
-                ],
-                "judged": {"shown": [0, 1], "kept": [1]},
-                "prompt": [
-                    {"document": 1, "placement": "whole", "chars": 900},
-                    {"document": 0, "placement": "left_out", "chars": 0},
-                ],
-                "degraded": [{"stage": "judge", "reason": "x".repeat(REASON_CHARS)}],
-                "times": [],
-                "total_us": 0,
-            })
+            serde_json::to_value(&recording.trace).expect("serialises"),
+            expected
         );
+    }
+
+    #[test]
+    fn a_long_reason_is_cut() {
+        let mut tracer = Tracer::new(true);
+        tracer.degraded(&Degraded {
+            stage: Stage::Score,
+            reason: "é".repeat(REASON_CHARS + 1),
+        });
+        let trace = tracer.finish().expect("requested");
+        assert_eq!(trace.degraded[0].reason, "é".repeat(REASON_CHARS));
     }
 
     #[test]

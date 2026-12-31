@@ -167,6 +167,12 @@ def write_snapshot(path: Path, rows: Iterable[SnapshotRow]) -> int:
     return n
 
 
+def append_snapshot(path: Path, row: SnapshotRow) -> None:
+    """Add one row as soon as it exists, so an interrupted run keeps it."""
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row.to_json(), ensure_ascii=False) + "\n")
+
+
 # ---------------------------------------------------------------------------------------------
 # Prompt rendering (src/ask.rs: source_block / assemble_user / build_prompt_mode)
 # ---------------------------------------------------------------------------------------------
