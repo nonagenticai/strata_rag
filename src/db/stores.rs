@@ -53,6 +53,10 @@ pub struct StoreRow {
     pub chunk_count: i64,
     /// `"{model}@{dims}"` that made this store's vectors (see `Config::embed_model_id`).
     pub embed_model: String,
+    /// Strata made this store and may split it, merge it away or describe it anew (migration 0062).
+    pub managed: bool,
+    /// Set on a root that a rebuild replaced: the root of the new tree.
+    pub superseded_by: Option<Uuid>,
 }
 
 pub struct NewStore {
@@ -93,6 +97,8 @@ fn row_to_store(row: &PgRow) -> Result<StoreRow> {
         token_count: row.try_get("token_count")?,
         chunk_count: row.try_get("chunk_count")?,
         embed_model: row.try_get("embed_model")?,
+        managed: row.try_get("managed")?,
+        superseded_by: row.try_get("superseded_by")?,
     })
 }
 
@@ -100,7 +106,7 @@ fn row_to_store(row: &PgRow) -> Result<StoreRow> {
 macro_rules! store_cols {
     () => {
         "id, tenant, parent_id, kind, name, description, desc_vec, content_vec, profile_vec, \
-         token_count, chunk_count, embed_model"
+         token_count, chunk_count, embed_model, managed, superseded_by"
     };
 }
 
@@ -670,6 +676,27 @@ pub(crate) async fn own_leaves(conn: &mut PgConnection, id: Uuid) -> Result<Vec<
     .bind(id)
     .fetch_all(&mut *conn)
     .await?)
+}
+
+/// Every leaf at or below `store`.
+pub(crate) async fn leaves_below(conn: &mut PgConnection, store: &StoreRow) -> Result<Vec<Uuid>> {
+    let scope = delivery_scope(conn, store).await?;
+    Ok([scope.leaves, scope.apart].concat())
+}
+
+/// The root of the tree that a rebuild put in the place of the one `id` is in.
+pub(crate) async fn replaced_by(conn: &mut PgConnection, id: Uuid) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE up (parent_id, superseded_by) AS ( \
+             SELECT parent_id, superseded_by FROM stores WHERE id = $1 \
+             UNION ALL \
+             SELECT s.parent_id, s.superseded_by FROM stores s JOIN up ON s.id = up.parent_id) \
+         SELECT superseded_by FROM up WHERE parent_id IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
 }
 
 /// Whether a store is strata's own (`stores.managed`).

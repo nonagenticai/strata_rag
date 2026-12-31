@@ -18,6 +18,7 @@ use strata_rag::error::StrataError;
 use strata_rag::hierarchy::HierarchyBuildRequest;
 use strata_rag::ingest::{IngestOutcome, IngestRequest, KnowledgeTag, PruneRequest, SourceTag};
 use strata_rag::query::QueryRequest;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use common::{test_engine, tn};
@@ -750,11 +751,7 @@ async fn a_prune_of_a_replaced_store_is_refused_and_names_the_new_tree() {
     let live = rebuild(&engine, t.root).await;
     let before = snapshot(&engine.pool).await;
     for old in [t.root, t.sea] {
-        for request in [
-            all_of(old),
-            prune(Some("ra"), None, Some(old)),
-            prune(None, Some("sea0"), Some(old)),
-        ] {
+        for request in [all_of(old), prune(Some("ra"), None, Some(old))] {
             let err = engine.prune_source(tn(), request).await.unwrap_err();
             assert_eq!((err.code(), err.is_retryable()), ("conflict", false));
             assert!(err.to_string().contains(&live.to_string()), "{err}");
@@ -774,10 +771,119 @@ async fn a_prune_of_a_replaced_store_is_refused_and_names_the_new_tree() {
     assert!(format!("{:?}", refused.unwrap_err()).contains(&live.to_string()));
     assert_eq!(snapshot(&engine.pool).await, before);
 
+    // a store of the new tree names itself; the archive's stores name it
+    let views = engine.store_tree(tn()).await.unwrap();
+    let view = |id: Uuid| views.iter().find(|v| v.id == id).unwrap();
+    assert_eq!(view(t.sea).superseded_by, Some(live));
+    assert_eq!(
+        (view(live).superseded_by, view(live).managed),
+        (None, false)
+    );
+    assert!(views.iter().any(|v| v.managed && v.superseded_by.is_none()));
+    let one = engine.get_store(tn(), t.sea).await.unwrap();
+    assert_eq!((one.superseded_by, one.managed), (Some(live), false));
+
     cli::run_command(Arc::clone(&engine), command(live))
         .await
         .unwrap();
     assert_eq!(keys_in(&engine, &[t.sea, t.music]).await.len(), 6);
     assert_eq!(snapshot(&engine.pool).await.len(), 6, "only the archive");
     assert_sound(&engine).await;
+}
+
+/// A sync removes an item under the id it delivered it to, wherever that delivery put it.
+#[tokio::test]
+async fn an_item_is_removed_where_a_delivery_put_it() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    mixed_leaf(&engine, t.sea).await;
+    let parts = engine.split_leaf(tn(), t.sea).await.unwrap().leaves;
+    // delivered to a part, it lies in the part that is nearest
+    for (i, part) in parts.iter().enumerate() {
+        for (subject, key) in [("sea", format!("s{i}")), ("hall", format!("h{i}"))] {
+            deliver(
+                &engine,
+                *part,
+                "x",
+                &text(subject, 70 + i, 20),
+                keyed(&key, "r1"),
+            )
+            .await
+            .unwrap();
+            let report = engine
+                .prune_source(tn(), prune(None, Some(&key), Some(*part)))
+                .await
+                .unwrap();
+            assert_eq!(report.deleted, 1, "{key}");
+        }
+    }
+    let kept = keys_in(&engine, &parts).await;
+    assert_eq!(kept.len(), 8);
+
+    // after a rebuild the old id removes the live copy; the archive keeps its own
+    let engine = Arc::new(engine);
+    let live = rebuild(&engine, t.root).await;
+    let report = engine
+        .prune_source(tn(), prune(None, Some("k0"), Some(t.sea)))
+        .await
+        .unwrap();
+    assert_eq!((report.deleted, report.kept), (1, 7));
+    assert_eq!(keys_in(&engine, &parts).await, kept);
+    let report = engine
+        .prune_source(tn(), prune(None, Some("k0"), Some(live)))
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 0);
+    assert_sound(&engine).await;
+}
+
+/// The item keys `GET /api/stores/{id}/documents` lists, sorted.
+async fn listed(engine: &Arc<Engine>, store: Uuid, query: &str) -> Vec<String> {
+    let request = axum::http::Request::builder()
+        .uri(format!("/api/stores/{store}/documents{query}"))
+        .header("x-tenant-id", tn().id().to_string())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let app = strata_rag::api::router(Arc::clone(engine)).expect("router");
+    let response = app.oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut keys: Vec<String> = page["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .map(|d| d["item_key"].as_str().unwrap().to_string())
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test]
+async fn a_sources_list_covers_what_a_delivery_reaches() {
+    let (engine, _db) = test_engine().await;
+    let t = tree(&engine).await;
+    for (subject, key) in [("sea", "a"), ("hall", "b")] {
+        deliver(&engine, t.root, key, &text(subject, 1, 8), keyed(key, "r1"))
+            .await
+            .unwrap();
+    }
+    let engine = Arc::new(engine);
+    // both lie in leaves the caller made
+    assert_eq!(listed(&engine, t.root, "?source_id=wiki").await, ["a", "b"]);
+    assert_eq!(listed(&engine, t.root, "").await, ["a", "b"]);
+    assert_eq!(listed(&engine, t.sea, "?source_id=wiki").await, ["a"]);
+
+    let live = rebuild(&engine, t.root).await;
+    deliver(&engine, live, "c", &text("sea", 9, 8), keyed("c", "r1"))
+        .await
+        .unwrap();
+    let new = ["a", "b", "c"];
+    assert_eq!(listed(&engine, t.sea, "?source_id=wiki").await, new);
+    assert_eq!(
+        listed(&engine, t.sea, "").await,
+        ["a"],
+        "the archive itself"
+    );
 }

@@ -43,6 +43,8 @@ fn view(
         token_count: tokens,
         chunk_count: chunks,
         children: Vec::new(),
+        managed: false,
+        superseded_by: None,
     }
 }
 

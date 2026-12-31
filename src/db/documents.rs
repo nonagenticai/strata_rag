@@ -823,7 +823,7 @@ pub type DocumentCursor = (DateTime<Utc>, Uuid);
 
 /// A store's documents, newest first (`created_at DESC, id DESC`), strictly after `after`; only
 /// `source_id`'s when given (the cursor works the same: the filter holds for every page).
-/// `leaves` (`stores::own_leaves`) holds for every page, so a cursor taken from another store only
+/// `leaves` holds for every page, so a cursor taken from another store only
 /// positions the page, it never returns that store's rows. Each leaf gives at most one page from
 /// `documents_store_created_idx`, however many documents it holds.
 pub(crate) async fn list_documents(

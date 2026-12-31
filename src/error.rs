@@ -138,9 +138,9 @@ impl From<sqlx::Error> for StrataError {
                 Some("40001") => ("serialization failure with a concurrent request", true),
                 Some("23503") => (
                     "a referenced store or document was removed concurrently",
-                    false,
+                    true,
                 ),
-                Some("23001") => ("a store gained a child concurrently", false),
+                Some("23001") => ("a store gained a child concurrently", true),
                 _ => return StrataError::Db(e),
             };
             return StrataError::Conflict {
@@ -153,7 +153,8 @@ impl From<sqlx::Error> for StrataError {
 }
 
 impl StrataError {
-    /// True for a deadlock / serialization failure: the whole transaction may be run again.
+    /// Another writer was in the way, and the same work may succeed when it is run again: the
+    /// transaction here, or the request by a client (`error.retryable` of a 409 `conflict`).
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,

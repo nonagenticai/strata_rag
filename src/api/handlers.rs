@@ -2097,19 +2097,22 @@ pub struct DocumentPage {
     pub next: Option<String>,
 }
 
-/// `GET /api/stores/{id}/documents?limit=&cursor=&source_id=`: one store's own documents (only
-/// `source_id`'s when given), newest first,
-/// keyset-paged on `(created_at, id)`. Not recursive: a router answers an empty page, except for
-/// the documents in the leaves strata made below it (a leaf that was split, a built tree). Unknown store → 404. `limit` defaults to 50; above 500 it is capped at 500.
+/// `GET /api/stores/{id}/documents?limit=&cursor=&source_id=`: the documents in the store and
+/// everything below it, newest first, keyset-paged on `(created_at, id)`. With `source_id` it lists
+/// what a sync of that source has to compare itself with: that source's documents wherever a
+/// delivery to `{id}` finds them, so for a store of a replaced tree those of the new tree, and for
+/// a store strata made those below the nearest store a caller made. Without it the list never leaves
+/// `{id}`, so an archived tree can still be read. Unknown store → 404. `limit` defaults to 50; above
+/// 500 it is capped at 500.
 #[utoipa::path(
     get,
     path = "/api/stores/{id}/documents",
     tag = "documents",
     params(
-        ("id" = Uuid, Path, description = "store id (only a leaf holds documents)"),
+        ("id" = Uuid, Path, description = "store id; a router covers everything below it"),
         ("limit" = Option<i64>, Query, description = "page size, default 50, capped at 500"),
         ("cursor" = Option<String>, Query, description = "opaque next-page cursor"),
-        ("source_id" = Option<String>, Query, description = "only this source's documents")
+        ("source_id" = Option<String>, Query, description = "only this source's documents, wherever a delivery to the store finds them")
     ),
     responses(
         (status = 200, description = "{items, next}; next is null on the last page", body = serde_json::Value),
@@ -2142,8 +2145,13 @@ pub async fn list_documents(
     let after = p.cursor.as_deref().map(decode_cursor).transpose()?;
     let source_id = source_field("source_id", p.source_id)?;
     let mut conn = engine.pool.acquire().await?;
-    stores::get_store(&mut conn, tenant, store_id).await?;
-    let leaves = stores::own_leaves(&mut conn, store_id).await?;
+    let leaves = if source_id.is_some() {
+        let target = stores::delivery_target(&mut conn, tenant, store_id).await?;
+        stores::delivery_scope(&mut conn, &target).await?.leaves
+    } else {
+        let store = stores::get_store(&mut conn, tenant, store_id).await?;
+        stores::leaves_below(&mut conn, &store).await?
+    };
     let mut items =
         documents::list_documents(&mut conn, &leaves, limit + 1, after, source_id.as_deref())
             .await?;

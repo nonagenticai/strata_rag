@@ -640,15 +640,77 @@ async fn homes_in(
             .await?
             .first()
     {
+        return Err(item_apart(*leaf));
+    }
+    Ok(homes)
+}
+
+fn item_apart(leaf: Uuid) -> StrataError {
+    StrataError::Conflict {
+        message: format!(
+            "the item is in store {leaf}, which has an embedding provider or model of its own; \
+             name that store"
+        ),
+        retryable: false,
+    }
+}
+
+/// The leaves one prune covers (see [`Engine::prune_source`]). `None`: a rebuild replaced the tree
+/// since the scopes were chosen, and a run says nothing about a replaced tree.
+async fn prune_leaves(
+    conn: &mut PgConnection,
+    tenant: Tenant,
+    root: Uuid,
+    prune: Prune<'_>,
+) -> Result<Option<Vec<Uuid>>> {
+    if prune.named && prune.item_key.is_some() {
+        // Where a delivery of the item would look for it, or a sync could not remove what it
+        // delivered. One item cannot widen into a mass delete.
+        let target = stores::delivery_target(&mut *conn, tenant, root).await?;
+        let scope = stores::delivery_scope(&mut *conn, &target).await?;
+        let (source, key) = (prune.source_id, prune.item_key);
+        let leaves = scope.leaves;
+        let found =
+            documents::source_prune_leaves(&mut *conn, tenant, source, Some(&leaves), None, key)
+                .await?;
+        if found.is_empty()
+            && let Some(leaf) = documents::source_prune_leaves(
+                &mut *conn,
+                tenant,
+                source,
+                Some(&scope.apart),
+                None,
+                key,
+            )
+            .await?
+            .first()
+        {
+            return Err(item_apart(*leaf));
+        }
+        return Ok(Some(leaves));
+    }
+    let store = stores::get_store(&mut *conn, tenant, root).await?;
+    let replaced = stores::replaced_by(&mut *conn, root).await?.is_some();
+    // Deliveries to a replaced tree went elsewhere. Following them would delete in a tree the
+    // caller did not name; pruning here would answer 200 while the live copies stay.
+    if replaced && prune.named {
+        let live = stores::delivery_target(&mut *conn, tenant, root).await?.id;
         return Err(StrataError::Conflict {
             message: format!(
-                "the item is in store {leaf}, which has an embedding provider or model of its \
-                 own; deliver it to that store"
+                "a rebuild replaced the tree of store {root} with store {live}; name a store of \
+                 the new tree to prune it"
             ),
             retryable: false,
         });
     }
-    Ok(homes)
+    if replaced && prune.except_run.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(if prune.named {
+        stores::leaves_below(&mut *conn, &store).await?
+    } else {
+        stores::own_leaves(&mut *conn, root).await?
+    }))
 }
 
 /// A tree that a rebuild replaced is an archive: changing a document there would succeed and never
@@ -1597,36 +1659,11 @@ impl Engine {
         let mut tx = self.pool.begin().await?;
         stores::lock_tenant_writes(&mut tx, tenant).await?;
         let nothing = PruneOutcome::Deleted(Vec::new());
-        let store = match stores::get_store(&mut tx, tenant, root).await {
-            Ok(store) => store,
-            // deleted while we waited, and its documents with it
-            Err(StrataError::NotFound(_)) => return Ok(nothing),
+        let all = match prune_leaves(&mut tx, tenant, root, prune).await {
+            Ok(Some(leaves)) => leaves,
+            // or deleted while we waited, and its documents with it
+            Ok(None) | Err(StrataError::NotFound(_)) => return Ok(nothing),
             Err(e) => return Err(e),
-        };
-        let replaced = stores::addresses_of(&mut tx, &[root])
-            .await?
-            .iter()
-            .any(|(_, superseded)| *superseded);
-        // Deliveries to a replaced tree went elsewhere. Following them would delete in a tree the
-        // caller did not name; pruning here would answer 200 while the live copies stay.
-        if replaced && prune.named {
-            let live = stores::delivery_target(&mut tx, tenant, root).await?.id;
-            return Err(StrataError::Conflict {
-                message: format!(
-                    "a rebuild replaced the tree of store {root} with store {live}; name a store \
-                     of the new tree to prune it"
-                ),
-                retryable: false,
-            });
-        }
-        if replaced && prune.except_run.is_some() {
-            return Ok(nothing); // a rebuild finished since the scopes were chosen
-        }
-        let all = if prune.named {
-            let below = stores::delivery_scope(&mut tx, &store).await?;
-            [below.leaves, below.apart].concat()
-        } else {
-            stores::own_leaves(&mut tx, root).await?
         };
         let leaves = documents::source_prune_leaves(
             &mut tx,
@@ -1640,8 +1677,8 @@ impl Engine {
         if leaves.is_empty() {
             return Ok(nothing);
         }
-        crate::db::platform::assert_writable(&mut *tx, root).await?;
         for leaf in &leaves {
+            crate::db::platform::assert_writable(&mut *tx, *leaf).await?;
             stores::get_store_for_update(&mut tx, tenant, *leaf).await?;
         }
         if prune.guard_empty && prune.except_run.is_some() {
@@ -1679,7 +1716,8 @@ impl Engine {
     /// exactly one is required), then invalidates the routing cache once. Without `store_id`, each
     /// store a delivery can name is pruned in its own transaction: a leaf a caller made, or the
     /// whole tree strata made below one. With it, exactly that store and everything below it is one
-    /// scope; unlike a delivery, a prune is never led to another store.
+    /// scope; unlike a delivery, it is not led to another store. Only `item_key` is: it reaches as far
+    /// as a delivery of that item to the same id.
     /// The empty-sync guard is per scope and decided under the lock: a scope where the source has
     /// documents but none of run `except_run` is left untouched and listed in `refused_stores`
     /// (the sync that should have delivered them likely failed there). A tree that a rebuild
@@ -1771,13 +1809,9 @@ impl Engine {
             return Err(e);
         }
         let mut conn = self.pool.acquire().await?;
-        let scope = match (req.store_id, roots.first()) {
-            (Some(_), Some(root)) => {
-                let root = stores::get_store(&mut conn, tenant, *root).await?;
-                let below = stores::delivery_scope(&mut conn, &root).await?;
-                Some([below.leaves, below.apart].concat())
-            }
-            _ => None,
+        let scope = match req.store_id {
+            Some(root) => prune_leaves(&mut conn, tenant, root, prune).await?,
+            None => None,
         };
         let (kept, _) =
             documents::source_counts(&mut conn, tenant, &source_id, scope.as_deref(), None).await?;

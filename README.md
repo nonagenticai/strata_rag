@@ -483,7 +483,9 @@ a hung request).
 pooled connection; the migration connection runs without it, so a rewrite migration is not cut
 short.
 
-Every error is `{"error":{"code","message"}}`. A 4xx message is specific; a **5xx body is always
+Every error is `{"error":{"code","message"}}`. A 409 with code `conflict` also has
+`error.retryable`: `true` when another writer was in the way and the same request may succeed when
+it is sent again, `false` when it never will. A 4xx message is specific; a **5xx body is always
 generic** — `internal server error`, `upstream service unavailable; retry` (502) or `service
 temporarily unavailable; retry` (503) — while the full error goes to the log, so a provider name or
 upstream text never reaches a client. Unknown JSON fields on a store body are `422 invalid_input`
@@ -691,7 +693,8 @@ Each document can carry its caller-side provenance. Send these fields in the JSO
 rather than silently ignored, so a misspelt `source_id` cannot quietly bypass dedup.
 
 The three source fields come back in the ingest response, in each item of
-`GET /api/stores/{id}/documents` (filter with `?source_id=`, which works with `cursor`), and in
+`GET /api/stores/{id}/documents` (filter with `?source_id=`, which works with `cursor` and covers the
+stores a delivery to `{id}` would; without the filter, `{id}` and everything below it), and in
 each `results[]` hit of `/api/query` and `/api/ask`. `topic_keys` and `supersedes` come back in
 the ingest response and in each item of `GET /api/stores/{id}/documents`, always as arrays (`[]`
 when unset).
@@ -783,7 +786,9 @@ refused, the answer is `409 empty_sync_run`. Its body still carries `deleted`, `
 guard off. `store_id=<uuid>` limits the prune to that store and everything below it, as one scope:
 name the store you deliver to. Unlike a delivery, a prune never goes to another store than the one
 named: for a store of a tree that a rebuild replaced the answer is a 409 `conflict` that names the
-new tree. To delete every document of a source, send `all=true` instead of `except_run`.
+new tree. `item_key=<key>` instead removes one item, and with `store_id` it looks wherever a delivery
+of that item to the same store would, also in the new tree. Without `store_id` it removes the item
+from every store of the tenant, replaced trees included. To delete every document of a source, send `all=true` instead of `except_run`.
 Exactly one of the two is required, otherwise the answer is 422. An unknown source answers
 `{"deleted":0,...}`.
 

@@ -30,6 +30,8 @@ pub struct ApiError {
 pub struct ErrorDetail {
     pub code: String,
     pub message: String,
+    /// Only with code `conflict`: whether the same request may succeed when it is sent again.
+    pub retryable: Option<bool>,
 }
 
 static DOCUMENT: OnceLock<Arc<str>> = OnceLock::new();

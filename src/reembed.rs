@@ -635,6 +635,8 @@ mod tests {
             token_count: 0,
             chunk_count: 0,
             embed_model: "m".to_string(),
+            managed: false,
+            superseded_by: None,
         }
     }
 
