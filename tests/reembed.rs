@@ -668,7 +668,7 @@ async fn a_leaf_split_during_a_reembed_ends_in_the_new_model() {
         reached,
         release,
         seen,
-    } = gated(&db.pool);
+    } = gated(&db.pool, ABYSS);
     let (report, ()) = tokio::join!(reembedder.reembed_tree(tn(), t.root, 2), async {
         reached.await.expect("the chunks are being embedded");
         engine.split_leaf(tn(), t.sea).await.unwrap();

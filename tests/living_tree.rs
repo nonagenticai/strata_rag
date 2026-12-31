@@ -1226,7 +1226,7 @@ async fn a_prune_of_a_replaced_store_is_refused_and_names_the_new_tree() {
     let one = engine.get_store(tn(), t.sea).await.unwrap();
     assert_eq!((one.superseded_by, one.managed), (Some(live), false));
 
-    cli::run_command(Arc::clone(&engine), command(live))
+    let _ = cli::run_command(Arc::clone(&engine), command(live))
         .await
         .unwrap();
     assert_eq!(keys_in(&engine, &[t.sea, t.music]).await.len(), 6);
