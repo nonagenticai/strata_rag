@@ -7,6 +7,7 @@ mod common;
 
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -22,6 +23,7 @@ use strata_rag::engine::Engine;
 use strata_rag::inference::{Embedder, FakeEmbedder, FakeReranker, Reranker};
 use strata_rag::providers::{Deployment, KeyCipher, LaneLimits, Providers};
 use strata_rag::query::QueryRequest;
+use tokio::sync::{mpsc, oneshot};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -43,6 +45,8 @@ struct Mock {
     chats: AtomicUsize,
     /// Every chat request body, in order.
     chat_bodies: Mutex<Vec<Value>>,
+    /// Set: each rerank call hands the test a sender and answers once it is used.
+    hold: Mutex<Option<mpsc::UnboundedSender<oneshot::Sender<()>>>>,
 }
 
 /// One reply serves both chat uses: expansion parses it, ask returns it as the answer.
@@ -121,6 +125,12 @@ async fn rerank(State(m): State<Arc<Mock>>, headers: HeaderMap, Json(b): Json<Va
     m.reranks.fetch_add(1, Ordering::SeqCst);
     if let Some(r) = gate(&m, &headers) {
         return r;
+    }
+    let hold = m.hold.lock().unwrap().clone();
+    if let Some(hold) = hold {
+        let (answer, answered) = oneshot::channel();
+        hold.send(answer).unwrap();
+        let _ = answered.await;
     }
     let docs: Vec<String> = serde_json::from_value(b["documents"].clone()).unwrap();
     let scores = FakeReranker
@@ -519,14 +529,164 @@ async fn a_tenant_timeout_is_capped() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert_eq!(v["error"]["code"], "invalid_provider", "{v}");
     let mut r = rerank_reg(&a, None);
-    r["timeout_ms"] = json!(15_001);
+    r["timeout_ms"] = json!(30_001);
     let (s, v) = put(&app, TENANT, json!({ "rerank": r })).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     let mut r = rerank_reg(&a, None);
-    r["timeout_ms"] = json!(15_000);
+    r["timeout_ms"] = json!(30_000);
     let (s, v) = put(&app, TENANT, json!({ "rerank": r })).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(a.embeds(), 0, "refused before any probe");
+}
+
+/// One `POST /api/query` of `TENANT` while the clock is moved second by second: `m` answers each
+/// rerank call `answer_after` seconds after it arrived (`None` = never). Returns the answer and
+/// how many seconds the search took on that clock.
+async fn search_on_a_moved_clock(
+    app: &Router,
+    m: &MockServer,
+    answer_after: Option<u64>,
+) -> (StatusCode, Value, u64) {
+    let (hold, mut calls) = mpsc::unbounded_channel();
+    *m.m.hold.lock().unwrap() = Some(hold);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/query")
+        .header("x-tenant-id", TENANT)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"query": "white whale harpoon", "route_mode": "embed"}).to_string(),
+        ))
+        .unwrap();
+    let app = app.clone();
+    let search = tokio::spawn(async move { app.oneshot(req).await.unwrap() });
+    // the clock runs normally until the provider holds the first call
+    let first = calls.recv().await.expect("the search calls the reranker");
+    let mut open = vec![(0, first)];
+    let mut clock = 0;
+    while !search.is_finished() {
+        assert!(clock < 120, "the search never ended");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        clock += 1;
+        let (due, waiting): (Vec<_>, Vec<_>) = open
+            .into_iter()
+            .partition(|(since, _)| answer_after.is_some_and(|after| clock - since >= after));
+        for (_, answer) in due {
+            let _ = answer.send(());
+        }
+        open = waiting;
+        // real time for the sockets
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Ok(call) = calls.try_recv() {
+            open.push((clock, call));
+        }
+    }
+    *m.m.hold.lock().unwrap() = None;
+    let resp = search.await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap(), clock)
+}
+
+/// `TENANT` with `a` registered for embed and, as `rerank` says, for rerank, and one document.
+async fn with_ranker(a: &MockServer, rerank: Value) -> (Arc<Engine>, Router, TestDb) {
+    let (engine, app, db) = setup(LOCAL_EU).await;
+    let (s, v) = put(
+        &app,
+        TENANT,
+        json!({"embed": embed_reg(a, "m", None), "rerank": rerank}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    tree(&engine, tn()).await;
+    assert_eq!(a.reranks(), 1, "only the registration probe so far");
+    (engine, app, db)
+}
+
+#[tokio::test]
+async fn a_registered_ranker_that_needs_12_s_still_ranks_the_search() {
+    let a = mock(None).await;
+    let (_engine, app, _db) = with_ranker(&a, rerank_reg(&a, None)).await;
+    let (s, v, _) = search_on_a_moved_clock(&app, &a, Some(12)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["results"][0]["scores"]["rerank"].is_number(), "{v}");
+    assert_eq!(a.reranks(), 2, "the first call answered: no retry");
+    assert_eq!(get(&app, TENANT).await["rerank"]["timeout_ms"], 30_000);
+}
+
+/// A registration stored while the default was 10 s holds that number although nobody chose it. It
+/// gets today's default without a new registration, and the next PUT finds it unchanged.
+#[tokio::test]
+async fn a_registration_stored_with_the_old_default_gets_the_new_one() {
+    let a = mock(None).await;
+    let (_engine, app, db) = with_ranker(&a, rerank_reg(&a, None)).await;
+    sqlx::query(
+        "UPDATE tenant_providers SET timeout_ms = 10000, updated_at = clock_timestamp() \
+         WHERE capability = 'rerank'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(get(&app, TENANT).await["rerank"]["timeout_ms"], 30_000);
+    let (s, v, _) = search_on_a_moved_clock(&app, &a, Some(12)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(a.reranks(), 2);
+    for timeout in [None, Some(10_000)] {
+        let mut rerank = rerank_reg(&a, None);
+        if let Some(ms) = timeout {
+            rerank["timeout_ms"] = json!(ms);
+        }
+        let (s, v) = put(
+            &app,
+            TENANT,
+            json!({"embed": embed_reg(&a, "m", None), "rerank": rerank}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["rerank"]["timeout_ms"], 30_000, "{v}");
+        assert_eq!(a.reranks(), 2, "unchanged: not probed again");
+    }
+}
+
+/// The search ends at 30 s with the ranker named, well before the request's own 60 s and without a
+/// second call that would have run past it.
+#[tokio::test]
+async fn a_registered_ranker_that_never_answers_ends_the_search_at_the_limit() {
+    let a = mock(None).await;
+    let (_engine, app, _db) = with_ranker(&a, rerank_reg(&a, None)).await;
+    let (s, v, took) = search_on_a_moved_clock(&app, &a, None).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(v["error"]["code"], "upstream_unavailable", "{v}");
+    assert!(v["error"]["message"].to_string().contains("rerank"), "{v}");
+    assert!((28..=31).contains(&took), "took {took} s");
+    assert_eq!(a.reranks(), 2, "the probe and one call");
+}
+
+/// A limit the tenant chose stays per call, with the one retry that still fits.
+#[tokio::test]
+async fn a_shorter_registered_limit_is_kept() {
+    let a = mock(None).await;
+    let mut rerank = rerank_reg(&a, None);
+    rerank["timeout_ms"] = json!(5000);
+    let (_engine, app, _db) = with_ranker(&a, rerank).await;
+    let (s, v, took) = search_on_a_moved_clock(&app, &a, None).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    assert!((9..=12).contains(&took), "took {took} s");
+    assert_eq!(a.reranks(), 3, "the probe, one call, one retry");
+}
+
+/// The deployment's own ranker keeps exactly the limit `providers.toml` gives it.
+#[tokio::test]
+async fn the_default_ranker_is_not_held_to_the_registered_limit() {
+    let d = mock(None).await;
+    let toml = format!("{}timeout_ms = 540000\n", dev_eu(&d, true));
+    let (engine, app, _db) = setup(&toml).await;
+    tree(&engine, tn()).await;
+    let (s, v, _) = search_on_a_moved_clock(&app, &d, Some(40)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(d.reranks(), 1, "one call, no probe");
 }
 
 #[tokio::test]
