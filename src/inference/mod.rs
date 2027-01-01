@@ -286,14 +286,17 @@ impl RerankLane {
 /// deadline, and what the stage took is charged to the search ([`InferenceHandle::for_one_search`])
 /// when it is dropped. On a lane without a budget nothing is limited.
 ///
-/// A screening batch is a stage of its own, charged only when its time ran out: a long screen that
-/// gets its answers leaves the ranking's time alone, a provider that hangs is waited for once.
+/// A screening batch is a stage of its own, charged when it times out or fails (not when it is
+/// answered): a long screen that gets its answers leaves the ranking's time alone, while a
+/// provider that fails or hangs cannot spend a fresh budget on every batch.
 pub(crate) struct RerankStage {
     started: tokio::time::Instant,
     deadline: Option<tokio::time::Instant>,
     /// Milliseconds the search's stages have spent; `None` = this stage stands alone.
     spent_ms: Option<Arc<AtomicU64>>,
     screening: bool,
+    /// A screening stage that failed or timed out is charged to the search like a ranking stage.
+    failed: bool,
 }
 
 impl RerankStage {
@@ -301,6 +304,12 @@ impl RerankStage {
     pub(crate) fn is_over(&self) -> bool {
         self.deadline
             .is_some_and(|d| tokio::time::Instant::now() >= d)
+    }
+
+    /// Charges this stage to the search even when it is a screening batch: the batch failed or
+    /// timed out, so its elapsed time counts against the search's one budget.
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
     }
 
     /// `work`, or a timeout of the rerank provider once the time is up.
@@ -327,7 +336,7 @@ impl RerankStage {
 impl Drop for RerankStage {
     fn drop(&mut self) {
         if let Some(spent) = &self.spent_ms
-            && (!self.screening || self.is_over())
+            && (!self.screening || self.failed || self.is_over())
         {
             let took = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             spent.fetch_add(took, Ordering::Relaxed);
@@ -582,6 +591,7 @@ impl InferenceHandle {
             deadline: budget.map(|b| started + b.saturating_sub(Duration::from_millis(spent))),
             spent_ms: self.rerank_spent_ms.clone(),
             screening,
+            failed: false,
         }
     }
 

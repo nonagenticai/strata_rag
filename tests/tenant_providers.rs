@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use common::{OTHER_TENANT, TENANT, TestDb, other, test_config, test_key, tn};
 use serde_json::{Value, json};
+use strata_rag::ask::AskAggRetrieval;
 use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::inference::{Embedder, FakeEmbedder, FakeReranker, Reranker};
@@ -45,8 +46,21 @@ struct Mock {
     chats: AtomicUsize,
     /// Every chat request body, in order.
     chat_bodies: Mutex<Vec<Value>>,
-    /// Set: each rerank call hands the test a sender and answers once it is used.
-    hold: Mutex<Option<mpsc::UnboundedSender<oneshot::Sender<()>>>>,
+    /// Set: rerank calls matching the hold hand the test a sender and answer once it is used.
+    hold: Mutex<Option<Hold>>,
+    /// Set: a rerank batch carrying this text fails with HTTP 500.
+    fail_marker: Mutex<Option<String>>,
+    /// Set: the chat reply content instead of [`CHAT_REPLY`].
+    chat_reply: Mutex<Option<String>>,
+}
+
+/// Which rerank calls wait for the test: every call (`query` None), or only calls for one query,
+/// after its first `free` matching calls have been answered normally.
+#[derive(Clone)]
+struct Hold {
+    tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    query: Option<String>,
+    free: Arc<AtomicUsize>,
 }
 
 /// One reply serves both chat uses: expansion parses it, ask returns it as the answer.
@@ -126,13 +140,30 @@ async fn rerank(State(m): State<Arc<Mock>>, headers: HeaderMap, Json(b): Json<Va
     if let Some(r) = gate(&m, &headers) {
         return r;
     }
+    let docs: Vec<String> = serde_json::from_value(b["documents"].clone()).unwrap();
+    if m.fail_marker
+        .lock()
+        .unwrap()
+        .as_deref()
+        .is_some_and(|mark| docs.iter().any(|d| d.contains(mark)))
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let hold = m.hold.lock().unwrap().clone();
-    if let Some(hold) = hold {
+    if let Some(hold) = hold
+        && hold
+            .query
+            .as_deref()
+            .is_none_or(|q| q == b["query"].as_str().unwrap_or(""))
+        && hold
+            .free
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_err()
+    {
         let (answer, answered) = oneshot::channel();
-        hold.send(answer).unwrap();
+        hold.tx.send(answer).unwrap();
         let _ = answered.await;
     }
-    let docs: Vec<String> = serde_json::from_value(b["documents"].clone()).unwrap();
     let scores = FakeReranker
         .score(b["query"].as_str().unwrap(), &docs)
         .unwrap();
@@ -150,10 +181,14 @@ async fn chat(State(m): State<Arc<Mock>>, headers: HeaderMap, Json(b): Json<Valu
     if let Some(r) = gate(&m, &headers) {
         return r;
     }
-    Json(
-        json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": CHAT_REPLY}}]}),
-    )
-    .into_response()
+    let reply = m
+        .chat_reply
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| CHAT_REPLY.to_string());
+    Json(json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": reply}}]}))
+        .into_response()
 }
 
 async fn mock(key: Option<&str>) -> MockServer {
@@ -230,19 +265,41 @@ async fn registry(db: &TestDb, toml: &str, cipher: bool) -> Providers {
 }
 
 async fn engine_on(db: &TestDb, toml: &str) -> Arc<Engine> {
+    engine_on_with(db, toml, test_config()).await
+}
+
+async fn engine_on_with(db: &TestDb, toml: &str, cfg: strata_rag::config::Config) -> Arc<Engine> {
     Arc::new(Engine::with_source(
         db.pool.clone(),
         registry(db, toml, true).await,
         Arc::new(strata_rag::text::WhitespaceCounter),
-        test_config(),
+        cfg,
     ))
 }
 
 async fn setup(toml: &str) -> (Arc<Engine>, Router, TestDb) {
+    setup_with(toml, test_config()).await
+}
+
+async fn setup_with(toml: &str, cfg: strata_rag::config::Config) -> (Arc<Engine>, Router, TestDb) {
     let db = TestDb::start().await;
-    let engine = engine_on(&db, toml).await;
+    let engine = engine_on_with(&db, toml, cfg).await;
     let app = strata_rag::api::router(engine.clone()).expect("router");
     (engine, app, db)
+}
+
+/// A root → leaf tree with no documents yet.
+async fn empty_leaf(engine: &Engine) -> Uuid {
+    let root = engine
+        .create_store(tn(), store(None, StoreKind::Router, "root"))
+        .await
+        .unwrap()
+        .id;
+    engine
+        .create_store(tn(), store(Some(root), StoreKind::Leaf, "sea"))
+        .await
+        .unwrap()
+        .id
 }
 
 async fn call(
@@ -542,30 +599,39 @@ async fn a_tenant_timeout_is_capped() {
 /// One `POST /api/query` of `TENANT` while the clock is moved second by second: `m` answers each
 /// rerank call `answer_after` seconds after it arrived (`None` = never). Returns the answer and
 /// how many seconds the search took on that clock.
-async fn search_on_a_moved_clock(
+async fn request_on_a_moved_clock(
     app: &Router,
     m: &MockServer,
+    uri: &str,
+    body: Value,
+    hold_query: Option<&str>,
+    free: usize,
     answer_after: Option<u64>,
 ) -> (StatusCode, Value, u64) {
     let (hold, mut calls) = mpsc::unbounded_channel();
-    *m.m.hold.lock().unwrap() = Some(hold);
+    *m.m.hold.lock().unwrap() = Some(Hold {
+        tx: hold,
+        query: hold_query.map(str::to_string),
+        free: Arc::new(AtomicUsize::new(free)),
+    });
     let req = Request::builder()
         .method("POST")
-        .uri("/api/query")
+        .uri(uri)
         .header("x-tenant-id", TENANT)
         .header("content-type", "application/json")
-        .body(Body::from(
-            json!({"query": "white whale harpoon", "route_mode": "embed"}).to_string(),
-        ))
+        .body(Body::from(body.to_string()))
         .unwrap();
     let app = app.clone();
     let search = tokio::spawn(async move { app.oneshot(req).await.unwrap() });
-    // the clock runs normally until the provider holds the first call
-    let first = calls.recv().await.expect("the search calls the reranker");
+    // the clock runs normally until the provider holds the first matching call
+    let first = tokio::time::timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .expect("the request reaches a held rerank call")
+        .expect("the hold channel stays open");
     let mut open = vec![(0, first)];
     let mut clock = 0;
     while !search.is_finished() {
-        assert!(clock < 120, "the search never ended");
+        assert!(clock < 120, "the request never ended");
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::time::resume();
@@ -578,7 +644,7 @@ async fn search_on_a_moved_clock(
         }
         open = waiting;
         // real time for the sockets
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         while let Ok(call) = calls.try_recv() {
             open.push((clock, call));
         }
@@ -588,6 +654,23 @@ async fn search_on_a_moved_clock(
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap(), clock)
+}
+
+async fn search_on_a_moved_clock(
+    app: &Router,
+    m: &MockServer,
+    answer_after: Option<u64>,
+) -> (StatusCode, Value, u64) {
+    request_on_a_moved_clock(
+        app,
+        m,
+        "/api/query",
+        json!({"query": "white whale harpoon", "route_mode": "embed"}),
+        None,
+        0,
+        answer_after,
+    )
+    .await
 }
 
 /// `TENANT` with `a` registered for embed and, as `rerank` says, for rerank, and one document.
@@ -678,6 +761,200 @@ async fn a_shorter_registered_limit_is_kept() {
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert!((9..=12).contains(&took), "took {took} s");
     assert_eq!(a.reranks(), 3, "the probe, one call, one retry");
+}
+
+/// A tenant limit shorter than the search's budget (12 s of a 30 s budget) is charged to the search
+/// for each failed screening batch: 70 documents are two batches, and both's retries spend the
+/// 30 s instead of each batch starting a fresh budget.
+#[tokio::test]
+async fn a_registered_ranker_with_a_short_timeout_cannot_stall_the_screening() {
+    let a = mock(None).await;
+    let mut cfg = test_config();
+    cfg.candidate_pool = 100;
+    cfg.rerank_candidates = 100;
+    cfg.llm_rerank_screen_docs = 70;
+    let (engine, app, _db) = setup_with(LOCAL_EU, cfg).await;
+    let mut rerank = rerank_reg(&a, None);
+    rerank["timeout_ms"] = json!(12_000);
+    let (s, v) = put(
+        &app,
+        TENANT,
+        json!({
+            "embed": embed_reg(&a, "m", None),
+            "rerank": rerank,
+            "chat": chat_reg(&a, None),
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let leaf = empty_leaf(&engine).await;
+    for i in 0..70 {
+        engine
+            .ingest(
+                tn(),
+                leaf,
+                format!("doc{i}.txt"),
+                None,
+                &format!("document {i} white whale harpoon"),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(a.reranks(), 1, "only the registration probe so far");
+    let (s, v, took) = request_on_a_moved_clock(
+        &app,
+        &a,
+        "/api/query",
+        json!({
+            "query": "white whale harpoon",
+            "route_mode": "embed",
+            "top_k": 10,
+            "llm_rerank": true,
+        }),
+        None,
+        0,
+        None,
+    )
+    .await;
+    assert!(
+        (28..=32).contains(&took),
+        "the screening must share the 30 s budget once, took {took} s (answer {s}: {v})"
+    );
+    assert!(
+        a.reranks() <= 5,
+        "a failed screening batch does not earn a fresh budget: {} rerank calls",
+        a.reranks()
+    );
+}
+
+const ASK_QUESTION: &str = "What is the cobalt signal and how many saffron crates exist?";
+
+/// One registration query and focused step queries are answered quickly; the ask's own merge
+/// reranks (aggregation, then multi-hop) hold. Both run on the ask's handle, so they share one
+/// 30 s budget: the second never waits, where two fresh budgets would spend 40 s.
+#[tokio::test]
+async fn an_asks_own_rerank_stages_share_one_budget() {
+    let a = mock(None).await;
+    let mut cfg = test_config();
+    cfg.ask_agg_retrieval = AskAggRetrieval::Topics;
+    cfg.ask_expand_documents = false;
+    let (engine, app, _db) = setup_with(LOCAL_EU, cfg).await;
+    *a.m.chat_reply.lock().unwrap() =
+        Some(r#"{"steps":[{"question":"vermilion lantern","answer":null}]}"#.to_string());
+    let (s, v) = put(
+        &app,
+        TENANT,
+        json!({
+            "embed": embed_reg(&a, "m", None),
+            "rerank": rerank_reg(&a, None),
+            "chat": chat_reg(&a, None),
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let leaf = empty_leaf(&engine).await;
+    for i in 0..5 {
+        engine
+            .ingest(tn(), leaf, format!("cobalt{i}.txt"), None, "cobalt signal")
+            .await
+            .unwrap();
+        engine
+            .ingest(
+                tn(),
+                leaf,
+                format!("saffron{i}.txt"),
+                None,
+                "saffron crates",
+            )
+            .await
+            .unwrap();
+    }
+    engine
+        .ingest(tn(), leaf, "lantern.txt", None, "vermilion lantern")
+        .await
+        .unwrap();
+    assert_eq!(a.reranks(), 1, "only the registration probe so far");
+    let (s, v, took) = request_on_a_moved_clock(
+        &app,
+        &a,
+        "/api/ask",
+        json!({
+            "query": ASK_QUESTION,
+            "top_k": 1,
+            "strategy": "multi_hop",
+            "max_tokens": 50,
+        }),
+        Some(ASK_QUESTION),
+        1,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        (28..=34).contains(&took),
+        "the ask's own rerank stages share one 30 s budget, took {took} s"
+    );
+}
+
+/// A failed rerank batch's placeholder is stored as "not reranked" (`null`), never as a finite
+/// `-3.4e38` score: 40 documents are two batches, one carrying FAILMARK fails, `top_k` 30 then
+/// surfaces 20 scored rows and 10 failed ones.
+#[tokio::test]
+async fn a_failed_rerank_batch_is_reported_as_not_reranked() {
+    let a = mock(None).await;
+    let mut cfg = test_config();
+    cfg.rerank_candidates = 40;
+    cfg.candidate_pool = 100;
+    let (engine, app, _db) = setup_with(LOCAL_EU, cfg).await;
+    let (s, v) = put(
+        &app,
+        TENANT,
+        json!({"embed": embed_reg(&a, "m", None), "rerank": rerank_reg(&a, None)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let leaf = empty_leaf(&engine).await;
+    for i in 0..40 {
+        let text = if i == 0 {
+            "FAILMARK white whale harpoon".to_string()
+        } else {
+            format!("white whale harpoon document {i}")
+        };
+        engine
+            .ingest(tn(), leaf, format!("doc{i}.txt"), None, &text)
+            .await
+            .unwrap();
+    }
+    *a.m.fail_marker.lock().unwrap() = Some("FAILMARK".to_string());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/query")
+        .header("x-tenant-id", TENANT)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"query": "white whale harpoon", "route_mode": "embed", "top_k": 30}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let results = v["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 30, "{v}");
+    let scored = results
+        .iter()
+        .filter(|r| r["scores"]["rerank"].is_number())
+        .count();
+    let unscored = results
+        .iter()
+        .filter(|r| r["scores"]["rerank"].is_null())
+        .count();
+    assert_eq!(
+        (scored, unscored),
+        (20, 10),
+        "the failed batch is reported as null, not a finite score: {v}"
+    );
 }
 
 /// The deployment's own ranker keeps exactly the limit `providers.toml` gives it.

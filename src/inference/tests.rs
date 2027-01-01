@@ -592,6 +592,44 @@ fn slow_ranker(secs: u64, budget: Option<Duration>) -> (InferenceHandle, Arc<Slo
     )
 }
 
+/// A reranker whose client timeout fires after `secs`: every attempt sleeps that long and returns
+/// the retryable timeout error, as the provider client does for a short tenant `timeout_ms`.
+struct TimesOut {
+    secs: u64,
+    calls: AtomicUsize,
+}
+
+impl RerankProvider for TimesOut {
+    fn rerank<'a>(
+        &'a self,
+        _query: &'a str,
+        _passages: &'a [String],
+    ) -> BoxFut<'a, Result<Vec<f32>>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(self.secs)).await;
+            Err(StrataError::Upstream {
+                service: "rerank",
+                message: "retryable: timeout".to_string(),
+            })
+        })
+    }
+}
+
+/// One slot on a reranker that times out after `secs` per attempt, with the registered budget.
+fn timeout_ranker(secs: u64) -> (InferenceHandle, Arc<TimesOut>) {
+    let slow = Arc::new(TimesOut {
+        secs,
+        calls: AtomicUsize::new(0),
+    });
+    let lane = RerankLane::new(slow.clone(), 1)
+        .with_budget(crate::providers::registry::TENANT_RERANK_BUDGET);
+    (
+        InferenceHandle::from_lanes(None, Some(Arc::new(lane)), None),
+        slow,
+    )
+}
+
 const BUDGET: Option<Duration> = Some(crate::providers::registry::TENANT_RERANK_BUDGET);
 
 /// Five batches of 12 s through one slot are 60 s of calls, each within its own limit. Together
@@ -677,4 +715,20 @@ async fn a_screen_is_charged_to_the_search_only_when_it_times_out() {
     search.rerank("q".into(), texts(1)).await.unwrap_err();
     assert_eq!(t.elapsed().as_secs(), 30);
     assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A tenant limit shorter than the search budget (5 s): each failed screening batch is charged to
+/// the search, so three batches (two 5 s attempts each) spend the 30 s and the rest never call out.
+#[tokio::test(start_paused = true)]
+async fn a_screen_with_a_short_tenant_timeout_spends_the_budget_once() {
+    let (h, slow) = timeout_ranker(5);
+    let search = h.for_one_search();
+    let t = tokio::time::Instant::now();
+    let screen = crate::search::rerank_screen(&search, "q", &texts(300)).await;
+    assert!(screen.scores.iter().all(|s| *s == f32::MIN));
+    assert_eq!(t.elapsed().as_secs(), 30);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 6);
+    search.rerank("q".into(), texts(1)).await.unwrap_err();
+    assert_eq!(t.elapsed().as_secs(), 30);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 6);
 }

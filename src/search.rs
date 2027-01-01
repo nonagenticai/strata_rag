@@ -865,8 +865,15 @@ pub struct Scores {
     /// The unstemmed lexical `ts_rank_cd`; when `STRATA_LEXICAL_STEM` is on, a row found only by
     /// the English-stemmed list carries that list's score instead (never both).
     pub lexical: Option<f32>,
-    /// `None` = not reranked: the row fell outside the rerank budget (stitching note 9).
+    /// `None` = not reranked: the row fell outside the rerank budget (stitching note 9) or its
+    /// batch failed (the provider gave no score).
     pub rerank: Option<f32>,
+}
+
+/// A rerank score from `rerank_batched`: `None` for the failed-batch placeholder `f32::MIN`, so a
+/// passage the provider failed on is reported as not reranked (`null`), never as a score.
+pub(crate) fn rerank_score(score: f32) -> Option<f32> {
+    (score > f32::MIN).then_some(score)
 }
 
 #[derive(Debug, Clone)]
@@ -2391,7 +2398,7 @@ pub async fn search_groups_ef_with_pool(
         match rerank_batched(inf, q_text, &passages, rerank_concurrency).await {
             Ok(scores) if scores.len() == flat.len() => {
                 for (k, &i) in flat.iter().enumerate() {
-                    candidates[i].scores.rerank = Some(scores[k]);
+                    candidates[i].scores.rerank = rerank_score(scores[k]);
                 }
             }
             Ok(_) => tracing::warn!(
@@ -2483,7 +2490,7 @@ pub async fn search_groups_ef_with_pool(
             )));
         }
         for (c, s) in candidates.iter_mut().take(rerank_n).zip(scores) {
-            c.scores.rerank = Some(s);
+            c.scores.rerank = rerank_score(s);
         }
         // The candidate order before the rerank sort is the retrieval order: per-list quota heads
         // round-robin (every dense rewrite, lexical, title, title-dense, pair and phrase list's best
@@ -4881,7 +4888,7 @@ async fn doc_rerank_refine(
     };
     for (chunk, score) in to_score.into_iter().zip(scores) {
         if let Some(&idx) = position.get(&chunk.chunk_id) {
-            candidates[idx].scores.rerank = Some(score);
+            candidates[idx].scores.rerank = rerank_score(score);
             continue;
         }
         let layer = owners.layer_of(chunk.owner);
@@ -4894,7 +4901,7 @@ async fn doc_rerank_refine(
             scores: Scores {
                 dense: None,
                 lexical: None,
-                rerank: Some(score),
+                rerank: rerank_score(score),
             },
             layer,
             chunk,
@@ -5799,9 +5806,12 @@ impl ScreenRerank {
 /// concurrent calls and is 2–5× slower with 4–8 in flight, so one batch at a time keeps it at
 /// full throughput. Each batch is retried once; a partial failure is not fatal: the failed
 /// batch's documents receive `f32::MIN` (so they rank after every scored document, in retrieval
-/// order) and count in `failed_batches` — a partial screen is never thrown away. When EVERY
-/// batch fails the caller checks [`ScreenRerank::all_failed`] and takes the retrieval-order
-/// fallback instead of treating the `f32::MIN` placeholders as scores.
+/// order) and count in `failed_batches` — a partial screen is never thrown away. Each batch is
+/// its own stage; a batch that times out or fails is charged to the search's rerank budget, so a
+/// failing or hanging provider cannot earn a fresh budget per batch, while a long screen that is
+/// answered leaves the ranking's time alone. When EVERY batch fails the caller checks
+/// [`ScreenRerank::all_failed`] and takes the retrieval-order fallback instead of treating the
+/// `f32::MIN` placeholders as scores.
 pub(crate) async fn rerank_screen(
     inf: &InferenceHandle,
     query: &str,
@@ -5812,10 +5822,11 @@ pub(crate) async fn rerank_screen(
     let mut total_batches = 0u32;
     for batch in passages.chunks(SCREEN_BATCH_SIZE) {
         total_batches = total_batches.saturating_add(1);
-        let stage = inf.screening_stage();
+        let mut stage = inf.screening_stage();
         match rerank_one_batch(inf, &stage, query, batch).await {
             Ok(part) => scores.extend(part),
             Err(err) => {
+                stage.mark_failed();
                 failed_batches = failed_batches.saturating_add(1);
                 tracing::warn!(
                     error = %err,
