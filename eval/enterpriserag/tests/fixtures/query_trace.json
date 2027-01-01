@@ -1,6 +1,13 @@
 {
  "version": 1,
  "intent": "set",
+ "rewrites": [
+  "crane order approval"
+ ],
+ "parts": [
+  "who approved it",
+  "when"
+ ],
  "documents": [
   "00000000-0000-0000-0000-000000000007",
   "00000000-0000-0000-0000-000000000008",
@@ -14,6 +21,10 @@
    "documents": [
     0,
     1
+   ],
+   "scores": [
+    0.75,
+    0.1
    ]
   },
   {
@@ -23,6 +34,10 @@
    "documents": [
     1,
     2
+   ],
+   "scores": [
+    12.34568,
+    3.0
    ]
   }
  ],
@@ -34,11 +49,17 @@
  "passages": [
   {
    "document": 1,
-   "chunk": "00000000-0000-0000-0000-000000000080"
+   "chunk": "00000000-0000-0000-0000-000000000080",
+   "start": 0,
+   "end": 40,
+   "score": null
   },
   {
    "document": 0,
-   "chunk": "00000000-0000-0000-0000-000000000070"
+   "chunk": "00000000-0000-0000-0000-000000000070",
+   "start": 120,
+   "end": 310,
+   "score": 0.5
   }
  ],
  "scored": [
@@ -59,6 +80,10 @@
   "shown": [
    0,
    1
+  ],
+  "verdicts": [
+   "part",
+   "full"
   ],
   "kept": [
    1,
@@ -81,6 +106,12 @@
   {
    "stage": "judge",
    "reason": "reply cut short"
+  }
+ ],
+ "replies": [
+  {
+   "stage": "understand",
+   "text": "Sure, I can help."
   }
  ],
  "budget_ms": 90000,

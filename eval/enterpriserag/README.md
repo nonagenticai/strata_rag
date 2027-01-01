@@ -28,7 +28,7 @@ reimplemented here.
 | `devset.py` | freezes the fixed stratified dev set (`data/dev120.jsonl` + `data/dev120.manifest.json`) from the v11 scored run |
 | `paired.py` | paired per-question W/L/T + mean delta of two `score.json` runs, overall and per dev-set bucket |
 | `question_sets.py` | draws `data/sets/*.json`: hard questions, easy controls, development and held-out sets (ids only) |
-| `trace_store.py` | one `traces/<question_id>.json.gz` per question: document ids at every stage, no text |
+| `trace_store.py` | one `traces/<question_id>.json.gz` per question: document ids and scores at every stage; the only text is what the chat model wrote |
 | `ann_recall.py` | whether the half-precision vector scan finds the same documents as float32 on a loaded database, and its time |
 | `funnel_report.py` | the stage that lost each gold document, recall at every cut, time per stage; paired comparison of two runs with confidence intervals |
 | `rebuild_store.py` | rebuilds the 512k-document store from the corpus and the saved leaf manifest, resumable after a kill; `verify` checks any copy of it |
@@ -218,7 +218,8 @@ refuses to start if the store already exists unless `--reuse-store`.
   when present) — no judge text.
 - `traces/<question_id>.json.gz` — for every answered question: the document ids of its gold
   documents, the final list before the citation filter, the documents in the prompt, the cited
-  ones, and the server's stage trace (`trace_store.py`). `run.py` always asks with `trace: true`;
+  ones, and the server's stage trace (`trace_store.py`): the lists, the scores of every signal and
+  passage, the judge's verdicts, the rewrites and the replies that could not be read. `run.py` always asks with `trace: true`;
   a server that predates the field sends none, the row then says `traced: false` and the run
   goes on.
 - `meta.json` — config, store id/name, ingest stats (created/existing/resumed/collisions/seconds),

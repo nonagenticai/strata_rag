@@ -668,6 +668,7 @@ mod tests {
         Passage {
             document: id(document),
             chunk: id(document * 1_000 + ord as u128),
+            at: 0..0,
             text: text.to_string(),
         }
     }

@@ -591,6 +591,26 @@ async fn a_missing_part_is_searched_for_once() {
     assert_eq!(first, expected);
     assert_eq!(w.script.prompts_with("Records:"), 2);
 
+    // both rounds are in the trace, each passage with its score and each document with its verdict
+    let trace = serde_json::to_value(&response.trace).expect("json");
+    assert_eq!(trace["parts"].as_array().expect("parts").len(), 3);
+    for passage in trace["passages"].as_array().expect("passages") {
+        assert!(passage["score"].is_number(), "{passage}");
+        assert!(
+            passage["start"].as_u64() < passage["end"].as_u64(),
+            "{passage}"
+        );
+    }
+    let judged = &trace["judged"];
+    let verdicts = judged["verdicts"].as_array().expect("verdicts");
+    assert_eq!(
+        verdicts.len(),
+        judged["shown"].as_array().expect("shown").len()
+    );
+    let of = |verdict: &str| verdicts.iter().filter(|v| **v == verdict).count();
+    assert_eq!((of("full"), of("full") + of("none")), (3, verdicts.len()));
+    assert_eq!(trace["replies"], json!([]));
+
     let answer = w.ask(&request(SET_QUESTION, root)).await;
     let sources = answer["documents"].as_array().expect("documents");
     for document in all {

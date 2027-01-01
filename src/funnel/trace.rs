@@ -1,18 +1,23 @@
 //! What each stage of one query saw and kept, so a replay can tell where a document was lost.
 //!
-//! A trace holds ids, ranks, scores and times, never document text, so it is safe to store. It
-//! names each document once, in [`QueryTrace::documents`], and every list refers to it by its
-//! position there: the same thousands of documents appear in every list.
+//! A trace holds ids, ranks, scores and times, never document text. What the chat model wrote is
+//! in it: the rewrites and parts of the question, and a reply that could not be read. So whoever
+//! stores a trace stores something of the question. It names each document once, in
+//! [`QueryTrace::documents`], and every list refers to it by its position there: the same thousands
+//! of documents appear in every list.
 //!
 //! A [`Tracer`] is filled stage by stage. One that was not asked for records nothing and never
 //! reads the iterators it is handed, so a caller passes `list.iter().map(..)` without a check.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::time::Instant;
 
 use uuid::Uuid;
 
-use super::{Degraded, Intent, Signal, Stage};
+use super::passages::MAX_PER_DOCUMENT;
+use super::understand::Understanding;
+use super::{Degraded, Intent, Passage, Signal, Stage};
 
 /// The layout of [`QueryTrace`], raised when a reader of saved traces would misread the new one.
 pub const TRACE_VERSION: u32 = 1;
@@ -23,6 +28,12 @@ pub const SIGNAL_DEPTH: usize = 2_000;
 
 /// Documents kept of every list after fusion: the whole of it at the default limits.
 pub const STAGE_DEPTH: usize = 4_000;
+
+/// Passages kept: all of the documents [`STAGE_DEPTH`] keeps.
+const PASSAGE_DEPTH: usize = STAGE_DEPTH * MAX_PER_DOCUMENT;
+
+/// Characters kept of a reply that could not be read: a whole one at its usual length.
+const REPLY_CHARS: usize = 2_000;
 
 /// A reason names a failure. The cut keeps a provider's long error body out of the trace.
 const REASON_CHARS: usize = 200;
@@ -64,8 +75,17 @@ pub enum Placement {
     LeftOut,
 }
 
+/// What the judge said of a document it was shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answers {
+    Full,
+    Part,
+    None,
+}
+
 /// One signal's list for one form of the question; a document's place in it is its rank from 0.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SignalTrace {
     pub signal: Signal,
     pub variant: usize,
@@ -73,13 +93,22 @@ pub struct SignalTrace {
     /// at [`SIGNAL_DEPTH`], and a document missing here may still have been found.
     pub found: usize,
     pub documents: Vec<u32>,
+    /// The signal's own score of each of `documents`, to five decimals. Scores of different signals
+    /// have no common scale.
+    pub scores: Vec<f64>,
 }
 
 /// A passage put before the cross-encoder.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct PassageTrace {
     pub document: u32,
     pub chunk: Uuid,
+    /// Where it starts and ends in the chunk's stored text, in characters.
+    pub start: usize,
+    pub end: usize,
+    /// What the cross-encoder gave it, before any rule for platform documents. `None` when it was
+    /// not scored.
+    pub score: Option<f32>,
 }
 
 /// A document after scoring; its place in the list is its rank.
@@ -97,7 +126,18 @@ pub struct ScoreTrace {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct JudgeTrace {
     pub shown: Vec<u32>,
+    /// What it said of each of `shown`. `None`, null in JSON, when that is not known: the reply was
+    /// not read in full and has no verdict on the document.
+    pub verdicts: Vec<Option<Answers>>,
     pub kept: Vec<u32>,
+}
+
+/// A reply of the chat model that could not be read, or not in full.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReplyTrace {
+    pub stage: Stage,
+    /// As the model wrote it, cut at [`REPLY_CHARS`].
+    pub text: String,
 }
 
 /// What became of one chosen document in the answer prompt.
@@ -121,6 +161,9 @@ pub struct StepTime {
 pub struct QueryTrace {
     pub version: u32,
     pub intent: Option<Intent>,
+    /// The other wordings of the question: the rewrite at 0 is variant 1 of the signals.
+    pub rewrites: Vec<String>,
+    pub parts: Vec<String>,
     /// Every document named below, once.
     pub documents: Vec<Uuid>,
     pub signals: Vec<SignalTrace>,
@@ -131,6 +174,8 @@ pub struct QueryTrace {
     pub judged: Option<JudgeTrace>,
     pub prompt: Option<Vec<PromptTrace>>,
     pub degraded: Vec<Degraded>,
+    /// One for every call that had to be asked again or was used only in part.
+    pub replies: Vec<ReplyTrace>,
     /// The time the funnel had, and what it did not start because that was used up. A stage that
     /// was cut short is in `degraded`.
     pub budget_ms: u64,
@@ -212,31 +257,44 @@ impl Tracer {
         }
     }
 
-    pub fn intent(&mut self, intent: Intent) {
+    pub fn understood(&mut self, understanding: &Understanding) {
         if let Some(recording) = &mut self.0 {
-            recording.trace.intent = Some(intent);
+            recording.trace.intent = Some(understanding.intent);
+            recording.trace.rewrites.clone_from(&understanding.rewrites);
+            recording.trace.parts.clone_from(&understanding.parts);
         }
     }
 
-    /// One signal's list for one form of the question, best first.
+    /// A reply of the chat model that could not be read, or not in full.
+    pub fn unread(&mut self, stage: Stage, reply: &str) {
+        if let Some(recording) = &mut self.0 {
+            recording.trace.replies.push(ReplyTrace {
+                stage,
+                text: reply.chars().take(REPLY_CHARS).collect(),
+            });
+        }
+    }
+
+    /// One signal's list for one form of the question, best first, each document with its score.
     pub fn signal(
         &mut self,
         signal: Signal,
         variant: usize,
-        documents: impl IntoIterator<Item = Uuid>,
+        documents: impl IntoIterator<Item = (Uuid, f32)>,
     ) {
         let Some(recording) = &mut self.0 else { return };
         let mut documents = documents.into_iter();
-        let kept: Vec<u32> = documents
+        let (kept, scores): (Vec<u32>, Vec<f64>) = documents
             .by_ref()
             .take(SIGNAL_DEPTH)
-            .map(|document| recording.place(document))
-            .collect();
+            .map(|(document, score)| (recording.place(document), five_decimals(score)))
+            .unzip();
         recording.trace.signals.push(SignalTrace {
             signal,
             variant,
             found: kept.len() + documents.count(),
             documents: kept,
+            scores,
         });
     }
 
@@ -248,15 +306,21 @@ impl Tracer {
         candidates.extend(places);
     }
 
-    /// The `(document, chunk)` of every passage put before the cross-encoder.
-    pub fn passages(&mut self, passages: impl IntoIterator<Item = (Uuid, Uuid)>) {
+    /// Every passage chosen for the cross-encoder, with its score.
+    pub fn passages<'a>(&mut self, passages: impl IntoIterator<Item = (&'a Passage, Option<f32>)>) {
         let Some(recording) = &mut self.0 else { return };
         let passages: Vec<PassageTrace> = passages
             .into_iter()
-            .take(STAGE_DEPTH)
-            .map(|(document, chunk)| PassageTrace {
-                document: recording.place(document),
-                chunk,
+            .take(PASSAGE_DEPTH)
+            .map(|(passage, score)| {
+                let Range { start, end } = passage.at;
+                PassageTrace {
+                    document: recording.place(passage.document),
+                    chunk: passage.chunk,
+                    start,
+                    end,
+                    score,
+                }
             })
             .collect();
         let all = recording.trace.passages.get_or_insert_default();
@@ -283,17 +347,20 @@ impl Tracer {
         all.extend(scored);
     }
 
-    /// The documents the judge read, and those it kept.
+    /// The documents the judge read with what it said of each, and those it kept.
     pub fn judged(
         &mut self,
-        shown: impl IntoIterator<Item = Uuid>,
+        shown: impl IntoIterator<Item = (Uuid, Option<Answers>)>,
         kept: impl IntoIterator<Item = Uuid>,
     ) {
         let Some(recording) = &mut self.0 else { return };
+        let (shown, verdicts): (Vec<Uuid>, Vec<Option<Answers>>) =
+            shown.into_iter().take(STAGE_DEPTH).unzip();
         let shown = recording.places(shown);
         let kept = recording.places(kept);
         let judged = recording.trace.judged.get_or_insert_default();
         judged.shown.extend(shown);
+        judged.verdicts.extend(verdicts);
         judged.kept.extend(kept);
     }
 
@@ -341,6 +408,11 @@ impl Tracer {
     }
 }
 
+/// Enough to tell the scores of a list apart, and a fraction of the digits an `f32` is written with.
+fn five_decimals(score: f32) -> f64 {
+    (f64::from(score) * 1e5).round() / 1e5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,7 +424,7 @@ mod tests {
     #[test]
     fn a_trace_that_was_not_requested_reads_nothing_and_yields_nothing() {
         let mut tracer = Tracer::new(false);
-        let untouched = std::iter::from_fn(|| -> Option<Uuid> { panic!("read while off") });
+        let untouched = std::iter::from_fn(|| -> Option<(Uuid, f32)> { panic!("read while off") });
         tracer.signal(Signal::Chunk, 0, untouched);
         let untouched = std::iter::from_fn(|| -> Option<Uuid> { panic!("read while off") });
         tracer.candidates(untouched);
@@ -366,13 +438,28 @@ mod tests {
         let mut tracer = Tracer::new(true);
         tracer.budget(std::time::Duration::from_secs(90));
         tracer.skipped("extra round");
-        tracer.intent(Intent::Set);
-        tracer.signal(Signal::Chunk, 0, [id(7), id(8)]);
-        tracer.signal(Signal::Lexical, 1, [id(8), id(9)]);
+        tracer.understood(&Understanding {
+            intent: Intent::Set,
+            rewrites: vec!["crane order approval".to_string()],
+            parts: vec!["who approved it".to_string(), "when".to_string()],
+        });
+        tracer.unread(Stage::Understand, "Sure, I can help.");
+        tracer.signal(Signal::Chunk, 0, [(id(7), 0.75), (id(8), 0.1)]);
+        tracer.signal(Signal::Lexical, 1, [(id(8), 12.345_678), (id(9), 3.0)]);
         tracer.candidates([id(8), id(7), id(9)]);
-        tracer.passages([(id(8), id(0x80)), (id(7), id(0x70))]);
+        let passage = |document, chunk, at| Passage {
+            document: id(document),
+            chunk: id(chunk),
+            at,
+            text: "never in a trace".to_string(),
+        };
+        let passages = [passage(8, 0x80, 0..40), passage(7, 0x70, 120..310)];
+        tracer.passages(passages.iter().zip([None, Some(0.5)]));
         tracer.scored([(id(7), Some((id(0x70), 0.5)), 0.25), (id(8), None, 0.125)]);
-        tracer.judged([id(7), id(8)], [id(8), id(7)]);
+        tracer.judged(
+            [(id(7), Some(Answers::Part)), (id(8), Some(Answers::Full))],
+            [id(8), id(7)],
+        );
         tracer.prompt([
             (id(8), Placement::Whole, 900),
             (id(7), Placement::LeftOut, 0),
@@ -407,13 +494,33 @@ mod tests {
     }
 
     #[test]
+    fn a_document_the_judge_left_out_differs_from_one_it_may_have_named() {
+        let mut tracer = Tracer::new(true);
+        tracer.judged([(id(1), Some(Answers::None)), (id(2), None)], []);
+        let trace = serde_json::to_value(tracer.finish()).expect("serialises");
+        assert_eq!(
+            trace["judged"]["verdicts"],
+            serde_json::json!(["none", null])
+        );
+    }
+
+    #[test]
+    fn a_long_reply_is_cut() {
+        let mut tracer = Tracer::new(true);
+        tracer.unread(Stage::Judge, &"é".repeat(REPLY_CHARS + 1));
+        let trace = tracer.finish().expect("requested");
+        assert_eq!(trace.replies[0].text, "é".repeat(REPLY_CHARS));
+    }
+
+    #[test]
     fn a_long_list_is_cut_and_still_says_how_much_was_found() {
         let found = SIGNAL_DEPTH + 5;
         let mut tracer = Tracer::new(true);
-        tracer.signal(Signal::Title, 0, (0..found).map(|n| id(n as u128)));
+        tracer.signal(Signal::Title, 0, (0..found).map(|n| (id(n as u128), 0.5)));
         let trace = tracer.finish().expect("requested");
         assert_eq!(trace.signals[0].found, found);
         assert_eq!(trace.signals[0].documents.len(), SIGNAL_DEPTH);
+        assert_eq!(trace.signals[0].scores.len(), SIGNAL_DEPTH);
         assert_eq!(trace.documents.len(), SIGNAL_DEPTH);
     }
 

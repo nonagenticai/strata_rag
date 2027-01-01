@@ -83,6 +83,8 @@ pub struct Candidate {
 pub struct Passage {
     pub document: Uuid,
     pub chunk: Uuid,
+    /// Where it was cut from the chunk's stored text, in characters.
+    pub at: std::ops::Range<usize>,
     pub text: String,
 }
 

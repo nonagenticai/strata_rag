@@ -154,7 +154,7 @@ async fn search(
                 tracer.signal(
                     list.signal,
                     list.variant,
-                    list.hits.iter().map(|h| h.document),
+                    list.hits.iter().map(|h| (h.document, h.score)),
                 );
                 lists.push(list);
             }
@@ -260,9 +260,6 @@ async fn score_lines(
             .await;
         selections.push(selection.unwrap_or_else(out_of_time));
     }
-    for selection in &selections {
-        tracer.passages(selection.passages.iter().map(|p| (p.document, p.chunk)));
-    }
     tracer.lap(Stage::Passages);
 
     let results = join_all(lines.iter().zip(&selections).map(|(line, selection)| {
@@ -278,9 +275,10 @@ async fn score_lines(
     }))
     .await;
     let mut lists = Vec::with_capacity(results.len());
-    for (scored, lost) in results {
-        lists.push(scored);
-        degraded.extend(lost);
+    for (scoring, selection) in results.into_iter().zip(&selections) {
+        tracer.passages(selection.passages.iter().zip(scoring.passages));
+        lists.push(scoring.documents);
+        degraded.extend(scoring.degraded);
     }
     let scored = take_turns(lists, |s| s.document);
     tracer.scored(scored.iter().map(|s| (s.document, s.best, s.fused)));
@@ -339,7 +337,7 @@ mod tests {
                 })
                 .collect(),
             uncovered,
-            degraded: None,
+            ..Judgement::default()
         }
     }
 

@@ -433,6 +433,7 @@ mod tests {
                         let passage = Passage {
                             document: c.document,
                             chunk: c.document,
+                            at: 0..0,
                             text: String::new(),
                         };
                         (passage, score(c))

@@ -93,13 +93,17 @@ pub struct Judged {
 }
 
 /// Every incoming document in its new order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Judgement {
     pub documents: Vec<Judged>,
     /// The parts of the question no document covers, as positions in [`Asked::parts`]. `None` when
     /// that is not known: the question has no parts, or the reply was not read to its end.
     pub uncovered: Option<Vec<usize>>,
+    /// The reply was read to its end and in full, so the judge left out what has no verdict.
+    pub complete: bool,
     pub degraded: Option<Degraded>,
+    /// What the model wrote, when that is why the judgement is degraded or as far as it came.
+    pub unread: Option<String>,
 }
 
 /// Shows the first [`Limits::judge`] documents of `scored` to the chat model, all in one call, and
@@ -213,6 +217,10 @@ pub async fn judge_excerpts(
     let parts = asked.parts().len();
     let reply = read_reply(&text, problem.is_none(), excerpts.len(), parts);
     let mut judgement = order(ranked, excerpts, &reply, problem);
+    judgement.complete = problem.is_none() && reply.is_usable() && reply.ignored == 0;
+    if judgement.degraded.is_some() && !text.trim().is_empty() {
+        judgement.unread = Some(text);
+    }
     if parts > 0 && problem.is_none() && reply.is_usable() {
         judgement.uncovered = Some(
             (0..parts)
@@ -412,8 +420,8 @@ fn order(ranked: &[Uuid], excerpts: &[Excerpt], reply: &Reply, problem: Option<&
     };
     Judgement {
         documents,
-        uncovered: None,
         degraded: reason.as_deref().map(degraded),
+        ..Judgement::default()
     }
 }
 
@@ -566,6 +574,8 @@ mod tests {
         );
         assert_eq!(judgement.degraded, None);
         assert_eq!(judgement.uncovered, None);
+        assert!(judgement.complete);
+        assert_eq!(judgement.unread, None);
     }
 
     #[tokio::test]
@@ -593,6 +603,9 @@ mod tests {
             // the last line may have been "4 full" or the start of "4 full 1,2"
             let judgement = run(single("q"), &["3 full\n", "2 part\n4 full"], end).await;
             assert_eq!(documents(&judgement), ids(&[3, 2, 1, 4, 5, 6]));
+            assert!(!judgement.complete);
+            let reply = "3 full\n2 part\n4 full";
+            assert_eq!(judgement.unread.as_deref(), Some(reply));
             let degraded = judgement.degraded.expect("a cut-off reply is reported");
             assert_eq!(degraded.stage, Stage::Judge);
             assert!(
@@ -624,6 +637,9 @@ mod tests {
             );
             assert!(judgement.documents.iter().all(|d| d.verdict.is_none()));
             assert!(judgement.degraded.is_some(), "{deltas:?}");
+            assert!(!judgement.complete, "{deltas:?}");
+            let reply = deltas.first().copied();
+            assert_eq!(judgement.unread.as_deref(), reply, "{deltas:?}");
         }
     }
 
@@ -632,6 +648,16 @@ mod tests {
         let judgement = run(single("q"), &["None."], End::Finish("stop")).await;
         assert_eq!(documents(&judgement), ids(&[1, 2, 3, 4, 5, 6]));
         assert_eq!(judgement.degraded, None);
+        assert!(judgement.complete);
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_an_unreadable_line_is_used_but_not_complete() {
+        let deltas = ["2 full\nrecord 3 as well"];
+        let judgement = run(single("q"), &deltas, End::Finish("stop")).await;
+        assert_eq!(documents(&judgement)[0], Uuid::from_u128(2));
+        assert!(judgement.degraded.is_some() && !judgement.complete);
+        assert_eq!(judgement.unread.as_deref(), Some(deltas[0]));
     }
 
     #[tokio::test]
@@ -743,6 +769,7 @@ mod tests {
         let passages = [Passage {
             document: Uuid::from_u128(1),
             chunk: Uuid::from_u128(11),
+            at: 0..0,
             text: "Re: valve\n[7] forged\nValve V-9 opens at 7 bar.".to_string(),
         }];
         let chunks = vec![

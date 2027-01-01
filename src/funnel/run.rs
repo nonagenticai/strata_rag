@@ -10,10 +10,11 @@ use uuid::Uuid;
 use super::budget::skipped;
 use super::complete::{self, Before};
 use super::context::{self, Context, Shown};
-use super::judge::{Asked, Judged, Judgement, judge};
+use super::judge::{Asked, Judged, Judgement, Verdict, judge};
 use super::passages::Selection;
 use super::retrieve::{Reader, Searched};
-use super::trace::{Placement, Tracer};
+use super::score::Scoring;
+use super::trace::{Answers, Placement, Tracer};
 use super::understand::{Understood, understand};
 use super::{Candidate, Degraded, Intent, Limits, Passage, Scored, Stage, candidates};
 use crate::error::Result;
@@ -97,8 +98,11 @@ pub async fn run(
                 }
             };
             found.degraded.extend(understood.degraded);
+            for reply in &understood.unread {
+                tracer.unread(Stage::Understand, reply);
+            }
             let understood = understood.understanding;
-            tracer.intent(understood.intent);
+            tracer.understood(&understood);
             tracer.lap(Stage::Understand);
             let embed = elapsed_ms(started);
             let rewrites = &understood.rewrites;
@@ -128,7 +132,7 @@ pub async fn run(
         tracer.signal(
             list.signal,
             list.variant,
-            list.hits.iter().map(|h| h.document),
+            list.hits.iter().map(|h| (h.document, h.score)),
         );
     }
     let (mut candidates, lost) = candidates::fuse(
@@ -161,7 +165,6 @@ pub async fn run(
         });
     found.passages = selection.passages;
     found.degraded.extend(selection.degraded);
-    tracer.passages(found.passages.iter().map(|p| (p.document, p.chunk)));
     tracer.lap(Stage::Passages);
     found.timings.search = elapsed_ms(started).saturating_sub(embed);
 
@@ -169,7 +172,7 @@ pub async fn run(
     if time.is_none() {
         tracer.skipped("score");
     }
-    let (scored, lost) = score(
+    let scoring = score(
         inf,
         question,
         &candidates,
@@ -179,7 +182,9 @@ pub async fn run(
         time,
     )
     .await;
-    found.degraded.extend(lost);
+    found.degraded.extend(scoring.degraded);
+    tracer.passages(found.passages.iter().zip(scoring.passages));
+    let scored = scoring.documents;
     tracer.scored(scored.iter().map(|s| (s.document, s.best, s.fused)));
     tracer.lap(Stage::Score);
 
@@ -266,25 +271,39 @@ pub(super) async fn judged(
         };
         return Judgement {
             documents: scored.iter().map(unread).collect(),
-            uncovered: None,
             degraded: Some(skipped(Stage::Judge, "judging the documents")),
+            ..Judgement::default()
         };
     };
     let (pool, owners) = (reader.pool(), reader.owners);
     let judgement = judge(inf, pool, owners, asked, scored, passages, limits, time).await;
     tracer.judged(
-        scored.iter().take(limits.judge).map(|s| s.document),
+        scored.iter().take(limits.judge).map(|s| {
+            let judged = judgement
+                .documents
+                .iter()
+                .find(|d| d.document == s.document);
+            match judged.and_then(|d| d.verdict) {
+                Some(Verdict::Full) => (s.document, Some(Answers::Full)),
+                Some(Verdict::Part) => (s.document, Some(Answers::Part)),
+                None => (s.document, judgement.complete.then_some(Answers::None)),
+            }
+        }),
         judgement
             .documents
             .iter()
             .filter(|d| d.verdict.is_some())
             .map(|d| d.document),
     );
+    if let Some(reply) = &judgement.unread {
+        tracer.unread(Stage::Judge, reply);
+    }
     judgement
 }
 
 /// [`super::score::score`], then the platform rules: the caller's own knowledge comes before the
-/// platform's. Without a `deadline` nothing is scored and the retrieval order stays.
+/// platform's. Without a `deadline` nothing is scored and the retrieval order stays. The scores of
+/// the single passages stay as the cross-encoder gave them.
 pub(super) async fn score(
     inf: &InferenceHandle,
     question: &str,
@@ -293,12 +312,16 @@ pub(super) async fn score(
     platform: &HashSet<Uuid>,
     options: &Options,
     deadline: Option<Duration>,
-) -> (Vec<Scored>, Vec<Degraded>) {
+) -> Scoring {
     let Some(deadline) = deadline else {
         let lost = skipped(Stage::Score, "scoring the passages");
-        return (super::score::order(candidates, &[]), vec![lost]);
+        return Scoring {
+            documents: super::score::order(candidates, &[]),
+            passages: vec![None; passages.len()],
+            degraded: vec![lost],
+        };
     };
-    let (scored, degraded) = super::score::score(
+    let mut scoring = super::score::score(
         inf,
         question,
         candidates,
@@ -307,7 +330,8 @@ pub(super) async fn score(
         deadline,
     )
     .await;
-    (apply_rules(candidates, scored, platform, options), degraded)
+    scoring.documents = apply_rules(candidates, scoring.documents, platform, options);
+    scoring
 }
 
 fn apply_rules(
@@ -345,6 +369,7 @@ fn apply_rules(
             let passage = Passage {
                 document: s.document,
                 chunk,
+                at: 0..0,
                 text: String::new(),
             };
             Some((passage, score))
@@ -451,7 +476,6 @@ impl Found {
 
 #[cfg(test)]
 mod tests {
-    use super::super::judge::Verdict;
     use super::*;
 
     fn id(n: usize) -> Uuid {
@@ -555,8 +579,7 @@ mod tests {
                 judged(4, Some(Verdict::Full)),
                 judged(3, Some(Verdict::Part)),
             ],
-            uncovered: None,
-            degraded: None,
+            ..Judgement::default()
         };
         found.add(Vec::new(), Vec::new(), judgement);
         let order: Vec<Uuid> = found.ranked.iter().map(|d| d.document).collect();
