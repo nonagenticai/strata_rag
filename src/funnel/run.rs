@@ -14,7 +14,7 @@ use super::judge::{Asked, Judged, Judgement, judge};
 use super::passages::Selection;
 use super::retrieve::{Reader, Searched};
 use super::trace::{Placement, Tracer};
-use super::understand::{Understanding, understand};
+use super::understand::{Understood, understand};
 use super::{Candidate, Degraded, Intent, Limits, Passage, Scored, Stage, candidates};
 use crate::error::Result;
 use crate::inference::InferenceHandle;
@@ -85,15 +85,19 @@ pub async fn run(
     let (own, (understood, others, embed)) =
         tokio::join!(reader.by_words(&texts, 0, limits.retrieve), async {
             let time = reader.budget.understanding();
-            let (understood, lost) = match time {
+            let understood = match time {
                 Some(time) => understand(inf, question, time).await,
                 None => {
                     tracer.skipped("understand");
                     let lost = skipped(Stage::Understand, "understanding the question");
-                    (Understanding::default(), Some(lost))
+                    Understood {
+                        degraded: Some(lost),
+                        ..Understood::default()
+                    }
                 }
             };
-            found.degraded.extend(lost);
+            found.degraded.extend(understood.degraded);
+            let understood = understood.understanding;
             tracer.intent(understood.intent);
             tracer.lap(Stage::Understand);
             let embed = elapsed_ms(started);
