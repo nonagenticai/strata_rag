@@ -239,7 +239,13 @@ async fn score_lines(
     let mut selections = Vec::with_capacity(lines.len());
     for l in lines {
         let selection = reader
-            .passages(&l.question, &[], &l.vectors, &l.candidates)
+            .passages(
+                &l.question,
+                &[],
+                &l.vectors,
+                &l.candidates,
+                options.limits.passages,
+            )
             .await;
         selections.push(selection.unwrap_or_else(out_of_time));
     }

@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::error::Result;
+use crate::funnel::passages::MAX_PER_DOCUMENT;
 use crate::tenant::Tenant;
 
 use super::env::{config_err, get, licenses_path, merge_env, parse, url};
@@ -496,7 +497,8 @@ pub struct Config {
     /// How many documents each stage of the funnel lets through: `STRATA_FUNNEL_RETRIEVE_DOCS`
     /// (default 4000), `STRATA_FUNNEL_SCORE_DOCS` (default 600), `STRATA_FUNNEL_JUDGE_DOCS`
     /// (default 40), and `STRATA_FUNNEL_CONTEXT_CHARS` (default 60000) of source text in an answer
-    /// prompt; a question that needs several documents gets twice that.
+    /// prompt; a question that needs several documents gets twice that. `STRATA_FUNNEL_PASSAGES`
+    /// (default 2, 1..=3) is the number of passages scored of each document.
     pub funnel_limits: crate::funnel::Limits,
     /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
     /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
@@ -914,6 +916,7 @@ impl Config {
             funnel_limits: crate::funnel::Limits {
                 retrieve: parse(env, "STRATA_FUNNEL_RETRIEVE_DOCS", "4000")?,
                 score: parse(env, "STRATA_FUNNEL_SCORE_DOCS", "600")?,
+                passages: parse(env, "STRATA_FUNNEL_PASSAGES", "2")?,
                 judge: parse(env, "STRATA_FUNNEL_JUDGE_DOCS", "40")?,
                 context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "60000")?,
             },
@@ -936,6 +939,12 @@ impl Config {
                  {MAX_FUNNEL_JUDGE}) <= STRATA_FUNNEL_SCORE_DOCS ({}) <= \
                  STRATA_FUNNEL_RETRIEVE_DOCS ({}, at most {MAX_FUNNEL_RETRIEVE})",
                 funnel.judge, funnel.score, funnel.retrieve
+            )));
+        }
+        if !(1..=MAX_PER_DOCUMENT).contains(&funnel.passages) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_PASSAGES must be within [1, {MAX_PER_DOCUMENT}], got {}",
+                funnel.passages
             )));
         }
         if self.funnel_budget_ms < 1_000 {

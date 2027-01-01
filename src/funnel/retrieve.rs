@@ -387,13 +387,15 @@ impl Reader<'_> {
     }
 
     /// The passages of `candidates` for `question`, whose vector is the first of each group in
-    /// `vectors`, followed by those of `rewrites`. `None` when no time is left for them.
+    /// `vectors`, followed by those of `rewrites`; at most `per_document` of each. `None` when no
+    /// time is left for them.
     pub async fn passages(
         &self,
         question: &str,
         rewrites: &[String],
         vectors: &[Vec<Vec<f32>>],
         candidates: &[Candidate],
+        per_document: usize,
     ) -> Option<Selection> {
         let limit = self.budget.stretch(PASSAGES_LIMIT, PASSAGES_SHARE);
         let turn = self.turn("passage", CONNECTIONS, limit).await.ok()?;
@@ -412,7 +414,10 @@ impl Reader<'_> {
             filter: &self.filter,
             question,
             rewrites,
-            shape: Shape::default(),
+            shape: Shape {
+                per_document,
+                ..Shape::default()
+            },
             until: Instant::now() + turn.within,
         };
         timeout(

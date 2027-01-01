@@ -136,7 +136,13 @@ pub async fn run(
     tracer.lap(Stage::Candidates);
 
     let selection = reader
-        .passages(question, &understood.rewrites, &vectors, &candidates)
+        .passages(
+            question,
+            &understood.rewrites,
+            &vectors,
+            &candidates,
+            limits.passages,
+        )
         .await
         .unwrap_or_else(|| {
             tracer.skipped("passages");

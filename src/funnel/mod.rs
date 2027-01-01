@@ -126,13 +126,15 @@ pub struct Degraded {
     pub reason: String,
 }
 
-/// How many documents each cut keeps.
+/// How much each cut keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Documents kept from retrieval.
     pub retrieve: usize,
     /// Documents the cross-encoder scores.
     pub score: usize,
+    /// Passages it reads of each, at most.
+    pub passages: usize,
     /// Documents the chat model compares.
     pub judge: usize,
     /// Characters of document text in the answer prompt.
@@ -144,6 +146,7 @@ impl Default for Limits {
         Self {
             retrieve: 4_000,
             score: 600,
+            passages: 2,
             judge: 40,
             context_chars: 60_000,
         }

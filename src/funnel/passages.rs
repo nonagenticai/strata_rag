@@ -29,7 +29,7 @@ const CHUNKS_PER_READ: usize = 1_000;
 const READS_AT_ONCE: usize = 4;
 
 /// More passages than this cost the cross-encoder more than they were seen to add.
-const MAX_PER_DOCUMENT: usize = 3;
+pub const MAX_PER_DOCUMENT: usize = 3;
 /// Tokens of a title that head a passage; a longer one would crowd out the passage itself.
 const TITLE_TOKENS: usize = 40;
 
@@ -50,7 +50,7 @@ const LONG_WORD: usize = 24;
 /// How many passages a document gets, and how long they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
-    /// At most this many passages per document (1 to 3).
+    /// At most this many passages per document (1 to [`MAX_PER_DOCUMENT`]).
     pub per_document: usize,
     /// Tokens of a passage besides its title, estimated for the bge-m3 tokenizer.
     pub window_tokens: usize,
@@ -990,7 +990,10 @@ fn cut(
     for mut document in documents {
         let mut shown = document.shown;
         let mut out: Vec<(Uuid, String)> = Vec::new();
-        let mut take = |(pick, windows): &mut (Pick, Windows), fresh: bool| -> bool {
+        let mut take = |out: &mut Vec<(Uuid, String)>,
+                        (pick, windows): &mut (Pick, Windows),
+                        fresh: bool|
+         -> bool {
             if out.len() == limit {
                 return false;
             }
@@ -1010,21 +1013,30 @@ fn cut(
             }
             true
         };
-        // One window of every chunk a signal pointed at; then other parts of those chunks that
-        // show more of the question; then the spare chunks; then whatever is left of any.
+        // One window of every chunk a signal pointed at. When that is a single one, the second
+        // passage comes from a spare chunk that holds a term of the question or a rewrite: two
+        // parts of one chunk leave the rest of the document unread. Then other parts of the first
+        // chunks that show more of the question; then the spare chunks; then whatever is left.
         for chunk in document.chunks.iter_mut().filter(|(p, _)| !p.spare) {
-            take(chunk, false);
+            take(&mut out, chunk, false);
+        }
+        let worth_reading = |(p, w): &&mut (Pick, Windows)| p.spare && !w.hits.is_empty();
+        for chunk in document.chunks.iter_mut().filter(worth_reading) {
+            if out.len() >= 2 {
+                break;
+            }
+            take(&mut out, chunk, false);
         }
         for chunk in document.chunks.iter_mut().filter(|(p, _)| !p.spare) {
-            while take(chunk, true) {}
+            while take(&mut out, chunk, true) {}
         }
         for chunk in document.chunks.iter_mut().filter(|(p, _)| p.spare) {
-            take(chunk, false);
+            take(&mut out, chunk, false);
         }
         loop {
             let mut any = false;
             for chunk in &mut document.chunks {
-                any |= take(chunk, false);
+                any |= take(&mut out, chunk, false);
             }
             if !any {
                 break;
@@ -1067,11 +1079,27 @@ mod tests {
         chunks: &[&str],
         shape: Shape,
     ) -> Vec<String> {
+        let all = chunks.len();
+        passages_with_spares(question, rewrites, title, chunks, all, shape)
+            .into_iter()
+            .map(|p| p.text)
+            .collect()
+    }
+
+    /// [`passages`] when a signal pointed at the first `pointed` chunks only.
+    fn passages_with_spares(
+        question: &str,
+        rewrites: &[&str],
+        title: Option<&str>,
+        chunks: &[&str],
+        pointed: usize,
+        shape: Shape,
+    ) -> Vec<Passage> {
         let rewrites: Vec<String> = rewrites.iter().map(|r| r.to_string()).collect();
         let picks = (0..chunks.len())
             .map(|n| Pick {
                 chunk: id(n as u128),
-                spare: false,
+                spare: n >= pointed,
             })
             .collect();
         let bodies = chunks
@@ -1093,9 +1121,6 @@ mod tests {
             bodies,
             shape,
         )
-        .into_iter()
-        .map(|p| p.text)
-        .collect()
     }
 
     fn length(text: &str) -> usize {
@@ -1289,6 +1314,33 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         let all = out.join("|");
         assert!(all.contains("Aurora budget") && all.contains("Borealis deadline"));
+    }
+
+    #[test]
+    fn the_second_passage_comes_from_another_chunk_that_says_something() {
+        let first = format!(
+            "The Aurora budget is 40 crates. {}The curfew is nine. {}",
+            FILLER.repeat(15),
+            FILLER.repeat(3)
+        );
+        let question = "What are the deadline and the curfew of the Aurora budget?";
+        let chunks_of = |second: &str, n: usize| -> Vec<Uuid> {
+            let chunks = [first.as_str(), second];
+            passages_with_spares(question, &[], None, &chunks, 1, shape(n, 20))
+                .iter()
+                .map(|p| p.chunk)
+                .collect()
+        };
+        let telling = format!("{}Its deadline moved to May. {FILLER}", FILLER.repeat(9));
+        assert_eq!(chunks_of(&telling, 2), [id(0), id(1)]);
+        // With room for a third, the first chunk still shows what its first window lacks.
+        assert_eq!(chunks_of(&telling, 3), [id(0), id(1), id(0)]);
+        assert_eq!(chunks_of(&telling, 1), [id(0)]);
+        // Nothing of the question in the other chunk: the first one has more to say.
+        assert_eq!(chunks_of(FILLER, 2), [id(0), id(0)]);
+        // Nor does a chunk that only repeats what was read take a place.
+        let repeated = "The Aurora budget is 40 crates.";
+        assert_eq!(chunks_of(repeated, 2), [id(0), id(0)]);
     }
 
     #[test]
