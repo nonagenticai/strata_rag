@@ -650,8 +650,8 @@ async fn a_registration_stored_with_the_old_default_gets_the_new_one() {
     }
 }
 
-/// The search ends at 30 s with the ranker named, well before the request's own 60 s and without a
-/// second call that would have run past it.
+/// The search ends at 30 s, well before the request's own 60 s and without a second call that
+/// would have run past it. Every 5xx body is generic (the log names `rerank`).
 #[tokio::test]
 async fn a_registered_ranker_that_never_answers_ends_the_search_at_the_limit() {
     let a = mock(None).await;
@@ -659,7 +659,10 @@ async fn a_registered_ranker_that_never_answers_ends_the_search_at_the_limit() {
     let (s, v, took) = search_on_a_moved_clock(&app, &a, None).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert_eq!(v["error"]["code"], "upstream_unavailable", "{v}");
-    assert!(v["error"]["message"].to_string().contains("rerank"), "{v}");
+    assert_eq!(
+        v["error"]["message"], "upstream service unavailable; retry",
+        "a 5xx body stays generic: {v}"
+    );
     assert!((28..=31).contains(&took), "took {took} s");
     assert_eq!(a.reranks(), 2, "the probe and one call");
 }

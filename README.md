@@ -274,8 +274,9 @@ stored or sent 10000, the default before 2027, counts as not set. One search spe
 a registered reranker in all: every batch, the wait for a slot and the retry. Batches of the
 cross-encoder screen (`STRATA_LLM_RERANK_SCREEN_DOCS`) count only if they time out. When that time
 is up, batches already scored keep their scores and the other passages rank last; with no batch
-scored the search answers `502 upstream_unavailable` naming `rerank`. Both are logged, and the cut
-call counts as an error in `strata_provider_requests_total`.
+scored the search answers `502 upstream_unavailable` (the body stays generic, like every 5xx body;
+the log names `rerank`). The cut is logged and counts as an error in
+`strata_provider_requests_total`.
 
 Provider responses are read up to a cap (embed: texts × 1024 × 24 bytes + 64 KiB; rerank: 1 MiB); a
 longer body is an `invalid_response` and is never parsed.
