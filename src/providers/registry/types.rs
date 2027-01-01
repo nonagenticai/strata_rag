@@ -9,6 +9,8 @@ use crate::inference::{EmbedLane, InferenceHandle};
 use crate::providers::crypto::Sealed;
 use crate::providers::{Capability, DEFAULT_CONCURRENCY, ProviderSpec};
 
+use super::registered_timeout_ms;
+
 /// `PUT /api/tenant/providers` body: the tenant's whole provider set. A capability left out or
 /// `null` is removed.
 #[derive(Debug, Default, Deserialize)]
@@ -61,7 +63,7 @@ impl ProviderInput {
             dims: self.dims,
             regions: self.regions.iter().map(|r| r.trim().to_string()).collect(),
             zdr: self.zdr,
-            timeout_ms: self.timeout_ms.unwrap_or(cap.default_timeout_ms()),
+            timeout_ms: registered_timeout_ms(cap, self.timeout_ms),
             concurrency: self.concurrency.unwrap_or(DEFAULT_CONCURRENCY),
             api_key: self.api_key,
             thinking: self.thinking,

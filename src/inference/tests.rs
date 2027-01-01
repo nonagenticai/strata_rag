@@ -554,3 +554,127 @@ async fn a_direct_chat_sends_no_tenant_header_and_emits_the_chat_event() {
     assert_eq!(e.tenant_id().unwrap().to_string(), ROUTED_TENANT);
     assert_eq!(e.get("app_id"), Some("agent"));
 }
+
+/// A reranker that answers after `secs` of tokio time and counts its calls.
+struct Slow {
+    secs: u64,
+    calls: AtomicUsize,
+}
+
+impl RerankProvider for Slow {
+    fn rerank<'a>(
+        &'a self,
+        _query: &'a str,
+        passages: &'a [String],
+    ) -> BoxFut<'a, Result<Vec<f32>>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(self.secs)).await;
+            Ok(vec![0.5; passages.len()])
+        })
+    }
+}
+
+/// One slot on a reranker that needs `secs` per call, with or without the registered budget.
+fn slow_ranker(secs: u64, budget: Option<Duration>) -> (InferenceHandle, Arc<Slow>) {
+    let slow = Arc::new(Slow {
+        secs,
+        calls: AtomicUsize::new(0),
+    });
+    let lane = RerankLane::new(slow.clone(), 1);
+    let lane = match budget {
+        Some(b) => lane.with_budget(b),
+        None => lane,
+    };
+    (
+        InferenceHandle::from_lanes(None, Some(Arc::new(lane)), None),
+        slow,
+    )
+}
+
+const BUDGET: Option<Duration> = Some(crate::providers::registry::TENANT_RERANK_BUDGET);
+
+/// Five batches of 12 s through one slot are 60 s of calls, each within its own limit. Together
+/// they end at 30 s: two batches scored, the others last.
+#[tokio::test(start_paused = true)]
+async fn all_batches_of_a_registered_reranker_share_one_budget() {
+    let (h, slow) = slow_ranker(12, BUDGET);
+    let t = tokio::time::Instant::now();
+    let scores = crate::search::rerank_batched(&h, "q", &texts(100), 8)
+        .await
+        .unwrap();
+    assert_eq!(t.elapsed().as_secs(), 30);
+    assert_eq!(scores.len(), 100);
+    assert_eq!(scores.iter().filter(|s| **s == 0.5).count(), 40);
+    assert_eq!(scores.iter().filter(|s| **s == f32::MIN).count(), 60);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reranker_without_a_budget_is_not_cut() {
+    let (h, slow) = slow_ranker(12, None);
+    let h = h.for_one_search();
+    let t = tokio::time::Instant::now();
+    let scores = crate::search::rerank_batched(&h, "q", &texts(100), 8)
+        .await
+        .unwrap();
+    assert_eq!(t.elapsed().as_secs(), 60);
+    assert_eq!(scores, vec![0.5; 100]);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 5);
+}
+
+/// A hanging reranker ends with the timeout error a provider client reports, after one call.
+#[tokio::test(start_paused = true)]
+async fn a_registered_reranker_that_hangs_is_a_timeout_at_the_budget() {
+    let (h, slow) = slow_ranker(3600, BUDGET);
+    let t = tokio::time::Instant::now();
+    let err = crate::search::rerank_batched(&h, "q", &texts(3), 8)
+        .await
+        .unwrap_err();
+    assert_eq!(t.elapsed().as_secs(), 30);
+    assert_eq!(err.to_string(), "rerank unavailable: retryable: timeout");
+    assert_eq!(err.status(), 502);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
+}
+
+/// The stages of one search share the budget; a search of its own starts with all of it.
+#[tokio::test(start_paused = true)]
+async fn the_rerank_stages_of_one_search_share_the_budget() {
+    let (h, slow) = slow_ranker(20, BUDGET);
+    let search = h.clone().for_one_search();
+    let t = tokio::time::Instant::now();
+    search.rerank("q".into(), texts(1)).await.unwrap();
+    search.rerank("q".into(), texts(1)).await.unwrap_err();
+    assert_eq!(t.elapsed().as_secs(), 30);
+    // nothing left: not even sent
+    search.rerank("q".into(), texts(1)).await.unwrap_err();
+    assert_eq!(t.elapsed().as_secs(), 30);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 2);
+
+    let next = h.for_one_search();
+    next.rerank("q".into(), texts(1)).await.unwrap();
+    assert_eq!(t.elapsed().as_secs(), 50);
+}
+
+/// Screening batches that are answered do not use up the ranking's time (300 documents: 5 batches
+/// of 12 s), but a provider that hangs during the screen is waited for once in the whole search.
+#[tokio::test(start_paused = true)]
+async fn a_screen_is_charged_to_the_search_only_when_it_times_out() {
+    let (h, slow) = slow_ranker(12, BUDGET);
+    let search = h.for_one_search();
+    let t = tokio::time::Instant::now();
+    let screen = crate::search::rerank_screen(&search, "q", &texts(300)).await;
+    assert!(screen.scores.iter().all(|s| *s == 0.5));
+    search.rerank("q".into(), texts(1)).await.unwrap();
+    assert_eq!(t.elapsed().as_secs(), 72);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 6);
+
+    let (h, slow) = slow_ranker(3600, BUDGET);
+    let search = h.for_one_search();
+    let t = tokio::time::Instant::now();
+    let screen = crate::search::rerank_screen(&search, "q", &texts(300)).await;
+    assert!(screen.scores.iter().all(|s| *s == f32::MIN));
+    search.rerank("q".into(), texts(1)).await.unwrap_err();
+    assert_eq!(t.elapsed().as_secs(), 30);
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
+}

@@ -12,7 +12,7 @@ pub mod fake;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -251,6 +251,8 @@ pub struct RerankLane {
     provider: Arc<dyn RerankProvider>,
     meta: ProviderMeta,
     query_slots: Semaphore,
+    /// Longest one search may spend on this provider ([`RerankStage`]); `None` = no such limit.
+    budget: Option<Duration>,
 }
 
 impl RerankLane {
@@ -260,6 +262,14 @@ impl RerankLane {
             provider,
             meta: ProviderMeta::in_process("in-process-reranker"),
             query_slots: Semaphore::new(query_concurrency.max(1)),
+            budget: None,
+        }
+    }
+
+    pub fn with_budget(self, budget: Duration) -> Self {
+        RerankLane {
+            budget: Some(budget),
+            ..self
         }
     }
 
@@ -269,6 +279,59 @@ impl RerankLane {
 
     pub fn meta(&self) -> &ProviderMeta {
         &self.meta
+    }
+}
+
+/// The time one rerank stage of a search may take on a lane with a budget: its batches share the
+/// deadline, and what the stage took is charged to the search ([`InferenceHandle::for_one_search`])
+/// when it is dropped. On a lane without a budget nothing is limited.
+///
+/// A screening batch is a stage of its own, charged only when its time ran out: a long screen that
+/// gets its answers leaves the ranking's time alone, a provider that hangs is waited for once.
+pub(crate) struct RerankStage {
+    started: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
+    /// Milliseconds the search's stages have spent; `None` = this stage stands alone.
+    spent_ms: Option<Arc<AtomicU64>>,
+    screening: bool,
+}
+
+impl RerankStage {
+    /// True when no further call can be answered in time.
+    pub(crate) fn is_over(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+    }
+
+    /// `work`, or a timeout of the rerank provider once the time is up.
+    async fn bound<F: Future>(&self, work: F) -> Result<F::Output> {
+        let done = match self.deadline {
+            None => return Ok(work.await),
+            Some(_) if self.is_over() => None,
+            Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
+        };
+        done.ok_or_else(|| {
+            let waited = self.started.elapsed();
+            tracing::warn!(
+                ?waited,
+                "the search's time for its registered reranker is up"
+            );
+            StrataError::Upstream {
+                service: "rerank",
+                message: "retryable: timeout".to_string(),
+            }
+        })
+    }
+}
+
+impl Drop for RerankStage {
+    fn drop(&mut self) {
+        if let Some(spent) = &self.spent_ms
+            && (!self.screening || self.is_over())
+        {
+            let took = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            spent.fetch_add(took, Ordering::Relaxed);
+        }
     }
 }
 
@@ -311,6 +374,8 @@ pub struct InferenceHandle {
     /// `None`: no tenant identity is known for this handle (health probes, tests). `Some` with
     /// `metering: None` is an attributed handle whose calls are not metered.
     meter: Option<Arc<Meter>>,
+    /// What this search has spent of its rerank budget ([`Self::for_one_search`]).
+    rerank_spent_ms: Option<Arc<AtomicU64>>,
 }
 
 /// Why a capability's registered provider cannot be used for this request (cloneable: the error
@@ -443,6 +508,7 @@ impl InferenceHandle {
             rerank_fault: None,
             chat_fault: None,
             meter: None,
+            rerank_spent_ms: None,
         }
     }
 
@@ -460,6 +526,7 @@ impl InferenceHandle {
             rerank_fault: None,
             chat_fault: None,
             meter: None,
+            rerank_spent_ms: None,
         }
     }
 
@@ -481,6 +548,40 @@ impl InferenceHandle {
                 chat_fault: Some(fault),
                 ..self
             },
+        }
+    }
+
+    /// The same providers for one search: its rerank stages share one budget
+    /// ([`RerankLane::with_budget`]). Otherwise every stage has the whole budget.
+    pub fn for_one_search(self) -> Self {
+        Self {
+            rerank_spent_ms: Some(Arc::default()),
+            ..self
+        }
+    }
+
+    /// Starts a rerank stage on what the search has left of its budget.
+    pub(crate) fn rerank_stage(&self) -> RerankStage {
+        self.start_stage(false)
+    }
+
+    /// Starts the stage of one screening batch.
+    pub(crate) fn screening_stage(&self) -> RerankStage {
+        self.start_stage(true)
+    }
+
+    fn start_stage(&self, screening: bool) -> RerankStage {
+        let started = tokio::time::Instant::now();
+        let spent = self
+            .rerank_spent_ms
+            .as_ref()
+            .map_or(0, |spent| spent.load(Ordering::Relaxed));
+        let budget = self.rerank.as_deref().and_then(|lane| lane.budget);
+        RerankStage {
+            started,
+            deadline: budget.map(|b| started + b.saturating_sub(Duration::from_millis(spent))),
+            spent_ms: self.rerank_spent_ms.clone(),
+            screening,
         }
     }
 
@@ -912,22 +1013,31 @@ impl InferenceHandle {
         Ok(scores)
     }
 
-    /// Scores for `passages` in input order; query lane.
+    /// Scores for `passages` in input order; query lane. One rerank stage of its own.
     pub async fn rerank(&self, query: String, passages: Vec<String>) -> Result<Vec<f32>> {
+        self.rerank_in(&self.rerank_stage(), query, passages).await
+    }
+
+    /// [`Self::rerank`] as one call of `stage`, which bounds the wait for a slot and the call.
+    pub(crate) async fn rerank_in(
+        &self,
+        stage: &RerankStage,
+        query: String,
+        passages: Vec<String>,
+    ) -> Result<Vec<f32>> {
         if passages.is_empty() {
             return Ok(Vec::new());
         }
         let lane = self.rerank_lane()?;
-        let _slot = lane
-            .query_slots
-            .acquire()
-            .await
+        let _slot = stage
+            .bound(lane.query_slots.acquire())
+            .await?
             .map_err(|_| StrataError::Model("inference handle closed".to_string()))?;
         let t = Instant::now();
-        let result = lane
-            .provider
-            .rerank(&query, &passages)
+        let result = stage
+            .bound(lane.provider.rerank(&query, &passages))
             .await
+            .and_then(|answer| answer)
             .and_then(|scores| {
                 if scores.len() == passages.len() {
                     Ok(scores)
