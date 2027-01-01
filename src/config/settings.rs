@@ -24,6 +24,10 @@ const MAX_FUNNEL_RETRIEVE: usize = 20_000;
 /// model with a long context still reads when a question doubles it.
 const MIN_FUNNEL_CONTEXT: usize = 1_000;
 const MAX_FUNNEL_CONTEXT: usize = 1_000_000;
+/// Characters of each document that the judge is shown: a few sentences, and a length at which
+/// [`MAX_FUNNEL_JUDGE`] documents still take less than [`MAX_FUNNEL_CONTEXT`] in its one prompt.
+const MIN_FUNNEL_EXCERPT: usize = 400;
+const MAX_FUNNEL_EXCERPT: usize = 6_000;
 
 /// `Debug` is hand-written so the database password never reaches a log line.
 #[derive(Clone)]
@@ -498,7 +502,8 @@ pub struct Config {
     /// (default 4000), `STRATA_FUNNEL_SCORE_DOCS` (default 600), `STRATA_FUNNEL_JUDGE_DOCS`
     /// (default 40), and `STRATA_FUNNEL_CONTEXT_CHARS` (default 60000) of source text in an answer
     /// prompt; a question that needs several documents gets twice that. `STRATA_FUNNEL_PASSAGES`
-    /// (default 2, 1..=3) is the number of passages scored of each document.
+    /// (default 2, 1..=3) is the number of passages scored of each document, and
+    /// `STRATA_FUNNEL_EXCERPT_CHARS` (default 1200, 400..=6000) what the judge is shown of each.
     pub funnel_limits: crate::funnel::Limits,
     /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
     /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
@@ -918,6 +923,7 @@ impl Config {
                 score: parse(env, "STRATA_FUNNEL_SCORE_DOCS", "600")?,
                 passages: parse(env, "STRATA_FUNNEL_PASSAGES", "2")?,
                 judge: parse(env, "STRATA_FUNNEL_JUDGE_DOCS", "40")?,
+                excerpt_chars: parse(env, "STRATA_FUNNEL_EXCERPT_CHARS", "1200")?,
                 context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "60000")?,
             },
             funnel_budget_ms: parse(env, "STRATA_FUNNEL_BUDGET_MS", "90000")?,
@@ -939,6 +945,13 @@ impl Config {
                  {MAX_FUNNEL_JUDGE}) <= STRATA_FUNNEL_SCORE_DOCS ({}) <= \
                  STRATA_FUNNEL_RETRIEVE_DOCS ({}, at most {MAX_FUNNEL_RETRIEVE})",
                 funnel.judge, funnel.score, funnel.retrieve
+            )));
+        }
+        if !(MIN_FUNNEL_EXCERPT..=MAX_FUNNEL_EXCERPT).contains(&funnel.excerpt_chars) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_EXCERPT_CHARS must be within [{MIN_FUNNEL_EXCERPT}, \
+                 {MAX_FUNNEL_EXCERPT}], got {}",
+                funnel.excerpt_chars
             )));
         }
         if !(1..=MAX_PER_DOCUMENT).contains(&funnel.passages) {

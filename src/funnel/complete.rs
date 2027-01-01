@@ -96,8 +96,8 @@ pub async fn round(
     };
 
     if !scored.is_empty() {
-        let limit = options.limits.judge;
-        let judgement = judged(reader, inf, asked, &scored, &passages, limit, tracer).await;
+        let limits = options.limits;
+        let judgement = judged(reader, inf, asked, &scored, &passages, limits, tracer).await;
         found.add(scored, passages, judgement);
     }
     found.degraded.append(&mut degraded);

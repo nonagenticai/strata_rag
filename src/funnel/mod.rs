@@ -137,6 +137,8 @@ pub struct Limits {
     pub passages: usize,
     /// Documents the chat model compares.
     pub judge: usize,
+    /// Characters of each of them that it is shown; 1,200 are about 300 tokens.
+    pub excerpt_chars: usize,
     /// Characters of document text in the answer prompt.
     pub context_chars: usize,
 }
@@ -148,6 +150,7 @@ impl Default for Limits {
             score: 600,
             passages: 2,
             judge: 40,
+            excerpt_chars: 1_200,
             context_chars: 60_000,
         }
     }

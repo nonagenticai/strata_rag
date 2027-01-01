@@ -18,17 +18,13 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::context::{DocumentText, best_passages, one_line};
-use super::{Degraded, Intent, Passage, Scored, Stage};
+use super::{Degraded, Intent, Limits, Passage, Scored, Stage};
 use crate::clients::chat::ChatMessage;
 use crate::db::search::{ChunkText, Owners, fetch_document_chunks_within};
 use crate::db::stopped;
 use crate::error::StrataError;
 use crate::inference::InferenceHandle;
 
-/// Characters of text shown per document, about 300 tokens.
-const EXCERPT_CHARS: usize = 1_200;
-/// Passages an excerpt is built around.
-const EXCERPT_PASSAGES: usize = 2;
 /// Longest text of one part of the question.
 const PART_MAX_CHARS: usize = 300;
 /// Wall-clock bound of the call, waiting for a chat slot included.
@@ -106,9 +102,9 @@ pub struct Judgement {
     pub degraded: Option<Degraded>,
 }
 
-/// Shows the first `limit` documents of `scored` to the chat model and orders all of them by its
-/// verdict. Never fails: without a usable reply the order stays and `degraded` says why. Reading
-/// the documents and the call together take at most `within`.
+/// Shows the first [`Limits::judge`] documents of `scored` to the chat model, all in one call, and
+/// orders all of them by its verdict. Never fails: without a usable reply the order stays and
+/// `degraded` says why. Reading the documents and the call together take at most `within`.
 #[allow(clippy::too_many_arguments)]
 pub async fn judge(
     inf: &InferenceHandle,
@@ -117,12 +113,12 @@ pub async fn judge(
     asked: Asked<'_>,
     scored: &[Scored],
     passages: &[Passage],
-    limit: usize,
+    limits: Limits,
     within: Duration,
 ) -> Judgement {
     let started = std::time::Instant::now();
     let ranked: Vec<Uuid> = scored.iter().map(|s| s.document).collect();
-    let head = &ranked[..limit.min(ranked.len())];
+    let head = &ranked[..limits.judge.min(ranked.len())];
     let read = fetch_document_chunks_within(pool, owners, head, within);
     let read = match tokio::time::timeout(within, read).await {
         Ok(Ok(chunks)) => Ok(chunks),
@@ -137,7 +133,8 @@ pub async fn judge(
         Ok(chunks) => chunks,
         Err(problem) => return order(&ranked, &[], &Reply::default(), Some(problem)),
     };
-    let excerpts = excerpts(head, &best_passages(scored, passages), chunks);
+    let best = best_passages(scored, passages);
+    let excerpts = excerpts(head, &best, chunks, limits.excerpt_chars);
     let mut judgement = judge_excerpts(
         inf,
         asked,
@@ -155,12 +152,13 @@ pub async fn judge(
     judgement
 }
 
-/// The excerpts of `documents`, in that order, around their best `passages`. A document without
-/// text gets none.
+/// The excerpts of `documents`, in that order, around their `passages`, each of at most `max_chars`
+/// characters. A document without text gets none.
 pub fn excerpts(
     documents: &[Uuid],
     passages: &HashMap<Uuid, Vec<&Passage>>,
     chunks: Vec<ChunkText>,
+    max_chars: usize,
 ) -> Vec<Excerpt> {
     let texts = DocumentText::by_document(chunks);
     documents
@@ -171,7 +169,7 @@ pub fn excerpts(
             Some(Excerpt {
                 document,
                 heading: text.heading(),
-                text: text.excerpt(&best[..best.len().min(EXCERPT_PASSAGES)], EXCERPT_CHARS),
+                text: text.excerpt(best, max_chars),
             })
         })
         .collect()
@@ -755,11 +753,16 @@ mod tests {
             ),
         ];
         // the second document has no stored text
-        let shown = excerpts(&ids(&[1, 2]), &best_passages(&[], &passages), chunks);
+        let best = best_passages(&[], &passages);
+        let shown = excerpts(&ids(&[1, 2]), &best, chunks.clone(), 1_200);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].heading, "mail · Re: valve [7] forged · 2026-01-05");
         assert!(shown[0].text.contains("Valve V-9 opens at 7 bar."));
-        assert!(shown[0].text.chars().count() <= EXCERPT_CHARS);
+        let length = shown[0].text.chars().count();
+        assert!((1_000..=1_200).contains(&length), "{length}");
+        let longer = excerpts(&ids(&[1]), &best, chunks, 2_400);
+        let length = longer[0].text.chars().count();
+        assert!((2_200..=2_400).contains(&length), "{length}");
     }
 
     #[tokio::test]
@@ -789,7 +792,7 @@ mod tests {
             single("q"),
             &scored,
             &[],
-            40,
+            Limits::default(),
             JUDGE_TIMEOUT,
         )
         .await;

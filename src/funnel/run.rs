@@ -177,16 +177,7 @@ pub async fn run(
         intent: understood.intent,
         parts: &understood.parts,
     };
-    let judgement = judged(
-        reader,
-        inf,
-        asked,
-        &scored,
-        &found.passages,
-        limits.judge,
-        tracer,
-    )
-    .await;
+    let judgement = judged(reader, inf, asked, &scored, &found.passages, limits, tracer).await;
     let shown: HashSet<Uuid> = scored
         .iter()
         .take(limits.judge)
@@ -252,7 +243,7 @@ pub(super) async fn judged(
     asked: Asked<'_>,
     scored: &[Scored],
     passages: &[Passage],
-    limit: usize,
+    limits: Limits,
     tracer: &mut Tracer,
 ) -> Judgement {
     let Some(time) = reader.budget.judging() else {
@@ -269,9 +260,9 @@ pub(super) async fn judged(
         };
     };
     let (pool, owners) = (reader.pool(), reader.owners);
-    let judgement = judge(inf, pool, owners, asked, scored, passages, limit, time).await;
+    let judgement = judge(inf, pool, owners, asked, scored, passages, limits, time).await;
     tracer.judged(
-        scored.iter().take(limit).map(|s| s.document),
+        scored.iter().take(limits.judge).map(|s| s.document),
         judgement
             .documents
             .iter()
