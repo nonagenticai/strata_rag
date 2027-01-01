@@ -1,0 +1,28 @@
+# Builds the image of this branch and keeps it as a run artifact. Publishes nothing: images reach a
+# registry from main only. Lives on a throwaway branch and is never merged.
+name: bench-image
+on:
+  push:
+    branches: ["bench/image-*"]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and save
+        run: |
+          set -euo pipefail
+          docker buildx build --load --tag strata-rag:bench --file Dockerfile .
+          docker run --rm strata-rag:bench --version
+          docker save strata-rag:bench | gzip > strata-rag-bench.tar.gz
+          sha256sum strata-rag-bench.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: strata-rag-bench
+          path: strata-rag-bench.tar.gz
+          retention-days: 7
