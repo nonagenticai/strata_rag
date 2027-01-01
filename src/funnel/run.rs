@@ -295,7 +295,7 @@ pub(super) async fn judged(
             .filter(|d| d.verdict.is_some())
             .map(|d| d.document),
     );
-    if let Some(reply) = &judgement.unread {
+    for reply in &judgement.unread {
         tracer.unread(Stage::Judge, reply);
     }
     judgement

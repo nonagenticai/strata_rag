@@ -15,6 +15,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::context::{DocumentText, best_passages, one_line};
@@ -27,6 +28,8 @@ use crate::inference::InferenceHandle;
 
 /// Longest text of one part of the question.
 const PART_MAX_CHARS: usize = 300;
+/// Characters of a reply that are shown to the model again.
+const SHOWN_CHARS: usize = 1_500;
 /// Wall-clock bound of the call, waiting for a chat slot included.
 pub const JUDGE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -102,8 +105,9 @@ pub struct Judgement {
     /// The reply was read to its end and in full, so the judge left out what has no verdict.
     pub complete: bool,
     pub degraded: Option<Degraded>,
-    /// What the model wrote, when that is why the judgement is degraded or as far as it came.
-    pub unread: Option<String>,
+    /// The replies the model wrote: one that was degraded or used in part, and both when it was
+    /// asked again.
+    pub unread: Vec<String>,
 }
 
 /// Shows the first [`Limits::judge`] documents of `scored` to the chat model, all in one call, and
@@ -180,6 +184,11 @@ pub fn excerpts(
 }
 
 /// [`judge`] on `excerpts` already read. `ranked` is every incoming document, shown or not.
+///
+/// A reply that was read without a transport problem but had unreadable lines, or named no
+/// record, is asked for once more within the same `timeout`: the model is shown its reply and
+/// told to answer with the verdict lines only. At temperature 0 the same messages would bring the
+/// same reply. A failed or cut-off call is not repeated.
 pub async fn judge_excerpts(
     inf: &InferenceHandle,
     asked: Asked<'_>,
@@ -191,36 +200,50 @@ pub async fn judge_excerpts(
         let problem = (!ranked.is_empty()).then_some("no document had text to judge");
         return order(ranked, excerpts, &Reply::default(), problem);
     }
-    let messages = build_messages(asked, excerpts);
+    let deadline = Instant::now() + timeout;
+    let mut messages = build_messages(asked, excerpts);
     let (_, max_tokens) = asked.reply_limits();
-    let mut text = String::new();
-    let mut collect = |delta: &str| {
-        text.push_str(delta);
-        Ok::<(), StrataError>(())
-    };
-    let outcome = tokio::time::timeout(
-        timeout,
-        inf.chat_stream_outcome(&messages, max_tokens, &mut collect),
-    )
-    .await;
-    let problem = match outcome {
-        Ok(Ok(reply)) if reply.finish_reason.as_deref() == Some("length") => {
-            Some("the reply was cut off")
-        }
-        Ok(Ok(_)) => None,
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "the judge call failed");
-            Some("the chat call failed")
-        }
-        Err(_) => Some("the chat call ran out of time"),
-    };
     let parts = asked.parts().len();
-    let reply = read_reply(&text, problem.is_none(), excerpts.len(), parts);
+    let (text, problem) = call(inf, &messages, max_tokens, deadline).await;
+    let mut reply = read_reply(&text, problem.is_none(), excerpts.len(), parts);
+    let first = Some(text);
+    let mut second = None;
+    let retried = problem.is_none() && (reply.ignored > 0 || !reply.is_usable());
+    if retried {
+        let shown: String = first
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(SHOWN_CHARS)
+            .collect();
+        messages.push(ChatMessage::new("assistant", shown));
+        messages.push(ChatMessage::new("user", correction(asked)));
+        let (again, outcome) = call(inf, &messages, max_tokens, deadline).await;
+        if outcome.is_none() {
+            let candidate = read_reply(&again, true, excerpts.len(), parts);
+            let clean = candidate.is_usable() && candidate.ignored == 0;
+            if clean || candidate.kept.len() > reply.kept.len() {
+                reply = candidate;
+            }
+        }
+        second = Some(again);
+    }
     let mut judgement = order(ranked, excerpts, &reply, problem);
     judgement.complete = problem.is_none() && reply.is_usable() && reply.ignored == 0;
-    if judgement.degraded.is_some() && !text.trim().is_empty() {
-        judgement.unread = Some(text);
-    }
+    judgement.unread = if retried {
+        first
+            .into_iter()
+            .chain(second)
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    } else if judgement.degraded.is_some() {
+        first
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
     if parts > 0 && problem.is_none() && reply.is_usable() {
         judgement.uncovered = Some(
             (0..parts)
@@ -229,6 +252,58 @@ pub async fn judge_excerpts(
         );
     }
     judgement
+}
+
+/// One judge call, streamed into a string and bounded by `deadline`. Returns what the model wrote
+/// and what went wrong with the call, if anything.
+async fn call(
+    inf: &InferenceHandle,
+    messages: &[ChatMessage],
+    max_tokens: u32,
+    deadline: Instant,
+) -> (String, Option<&'static str>) {
+    let mut text = String::new();
+    let problem = {
+        let mut collect = |delta: &str| {
+            text.push_str(delta);
+            Ok::<(), StrataError>(())
+        };
+        let outcome = tokio::time::timeout_at(
+            deadline,
+            inf.chat_stream_outcome(messages, max_tokens, &mut collect),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(reply)) if reply.finish_reason.as_deref() == Some("length") => {
+                Some("the reply was cut off")
+            }
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "the judge call failed");
+                Some("the chat call failed")
+            }
+            Err(_) => Some("the chat call ran out of time"),
+        }
+    };
+    (text, problem)
+}
+
+/// Asks the model for only the verdict lines, in the format of the prompt, with nothing else.
+fn correction(asked: Asked<'_>) -> String {
+    let mut text = String::from(
+        "That reply had lines that are not a verdict. Reply again with only the verdict lines, \
+         the best first, in the same format: the record number, then \"full\" or \"part\"",
+    );
+    if asked.parts().is_empty() {
+        text.push_str(", like \"NUMBER full\".");
+    } else {
+        text.push_str(
+            ", then the numbers of the parts it covers, separated by commas, like \
+             \"NUMBER full 1,2\".",
+        );
+    }
+    text.push_str(" No other text. If no record answers, reply \"none\".");
+    text
 }
 
 /// The comparison prompt. The question comes before the records and again after them, so the
@@ -438,14 +513,31 @@ mod tests {
     use crate::clients::chat::{ChatReply, RouterIdentity};
     use crate::inference::Chat;
     use crate::routing::BoxFut;
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    /// Streams `deltas`, then ends with `finish`, fails, or hangs.
-    struct ScriptedChat {
+    /// One scripted reply: waits `wait`, streams `deltas`, then ends with `end`.
+    struct Scripted {
         deltas: Vec<&'static str>,
         end: End,
-        /// The output bound of every call.
-        seen: Arc<Mutex<Vec<u32>>>,
+        wait: Duration,
+    }
+
+    impl Scripted {
+        fn new(deltas: Vec<&'static str>, end: End) -> Self {
+            Self {
+                deltas,
+                end,
+                wait: Duration::ZERO,
+            }
+        }
+    }
+
+    /// Streams its scripted replies in turn, then hangs. Keeps every call's messages and output
+    /// bound.
+    struct ScriptedChat {
+        left: Mutex<VecDeque<Scripted>>,
+        asked: Mutex<Vec<(Vec<ChatMessage>, u32)>>,
     }
 
     #[derive(Clone, Copy)]
@@ -482,19 +574,29 @@ mod tests {
 
         fn complete_stream_outcome<'a>(
             &'a self,
-            _messages: &'a [ChatMessage],
+            messages: &'a [ChatMessage],
             max_tokens: u32,
             _routed: Option<&'a RouterIdentity>,
             on_delta: &'a mut (dyn FnMut(&str) -> crate::Result<()> + Send),
         ) -> BoxFut<'a, crate::Result<ChatReply>> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((messages.to_vec(), max_tokens));
+            let next = self.left.lock().unwrap().pop_front();
             Box::pin(async move {
-                self.seen.lock().unwrap().push(max_tokens);
-                for delta in &self.deltas {
+                let Some(Scripted { deltas, end, wait }) = next else {
+                    return std::future::pending::<crate::Result<ChatReply>>().await;
+                };
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                for delta in deltas.iter().copied() {
                     on_delta(delta)?;
                 }
-                match self.end {
+                match end {
                     End::Finish(reason) => Ok(ChatReply {
-                        text: self.deltas.concat().trim().to_string(),
+                        text: deltas.concat().trim().to_string(),
                         finish_reason: Some(reason.to_string()),
                     }),
                     End::Fail => Err(StrataError::Model("connection lost".to_string())),
@@ -528,22 +630,34 @@ mod tests {
         }
     }
 
-    /// Judges documents 1 to 6, of which 1 to 5 are shown.
-    async fn run(asked: Asked<'_>, deltas: &[&'static str], end: End) -> Judgement {
-        let inf = InferenceHandle::fake().with_chat(Arc::new(ScriptedChat {
-            deltas: deltas.to_vec(),
-            end,
-            seen: Arc::default(),
-        }));
+    /// Judges documents 1 to 6, of which 1 to 5 are shown, with scripted replies in turn. Returns
+    /// the judgement and every call's messages and output bound.
+    async fn judge_scripts(
+        asked: Asked<'_>,
+        scripts: Vec<Scripted>,
+        timeout: Duration,
+    ) -> (Judgement, Vec<(Vec<ChatMessage>, u32)>) {
+        let chat = Arc::new(ScriptedChat {
+            left: Mutex::new(scripts.into_iter().collect()),
+            asked: Mutex::default(),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
         let excerpts: Vec<Excerpt> = (1..=5).map(|n| excerpt(n, "text")).collect();
-        judge_excerpts(
-            &inf,
+        let judgement =
+            judge_excerpts(&inf, asked, &ids(&[1, 2, 3, 4, 5, 6]), &excerpts, timeout).await;
+        let asked = std::mem::take(&mut *chat.asked.lock().unwrap());
+        (judgement, asked)
+    }
+
+    /// Judges with one reply, on the default 100 ms budget.
+    async fn run(asked: Asked<'_>, deltas: &[&'static str], end: End) -> Judgement {
+        judge_scripts(
             asked,
-            &ids(&[1, 2, 3, 4, 5, 6]),
-            &excerpts,
+            vec![Scripted::new(deltas.to_vec(), end)],
             Duration::from_millis(100),
         )
         .await
+        .0
     }
 
     fn documents(judgement: &Judgement) -> Vec<Uuid> {
@@ -575,7 +689,7 @@ mod tests {
         assert_eq!(judgement.degraded, None);
         assert_eq!(judgement.uncovered, None);
         assert!(judgement.complete);
-        assert_eq!(judgement.unread, None);
+        assert!(judgement.unread.is_empty());
     }
 
     #[tokio::test]
@@ -605,7 +719,7 @@ mod tests {
             assert_eq!(documents(&judgement), ids(&[3, 2, 1, 4, 5, 6]));
             assert!(!judgement.complete);
             let reply = "3 full\n2 part\n4 full";
-            assert_eq!(judgement.unread.as_deref(), Some(reply));
+            assert_eq!(judgement.unread, vec![reply.to_string()]);
             let degraded = judgement.degraded.expect("a cut-off reply is reported");
             assert_eq!(degraded.stage, Stage::Judge);
             assert!(
@@ -638,8 +752,12 @@ mod tests {
             assert!(judgement.documents.iter().all(|d| d.verdict.is_none()));
             assert!(judgement.degraded.is_some(), "{deltas:?}");
             assert!(!judgement.complete, "{deltas:?}");
-            let reply = deltas.first().copied();
-            assert_eq!(judgement.unread.as_deref(), reply, "{deltas:?}");
+            let reply = deltas
+                .first()
+                .filter(|first| !first.trim().is_empty())
+                .map(|first| vec![first.to_string()])
+                .unwrap_or_default();
+            assert_eq!(judgement.unread, reply, "{deltas:?}");
         }
     }
 
@@ -657,26 +775,161 @@ mod tests {
         let judgement = run(single("q"), &deltas, End::Finish("stop")).await;
         assert_eq!(documents(&judgement)[0], Uuid::from_u128(2));
         assert!(judgement.degraded.is_some() && !judgement.complete);
-        assert_eq!(judgement.unread.as_deref(), Some(deltas[0]));
+        assert_eq!(judgement.unread, vec![deltas[0].to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_verbose_reply_is_asked_once_more_and_the_clean_retry_is_used() {
+        let verbose = "The records look alike, so I compared each detail.\n\
+                       Record 2 matches every detail, record 4 only part.\n\
+                       2 full\n4 part\n";
+        let clean = "2 full\n4 part\n";
+        let (judgement, asked) = judge_scripts(
+            single("q"),
+            vec![
+                Scripted::new(vec![verbose], End::Finish("stop")),
+                Scripted::new(vec![clean], End::Finish("stop")),
+            ],
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(documents(&judgement), ids(&[2, 4, 1, 3, 5, 6]));
+        assert_eq!(judgement.degraded, None);
+        assert!(judgement.complete);
+        assert_eq!(
+            judgement.unread,
+            vec![verbose.to_string(), clean.to_string()]
+        );
+        assert_eq!(asked.len(), 2);
+        let first = &asked[0].0;
+        let second = &asked[1].0;
+        assert_eq!(second[..2], first[..]);
+        assert_eq!(second[2], ChatMessage::new("assistant", verbose));
+        assert_eq!(second[3].role, "user");
+        assert!(second[3].content.contains("verdict lines"));
+        assert!(second[3].content.contains("NUMBER full"));
+        assert_eq!(asked[1].1, 96);
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_stays_verbose_or_fails_keeps_the_more_readable_verdicts() {
+        // the retry is still verbose and names fewer records: the first reply stands
+        let first = "I looked at each record in turn.\n2 full\n3 part\n";
+        let second = "Two lines of prose.\nStill thinking.\n4 full\n";
+        let (judgement, asked) = judge_scripts(
+            single("q"),
+            vec![
+                Scripted::new(vec![first], End::Finish("stop")),
+                Scripted::new(vec![second], End::Finish("stop")),
+            ],
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(asked.len(), 2);
+        assert_eq!(documents(&judgement), ids(&[2, 3, 1, 4, 5, 6]));
+        assert_eq!(
+            judgement.unread,
+            vec![first.to_string(), second.to_string()]
+        );
+        let reason = judgement.degraded.expect("still degraded").reason;
+        assert!(reason.contains("1 reply lines"), "{reason}");
+        assert!(!judgement.complete);
+
+        // a failed retry leaves the first reply and its verdicts untouched
+        let verbose = "I looked at each record in turn.\n2 full\n";
+        let (judgement, asked) = judge_scripts(
+            single("q"),
+            vec![
+                Scripted::new(vec![verbose], End::Finish("stop")),
+                Scripted::new(vec![], End::Fail),
+            ],
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(asked.len(), 2);
+        assert_eq!(documents(&judgement), ids(&[2, 1, 3, 4, 5, 6]));
+        assert_eq!(judgement.unread, vec![verbose.to_string()]);
+        let reason = judgement.degraded.expect("still degraded").reason;
+        assert!(reason.contains("1 reply lines"), "{reason}");
+        assert!(!judgement.complete);
+
+        // the retry is still verbose but names more records: it is the better reply
+        let (judgement, asked) = judge_scripts(
+            single("q"),
+            vec![
+                Scripted::new(vec!["Prose.\n2 full\n"], End::Finish("stop")),
+                Scripted::new(vec!["More prose.\n4 full\n5 part\n"], End::Finish("stop")),
+            ],
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(asked.len(), 2);
+        assert_eq!(documents(&judgement), ids(&[4, 5, 1, 2, 3, 6]));
+        assert!(!judgement.complete);
+        let reason = judgement.degraded.expect("still degraded").reason;
+        assert!(reason.contains("1 reply lines"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_clean_reply_is_not_asked_again() {
+        let (judgement, asked) = judge_scripts(
+            single("q"),
+            vec![
+                Scripted::new(vec!["2 full\n"], End::Finish("stop")),
+                Scripted::new(vec!["4 full\n"], End::Finish("stop")),
+            ],
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(documents(&judgement), ids(&[2, 1, 3, 4, 5, 6]));
+        assert!(judgement.unread.is_empty());
+        assert!(judgement.complete);
+    }
+
+    #[tokio::test]
+    async fn the_retry_does_not_run_past_the_time_budget() {
+        let first = Scripted {
+            wait: Duration::from_millis(800),
+            ..Scripted::new(vec!["Not a verdict.\n2 full\n"], End::Finish("stop"))
+        };
+        let timeout = Duration::from_millis(1_000);
+        let started = std::time::Instant::now();
+        let (judgement, asked) = judge_scripts(
+            single("q"),
+            vec![first, Scripted::new(vec![], End::Hang)],
+            timeout,
+        )
+        .await;
+        let spent = started.elapsed();
+        assert_eq!(asked.len(), 2, "the second call runs and is cut off");
+        assert!(spent >= Duration::from_millis(950), "{spent:?}");
+        assert!(spent < Duration::from_millis(1_500), "{spent:?}");
+        assert_eq!(documents(&judgement)[0], Uuid::from_u128(2));
+        assert!(!judgement.complete);
     }
 
     #[tokio::test]
     async fn output_is_bounded_and_nothing_is_asked_without_records() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let inf = InferenceHandle::fake().with_chat(Arc::new(ScriptedChat {
-            deltas: vec!["1 full"],
-            end: End::Finish("stop"),
-            seen: Arc::clone(&seen),
-        }));
+        let chat = Arc::new(ScriptedChat {
+            left: Mutex::new(VecDeque::from([Scripted::new(
+                vec!["1 full"],
+                End::Finish("stop"),
+            )])),
+            asked: Mutex::default(),
+        });
+        let inf = InferenceHandle::fake().with_chat(chat.clone());
         let empty = judge_excerpts(&inf, single("q"), &[], &[], JUDGE_TIMEOUT).await;
         assert!(empty.documents.is_empty() && empty.degraded.is_none());
         let unread = judge_excerpts(&inf, single("q"), &ids(&[1]), &[], JUDGE_TIMEOUT).await;
         assert_eq!(documents(&unread), ids(&[1]));
         assert!(unread.degraded.is_some());
-        assert!(seen.lock().unwrap().is_empty());
+        assert!(chat.asked.lock().unwrap().is_empty());
         let shown = [excerpt(1, "text")];
         judge_excerpts(&inf, single("q"), &ids(&[1]), &shown, JUDGE_TIMEOUT).await;
-        assert_eq!(*seen.lock().unwrap(), [96]);
+        let asked = chat.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].1, 96);
     }
 
     #[test]
