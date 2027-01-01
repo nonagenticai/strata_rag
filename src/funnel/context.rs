@@ -446,21 +446,55 @@ fn shared_len(previous: &str, next: &str) -> usize {
 }
 
 /// Where the passage (its leading title aside) is in the text of its chunk: all of it, else its
-/// longest line that is there.
+/// longest line that is there. A passage is written on one line, so whitespace is compared as
+/// whitespace: a space also stands for the line breaks the chunk has there.
 fn locate(chunk: &str, title: Option<&str>, passage: &str) -> Option<Range<usize>> {
-    let passage = passage.trim();
-    let body = title
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .and_then(|t| passage.strip_prefix(t))
-        .unwrap_or(passage)
-        .trim();
-    let mut lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let body = without_title(passage.trim(), title.unwrap_or("").trim());
+    let mut lines: Vec<&str> = body.lines().collect();
     lines.sort_by_key(|line| std::cmp::Reverse(line.len()));
     std::iter::once(body)
         .chain(lines)
-        .filter(|part| !part.is_empty())
-        .find_map(|part| chunk.find(part).map(|at| at..at + part.len()))
+        .find_map(|part| find_words(chunk, part))
+}
+
+/// The passage without its first line when that is the title, which a passage gives on one line
+/// and, when it is long, shortened.
+fn without_title<'a>(passage: &'a str, title: &str) -> &'a str {
+    if title.is_empty() {
+        return passage;
+    }
+    if let Some(body) = passage.strip_prefix(title) {
+        return body;
+    }
+    match passage.split_once('\n') {
+        Some((first, body)) if find_words(title, first).is_some_and(|at| at.start == 0) => body,
+        _ => passage,
+    }
+}
+
+/// The first place in `text` where the words of `wanted` follow each other, with any run of
+/// whitespace between two of them. Byte offsets, always at characters.
+fn find_words(text: &str, wanted: &str) -> Option<Range<usize>> {
+    let mut words = wanted.split_whitespace();
+    let first = words.next()?;
+    let mut from = 0;
+    while let Some(at) = text[from..].find(first).map(|found| from + found) {
+        let end = words
+            .clone()
+            .try_fold(at + first.len(), |end, word| after_gap(text, end, word));
+        if let Some(end) = end {
+            return Some(at..end);
+        }
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// The end of `word` when it follows the byte `at` of `text` after nothing but whitespace.
+fn after_gap(text: &str, at: usize, word: &str) -> Option<usize> {
+    let rest = text[at..].trim_start();
+    let start = text.len() - rest.len();
+    (start > at && rest.starts_with(word)).then_some(start + word.len())
 }
 
 /// Splits `text` into sentences and lines that together are all of it.
@@ -932,6 +966,44 @@ mod tests {
         let range = locate(text, Some("Log"), "Log\nReset.\nThe valve closed at noon.").unwrap();
         assert_eq!(&text[range], "The valve closed at noon.");
         assert_eq!(locate(text, None, "not there"), None);
+    }
+
+    #[test]
+    fn a_passage_is_found_across_line_breaks_in_text_of_any_script() {
+        let text = "Größe: 7 ½ Zoll.\n\nDas Ventil  öffnet\r\n\tbei 7 bar – 起重机 läuft.\nEnde.";
+        let passage = "Das Ventil öffnet bei 7 bar – 起重机 läuft.";
+        let expected = "Das Ventil  öffnet\r\n\tbei 7 bar – 起重机 läuft.";
+        for (title, passage) in [
+            (None, passage.to_string()),
+            (Some("Log"), format!("Log\n{passage}")),
+            // the title is on one line in a passage, and a long one is shortened
+            (Some("Pump \n log of May"), format!("Pump log\n{passage}")),
+        ] {
+            let range = locate(text, title, &passage).expect("found");
+            assert_eq!(&text[range], expected);
+        }
+        // a place that begins alike does not hide the one behind it
+        assert_eq!(find_words("aaab aab\nc", "aab c"), Some(5..10));
+        // words that touch in the text are not the two words of the passage
+        assert_eq!(find_words("seven bars", "seven bar s"), None);
+        assert_eq!(find_words("text", " \n "), None);
+    }
+
+    #[test]
+    fn an_excerpt_shows_the_passage_that_spans_a_line_break() {
+        let text = format!(
+            "{}\n\nThe valve opens\nat seven bar.\n\n{}",
+            sentences(0, 100),
+            sentences(100, 100)
+        );
+        let documents = DocumentText::by_document(vec![chunk(1, 0, &text)]);
+        let best = passage(1, 0, "Ticket 1\nThe valve opens at seven bar.");
+        let excerpt = documents[&id(1)].excerpt(&[&best], 1_200);
+        assert!(
+            excerpt.contains("The valve opens\nat seven bar."),
+            "{excerpt}"
+        );
+        assert!(excerpt.starts_with(OMITTED) && excerpt.chars().count() <= 1_200);
     }
 
     #[test]
