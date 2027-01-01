@@ -27,6 +27,7 @@ use super::types::{
 };
 use super::{
     MAX_TENANT_CHAT_TIMEOUT_MS, MAX_TENANT_EMBED_TIMEOUT_MS, MAX_TENANT_RERANK_TIMEOUT_MS,
+    TENANT_RERANK_BUDGET, registered_timeout_ms,
 };
 
 /// Deployment-wide lane settings applied to every resolved embed provider.
@@ -140,9 +141,12 @@ fn build_rerank(spec: &ProviderSpec, guard: &HostGuard, owner: Owner) -> Result<
         spec.timeout_ms,
         guard,
     )?;
-    Ok(Arc::new(
-        RerankLane::new(Arc::new(client), spec.concurrency).with_meta(meta(owner, spec)),
-    ))
+    let lane = RerankLane::new(Arc::new(client), spec.concurrency).with_meta(meta(owner, spec));
+    Ok(Arc::new(match owner {
+        // somebody else runs this endpoint: it may not hold a search longer than the budget
+        Owner::Tenant => lane.with_budget(TENANT_RERANK_BUDGET),
+        Owner::Deployment => lane,
+    }))
 }
 
 pub(super) fn chat_client(spec: &ProviderSpec, guard: &HostGuard) -> Result<ChatClient> {
@@ -197,6 +201,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// A stored row as a spec (key not yet attached).
 fn spec_of(row: &ProviderRow) -> ProviderSpec {
+    let stored_ms = u64::try_from(row.timeout_ms).unwrap_or(1);
     ProviderSpec {
         base_url: row.base_url.clone(),
         dialect: row.dialect.clone(),
@@ -205,7 +210,10 @@ fn spec_of(row: &ProviderRow) -> ProviderSpec {
         dims: row.dims,
         regions: row.regions.clone(),
         zdr: row.zdr,
-        timeout_ms: u64::try_from(row.timeout_ms).unwrap_or(1),
+        timeout_ms: Capability::ALL
+            .into_iter()
+            .find(|c| c.as_str() == row.capability)
+            .map_or(stored_ms, |c| registered_timeout_ms(c, Some(stored_ms))),
         concurrency: usize::try_from(row.concurrency).unwrap_or(1),
         api_key: None,
         thinking: row.thinking,

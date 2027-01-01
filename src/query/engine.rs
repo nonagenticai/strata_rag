@@ -692,7 +692,8 @@ impl Engine {
             self.inference_for(tenant, first_own).await?
         } else {
             groups[0].inf.clone()
-        };
+        }
+        .for_one_search();
         // expansion needs a chat provider: none configured (or an unusable registration) is the
         // caller's error, not a silent degrade (a configured provider that fails or is slow still
         // degrades, below)

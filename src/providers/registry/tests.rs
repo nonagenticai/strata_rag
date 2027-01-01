@@ -30,6 +30,25 @@ fn slow_llm_budgets_nest_outer_over_inner() {
     assert_eq!(CHAT_PROBE_TIMEOUT_MAX, Duration::from_secs(30));
 }
 
+/// A registered reranker's limits nest: one call fits the search's budget, and the budget leaves a
+/// 45 s caller time for the rest of the search. The `providers.toml` default is its own number.
+#[test]
+fn registered_rerank_limits() {
+    const { assert!(MAX_TENANT_RERANK_TIMEOUT_MS as u128 <= TENANT_RERANK_BUDGET.as_millis()) };
+    const { assert!(TENANT_RERANK_BUDGET.as_secs() <= 30) };
+    let ms = |given| registered_timeout_ms(Capability::Rerank, given);
+    assert_eq!((ms(None), ms(Some(10_000))), (30_000, 30_000));
+    assert_eq!((ms(Some(9_999)), ms(Some(15_000))), (9_999, 15_000));
+    // the other capabilities take 10000 as it is
+    assert_eq!(
+        registered_timeout_ms(Capability::Embed, Some(10_000)),
+        10_000
+    );
+    assert_eq!(registered_timeout_ms(Capability::Embed, None), 30_000);
+    assert_eq!(registered_timeout_ms(Capability::Chat, None), 60_000);
+    assert_eq!(Capability::Rerank.default_timeout_ms(), 10_000);
+}
+
 #[test]
 fn put_input_debug_redacts_the_key() {
     let body: PutProviders = serde_json::from_value(serde_json::json!({

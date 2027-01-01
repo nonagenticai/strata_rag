@@ -18,7 +18,7 @@ use crate::db::search::{
     title_phrase_search, total_content_chunks,
 };
 use crate::error::{Result, StrataError};
-use crate::inference::InferenceHandle;
+use crate::inference::{InferenceHandle, RerankStage};
 use crate::precedence::{self, Layer, PrecedenceOpts, Ranked};
 use crate::tenant::Tenant;
 
@@ -865,8 +865,15 @@ pub struct Scores {
     /// The unstemmed lexical `ts_rank_cd`; when `STRATA_LEXICAL_STEM` is on, a row found only by
     /// the English-stemmed list carries that list's score instead (never both).
     pub lexical: Option<f32>,
-    /// `None` = not reranked: the row fell outside the rerank budget (stitching note 9).
+    /// `None` = not reranked: the row fell outside the rerank budget (stitching note 9) or its
+    /// batch failed (the provider gave no score).
     pub rerank: Option<f32>,
+}
+
+/// A rerank score from `rerank_batched`: `None` for the failed-batch placeholder `f32::MIN`, so a
+/// passage the provider failed on is reported as not reranked (`null`), never as a score.
+pub(crate) fn rerank_score(score: f32) -> Option<f32> {
+    (score > f32::MIN).then_some(score)
 }
 
 #[derive(Debug, Clone)]
@@ -2391,7 +2398,7 @@ pub async fn search_groups_ef_with_pool(
         match rerank_batched(inf, q_text, &passages, rerank_concurrency).await {
             Ok(scores) if scores.len() == flat.len() => {
                 for (k, &i) in flat.iter().enumerate() {
-                    candidates[i].scores.rerank = Some(scores[k]);
+                    candidates[i].scores.rerank = rerank_score(scores[k]);
                 }
             }
             Ok(_) => tracing::warn!(
@@ -2483,7 +2490,7 @@ pub async fn search_groups_ef_with_pool(
             )));
         }
         for (c, s) in candidates.iter_mut().take(rerank_n).zip(scores) {
-            c.scores.rerank = Some(s);
+            c.scores.rerank = rerank_score(s);
         }
         // The candidate order before the rerank sort is the retrieval order: per-list quota heads
         // round-robin (every dense rewrite, lexical, title, title-dense, pair and phrase list's best
@@ -4881,7 +4888,7 @@ async fn doc_rerank_refine(
     };
     for (chunk, score) in to_score.into_iter().zip(scores) {
         if let Some(&idx) = position.get(&chunk.chunk_id) {
-            candidates[idx].scores.rerank = Some(score);
+            candidates[idx].scores.rerank = rerank_score(score);
             continue;
         }
         let layer = owners.layer_of(chunk.owner);
@@ -4894,7 +4901,7 @@ async fn doc_rerank_refine(
             scores: Scores {
                 dense: None,
                 lexical: None,
-                rerank: Some(score),
+                rerank: rerank_score(score),
             },
             layer,
             chunk,
@@ -5689,15 +5696,19 @@ pub fn search_budget(
 const RERANK_BATCH_RETRIES: usize = 1;
 
 /// One rerank provider call with a bounded retry: a transport error or a score-count mismatch is
-/// retried once, then returned as an error.
+/// retried once, unless `stage` has no time left for it, then returned as an error.
 async fn rerank_one_batch(
     inf: &InferenceHandle,
+    stage: &RerankStage,
     query: &str,
     batch: &[String],
 ) -> Result<Vec<f32>> {
     let mut last_err: Option<StrataError> = None;
     for _ in 0..=RERANK_BATCH_RETRIES {
-        match inf.rerank(query.to_string(), batch.to_vec()).await {
+        match inf
+            .rerank_in(stage, query.to_string(), batch.to_vec())
+            .await
+        {
             Ok(scores) if scores.len() == batch.len() => return Ok(scores),
             Ok(scores) => {
                 last_err = Some(StrataError::Model(format!(
@@ -5707,6 +5718,9 @@ async fn rerank_one_batch(
                 )));
             }
             Err(err) => last_err = Some(err),
+        }
+        if stage.is_over() {
+            break;
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -5720,15 +5734,17 @@ async fn rerank_one_batch(
 /// passages receive `f32::MIN` (below every real score) and the failure count is logged. When
 /// every batch fails the call returns the error, so callers keep their existing fallback (the LLM
 /// final selection, dense order, or the merged order). A budget within one batch is the single
-/// pre-existing `inf.rerank` call (with one retry on failure).
+/// pre-existing `inf.rerank` call (with one retry on failure). On a registered reranker all
+/// batches together have what is left of the search's time (`InferenceHandle::rerank_stage`).
 pub(crate) async fn rerank_batched(
     inf: &InferenceHandle,
     query: &str,
     passages: &[String],
     concurrency: usize,
 ) -> Result<Vec<f32>> {
+    let stage = inf.rerank_stage();
     if passages.len() <= RERANK_BATCH_SIZE {
-        return rerank_one_batch(inf, query, passages).await;
+        return rerank_one_batch(inf, &stage, query, passages).await;
     }
     let mut scores = Vec::with_capacity(passages.len());
     let wave = RERANK_BATCH_SIZE * concurrency.max(1);
@@ -5739,7 +5755,7 @@ pub(crate) async fn rerank_batched(
         let results = futures_util::future::join_all(
             batches
                 .iter()
-                .map(|batch| rerank_one_batch(inf, query, batch)),
+                .map(|batch| rerank_one_batch(inf, &stage, query, batch)),
         )
         .await;
         for (batch, result) in batches.iter().zip(results) {
@@ -5771,8 +5787,8 @@ pub(crate) async fn rerank_batched(
 
 /// The screening rerank result: one score per passage in input order (`f32::MIN` for a passage
 /// whose batch failed after its retry), the count of failed batches and the total batches run.
-struct ScreenRerank {
-    scores: Vec<f32>,
+pub(crate) struct ScreenRerank {
+    pub(crate) scores: Vec<f32>,
     failed_batches: u32,
     total_batches: u32,
 }
@@ -5790,18 +5806,27 @@ impl ScreenRerank {
 /// concurrent calls and is 2–5× slower with 4–8 in flight, so one batch at a time keeps it at
 /// full throughput. Each batch is retried once; a partial failure is not fatal: the failed
 /// batch's documents receive `f32::MIN` (so they rank after every scored document, in retrieval
-/// order) and count in `failed_batches` — a partial screen is never thrown away. When EVERY
-/// batch fails the caller checks [`ScreenRerank::all_failed`] and takes the retrieval-order
-/// fallback instead of treating the `f32::MIN` placeholders as scores.
-async fn rerank_screen(inf: &InferenceHandle, query: &str, passages: &[String]) -> ScreenRerank {
+/// order) and count in `failed_batches` — a partial screen is never thrown away. Each batch is
+/// its own stage; a batch that times out or fails is charged to the search's rerank budget, so a
+/// failing or hanging provider cannot earn a fresh budget per batch, while a long screen that is
+/// answered leaves the ranking's time alone. When EVERY batch fails the caller checks
+/// [`ScreenRerank::all_failed`] and takes the retrieval-order fallback instead of treating the
+/// `f32::MIN` placeholders as scores.
+pub(crate) async fn rerank_screen(
+    inf: &InferenceHandle,
+    query: &str,
+    passages: &[String],
+) -> ScreenRerank {
     let mut scores = Vec::with_capacity(passages.len());
     let mut failed_batches = 0u32;
     let mut total_batches = 0u32;
     for batch in passages.chunks(SCREEN_BATCH_SIZE) {
         total_batches = total_batches.saturating_add(1);
-        match rerank_one_batch(inf, query, batch).await {
+        let mut stage = inf.screening_stage();
+        match rerank_one_batch(inf, &stage, query, batch).await {
             Ok(part) => scores.extend(part),
             Err(err) => {
+                stage.mark_failed();
                 failed_batches = failed_batches.saturating_add(1);
                 tracing::warn!(
                     error = %err,

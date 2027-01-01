@@ -65,6 +65,8 @@ leiden-rs = { version = "0.8.1", default-features = false, features = ["rayon"] 
 tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "stemmer", "lz4-compression"] }
 
 [dev-dependencies]
+# test-util: tests move the clock instead of waiting for a real time limit.
+tokio = { version = "1.53.3", features = ["test-util"] }
 testcontainers-modules = { version = "0.16.0", features = ["postgres", "redis"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"
