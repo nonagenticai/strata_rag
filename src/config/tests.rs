@@ -1185,6 +1185,7 @@ fn the_funnel_is_off_by_default_and_its_cuts_must_narrow() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert!(!cfg.funnel);
     assert_eq!(cfg.funnel_budget_ms, 90_000);
+    assert_eq!(cfg.funnel_lexical_weight, 1.0);
     assert_eq!(cfg.funnel_limits, crate::funnel::Limits::default());
 
     let cfg = Config::from_map(&map(&[
@@ -1195,9 +1196,11 @@ fn the_funnel_is_off_by_default_and_its_cuts_must_narrow() {
         ("STRATA_FUNNEL_PASSAGES", "3"),
         ("STRATA_FUNNEL_EXCERPT_CHARS", "2400"),
         ("STRATA_FUNNEL_CONTEXT_CHARS", "9000"),
+        ("STRATA_FUNNEL_LEXICAL_WEIGHT", "2.5"),
     ]))
     .unwrap();
     assert!(cfg.funnel);
+    assert_eq!(cfg.funnel_lexical_weight, 2.5);
     let limits = cfg.funnel_limits;
     assert_eq!((limits.retrieve, limits.score), (500, 50));
     assert_eq!((limits.judge, limits.context_chars), (5, 9000));
@@ -1215,6 +1218,9 @@ fn the_funnel_is_off_by_default_and_its_cuts_must_narrow() {
         ("STRATA_FUNNEL_JUDGE_DOCS", "0"),
         ("STRATA_FUNNEL_JUDGE_DOCS", "101"),
         ("STRATA_FUNNEL_CONTEXT_CHARS", "999"),
+        ("STRATA_FUNNEL_LEXICAL_WEIGHT", "-0.5"),
+        ("STRATA_FUNNEL_LEXICAL_WEIGHT", "4.1"),
+        ("STRATA_FUNNEL_LEXICAL_WEIGHT", "NaN"),
         ("STRATA_FUNNEL_BUDGET_MS", "999"),
     ] {
         assert!(Config::from_map(&map(&[bad])).is_err(), "{bad:?}");

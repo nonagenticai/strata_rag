@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::error::Result;
+use crate::funnel::candidates::MAX_LEXICAL_WEIGHT;
 use crate::funnel::passages::MAX_PER_DOCUMENT;
 use crate::tenant::Tenant;
 
@@ -505,6 +506,10 @@ pub struct Config {
     /// (default 2, 1..=3) is the number of passages scored of each document, and
     /// `STRATA_FUNNEL_EXCERPT_CHARS` (default 1200, 400..=6000) what the judge is shown of each.
     pub funnel_limits: crate::funnel::Limits,
+    /// `STRATA_FUNNEL_LEXICAL_WEIGHT` (default 1, within [0, 4]): the weight of the word search
+    /// (BM25) when the funnel fuses its signals. At 1 it counts as much as one of the vector
+    /// signals, which together hold about three quarters of the votes.
+    pub funnel_lexical_weight: f32,
     /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
     /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
     /// `/api/query` takes its budget from `STRATA_REQUEST_TIMEOUT_MS` instead.
@@ -577,6 +582,7 @@ impl fmt::Debug for Config {
             .field("min_rerank_score", &self.min_rerank_score)
             .field("funnel", &self.funnel)
             .field("funnel_limits", &self.funnel_limits)
+            .field("funnel_lexical_weight", &self.funnel_lexical_weight)
             .field("funnel_budget_ms", &self.funnel_budget_ms)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
@@ -926,6 +932,7 @@ impl Config {
                 excerpt_chars: parse(env, "STRATA_FUNNEL_EXCERPT_CHARS", "1200")?,
                 context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "60000")?,
             },
+            funnel_lexical_weight: parse(env, "STRATA_FUNNEL_LEXICAL_WEIGHT", "1")?,
             funnel_budget_ms: parse(env, "STRATA_FUNNEL_BUDGET_MS", "90000")?,
         };
         cfg.validate()?;
@@ -958,6 +965,13 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_FUNNEL_PASSAGES must be within [1, {MAX_PER_DOCUMENT}], got {}",
                 funnel.passages
+            )));
+        }
+        // NaN is in no range
+        if !(0.0..=MAX_LEXICAL_WEIGHT).contains(&self.funnel_lexical_weight) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_LEXICAL_WEIGHT must be within [0, {MAX_LEXICAL_WEIGHT}], got {}",
+                self.funnel_lexical_weight
             )));
         }
         if self.funnel_budget_ms < 1_000 {

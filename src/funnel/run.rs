@@ -35,6 +35,8 @@ const SET_CONTEXT: usize = 2;
 #[derive(Debug, Clone)]
 pub struct Options {
     pub limits: Limits,
+    /// The say of the word search among the signals, 1 for as much as one of the others.
+    pub lexical_weight: f32,
     /// Calls to the cross-encoder in flight.
     pub concurrency: usize,
     /// Subtracted from the score of a platform document, so the caller's own win near-ties.
@@ -125,7 +127,12 @@ pub async fn run(
             list.hits.iter().map(|h| h.document),
         );
     }
-    let (mut candidates, lost) = candidates::fuse(searches, limits.retrieve, &found.platform)?;
+    let (mut candidates, lost) = candidates::fuse(
+        searches,
+        limits.retrieve,
+        &found.platform,
+        options.lexical_weight,
+    )?;
     found.degraded.extend(lost);
     tracer.candidates(candidates.iter().map(|c| c.document));
     candidates::cut(&mut candidates, limits.score, &found.platform);
@@ -475,6 +482,7 @@ mod tests {
     fn options() -> Options {
         Options {
             limits: Limits::default(),
+            lexical_weight: 1.0,
             concurrency: 1,
             platform_penalty: 0.05,
             platform_min_score: None,

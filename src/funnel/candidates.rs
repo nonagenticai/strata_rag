@@ -25,12 +25,17 @@ const REWRITES_WEIGHT: f32 = 0.5;
 /// loses the 60 it ranked lowest and not half.
 const PACKS_SHARE: usize = 10;
 
+/// The largest weight of the word search, at which [`fuse`] still keeps what one signal found.
+pub const MAX_LEXICAL_WEIGHT: f32 = 4.0;
+
 /// A signal's say. The signals that find a document by its own content count equally: no saved
-/// measurement supports a finer split. A leaf vouches for its neighbourhood and not for the
-/// document, so it counts half.
-fn signal_weight(signal: Signal) -> f32 {
+/// measurement supports a finer split. Three of them compare vectors and one compares words, so
+/// `lexical`, 1 by default, can give the words a larger part. A leaf vouches for its neighbourhood
+/// and not for the document, so it counts half.
+fn signal_weight(signal: Signal, lexical: f32) -> f32 {
     match signal {
-        Signal::Chunk | Signal::Title | Signal::Profile | Signal::Lexical => 1.0,
+        Signal::Lexical => lexical,
+        Signal::Chunk | Signal::Title | Signal::Profile => 1.0,
         Signal::Leaf => 0.5,
     }
 }
@@ -51,11 +56,14 @@ fn signal_weight(signal: Signal) -> f32 {
 ///
 /// `keep` needs no share per signal. The places of a list add up slowly (at most about 5.3 for
 /// 12,000 hits), and the weights of all lists add up to at most 6.75, so fewer than 2,400 documents
-/// can ever stand above one that a single content signal put fifth for the question itself.
+/// can ever stand above one that a single content signal put fifth for the question itself. With
+/// `lexical_weight` at [`MAX_LEXICAL_WEIGHT`] the weights add up to 11.25 and it is fewer than
+/// 3,900.
 pub fn fuse(
     searches: Vec<std::result::Result<RankedList, Degraded>>,
     keep: usize,
     platform: &HashSet<Uuid>,
+    lexical_weight: f32,
 ) -> Result<(Vec<Candidate>, Vec<Degraded>)> {
     let mut lists = Vec::new();
     let mut degraded = Vec::new();
@@ -80,14 +88,14 @@ pub fn fuse(
     }
     let mut candidates = Vec::new();
     for (group, lists) in groups {
-        candidates.extend(fuse_group(group, &lists));
+        candidates.extend(fuse_group(group, &lists, lexical_weight));
     }
     cut(&mut candidates, keep, platform);
     Ok((candidates, degraded))
 }
 
 /// The documents of one group's lists, best first.
-fn fuse_group(group: usize, lists: &[RankedList]) -> Vec<Candidate> {
+fn fuse_group(group: usize, lists: &[RankedList], lexical_weight: f32) -> Vec<Candidate> {
     let variants: BTreeSet<(Signal, usize)> = lists.iter().map(|l| (l.signal, l.variant)).collect();
     let weight = |signal: Signal, variant: usize| {
         let share = if variant == 0 {
@@ -96,7 +104,7 @@ fn fuse_group(group: usize, lists: &[RankedList]) -> Vec<Candidate> {
             let rewrites = variants.iter().filter(|v| v.0 == signal && v.1 > 0).count();
             REWRITES_WEIGHT / rewrites as f32
         };
-        signal_weight(signal) * share
+        signal_weight(signal, lexical_weight) * share
     };
     let weights: HashMap<(Signal, usize), f32> = variants
         .iter()
@@ -262,8 +270,13 @@ mod tests {
     }
 
     fn fused(lists: Vec<RankedList>) -> Vec<Candidate> {
-        let (candidates, degraded) =
-            fuse(lists.into_iter().map(Ok).collect(), usize::MAX, &none()).unwrap();
+        let (candidates, degraded) = fuse(
+            lists.into_iter().map(Ok).collect(),
+            usize::MAX,
+            &none(),
+            1.0,
+        )
+        .unwrap();
         assert!(degraded.is_empty());
         candidates
     }
@@ -305,7 +318,7 @@ mod tests {
             Ok(docs(Signal::Leaf, 0, &agreed)),
             Ok(docs(Signal::Lexical, 0, &lexical)),
         ];
-        let (kept, _) = fuse(lists, 600, &none()).unwrap();
+        let (kept, _) = fuse(lists, 600, &none(), 1.0).unwrap();
         assert_eq!(kept.len(), 600);
         assert!(order(&kept).contains(&id(9_999)));
     }
@@ -323,6 +336,28 @@ mod tests {
         let mut lists: Vec<RankedList> = (1..10).map(|v| docs(Signal::Chunk, v, &[1])).collect();
         lists.push(docs(Signal::Chunk, 0, &[2]));
         assert_eq!(order(&fused(lists)), vec![id(2), id(1)]);
+    }
+
+    #[test]
+    fn the_weight_of_the_word_search_counts_for_the_question_and_its_rewrites() {
+        // two vector signals agree on document 1, only the words find document 2
+        let lists = |variant: usize| -> Vec<std::result::Result<RankedList, Degraded>> {
+            vec![
+                Ok(docs(Signal::Chunk, variant, &[1])),
+                Ok(docs(Signal::Title, variant, &[1])),
+                Ok(docs(Signal::Lexical, variant, &[2])),
+            ]
+        };
+        for variant in [0, 1] {
+            let first = |weight: f32| {
+                let (got, _) = fuse(lists(variant), 10, &none(), weight).unwrap();
+                assert_eq!(got.len(), 2, "no weight drops a document");
+                got[0].document
+            };
+            assert_eq!(first(0.0), id(1));
+            assert_eq!(first(1.0), id(1));
+            assert_eq!(first(3.0), id(2));
+        }
     }
 
     #[test]
@@ -443,7 +478,7 @@ mod tests {
         }
         lists.extend(group(packs.len(), 0..own, 1.0));
         let lists = lists.into_iter().map(Ok).collect();
-        let (mut candidates, _) = fuse(lists, 4_000, &platform).unwrap();
+        let (mut candidates, _) = fuse(lists, 4_000, &platform, 1.0).unwrap();
         cut(&mut candidates, 600, &platform);
         let of = |at: usize, first: usize| {
             let documents: Vec<Uuid> = candidates
@@ -545,13 +580,13 @@ mod tests {
             let documents: Vec<usize> = (0..50).map(|n| n * (3 + 10 * i) % 50).collect();
             lists.push(Ok(docs(signal, 0, &documents)));
         }
-        let expected = fuse(lists.clone(), 30, &none()).unwrap();
+        let expected = fuse(lists.clone(), 30, &none(), 1.0).unwrap();
         for _ in 0..lists.len() {
             lists.rotate_left(1);
-            assert_eq!(fuse(lists.clone(), 30, &none()).unwrap(), expected);
+            assert_eq!(fuse(lists.clone(), 30, &none(), 1.0).unwrap(), expected);
         }
         lists.reverse();
-        assert_eq!(fuse(lists, 30, &none()).unwrap(), expected);
+        assert_eq!(fuse(lists, 30, &none(), 1.0).unwrap(), expected);
     }
 
     #[test]
@@ -573,6 +608,7 @@ mod tests {
             ],
             10,
             &none(),
+            1.0,
         )
         .unwrap();
         assert_eq!(order(&got), vec![id(1)]);
@@ -585,14 +621,15 @@ mod tests {
             vec![Err(lost("b timed out")), Err(lost("a refused"))],
             10,
             &none(),
+            1.0,
         )
         .unwrap_err();
         assert!(
             err.to_string().contains("[a refused; b timed out]"),
             "{err}"
         );
-        assert!(fuse(Vec::new(), 10, &none()).is_err());
-        let (got, _) = fuse(vec![Ok(docs(Signal::Chunk, 0, &[]))], 10, &none()).unwrap();
+        assert!(fuse(Vec::new(), 10, &none(), 1.0).is_err());
+        let (got, _) = fuse(vec![Ok(docs(Signal::Chunk, 0, &[]))], 10, &none(), 1.0).unwrap();
         assert!(got.is_empty());
     }
 }
