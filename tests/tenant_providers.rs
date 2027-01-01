@@ -157,7 +157,7 @@ async fn rerank(State(m): State<Arc<Mock>>, headers: HeaderMap, Json(b): Json<Va
             .is_none_or(|q| q == b["query"].as_str().unwrap_or(""))
         && hold
             .free
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_err()
     {
         let (answer, answered) = oneshot::channel();
@@ -870,7 +870,13 @@ async fn an_asks_own_rerank_stages_share_one_budget() {
             .unwrap();
     }
     engine
-        .ingest(tn(), leaf, "lantern.txt", None, "vermilion lantern")
+        .ingest(
+            tn(),
+            leaf,
+            "lantern.txt".to_string(),
+            None,
+            "vermilion lantern",
+        )
         .await
         .unwrap();
     assert_eq!(a.reranks(), 1, "only the registration probe so far");
