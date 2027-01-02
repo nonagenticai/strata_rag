@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use uuid::Uuid;
 
+use super::listing::ListingSpec;
 use super::passages::MAX_PER_DOCUMENT;
 use super::understand::Understanding;
 use super::{Degraded, Intent, Passage, Signal, Stage};
@@ -48,6 +49,7 @@ pub enum Step {
     Score,
     Judge,
     Context,
+    Listing,
     Answer,
     /// Time no stage claimed.
     Other,
@@ -62,6 +64,7 @@ impl From<Stage> for Step {
             Stage::Score => Self::Score,
             Stage::Judge => Self::Judge,
             Stage::Context => Self::Context,
+            Stage::Listing => Self::Listing,
         }
     }
 }
@@ -132,6 +135,20 @@ pub struct JudgeTrace {
     pub kept: Vec<u32>,
 }
 
+/// The class a listing question enumerated, before any judgement.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ListingTrace {
+    /// The selector the understanding reply gave for the class.
+    pub spec: ListingSpec,
+    /// How many documents the enumeration returned (at most the hard cap, one more to say it
+    /// was reached).
+    pub found: usize,
+    /// Those documents, in enumeration order, as positions in [`QueryTrace::documents`].
+    pub documents: Vec<u32>,
+    /// Whether the list was handed to the judge as the candidates of the question.
+    pub used: bool,
+}
+
 /// A reply of the chat model that could not be read, or not in full.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ReplyTrace {
@@ -172,6 +189,9 @@ pub struct QueryTrace {
     pub passages: Option<Vec<PassageTrace>>,
     pub scored: Option<Vec<ScoreTrace>>,
     pub judged: Option<JudgeTrace>,
+    /// The class a listing question enumerated. Absent when the reply gave no listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<ListingTrace>,
     pub prompt: Option<Vec<PromptTrace>>,
     pub degraded: Vec<Degraded>,
     /// One for every call that had to be asked again or was used only in part.
@@ -364,6 +384,24 @@ impl Tracer {
         judged.kept.extend(kept);
     }
 
+    /// The documents a listing question's class enumerated, and whether the judge read them.
+    pub fn listing(
+        &mut self,
+        spec: &ListingSpec,
+        found: usize,
+        documents: impl IntoIterator<Item = Uuid>,
+        used: bool,
+    ) {
+        let Some(recording) = &mut self.0 else { return };
+        let documents = recording.places(documents);
+        recording.trace.listing = Some(ListingTrace {
+            spec: spec.clone(),
+            found,
+            documents,
+            used,
+        });
+    }
+
     /// Every chosen document with its place in the answer prompt and its characters there,
     /// including the ones left out.
     pub fn prompt(&mut self, documents: impl IntoIterator<Item = (Uuid, Placement, usize)>) {
@@ -442,6 +480,7 @@ mod tests {
             intent: Intent::Set,
             rewrites: vec!["crane order approval".to_string()],
             parts: vec!["who approved it".to_string(), "when".to_string()],
+            listing: None,
         });
         tracer.unread(Stage::Understand, "Sure, I can help.");
         tracer.signal(Signal::Chunk, 0, [(id(7), 0.75), (id(8), 0.1)]);
@@ -522,6 +561,28 @@ mod tests {
         assert_eq!(trace.signals[0].documents.len(), SIGNAL_DEPTH);
         assert_eq!(trace.signals[0].scores.len(), SIGNAL_DEPTH);
         assert_eq!(trace.documents.len(), SIGNAL_DEPTH);
+    }
+
+    #[test]
+    fn a_listing_trace_holds_its_spec_and_documents_and_is_absent_without_one() {
+        let spec = ListingSpec {
+            source: Some("wiki".to_string()),
+            title_contains: Some("postmortem".to_string()),
+            terms: None,
+            check: Some("which team got the most?".to_string()),
+        };
+        let mut tracer = Tracer::new(true);
+        tracer.listing(&spec, 2, [id(7), id(8)], true);
+        let trace = serde_json::to_value(tracer.finish()).expect("serialises");
+        assert_eq!(trace["listing"]["spec"]["source"], "wiki");
+        assert_eq!(trace["listing"]["spec"]["title_contains"], "postmortem");
+        assert_eq!(trace["listing"]["found"], 2);
+        assert_eq!(trace["listing"]["documents"], serde_json::json!([0, 1]));
+        assert_eq!(trace["listing"]["used"], true);
+        assert_eq!(trace["documents"].as_array().map(Vec::len), Some(2));
+
+        let plain = serde_json::to_value(Tracer::new(true).finish()).expect("serialises");
+        assert!(plain.get("listing").is_none(), "{plain}");
     }
 
     #[test]

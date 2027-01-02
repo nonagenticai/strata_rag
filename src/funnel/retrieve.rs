@@ -19,6 +19,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::budget::Budget;
+use super::listing::{self, ListingSpec};
 use super::passages::{self, Selection, Shape};
 use super::{Candidate, Degraded, DocumentHit, RankedList, Signal, Stage};
 use crate::db::begin_within;
@@ -44,6 +45,10 @@ const SEARCH_SHARE: u32 = 3;
 /// The same for choosing the passages.
 const PASSAGES_LIMIT: Duration = Duration::from_secs(20);
 const PASSAGES_SHARE: u32 = 5;
+/// Longest time for a listing enumeration, waiting for a connection included.
+const LISTING_LIMIT: Duration = Duration::from_secs(30);
+/// Its share of a large budget, as one search.
+const LISTING_SHARE: u32 = 3;
 /// Database connections one question holds at a time; the passages are read over as many.
 const CONNECTIONS: usize = 4;
 
@@ -426,6 +431,44 @@ impl Reader<'_> {
         )
         .await
         .ok()
+    }
+
+    /// The documents in scope that match `spec`, newest first, at most
+    /// [`listing::LISTING_MAX_DOCUMENTS`] (one more may be returned, to tell the cap was reached).
+    /// A failure is reported against [`Stage::Listing`], never as a search that was cut.
+    pub async fn listing(&self, spec: &ListingSpec) -> Reading<Vec<Uuid>> {
+        let what = "listing";
+        let limit = self.budget.stretch(LISTING_LIMIT, LISTING_SHARE);
+        let turn = match self.turn(what, 1, limit).await {
+            Ok(turn) => turn,
+            Err(mut lost) => {
+                lost.stage = Stage::Listing;
+                return Err(lost);
+            }
+        };
+        let leaves: Vec<Uuid> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.leaves.iter().copied())
+            .collect();
+        let mut replaced: Vec<Uuid> = self.replaced.iter().copied().collect();
+        replaced.sort();
+        let read = listing::documents(
+            self.pool(),
+            self.owners,
+            &leaves,
+            &self.filter,
+            &replaced,
+            spec,
+            turn.within,
+        );
+        match turn.run(what, read).await {
+            Err(mut lost) => {
+                lost.stage = Stage::Listing;
+                Err(lost)
+            }
+            found => found,
+        }
     }
 
     /// Up to `limit` related documents for each of `documents`, whatever their text says.

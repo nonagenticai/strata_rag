@@ -11,8 +11,9 @@ use super::budget::skipped;
 use super::complete::{self, Before};
 use super::context::{self, Context, Shown};
 use super::judge::{Asked, Judged, Judgement, Verdict, judge};
+use super::listing::{self, ListingSpec, Plan};
 use super::passages::Selection;
-use super::retrieve::{Reader, Searched};
+use super::retrieve::{Reader, Searched, Vectors};
 use super::score::Scoring;
 use super::trace::{Answers, Placement, Tracer};
 use super::understand::{Understood, understand};
@@ -120,87 +121,116 @@ pub async fn run(
     found.intent = understood.intent;
     found.timings.embed = embed;
 
-    let Searched {
-        mut searches,
-        vectors,
-        platform,
-    } = others;
-    searches.extend(own.searches);
-    found.platform = platform;
-    found.platform.extend(own.platform);
-    for list in searches.iter().flatten() {
-        tracer.signal(
-            list.signal,
-            list.variant,
-            list.hits.iter().map(|h| (h.document, h.score)),
-        );
-    }
-    let (mut candidates, lost) = candidates::fuse(
-        searches,
-        limits.retrieve,
-        &found.platform,
-        options.lexical_weight,
-    )?;
-    found.degraded.extend(lost);
-    tracer.candidates(candidates.iter().map(|c| c.document));
-    candidates::cut(&mut candidates, limits.score, &found.platform);
-    found.nearest = candidates
-        .iter()
-        .filter_map(|c| Some((c.document, c.chunk?)))
-        .collect();
-    tracer.lap(Stage::Candidates);
-
-    let selection = reader
-        .passages(
-            question,
-            &understood.rewrites,
-            &vectors,
-            &candidates,
-            limits.passages,
-        )
-        .await
-        .unwrap_or_else(|| {
-            tracer.skipped("passages");
-            out_of_time()
-        });
-    found.passages = selection.passages;
-    found.degraded.extend(selection.degraded);
-    tracer.lap(Stage::Passages);
-    found.timings.search = elapsed_ms(started).saturating_sub(embed);
-
-    let time = reader.budget.scoring();
-    if time.is_none() {
-        tracer.skipped("score");
-    }
-    let scoring = score(
-        inf,
-        question,
-        &candidates,
-        &found.passages,
-        &found.platform,
-        options,
-        time,
-    )
-    .await;
-    found.degraded.extend(scoring.degraded);
-    tracer.passages(found.passages.iter().zip(scoring.passages));
-    let scored = scoring.documents;
-    tracer.scored(scored.iter().map(|s| (s.document, s.best, s.fused)));
-    tracer.lap(Stage::Score);
-
+    // A question that counts or lists a whole class of documents cannot be answered by ranking:
+    // the class is spread over the corpus and most of it is far down any list. When the reply
+    // named such a class and it is small enough to read in one call, the enumerated documents are
+    // the candidates of the question instead of the ranked ones.
+    let listing_docs = match (understood.intent, understood.listing.as_ref()) {
+        (Intent::Set, Some(spec)) => {
+            listing_round(reader, spec, limits, tracer, &mut found.degraded).await
+        }
+        _ => None,
+    };
+    let listed = listing_docs.is_some();
+    let mut vectors: Vectors = Vec::new();
     let asked = Asked {
         question,
         intent: understood.intent,
         parts: &understood.parts,
     };
-    let judgement = judged(reader, inf, asked, &scored, &found.passages, limits, tracer).await;
+
+    let (scored, judgement) = if let Some(documents) = listing_docs {
+        let scored = listed_scored(&documents);
+        found.timings.search = elapsed_ms(started).saturating_sub(embed);
+        tracer.scored(scored.iter().map(|s| (s.document, s.best, s.fused)));
+        let judgement = judged(reader, inf, asked, &scored, &found.passages, limits, tracer).await;
+        tracer.lap(Stage::Judge);
+        (scored, judgement)
+    } else {
+        let Searched {
+            mut searches,
+            vectors: found_vectors,
+            platform,
+        } = others;
+        searches.extend(own.searches);
+        found.platform = platform;
+        found.platform.extend(own.platform);
+        for list in searches.iter().flatten() {
+            tracer.signal(
+                list.signal,
+                list.variant,
+                list.hits.iter().map(|h| (h.document, h.score)),
+            );
+        }
+        let (mut candidates, lost) = candidates::fuse(
+            searches,
+            limits.retrieve,
+            &found.platform,
+            options.lexical_weight,
+        )?;
+        found.degraded.extend(lost);
+        tracer.candidates(candidates.iter().map(|c| c.document));
+        candidates::cut(&mut candidates, limits.score, &found.platform);
+        found.nearest = candidates
+            .iter()
+            .filter_map(|c| Some((c.document, c.chunk?)))
+            .collect();
+        tracer.lap(Stage::Candidates);
+
+        let selection = reader
+            .passages(
+                question,
+                &understood.rewrites,
+                &found_vectors,
+                &candidates,
+                limits.passages,
+            )
+            .await
+            .unwrap_or_else(|| {
+                tracer.skipped("passages");
+                out_of_time()
+            });
+        found.passages = selection.passages;
+        found.degraded.extend(selection.degraded);
+        tracer.lap(Stage::Passages);
+        found.timings.search = elapsed_ms(started).saturating_sub(embed);
+
+        let time = reader.budget.scoring();
+        if time.is_none() {
+            tracer.skipped("score");
+        }
+        let scoring = score(
+            inf,
+            question,
+            &candidates,
+            &found.passages,
+            &found.platform,
+            options,
+            time,
+        )
+        .await;
+        found.degraded.extend(scoring.degraded);
+        tracer.passages(found.passages.iter().zip(scoring.passages));
+        let scored = scoring.documents;
+        tracer.scored(scored.iter().map(|s| (s.document, s.best, s.fused)));
+        tracer.lap(Stage::Score);
+
+        let judgement = judged(reader, inf, asked, &scored, &found.passages, limits, tracer).await;
+        tracer.lap(Stage::Judge);
+        vectors = found_vectors;
+        (scored, judgement)
+    };
     let shown: HashSet<Uuid> = scored
         .iter()
         .take(limits.judge)
         .map(|s| s.document)
         .collect();
-    tracer.lap(Stage::Judge);
-    let missing = complete::missing(&judgement);
+    // the listed class is complete as enumerated; there is no part to search for again
+    let missing = if listed {
+        None
+    } else {
+        complete::missing(&judgement)
+    };
     found.scored = scored;
     found.ranked = judgement.documents;
     found.degraded.extend(judgement.degraded);
@@ -233,6 +263,65 @@ pub async fn run(
         .saturating_sub(embed)
         .saturating_sub(found.timings.search);
     Ok(found)
+}
+
+/// The listing stage: enumerates the class the reply named. `Some(documents)`: the class matched
+/// and all of it fits the judge's one call, so these are the question's candidates. `None`: there
+/// is no class to use (it matched nothing, failed, or is larger than the judge reads); the ranked
+/// search answers as before and `degraded` names a failure or a cut.
+async fn listing_round(
+    reader: &Reader<'_>,
+    spec: &ListingSpec,
+    limits: Limits,
+    tracer: &mut Tracer,
+    degraded: &mut Vec<Degraded>,
+) -> Option<Vec<Uuid>> {
+    let outcome = reader.listing(spec).await;
+    tracer.lap(Stage::Listing);
+    let documents = match outcome {
+        Ok(documents) => documents,
+        Err(lost) => {
+            degraded.push(Degraded {
+                stage: Stage::Listing,
+                reason: lost.reason,
+            });
+            return None;
+        }
+    };
+    let matched = documents.len();
+    let choice = listing::plan(matched, limits.judge);
+    tracer.listing(
+        spec,
+        matched,
+        documents.iter().copied(),
+        choice == Plan::Small,
+    );
+    match choice {
+        Plan::Small => Some(documents),
+        Plan::Empty => None,
+        Plan::TooMany => {
+            degraded.push(Degraded {
+                stage: Stage::Listing,
+                reason: listing::too_many(matched, limits.judge),
+            });
+            None
+        }
+    }
+}
+
+/// The listed documents as scored entries: no passage was scored, and their order is the
+/// enumeration's, newest first and ending in the document id.
+fn listed_scored(documents: &[Uuid]) -> Vec<Scored> {
+    documents
+        .iter()
+        .enumerate()
+        .map(|(rank, &document)| Scored {
+            document,
+            best: None,
+            retrieval_rank: rank,
+            fused: 1.0 / (rank + 1) as f32,
+        })
+        .collect()
 }
 
 /// The question's vector in every group, without those of the rewrites.
@@ -551,6 +640,18 @@ mod tests {
         let platform = HashSet::from([id(1)]);
         let got = apply_rules(&candidates(3), scored(&[0.9, 0.32, 0.1]), &platform, &cut);
         assert_eq!(documents(&got), [id(0), id(2)], "0.32 less the penalty");
+    }
+
+    #[test]
+    fn listed_documents_keep_the_enumeration_order_without_a_passage() {
+        let got = listed_scored(&[id(3), id(1), id(2)]);
+        assert_eq!(documents(&got), [id(3), id(1), id(2)]);
+        assert!(got.iter().all(|s| s.best.is_none()));
+        assert!(got[0].fused > got[1].fused && got[1].fused > got[2].fused);
+        assert_eq!(
+            got.iter().map(|s| s.retrieval_rank).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
     }
 
     #[test]

@@ -195,6 +195,30 @@ impl World {
             .id
     }
 
+    /// A document with an explicit source label and title.
+    async fn ingest_source(
+        &self,
+        tenant: Tenant,
+        leaf: Uuid,
+        source: &str,
+        title: &str,
+        text: &str,
+    ) -> Uuid {
+        let request = IngestRequest {
+            store_id: leaf,
+            source: source.to_string(),
+            title: Some(title.to_string()),
+            text,
+            tag: SourceTag::default(),
+        };
+        self.engine
+            .ingest_document(tenant, request)
+            .await
+            .expect("ingest")
+            .document()
+            .id
+    }
+
     /// A document with everything a request can filter on, and an origin.
     async fn ingest_tagged(&self, leaf: Uuid, name: &str, text: &str, origin: Origin) -> Uuid {
         let request = IngestRequest {
@@ -659,6 +683,180 @@ async fn the_times_of_the_stages_add_up() {
         "other",
     ];
     assert_eq!(steps, expected);
+}
+
+#[tokio::test]
+async fn a_listing_question_hands_the_whole_class_to_the_judge() {
+    let listing = json!({
+        "intent": "set",
+        "rewrites": [],
+        "parts": [],
+        "listing": {
+            "source": "wiki",
+            "title_contains": "postmortem",
+            "check": "which team got the most action items"
+        }
+    });
+    let script = Script {
+        understanding: Some(listing.to_string()),
+        verdicts: vec![("action items", "full")],
+        ..Script::default()
+    };
+    let w = world(script).await;
+    let root = w.store(tn(), None, "plant").await;
+    let leaf = w.store(tn(), Some(root), "incidents").await;
+    let crane = w
+        .ingest_source(
+            tn(),
+            leaf,
+            "wiki",
+            "Postmortem: crane outage",
+            "the crane team had three action items",
+        )
+        .await;
+    let pump = w
+        .ingest_source(
+            tn(),
+            leaf,
+            "wiki",
+            "Postmortem: pump outage",
+            "the pump team had one action item",
+        )
+        .await;
+    // not in the class: another source label, or a title without the word
+    let mail = w
+        .ingest_source(
+            tn(),
+            leaf,
+            "mail",
+            "Postmortem: fan outage",
+            "the fan team had action items",
+        )
+        .await;
+    let review = w
+        .ingest_source(
+            tn(),
+            leaf,
+            "wiki",
+            "Quarterly review",
+            "the heating team had action items",
+        )
+        .await;
+    // another tenant's document of the class is out of scope
+    let rival_root = w.store(other(), None, "rival").await;
+    let rival_leaf = w.store(other(), Some(rival_root), "rival incidents").await;
+    let rival = w
+        .ingest_source(
+            other(),
+            rival_leaf,
+            "wiki",
+            "Postmortem: rival outage",
+            "the rival team had action items",
+        )
+        .await;
+    w.index().await;
+
+    let response = w
+        .query(&request(
+            "which team got the most action items across all postmortems",
+            root,
+        ))
+        .await;
+    let found = documents(&response);
+    assert!(found.contains(&crane), "{found:?}");
+    assert!(found.contains(&pump), "{found:?}");
+    for out in [mail, review, rival] {
+        assert!(!found.contains(&out), "{out} out of the class: {found:?}");
+    }
+    assert_eq!(reasons(&response), "");
+    // the judge read both documents of the class and none outside it
+    assert_eq!(
+        w.script.prompts_with("crane team had three action items"),
+        1
+    );
+    assert_eq!(w.script.prompts_with("pump team had one action item"), 1);
+    assert_eq!(w.script.prompts_with("the fan team"), 0);
+    assert_eq!(w.script.prompts_with("the heating team"), 0);
+    assert_eq!(w.script.prompts_with("the rival team"), 0);
+
+    let trace = serde_json::to_value(&response.trace).expect("json");
+    assert_eq!(trace["listing"]["used"], json!(true));
+    assert_eq!(trace["listing"]["found"], json!(2));
+    let places: Vec<usize> = trace["listing"]["documents"]
+        .as_array()
+        .expect("documents")
+        .iter()
+        .map(|p| p.as_u64().expect("place") as usize)
+        .collect();
+    let all = trace["documents"].as_array().expect("documents");
+    let mut listed: Vec<String> = places
+        .iter()
+        .map(|&p| all[p].as_str().expect("uuid").to_string())
+        .collect();
+    listed.sort();
+    let mut expected = vec![crane.to_string(), pump.to_string()];
+    expected.sort();
+    assert_eq!(listed, expected);
+}
+
+#[tokio::test]
+async fn a_listing_that_matches_nothing_leaves_the_ranked_search_alone() {
+    let listing = json!({
+        "intent": "set",
+        "rewrites": [],
+        "parts": [],
+        "listing": {"source": "nowhere"}
+    });
+    let script = Script {
+        understanding: Some(listing.to_string()),
+        verdicts: vec![("seven bar", "full")],
+        ..Script::default()
+    };
+    let (w, root, _, hidden) = valve_world(script).await;
+    let response = w.query(&request(VALVE_QUESTION, root)).await;
+    assert_eq!(response.results[0].document_id, hidden);
+    assert_eq!(reasons(&response), "");
+    let trace = serde_json::to_value(&response.trace).expect("json");
+    assert_eq!(trace["listing"]["found"], json!(0));
+    assert_eq!(trace["listing"]["used"], json!(false));
+    assert!(trace["signals"].as_array().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn a_listing_larger_than_the_judge_reads_is_reported_and_ranked() {
+    let listing = json!({
+        "intent": "set",
+        "rewrites": [],
+        "parts": [],
+        "listing": {"source": "wiki", "title_contains": "postmortem"}
+    });
+    let script = Script {
+        understanding: Some(listing.to_string()),
+        verdicts: vec![("nine tonnes", "full")],
+        ..Script::default()
+    };
+    let mut w = world(script).await;
+    w.engine.cfg.funnel_limits.judge = 1;
+    let root = w.store(tn(), None, "plant").await;
+    let leaf = w.store(tn(), Some(root), "incidents").await;
+    for i in 0..2 {
+        let text = format!("the team had action items in review {i}");
+        let title = format!("Postmortem {i}");
+        w.ingest_source(tn(), leaf, "wiki", &title, &text).await;
+    }
+    let crane = "the crane load limit is nine tonnes";
+    let crane = w.ingest_source(tn(), leaf, "wiki", "crane", crane).await;
+    w.index().await;
+    let response = w
+        .query(&request("what is the crane load limit", root))
+        .await;
+    let why = reasons(&response);
+    assert!(why.contains("the listing matched 2 documents"), "{why}");
+    assert!(why.contains("the ranked search is used"), "{why}");
+    assert_eq!(response.results[0].document_id, crane);
+    let trace = serde_json::to_value(&response.trace).expect("json");
+    assert_eq!(trace["listing"]["found"], json!(2));
+    assert_eq!(trace["listing"]["used"], json!(false));
 }
 
 #[tokio::test]

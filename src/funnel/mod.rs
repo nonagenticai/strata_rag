@@ -14,6 +14,7 @@ pub mod candidates;
 pub mod complete;
 pub mod context;
 pub mod judge;
+pub mod listing;
 pub mod passages;
 pub mod retrieve;
 pub mod run;
@@ -119,6 +120,8 @@ pub enum Stage {
     Score,
     Judge,
     Context,
+    /// Enumerating a class of documents instead of ranking them.
+    Listing,
 }
 
 /// A stage that did less than it was asked to.
