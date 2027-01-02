@@ -15,10 +15,14 @@ use crate::clients::chat::ChatMessage;
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::ExpansionInfo;
+use crate::funnel::budget::Budget;
+use crate::funnel::trace::{QueryTrace, Step, Tracer};
+use crate::funnel::{Degraded, context};
 use crate::inference::InferenceHandle;
 use crate::precedence::Layer;
 use crate::query::{
     QueryRequest, QueryResponse, QueryResult, RoutingInfo, StageProvider, StageProviders, Timings,
+    in_time,
 };
 use crate::scaffold;
 use crate::search::{Scores, elapsed_ms};
@@ -297,6 +301,12 @@ pub struct AskResponse {
     /// Present only when the request asked for the `scaffold` strategy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scaffold: Option<scaffold::ScaffoldInfo>,
+    /// As [`QueryResponse::degraded`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<Degraded>,
+    /// As [`QueryResponse::trace`], with the prompt and the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<QueryTrace>,
 }
 
 /// An ask after validation and retrieval, before generation. `/api/ask/stream` sends the
@@ -334,13 +344,27 @@ pub struct PreparedAsk {
     /// The aggregation-coverage retrieval outcome (`None` when the flag is off or the pass did
     /// not run).
     pub(crate) agg_retrieval: Option<AggRetrievalInfo>,
+    /// Present when the document funnel chose the sources.
+    pub(crate) funnel: Option<FunnelSources>,
+}
+
+/// What the document funnel hands to the answer.
+pub(crate) struct FunnelSources {
+    /// The `Sources:` block. Every pass over the answer reads this one, so the numbers agree.
+    block: String,
+    /// Still open: the answer is its last stage.
+    tracer: Tracer,
 }
 
 impl PreparedAsk {
     /// The `Sources:` block for this ask's sources: fair-mode partial markers and overlap
     /// stripping when `fair` is on, deterministic source-match lines when source matching is on,
-    /// byte-identical to [`source_block`] when both are off.
+    /// byte-identical to [`source_block`] when both are off. The funnel's own block when it chose
+    /// the sources.
     fn sources_block(&self, fair: bool) -> String {
+        if let Some(funnel) = &self.funnel {
+            return funnel.block.clone();
+        }
         source_block_full(
             &self.resp.results,
             PromptSourceOpts {
@@ -1580,13 +1604,7 @@ fn source_label(
     (page_start, page_end): (Option<i32>, Option<i32>),
     layered: bool,
 ) -> String {
-    let mut label = match (layered, r.layer, r.pack.as_deref()) {
-        (false, _, _) => String::new(),
-        (true, Layer::Platform, Some(pack)) => format!("platform {pack}: "),
-        (true, Layer::Platform, None) => "platform: ".to_string(),
-        (true, Layer::Tenant, _) => "tenant: ".to_string(),
-    };
-    label.push_str(&r.store_path.join(" / "));
+    let mut label = origin_label(r, layered);
     // The document's source type (slack, gmail, linear, confluence, github, jira, ...): the
     // question often names the kind of document it asks about ("the email thread", "the Slack
     // thread", "the proposal"), so the answer can match the source to that description.
@@ -1604,6 +1622,17 @@ fn source_label(
         _ => {}
     }
     label
+}
+
+/// Where a source is stored: its store path, with `layered` behind its layer.
+fn origin_label(r: &QueryResult, layered: bool) -> String {
+    let layer = match (layered, r.layer, r.pack.as_deref()) {
+        (false, _, _) => String::new(),
+        (true, Layer::Platform, Some(pack)) => format!("platform {pack}: "),
+        (true, Layer::Platform, None) => "platform: ".to_string(),
+        (true, Layer::Tenant, _) => "tenant: ".to_string(),
+    };
+    layer + &r.store_path.join(" / ")
 }
 
 /// The system message: the caller's instructions when given, then the fixed citation rules. Only
@@ -5913,6 +5942,11 @@ impl Engine {
             None => self.cfg.ask_strategy,
         };
         let answer_mode = AnswerMode::parse(req.answer_mode.as_deref())?;
+        if self.cfg.funnel {
+            return self
+                .prepare_funnel_ask(tenant, req, inf, strategy, answer_mode)
+                .await;
+        }
         let mut resp = self.query(tenant, &req.query).await?;
         let mut chunk_totals: HashMap<Uuid, usize> = HashMap::new();
         if self.cfg.ask_expand_documents && !resp.results.is_empty() {
@@ -6024,6 +6058,82 @@ impl Engine {
             match_lines,
             source_match,
             agg_retrieval,
+            funnel: None,
+        })
+    }
+
+    /// [`Self::prepare_ask`] through the document funnel (`STRATA_FUNNEL`). The judge decides how
+    /// many documents the prompt gets, not `top_k`, and each is one source, whole where it fits.
+    async fn prepare_funnel_ask(
+        &self,
+        tenant: Tenant,
+        req: &AskRequest,
+        inf: InferenceHandle,
+        strategy: scaffold::Strategy,
+        answer_mode: AnswerMode,
+    ) -> Result<PreparedAsk> {
+        let started = Instant::now();
+        let question = req.query.query.trim().to_string();
+        let mut tracer = Tracer::new(req.query.trace);
+        let budget = Budget::new(std::time::Duration::from_millis(self.cfg.funnel_budget_ms));
+        let mut run = self.funnel(tenant, &req.query, budget, &mut tracer).await?;
+        let limits = self.cfg.funnel_limits;
+        let sources =
+            run.found
+                .context(&self.pool, run.owners, limits, budget.result(), &mut tracer);
+        let context = in_time(budget.result(), "reading the sources", sources).await?;
+        let results: Vec<QueryResult> = context
+            .documents
+            .iter()
+            .map(|d| {
+                let (_, score) = run.found.best_chunk(d.chunk.document_id);
+                run.row(d.chunk.clone(), score)
+            })
+            .collect();
+        let layered = results.iter().any(|r| r.layer == Layer::Platform);
+        let origins: HashMap<Uuid, String> = results
+            .iter()
+            .map(|r| (r.document_id, origin_label(r, layered)))
+            .collect();
+        let block = context::source_block(&context.documents, |d| {
+            origins
+                .get(&d.chunk.document_id)
+                .cloned()
+                .unwrap_or_default()
+        });
+        run.resp.degraded.extend(context.degraded);
+        run.resp.results = results;
+        run.resp.timings_ms.total = elapsed_ms(started);
+        let instructions = req.instructions.as_deref();
+        Ok(PreparedAsk {
+            inf,
+            messages: vec![
+                ChatMessage::new(
+                    "system",
+                    system_prompt_for(answer_mode, instructions, layered),
+                ),
+                ChatMessage::new("user", assemble_user(&block, None, &question)),
+            ],
+            max_tokens: req.max_tokens,
+            documents: documents(&run.resp.results),
+            resp: run.resp,
+            // the funnel searches for missing parts itself, so there are no hops to plan
+            strategy: if strategy.is_multi_hop() {
+                scaffold::Strategy::Single
+            } else {
+                strategy
+            },
+            scaffold: None,
+            question,
+            instructions: req.instructions.clone(),
+            query: req.query.clone(),
+            expand_documents: false,
+            answer_mode,
+            chunk_totals: HashMap::new(),
+            match_lines: HashMap::new(),
+            source_match: None,
+            agg_retrieval: None,
+            funnel: Some(FunnelSources { block, tracer }),
         })
     }
 
@@ -6428,6 +6538,10 @@ impl Engine {
         let mut providers = prepared.resp.providers;
         providers.chat = prepared.inf.chat_provider().map(StageProvider::from);
         let plan = prepared.scaffold.as_ref().map(|s| s.ms);
+        let trace = prepared.funnel.and_then(|mut funnel| {
+            funnel.tracer.lap(Step::Answer);
+            funnel.tracer.finish()
+        });
         AskResponse {
             answer,
             short_answer,
@@ -6451,6 +6565,8 @@ impl Engine {
             providers,
             expansion: prepared.resp.expansion,
             scaffold: prepared.scaffold,
+            degraded: prepared.resp.degraded,
+            trace,
         }
     }
 }
@@ -9038,6 +9154,8 @@ and the cap is 5 days [3].";
                 providers: StageProviders::default(),
                 timings_by_model: Vec::new(),
                 expansion: None,
+                degraded: Vec::new(),
+                trace: None,
             },
             strategy: scaffold::Strategy::Single,
             scaffold: None,
@@ -9050,6 +9168,7 @@ and the cap is 5 days [3].";
             match_lines: HashMap::new(),
             source_match: None,
             agg_retrieval: None,
+            funnel: None,
         }
     }
 

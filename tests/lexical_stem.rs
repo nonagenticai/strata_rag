@@ -30,10 +30,11 @@
 //!
 //! Determinism: `InferenceHandle::fake()` (bag-of-words embedder, exact-word-overlap reranker) and
 //! `WhitespaceCounter` make every score a pure function of the text; document/chunk ids are uuid
-//! v7 (time-ordered), and the exact dense statement's outer `ORDER BY dist, id` orders
-//! zero-similarity ties by id. The plural document is ingested last, so it sorts last among the
-//! chunks the "crane" query does not match densely and therefore falls outside the dense top
-//! `CANDIDATES`.
+//! v7 (time-ordered). The exact dense statement cuts to `CANDIDATES` before it orders ties by id,
+//! so which of the equally distant fillers it keeps depends on where their rows lie in the table,
+//! and that on which pooled connection wrote them. No assertion may rest on that choice. The plural
+//! document would be one of those ties, so its chunk gets a vector farther from every query than
+//! any other chunk (`setup`): the dense list never holds it, and only the stemmed list reaches it.
 
 mod common;
 
@@ -45,6 +46,7 @@ use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::query::{QueryRequest, QueryResponse};
 use strata_rag::tenant::Tenant;
+use strata_rag::vecmath::DIM;
 use uuid::Uuid;
 
 use common::{test_config, tn};
@@ -76,7 +78,7 @@ const CRANE_DOCS: [(&str, &str); 5] = [
 ];
 
 /// The plural-"cranes" document: it matches only the English-stemmed list, never the unstemmed
-/// one, and is ingested LAST so its late uuid v7 id puts it outside the dense top `CANDIDATES`.
+/// one, and `setup` puts its vector outside the dense top `CANDIDATES`.
 const PLURAL_DOC: (&str, &str) = ("plural", "the cranes lift containers at the quay");
 
 /// `FILLER_WORDS` selected by `i`: four distinct words per filler, all free of the query lexeme,
@@ -153,8 +155,6 @@ async fn ingest_corpus(engine: &Engine) -> (Uuid, Vec<(String, Uuid)>) {
     for (label, text) in CRANE_DOCS {
         docs.push(ingest_one(engine, leaf, label.to_string(), text.to_string()).await);
     }
-    // LAST: the plural's late uuid v7 id keeps it out of the dense top `CANDIDATES`, so only the
-    // stemmed list can reach it (see the module note).
     let (label, text) = PLURAL_DOC;
     docs.push(ingest_one(engine, leaf, label.to_string(), text.to_string()).await);
     (leaf, docs)
@@ -207,6 +207,16 @@ async fn setup() -> (common::TestDb, Engine, Engine, Uuid, Vec<(String, Uuid)>) 
     let off = engine(db.pool.clone(), off_cfg);
     let on = engine(db.pool.clone(), on_cfg);
     let (leaf, docs) = ingest_corpus(&off).await;
+    // The fake embedder's vectors have no negative part, so this one is the only chunk at a
+    // distance above 1 from any query: last in the exact scan, whatever order the rows are read in.
+    let away = -1.0 / (DIM as f32).sqrt();
+    let moved = sqlx::query("UPDATE chunks SET embedding = $1 WHERE document_id = $2")
+        .bind(pgvector::Vector::from(vec![away; DIM]))
+        .bind(doc_id(&docs, "plural"))
+        .execute(&db.pool)
+        .await
+        .expect("move the plural's vector away");
+    assert_eq!(moved.rows_affected(), 1, "the plural is one chunk");
     (db, off, on, leaf, docs)
 }
 

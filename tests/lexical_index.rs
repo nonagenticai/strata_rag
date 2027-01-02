@@ -12,7 +12,7 @@ use strata_rag::db::stores::{NewStore, StoreKind};
 use strata_rag::engine::Engine;
 use strata_rag::inference::InferenceHandle;
 use strata_rag::ingest::{KnowledgeTag, SourceTag};
-use strata_rag::lexical_index::LexicalIndexes;
+use strata_rag::lexical_index::{LexicalIndexes, trim_changes};
 use strata_rag::query::QueryRequest;
 use strata_rag::tenant::Tenant;
 use uuid::Uuid;
@@ -261,4 +261,126 @@ async fn a_query_answers_through_the_index_and_honours_its_filter() {
         .expect("filtered query");
     assert!(got.results.iter().all(|r| r.document_id == b));
     assert_eq!(got.results.len(), 1);
+}
+
+#[tokio::test]
+async fn the_index_follows_a_new_source_label() {
+    let (engine, db) = common::test_engine().await;
+    let (_, store) = leaf(&engine, tn()).await;
+    let dir = TempDir::new();
+    let ix = LexicalIndexes::new(dir.0.clone());
+    let a = ingest(&engine, tn(), store, "quay", "crane").await;
+    sync(&ix, &db.pool, "build").await;
+    assert_eq!(found(&ix, tn(), store, "quay").await, vec![a]);
+    sqlx::query("UPDATE documents SET source = 'dockside' WHERE id = $1")
+        .bind(a)
+        .execute(&db.pool)
+        .await
+        .expect("relabel");
+    sync(&ix, &db.pool, "sync the label").await;
+    assert_eq!(found(&ix, tn(), store, "dockside").await, vec![a]);
+    assert!(found(&ix, tn(), store, "quay").await.is_empty());
+}
+
+/// Trims until the log is down to what `keep` allows. The floor waits for older transactions, and
+/// tests running beside this one share the server.
+async fn trim(pool: &sqlx::PgPool, keep: i64) {
+    let trimmed = async {
+        loop {
+            trim_changes(pool, keep).await.expect("trim");
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM document_changes")
+                .fetch_one(pool)
+                .await
+                .expect("count");
+            if left <= keep {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), trimmed)
+        .await
+        .expect("the log shrinks");
+}
+
+#[tokio::test]
+async fn the_change_log_stays_bounded_and_an_index_behind_it_misses_nothing() {
+    let (engine, db) = common::test_engine().await;
+    let (_, store) = leaf(&engine, tn()).await;
+    let dir = TempDir::new();
+    let ix = LexicalIndexes::new(dir.0.clone());
+    let a = ingest(&engine, tn(), store, "a.md", "crane").await;
+    let b = ingest(&engine, tn(), store, "b.md", "dredger").await;
+    sync(&ix, &db.pool, "build").await;
+
+    // Changes the index has not read, then so many others that the log drops them.
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(b)
+        .execute(&db.pool)
+        .await
+        .expect("delete");
+    let c = ingest(&engine, tn(), store, "c.md", "tugboat").await;
+    for n in 0..30 {
+        sqlx::query("UPDATE documents SET title = $2 WHERE id = $1")
+            .bind(a)
+            .bind(format!("berth {n}"))
+            .execute(&db.pool)
+            .await
+            .expect("rename");
+    }
+    assert_eq!(
+        trim_changes(&db.pool, 1_000).await.expect("trim"),
+        0,
+        "below the bound nothing goes"
+    );
+    trim(&db.pool, 10).await;
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT document_id FROM document_changes")
+        .fetch_all(&db.pool)
+        .await
+        .expect("log");
+    assert_eq!(left, vec![a], "the unread changes are gone");
+
+    sync(&ix, &db.pool, "sync behind the log").await;
+    assert!(found(&ix, tn(), store, "dredger").await.is_empty());
+    assert_eq!(found(&ix, tn(), store, "tugboat").await, vec![c]);
+    // and it goes on from there
+    let d = ingest(&engine, tn(), store, "d.md", "barge").await;
+    sync(&ix, &db.pool, "sync a create").await;
+    assert_eq!(found(&ix, tn(), store, "barge").await, vec![d]);
+}
+
+#[tokio::test]
+async fn the_change_log_keeps_what_an_open_transaction_may_still_add_to() {
+    let (engine, db) = common::test_engine().await;
+    let (_, store) = leaf(&engine, tn()).await;
+    let a = ingest(&engine, tn(), store, "a.md", "crane").await;
+    let mut slow = db.pool.begin().await.expect("begin");
+    let open: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+        .fetch_one(&mut *slow)
+        .await
+        .expect("xid");
+    for n in 0..30 {
+        sqlx::query("UPDATE documents SET title = $2 WHERE id = $1")
+            .bind(a)
+            .bind(format!("berth {n}"))
+            .execute(&db.pool)
+            .await
+            .expect("rename");
+    }
+    trim_changes(&db.pool, 10).await.expect("trim");
+    let below: bool =
+        sqlx::query_scalar("SELECT xid <= $1::text::xid8 FROM document_changes_floor")
+            .bind(&open)
+            .fetch_one(&db.pool)
+            .await
+            .expect("floor");
+    assert!(
+        below,
+        "a change of the open transaction is not below the floor"
+    );
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM document_changes")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count");
+    assert!(kept >= 30, "{kept}");
 }

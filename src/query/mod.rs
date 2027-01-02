@@ -48,7 +48,7 @@ mod types;
 
 // `Readable` is named only by the doc links in `db::{platform,search}`, not by any code path.
 #[allow(unused_imports)]
-pub(crate) use engine::{Readable, ambiguous_root};
+pub(crate) use engine::{Readable, ambiguous_root, in_time};
 pub use types::{
     ModelTimings, QueryRequest, QueryResponse, QueryResult, RoutingInfo, StageProvider,
     StageProviders, Timings, d_beam, d_max_chunks_per_document, d_min_score, d_top_k,

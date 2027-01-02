@@ -309,6 +309,29 @@ pub async fn wait_until_blocked_by(pool: &PgPool, holder_pid: i32) -> i32 {
     }
 }
 
+/// Waits until no backend waits on a lock held by `holder_pid`. Bounded far below the pool's own
+/// statement timeout of 30 s, so a read that only its caller gave up on fails the test.
+pub async fn wait_until_none_blocked_by(pool: &PgPool, holder_pid: i32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))",
+        )
+        .bind(holder_pid)
+        .fetch_one(pool)
+        .await
+        .expect("query pg_stat_activity");
+        if waiting == 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{waiting} statements still wait on a lock held by pid {holder_pid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A chat provider client for a mock serving `/v1/chat/completions` (and `/v1/models`) at `base`,
 /// bearer `vtok`, model `local-llm`, `timeout_s` seconds, today's vLLM options (thinking off,
 /// temperature 0.2).

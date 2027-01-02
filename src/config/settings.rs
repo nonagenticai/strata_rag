@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::error::Result;
+use crate::funnel::candidates::MAX_LEXICAL_WEIGHT;
+use crate::funnel::passages::MAX_PER_DOCUMENT;
 use crate::tenant::Tenant;
 
 use super::env::{config_err, get, licenses_path, merge_env, parse, url};
@@ -14,6 +16,19 @@ use super::{
     DEFAULT_LICENSE_APP_KEYS, DEFAULT_PLATFORM_LICENSES, MAX_EXACT_SCAN_MAX_CHUNKS,
     MAX_LICENSE_CACHE_S,
 };
+
+/// One prompt shows the judge all its documents, so more of them than this would not be read.
+const MAX_FUNNEL_JUDGE: usize = 100;
+/// Every list of every search may hold this many documents in memory.
+const MAX_FUNNEL_RETRIEVE: usize = 20_000;
+/// Characters of source text in an answer prompt: room for one short document, and what a chat
+/// model with a long context still reads when a question doubles it.
+const MIN_FUNNEL_CONTEXT: usize = 1_000;
+const MAX_FUNNEL_CONTEXT: usize = 1_000_000;
+/// Characters of each document that the judge is shown: a few sentences, and a length at which
+/// [`MAX_FUNNEL_JUDGE`] documents still take less than [`MAX_FUNNEL_CONTEXT`] in its one prompt.
+const MIN_FUNNEL_EXCERPT: usize = 400;
+const MAX_FUNNEL_EXCERPT: usize = 6_000;
 
 /// `Debug` is hand-written so the database password never reaches a log line.
 #[derive(Clone)]
@@ -207,7 +222,8 @@ pub struct Config {
     pub graph_max_bridge_docs: usize,
     /// `STRATA_MIN_RERANK_SCORE` (default 0.0, within [0, 1]): when above 0, results whose
     /// cross-encoder rerank score is below this value are dropped for every query that does not
-    /// set its own `min_rerank_score` (`top_k` stays a ceiling).
+    /// set its own `min_rerank_score` (`top_k` stays a ceiling). Without effect under
+    /// `STRATA_FUNNEL`.
     pub min_rerank_score: f32,
     /// `STRATA_DOC_RERANK` (default false): document-level rerank refinement for every query —
     /// the top documents by best-chunk score are re-scored over up to `doc_rerank_chunks` of
@@ -479,6 +495,26 @@ pub struct Config {
     /// (measured 2026-12-23 at concurrency 5 queries x 8 batches); a deployment on such a service
     /// sets 1-2.
     pub rerank_batch_concurrency: usize,
+    /// `STRATA_FUNNEL` (default false): queries and answers go through the document funnel
+    /// (`crate::funnel`) instead of routing, leaf search and rerank. None of the
+    /// `STRATA_LLM_RERANK*` settings has an effect then.
+    pub funnel: bool,
+    /// How many documents each stage of the funnel lets through: `STRATA_FUNNEL_RETRIEVE_DOCS`
+    /// (default 4000), `STRATA_FUNNEL_SCORE_DOCS` (default 600), `STRATA_FUNNEL_JUDGE_DOCS`
+    /// (default 100), and `STRATA_FUNNEL_CONTEXT_CHARS` (default 90000) of source text in an answer
+    /// prompt; a question that needs several documents gets twice that. `STRATA_FUNNEL_PASSAGES`
+    /// (default 3, 1..=3) is the number of passages scored of each document, and
+    /// `STRATA_FUNNEL_EXCERPT_CHARS` (default 2400, 400..=6000) what the judge is shown of each.
+    pub funnel_limits: crate::funnel::Limits,
+    /// `STRATA_FUNNEL_LEXICAL_WEIGHT` (default 3, within [0, 4]): the weight of the word search
+    /// (BM25) when the funnel fuses its signals. At 1 it counts as much as one of the vector
+    /// signals, which together hold about three quarters of the votes; at 3 the word search weighs
+    /// three times one vector signal.
+    pub funnel_lexical_weight: f32,
+    /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
+    /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
+    /// `/api/query` takes its budget from `STRATA_REQUEST_TIMEOUT_MS` instead.
+    pub funnel_budget_ms: u64,
 }
 
 impl fmt::Debug for Config {
@@ -545,6 +581,10 @@ impl fmt::Debug for Config {
             .field("graph_augment", &self.graph_augment)
             .field("graph_max_bridge_docs", &self.graph_max_bridge_docs)
             .field("min_rerank_score", &self.min_rerank_score)
+            .field("funnel", &self.funnel)
+            .field("funnel_limits", &self.funnel_limits)
+            .field("funnel_lexical_weight", &self.funnel_lexical_weight)
+            .field("funnel_budget_ms", &self.funnel_budget_ms)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
             .field("doc_rerank_chunks", &self.doc_rerank_chunks)
@@ -884,12 +924,70 @@ impl Config {
             llm_rerank_screen_deep_keep: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_KEEP", "0")?,
             llm_rerank_screen_deep_chars: parse(env, "STRATA_LLM_RERANK_SCREEN_DEEP_CHARS", "200")?,
             rerank_batch_concurrency: parse(env, "STRATA_RERANK_BATCH_CONCURRENCY", "8")?,
+            funnel: parse(env, "STRATA_FUNNEL", "false")?,
+            funnel_limits: crate::funnel::Limits {
+                retrieve: parse(env, "STRATA_FUNNEL_RETRIEVE_DOCS", "4000")?,
+                score: parse(env, "STRATA_FUNNEL_SCORE_DOCS", "600")?,
+                passages: parse(env, "STRATA_FUNNEL_PASSAGES", "3")?,
+                judge: parse(env, "STRATA_FUNNEL_JUDGE_DOCS", "100")?,
+                excerpt_chars: parse(env, "STRATA_FUNNEL_EXCERPT_CHARS", "2400")?,
+                context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "90000")?,
+            },
+            funnel_lexical_weight: parse(env, "STRATA_FUNNEL_LEXICAL_WEIGHT", "3")?,
+            funnel_budget_ms: parse(env, "STRATA_FUNNEL_BUDGET_MS", "90000")?,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     fn validate(&self) -> Result<()> {
+        let funnel = self.funnel_limits;
+        if funnel.judge == 0
+            || funnel.judge > MAX_FUNNEL_JUDGE
+            || funnel.score < funnel.judge
+            || funnel.retrieve < funnel.score
+            || funnel.retrieve > MAX_FUNNEL_RETRIEVE
+        {
+            return Err(config_err(format!(
+                "the funnel's cuts must narrow: 1 <= STRATA_FUNNEL_JUDGE_DOCS ({}, at most \
+                 {MAX_FUNNEL_JUDGE}) <= STRATA_FUNNEL_SCORE_DOCS ({}) <= \
+                 STRATA_FUNNEL_RETRIEVE_DOCS ({}, at most {MAX_FUNNEL_RETRIEVE})",
+                funnel.judge, funnel.score, funnel.retrieve
+            )));
+        }
+        if !(MIN_FUNNEL_EXCERPT..=MAX_FUNNEL_EXCERPT).contains(&funnel.excerpt_chars) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_EXCERPT_CHARS must be within [{MIN_FUNNEL_EXCERPT}, \
+                 {MAX_FUNNEL_EXCERPT}], got {}",
+                funnel.excerpt_chars
+            )));
+        }
+        if !(1..=MAX_PER_DOCUMENT).contains(&funnel.passages) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_PASSAGES must be within [1, {MAX_PER_DOCUMENT}], got {}",
+                funnel.passages
+            )));
+        }
+        // NaN is in no range
+        if !(0.0..=MAX_LEXICAL_WEIGHT).contains(&self.funnel_lexical_weight) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_LEXICAL_WEIGHT must be within [0, {MAX_LEXICAL_WEIGHT}], got {}",
+                self.funnel_lexical_weight
+            )));
+        }
+        if self.funnel_budget_ms < 1_000 {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_BUDGET_MS must be >= 1000, got {}",
+                self.funnel_budget_ms
+            )));
+        }
+        if !(MIN_FUNNEL_CONTEXT..=MAX_FUNNEL_CONTEXT).contains(&funnel.context_chars) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_CONTEXT_CHARS must be within [{MIN_FUNNEL_CONTEXT}, \
+                 {MAX_FUNNEL_CONTEXT}], got {}",
+                funnel.context_chars
+            )));
+        }
         if !(0.0..=1.0).contains(&self.profile_alpha) {
             return Err(config_err(format!(
                 "STRATA_PROFILE_ALPHA must be within [0, 1], got {}",

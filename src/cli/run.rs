@@ -168,13 +168,15 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             title,
             source_id,
             source_run,
+            item_key,
             metadata,
         } => {
             let tag = SourceTag {
                 source_id,
                 source_run,
-                item_key: None,
+                item_key,
                 metadata,
+                origin: None,
             };
             cmd_ingest(&engine, tenant, &leaf, &path, source, title, tag).await
         }
@@ -250,6 +252,7 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
                 candidate_pool: None,
                 ef_search: None,
                 exact_scan_max_chunks: None,
+                trace: false,
             };
             let resp = engine.query(tenant, &req).await?;
             if json {
@@ -348,21 +351,54 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::BackfillOrigins {
+            tenant: TenantArg { tenant },
+            store,
+            batch_size,
+            dry_run,
+        } => {
+            let store_id = match store {
+                Some(r) => Some(resolve_store_ref(&engine.store_tree(tenant).await?, &r)?),
+                None => None,
+            };
+            let report = engine
+                .backfill_origins(tenant, store_id, batch_size, dry_run)
+                .await?;
+            for (source, c) in &report.sources {
+                println!(
+                    "{source} documents={} given={} kind={} origin_at={} author={} container={} \
+                     thread={} parent={} sequence={}",
+                    c.documents,
+                    c.given,
+                    c.kind,
+                    c.origin_at,
+                    c.author,
+                    c.container_key,
+                    c.thread_key,
+                    c.parent_item_key,
+                    c.sequence
+                );
+            }
+            println!("wrote {} document origin(s)", report.written);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::BackfillChunkVectors { batch_size } => {
+            let pool = maintenance_pool(&engine).await?;
+            let report = crate::db::vectors::backfill_chunk_vectors(&pool, batch_size).await?;
+            println!(
+                "copied {} chunk vector(s); all {} chunks have one",
+                report.copied, report.chunks
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::EnsureIndexes { drop_ivfflat } => {
-            let pool = crate::db::connect_with(
-                &engine.cfg.database_url,
-                crate::db::PoolSettings {
-                    max_connections: 1,
-                    statement_timeout: std::time::Duration::ZERO,
-                    ..crate::db::PoolSettings::default()
-                },
-            )
-            .await?;
+            let pool = maintenance_pool(&engine).await?;
             let report = crate::db::search::ensure_vector_indexes(&pool, drop_ivfflat).await?;
             println!(
-                "chunks_hnsw_created={} titles_hnsw_created={} ivfflat_dropped={}",
+                "chunks_hnsw_created={} titles_hnsw_created={} invalid_dropped={} ivfflat_dropped={}",
                 report.chunks_hnsw_created,
                 report.titles_hnsw_created,
+                report.invalid_dropped.join(","),
                 report.ivfflat_dropped.join(",")
             );
             Ok(ExitCode::SUCCESS)
@@ -444,6 +480,19 @@ async fn dispatch(engine: Arc<Engine>, command: Command) -> Result<ExitCode> {
     }
 }
 
+/// One connection without a statement timeout, for commands that read or build whole tables.
+async fn maintenance_pool(engine: &Engine) -> Result<sqlx::PgPool> {
+    crate::db::connect_with(
+        &engine.cfg.database_url,
+        crate::db::PoolSettings {
+            max_connections: 1,
+            statement_timeout: std::time::Duration::ZERO,
+            ..crate::db::PoolSettings::default()
+        },
+    )
+    .await
+}
+
 async fn read_utf8(path: &Path) -> Result<String> {
     let bytes = tokio::fs::read(path).await?;
     String::from_utf8(bytes)
@@ -502,6 +551,12 @@ async fn cmd_ingest(
         let out = one(source.unwrap_or_else(|| path.to_string()), title, text, tag).await?;
         println!("{}", describe_outcome(&out, path));
         return Ok(ExitCode::SUCCESS);
+    }
+    if tag.item_key.is_some() {
+        // one key names one document: each file would replace the one before it
+        return Err(StrataError::InvalidInput(
+            "--item-key names one document; it cannot be used with a directory".into(),
+        ));
     }
     let files = collect_text_files(p)?;
     if files.is_empty() {

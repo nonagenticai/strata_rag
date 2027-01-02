@@ -1,0 +1,132 @@
+{
+ "version": 1,
+ "intent": "set",
+ "rewrites": [
+  "crane order approval"
+ ],
+ "parts": [
+  "who approved it",
+  "when"
+ ],
+ "documents": [
+  "00000000-0000-0000-0000-000000000007",
+  "00000000-0000-0000-0000-000000000008",
+  "00000000-0000-0000-0000-000000000009"
+ ],
+ "signals": [
+  {
+   "signal": "chunk",
+   "variant": 0,
+   "found": 2,
+   "documents": [
+    0,
+    1
+   ],
+   "scores": [
+    0.75,
+    0.1
+   ]
+  },
+  {
+   "signal": "lexical",
+   "variant": 1,
+   "found": 2,
+   "documents": [
+    1,
+    2
+   ],
+   "scores": [
+    12.34568,
+    3.0
+   ]
+  }
+ ],
+ "candidates": [
+  1,
+  0,
+  2
+ ],
+ "passages": [
+  {
+   "document": 1,
+   "chunk": "00000000-0000-0000-0000-000000000080",
+   "start": 0,
+   "end": 40,
+   "score": null
+  },
+  {
+   "document": 0,
+   "chunk": "00000000-0000-0000-0000-000000000070",
+   "start": 120,
+   "end": 310,
+   "score": 0.5
+  }
+ ],
+ "scored": [
+  {
+   "document": 0,
+   "chunk": "00000000-0000-0000-0000-000000000070",
+   "score": 0.5,
+   "fused": 0.25
+  },
+  {
+   "document": 1,
+   "chunk": null,
+   "score": null,
+   "fused": 0.125
+  }
+ ],
+ "judged": {
+  "shown": [
+   0,
+   1
+  ],
+  "verdicts": [
+   "part",
+   "full"
+  ],
+  "kept": [
+   1,
+   0
+  ]
+ },
+ "prompt": [
+  {
+   "document": 1,
+   "placement": "whole",
+   "chars": 900
+  },
+  {
+   "document": 0,
+   "placement": "left_out",
+   "chars": 0
+  }
+ ],
+ "degraded": [
+  {
+   "stage": "judge",
+   "reason": "reply cut short"
+  }
+ ],
+ "replies": [
+  {
+   "stage": "understand",
+   "text": "Sure, I can help."
+  }
+ ],
+ "budget_ms": 90000,
+ "skipped": [
+  "extra round"
+ ],
+ "times": [
+  {
+   "step": "candidates",
+   "us": 2000
+  },
+  {
+   "step": "answer",
+   "us": 4000
+  }
+ ],
+ "total_us": 6000
+}

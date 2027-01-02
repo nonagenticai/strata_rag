@@ -235,8 +235,8 @@ pub async fn delete(
 /// Exact top-`limit` summary passages for `store_ids` in `owners`' vector space. `store_ids` are
 /// already the authorised nodes of a search plan; the owner predicate is a second guard, exactly
 /// like `db::search::dense_search`'s leaf scope.
-pub async fn search(
-    pool: &PgPool,
+pub async fn search<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     owners: Owners,
     store_ids: &[Uuid],
     query: &[f32],
@@ -259,7 +259,7 @@ pub async fn search(
     .bind(owners)
     .bind(embed_model)
     .bind(limit)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     rows.iter()
         .map(|row| {

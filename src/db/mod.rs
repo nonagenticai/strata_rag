@@ -4,18 +4,21 @@ use std::future::Future;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 
-use crate::error::Result;
+use crate::error::{Result, StrataError};
 
 pub mod documents;
 pub mod eval;
 pub mod graph;
+pub mod passages;
 pub mod platform;
 pub mod providers;
 pub mod search;
+pub mod siblings;
 pub mod stores;
 pub mod summaries;
+pub mod vectors;
 
 /// Pool sizing and recycling (`STRATA_DB_*`, see `crate::config::Config::pool_settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +92,37 @@ async fn migrate(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// A transaction for reads that the database itself stops after `within`. Giving up on a future does
+/// not stop its statement, which would go on holding the connection.
+pub async fn begin_within(
+    pool: &PgPool,
+    within: Duration,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    stop_after(&mut tx, within).await?;
+    Ok(tx)
+}
+
+/// Every further statement of the open transaction may take `within`.
+pub async fn stop_after(conn: &mut PgConnection, within: Duration) -> Result<()> {
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(statement_timeout(within))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Whether the database stopped the statement of [`stop_after`] at its limit. The caller's own clock
+/// runs out at the same moment, and either may be first.
+pub(crate) fn stopped(err: &StrataError) -> bool {
+    matches!(err, StrataError::Db(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014"))
+}
+
+/// `within` as Postgres reads it. Never 0, which would switch the timeout off.
+pub(crate) fn statement_timeout(within: Duration) -> String {
+    within.as_millis().clamp(1, i32::MAX as u128).to_string()
+}
+
 /// Runs a whole transaction `run` and, if it lost a deadlock or serialization race
 /// (`StrataError::is_retryable`), runs it once more. `run` must begin its own transaction, so the
 /// aborted one is rolled back (dropped) before the retry. A second loss surfaces as 409 conflict.
@@ -111,7 +145,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::error::StrataError;
 
     fn conflict(retryable: bool) -> StrataError {
         StrataError::Conflict {

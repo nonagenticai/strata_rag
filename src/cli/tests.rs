@@ -83,6 +83,7 @@ fn engine_commands_require_a_valid_tenant() {
             &["strata", "ask", "q"],
             &["strata", "bench"],
             &["strata", "backfill-titles"],
+            &["strata", "backfill-origins"],
             &["strata", "reembed", "--store", "root"],
             &["strata", "eval", "--load", "t.json"],
         ] {
@@ -237,6 +238,7 @@ fn parses_ingest_stdin_with_source_and_title() {
             title,
             source_id,
             source_run,
+            item_key,
             metadata,
         } => {
             assert_eq!(t, tenant());
@@ -245,6 +247,7 @@ fn parses_ingest_stdin_with_source_and_title() {
             assert_eq!(source.as_deref(), Some("notes"));
             assert_eq!(title.as_deref(), Some("Notes"));
             assert_eq!((source_id, source_run, metadata), (None, None, None));
+            assert_eq!(item_key, None);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -261,6 +264,8 @@ fn parses_ingest_source_fields() {
         "web-1",
         "--source-run",
         "run-7",
+        "--item-key",
+        "/a",
         "--metadata",
         r#"{"url":"https://x.test/a","lang":"en"}"#,
     ])
@@ -269,9 +274,11 @@ fn parses_ingest_source_fields() {
         Command::Ingest {
             source_id,
             source_run,
+            item_key,
             metadata,
             ..
         } => {
+            assert_eq!(item_key.as_deref(), Some("/a"));
             assert_eq!(source_id.as_deref(), Some("web-1"));
             assert_eq!(source_run.as_deref(), Some("run-7"));
             assert_eq!(
@@ -492,6 +499,23 @@ fn parses_reembed() {
 }
 
 #[test]
+fn parses_backfill_chunk_vectors() {
+    // it works on the whole database, so it has no --tenant for `parse` to add
+    let batch = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").command {
+        Command::BackfillChunkVectors { batch_size } => batch_size,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(
+        batch(&["strata", "backfill-chunk-vectors"]),
+        crate::db::vectors::DEFAULT_CHUNK_VECTOR_BATCH
+    );
+    assert_eq!(
+        batch(&["strata", "backfill-chunk-vectors", "--batch-size", "64"]),
+        64
+    );
+}
+
+#[test]
 fn parses_backfill_titles() {
     match parse(&[
         "strata",
@@ -537,6 +561,24 @@ fn parses_backfill_titles() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn parses_backfill_origins() {
+    match parse(&["strata", "backfill-origins", "--store", "a/b", "--dry-run"]).command {
+        Command::BackfillOrigins {
+            tenant: TenantArg { tenant: t },
+            store,
+            batch_size,
+            dry_run,
+        } => {
+            assert_eq!(t, tenant());
+            assert_eq!(store.as_deref(), Some("a/b"));
+            assert_eq!(batch_size, crate::backfill::DEFAULT_BACKFILL_BATCH);
+            assert!(dry_run);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }
 
 #[test]
@@ -671,6 +713,8 @@ fn render_query_prints_rerank_or_dash() {
         providers: crate::query::StageProviders::default(),
         timings_by_model: Vec::new(),
         expansion: None,
+        degraded: Vec::new(),
+        trace: None,
     };
     let doc = Uuid::from_u128(11);
     let expected = format!(

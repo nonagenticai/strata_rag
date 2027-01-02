@@ -4,18 +4,26 @@ use std::time::Instant;
 
 use uuid::Uuid;
 
-use crate::db::platform::PlatformPack;
-use crate::db::search::{ChunkFilter, Owners};
+use crate::db::documents::shadow_keys;
+use crate::db::platform::{PlatformPack, readable_packs};
+use crate::db::search::{
+    ChunkFilter, ChunkText, Owners, fetch_chunks, fetch_document_chunks_within,
+};
 use crate::db::stores::StoreKind;
+use crate::db::{begin_within, stopped};
 use crate::engine::Engine;
 use crate::error::{Result, StrataError};
 use crate::expand::{EXPAND_TIMEOUT, ExpansionInfo, expand};
+use crate::funnel::budget::Budget;
+use crate::funnel::retrieve::{Group, Reader, documents_about, own_connections};
+use crate::funnel::run::{self, Found, Options};
+use crate::funnel::trace::Tracer;
 use crate::inference::InferenceHandle;
 use crate::ingest::{source_field, valid_topic_key};
 use crate::precedence::{DEFAULT_DEDUP_JACCARD, Layer, PrecedenceOpts};
 use crate::routing::{RouteMode, RouteParams, Tree, TreeNode, route_with_budget};
 use crate::search::{
-    DenseGroup, Precedence, SearchTimings, elapsed_ms, search_groups_ef_with_pool,
+    DenseGroup, Precedence, Scores, SearchTimings, elapsed_ms, search_groups_ef_with_pool,
 };
 use crate::tenant::Tenant;
 
@@ -558,23 +566,134 @@ struct ModelGroup {
     inf: InferenceHandle,
 }
 
+/// A response without results. `mode_used` as in [`RoutingInfo`].
+fn no_results(mode_used: Option<RouteMode>) -> QueryResponse {
+    QueryResponse {
+        results: Vec::new(),
+        routing: RoutingInfo {
+            mode_used,
+            leaves: Vec::new(),
+            laya_consulted: false,
+            laya_fallback: None,
+            summary_hits: Vec::new(),
+            bridge: Vec::new(),
+        },
+        timings_ms: Timings::default(),
+        providers: StageProviders::default(),
+        timings_by_model: Vec::new(),
+        expansion: None,
+        degraded: Vec::new(),
+        trace: None,
+    }
+}
+
+/// One result: `chunk`, labelled for the caller.
+fn result_row(r: &Readable, layer: Layer, chunk: ChunkText, scores: Scores) -> QueryResult {
+    QueryResult {
+        chunk_id: chunk.chunk_id,
+        document_id: chunk.document_id,
+        store_path: r.store_path(chunk.store_id),
+        layer,
+        pack: (layer == Layer::Platform)
+            .then(|| r.pack(chunk.store_id))
+            .flatten()
+            .map(|p| format!("{}@{}", p.key, p.version)),
+        ord: chunk.ord,
+        text: chunk.text,
+        page_start: chunk.page_start,
+        page_end: chunk.page_end,
+        source: chunk.source,
+        title: chunk.title,
+        scores,
+        source_id: chunk.source_id,
+        source_run: chunk.source_run,
+        metadata: chunk.metadata,
+    }
+}
+
+/// The leaves a funnel request may search and how.
+struct FunnelScope {
+    groups: Vec<Group>,
+    inf: InferenceHandle,
+    filter: ChunkFilter,
+    replaced: HashSet<Uuid>,
+}
+
+/// `read`, or after `limit` an error that names it.
+pub(crate) async fn in_time<T>(
+    limit: std::time::Duration,
+    what: &str,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, read).await {
+        Ok(Err(err)) if !stopped(&err) => Err(err),
+        Ok(Ok(found)) => Ok(found),
+        _ => Err(StrataError::Upstream {
+            service: "database",
+            message: format!("{what} took too long"),
+        }),
+    }
+}
+
+/// The documents the funnel found for one request, and what a response needs to show them.
+pub(crate) struct FunnelRun {
+    readable: Readable,
+    pub(crate) owners: Owners,
+    pub(crate) found: Found,
+    pub(crate) resp: QueryResponse,
+}
+
+impl FunnelRun {
+    /// `chunk` as a result; `score` is the cross-encoder's for the text it holds.
+    pub(crate) fn row(&self, chunk: ChunkText, score: Option<f32>) -> QueryResult {
+        let layer = self.owners.layer_of(chunk.owner);
+        let scores = Scores {
+            dense: None,
+            lexical: None,
+            rerank: score,
+        };
+        result_row(&self.readable, layer, chunk, scores)
+    }
+}
+
 impl Engine {
     /// The stores `tenant` may read for `req` (see [`Readable`]): its own tree, plus the granted
     /// platform packs whenever platform knowledge is on. The packs are resolved for every query
     /// (not only when the request names a foreign store) so a plan can include both layers by
-    /// default; an explicit leaf set still searches exactly what it names.
-    pub(crate) async fn readable(&self, tenant: Tenant, _req: &QueryRequest) -> Result<Readable> {
-        let own = self.cache.get(&self.pool, tenant).await?;
+    /// default; an explicit leaf set still searches exactly what it names. With a `budget` the
+    /// database stops every read when it is used up.
+    pub(crate) async fn readable(
+        &self,
+        tenant: Tenant,
+        _req: &QueryRequest,
+        budget: Option<Budget>,
+    ) -> Result<Readable> {
+        let own = self.tree(tenant, budget).await?;
         let platform = match self.cfg.platform_owner {
             Some(owner) if owner != tenant => {
                 // the platform owner's tree is cached and invalidated like any tenant's
-                let tree = self.cache.get(&self.pool, owner).await?;
-                let packs = crate::db::platform::readable_packs(&self.pool, owner, tenant).await?;
+                let tree = self.tree(owner, budget).await?;
+                let packs = match budget {
+                    Some(budget) => {
+                        let mut tx = begin_within(&self.pool, budget.left()).await?;
+                        let packs = readable_packs(&mut *tx, owner, tenant).await?;
+                        tx.commit().await?;
+                        packs
+                    }
+                    None => readable_packs(&self.pool, owner, tenant).await?,
+                };
                 Some(PlatformStores::new(owner, tree, packs))
             }
             _ => None,
         };
         Ok(Readable { own, platform })
+    }
+
+    async fn tree(&self, tenant: Tenant, budget: Option<Budget>) -> Result<Arc<Tree>> {
+        match budget {
+            Some(budget) => self.cache.get_within(&self.pool, tenant, budget).await,
+            None => self.cache.get(&self.pool, tenant).await,
+        }
     }
 
     /// The providers that embed the question for target `store`: the caller's (its nearest store
@@ -601,7 +720,7 @@ impl Engine {
     /// or ambiguous target.
     pub async fn query_start(&self, tenant: Tenant, req: &QueryRequest) -> Result<Option<Uuid>> {
         validate(req)?;
-        let r = self.readable(tenant, req).await?;
+        let r = self.readable(tenant, req, None).await?;
         Ok(targets(&r, req)?.and_then(|t| {
             t.stores()
                 .iter()
@@ -610,42 +729,13 @@ impl Engine {
         }))
     }
 
-    /// Searches what `tenant` may read (`Readable`): from `root_id` / `root_ids` / `leaf_ids`,
-    /// which must be its stores or stores of platform packs granted to it (anything else is 404),
-    /// or from its only root (several roots: 409 `ambiguous_root`).
-    pub async fn query(&self, tenant: Tenant, req: &QueryRequest) -> Result<QueryResponse> {
-        let t_total = Instant::now();
-        validate(req)?;
-        let filter = chunk_filter(req)?;
-        let text = req.query.trim();
-
-        let r = self.readable(tenant, req).await?;
-        let targets = match targets(&r, req)? {
-            Some(targets) => targets,
-            // empty tree: 200 with no results (Review Focus #3)
-            None => {
-                return Ok(QueryResponse {
-                    results: Vec::new(),
-                    routing: RoutingInfo {
-                        mode_used: Some(req.route_mode),
-                        leaves: Vec::new(),
-                        laya_consulted: false,
-                        laya_fallback: None,
-                        summary_hits: Vec::new(),
-                        bridge: Vec::new(),
-                    },
-                    timings_ms: Timings {
-                        total: elapsed_ms(t_total),
-                        ..Timings::default()
-                    },
-                    providers: StageProviders::default(),
-                    timings_by_model: Vec::new(),
-                    expansion: None,
-                });
-            }
-        };
-        let stores = targets.stores();
-
+    /// `stores` grouped by provider owner and embedding model, and per store the index of its group.
+    async fn model_groups(
+        &self,
+        tenant: Tenant,
+        r: &Readable,
+        stores: &[Uuid],
+    ) -> Result<(Vec<ModelGroup>, Vec<usize>)> {
         // Each target's providers (its nearest store binding, else the tenant's; a platform store's
         // through the platform owner's lineage) embed the query for it; a store embedded by
         // another model than its provider would be compared in the wrong vector space. Targets
@@ -658,7 +748,7 @@ impl Engine {
         for chunk in stores.chunks(RESOLVE_CONCURRENCY) {
             handles.extend(
                 futures_util::future::try_join_all(
-                    chunk.iter().map(|s| self.target_inference(tenant, &r, *s)),
+                    chunk.iter().map(|s| self.target_inference(tenant, r, *s)),
                 )
                 .await?,
             );
@@ -681,19 +771,275 @@ impl Engine {
             };
             group_of.push(g);
         }
+        Ok((groups, group_of))
+    }
+
+    /// The providers of a query's single-provider stages (rerank and chat).
+    async fn serving_inference(
+        &self,
+        tenant: Tenant,
+        r: &Readable,
+        stores: &[Uuid],
+        groups: &[ModelGroup],
+    ) -> Result<InferenceHandle> {
         // the first target's providers rerank and expand (groups[0] holds target 0) when it is
         // the caller's own; rerank and chat are never the platform's, so with a platform store
         // first, the caller's first own target's (or its own) providers serve them
-        let inf = if r.layer(stores[0]) == Some(Layer::Platform) {
+        if r.layer(stores[0]) == Some(Layer::Platform) {
             let first_own = stores
                 .iter()
                 .copied()
                 .find(|s| r.layer(*s) == Some(Layer::Tenant));
-            self.inference_for(tenant, first_own).await?
+            self.inference_for(tenant, first_own)
+                .await
+                .map(InferenceHandle::for_one_search)
         } else {
-            groups[0].inf.clone()
+            Ok(groups[0].inf.clone().for_one_search())
         }
-        .for_one_search();
+    }
+
+    /// The topics on which the caller's knowledge replaces the platform's (spec platform-knowledge
+    /// §6): the stored `supersedes` of its documents in the searched leaves plus the request's.
+    /// `None` when no platform leaf is searched. With a `budget` the database stops the read when it
+    /// is used up.
+    async fn shadow_topics(
+        &self,
+        tenant: Tenant,
+        r: &Readable,
+        req: &QueryRequest,
+        leaves: &[Uuid],
+        budget: Option<Budget>,
+    ) -> Result<Option<HashSet<String>>> {
+        if !leaves.iter().any(|l| r.layer(*l) == Some(Layer::Platform)) {
+            return Ok(None);
+        }
+        let own_leaves: Vec<Uuid> = leaves
+            .iter()
+            .copied()
+            .filter(|l| r.layer(*l) == Some(Layer::Tenant))
+            .collect();
+        let keys = match budget {
+            Some(budget) => {
+                let mut tx = begin_within(&self.pool, budget.left()).await?;
+                let keys = shadow_keys(&mut *tx, tenant, &own_leaves).await?;
+                tx.commit().await?;
+                keys
+            }
+            None => shadow_keys(&self.pool, tenant, &own_leaves).await?,
+        };
+        let mut shadow: HashSet<String> = keys.into_iter().collect();
+        shadow.extend(req.supersedes.iter().flatten().cloned());
+        Ok(Some(shadow))
+    }
+
+    /// [`Self::query`] through the document funnel (`STRATA_FUNNEL`): one row per document, with the
+    /// chunk that holds its best passage and that passage's score.
+    async fn funnel_query(&self, tenant: Tenant, req: &QueryRequest) -> Result<QueryResponse> {
+        let started = Instant::now();
+        let mut tracer = Tracer::new(req.trace);
+        // the route answers 408 after this time, so the funnel must be done before
+        let timeout = std::time::Duration::from_millis(self.cfg.request_timeout_ms);
+        let budget = Budget::within_request(timeout);
+        let run = self.funnel(tenant, req, budget, &mut tracer).await?;
+        let rows = self.best_rows(&run, req.top_k, budget);
+        let results = in_time(budget.result(), "reading the results", rows).await?;
+        let mut resp = run.resp;
+        resp.results = results;
+        resp.trace = tracer.finish();
+        resp.timings_ms.total = elapsed_ms(started);
+        Ok(resp)
+    }
+
+    /// Runs the funnel over every leaf below the request's targets. The response lacks its results,
+    /// trace and total time, which depend on what the caller does with the documents.
+    ///
+    /// Of the request, the targets, the document filters, the platform rules, `top_k` and `trace`
+    /// apply. What tunes the other path (`route_mode`, `beam`, `max_leaves`, `min_score`, `expand`,
+    /// `llm_rerank`, `research`, `graph`, `max_chunks_per_document` and the candidate and index
+    /// knobs) does not. Neither does `min_rerank_score`: it was set for scores of whole chunks, and
+    /// a passage of 60 tokens scores differently.
+    pub(crate) async fn funnel(
+        &self,
+        tenant: Tenant,
+        req: &QueryRequest,
+        budget: Budget,
+        tracer: &mut Tracer,
+    ) -> Result<FunnelRun> {
+        let scope = self.funnel_scope(tenant, req, budget);
+        let (mut run, scope) = in_time(budget.left(), "reading the stores", scope).await?;
+        let Some(scope) = scope else {
+            return Ok(run);
+        };
+        let reader = Reader {
+            engine: self,
+            caller: tenant,
+            owners: run.owners,
+            groups: scope.groups,
+            filter: scope.filter,
+            replaced: scope.replaced,
+            budget,
+            connections: own_connections(),
+        };
+        let options = Options {
+            limits: self.cfg.funnel_limits,
+            lexical_weight: self.cfg.funnel_lexical_weight,
+            concurrency: self.cfg.rerank_batch_concurrency,
+            platform_penalty: req.platform_penalty.unwrap_or(self.cfg.platform_penalty),
+            platform_min_score: req.platform_min_score,
+        };
+        run.found = run::run(&reader, &scope.inf, req.query.trim(), &options, tracer).await?;
+        run.resp.timings_ms = run.found.timings;
+        run.resp.degraded = run.found.degraded.clone();
+        Ok(run)
+    }
+
+    /// What the funnel searches for this request; `None` when there is no leaf to search.
+    async fn funnel_scope(
+        &self,
+        tenant: Tenant,
+        req: &QueryRequest,
+        budget: Budget,
+    ) -> Result<(FunnelRun, Option<FunnelScope>)> {
+        validate(req)?;
+        let filter = chunk_filter(req)?;
+        let readable = self.readable(tenant, req, Some(budget)).await?;
+        let owners = Owners {
+            caller: tenant,
+            platform: readable.platform_owner(),
+        };
+        let targets = targets(&readable, req)?;
+        let mut run = FunnelRun {
+            resp: no_results(match targets {
+                Some(Targets::Leaves(_)) => None,
+                _ => Some(RouteMode::Flat),
+            }),
+            readable,
+            owners,
+            found: Found::default(),
+        };
+        let Some(targets) = targets else {
+            return Ok((run, None));
+        };
+        let r = &run.readable;
+        let stores = targets.stores();
+        let (groups, group_of) = self.model_groups(tenant, r, stores).await?;
+        let inf = self.serving_inference(tenant, r, stores, &groups).await?;
+        run.resp.providers = StageProviders {
+            embed: groups[0].inf.embed_provider().map(StageProvider::from),
+            chat: inf.chat_provider().map(StageProvider::from),
+            ..StageProviders::of(&inf)
+        };
+
+        let mut groups: Vec<Group> = groups
+            .into_iter()
+            .map(|g| Group {
+                model: g.model,
+                owner: g.owner,
+                inf: g.inf,
+                leaves: Vec::new(),
+            })
+            .collect();
+        let mut seen: HashSet<Uuid> = HashSet::new();
+        for (store, group) in stores.iter().zip(group_of) {
+            for leaf in descendant_leaf_ids(r.tree_of(*store), *store) {
+                if seen.insert(leaf) {
+                    groups[group].leaves.push(leaf);
+                    run.resp.routing.leaves.push(leaf);
+                }
+            }
+        }
+        groups.retain(|g| !g.leaves.is_empty());
+        if groups.is_empty() {
+            return Ok((run, None));
+        }
+
+        let leaves = &run.resp.routing.leaves;
+        let topics = self
+            .shadow_topics(tenant, r, req, leaves, Some(budget))
+            .await?;
+        let replaced = match (owners.platform, topics) {
+            (Some(owner), Some(topics)) => {
+                let topics: Vec<String> = topics.into_iter().collect();
+                documents_about(&self.pool, owner, leaves, &topics, budget.left()).await?
+            }
+            _ => HashSet::new(),
+        };
+        let scope = FunnelScope {
+            groups,
+            inf,
+            filter,
+            replaced,
+        };
+        Ok((run, Some(scope)))
+    }
+
+    /// The first `top_k` documents of `run`, each as its best chunk.
+    async fn best_rows(
+        &self,
+        run: &FunnelRun,
+        top_k: usize,
+        budget: Budget,
+    ) -> Result<Vec<QueryResult>> {
+        let documents: Vec<Uuid> = run
+            .found
+            .ranked
+            .iter()
+            .take(top_k)
+            .map(|d| d.document)
+            .collect();
+        let best: Vec<(Option<Uuid>, Option<f32>)> =
+            documents.iter().map(|d| run.found.best_chunk(*d)).collect();
+        let chunks: Vec<Uuid> = best.iter().filter_map(|(chunk, _)| *chunk).collect();
+        let mut tx = begin_within(&self.pool, budget.result()).await?;
+        let found = fetch_chunks(&mut *tx, run.owners, &chunks).await?;
+        tx.commit().await?;
+        let mut rows: HashMap<Uuid, ChunkText> = found
+            .into_iter()
+            .map(|chunk| (chunk.document_id, chunk))
+            .collect();
+        // found by its title and then neither read nor scored: its beginning speaks for it
+        let without: Vec<Uuid> = documents
+            .iter()
+            .copied()
+            .filter(|d| !rows.contains_key(d))
+            .collect();
+        let within = budget.result();
+        for chunk in fetch_document_chunks_within(&self.pool, run.owners, &without, within).await? {
+            rows.entry(chunk.document_id).or_insert(chunk);
+        }
+        Ok(documents
+            .iter()
+            .zip(best)
+            .filter_map(|(document, (_, score))| Some(run.row(rows.remove(document)?, score)))
+            .collect())
+    }
+
+    /// Searches what `tenant` may read (`Readable`): from `root_id` / `root_ids` / `leaf_ids`,
+    /// which must be its stores or stores of platform packs granted to it (anything else is 404),
+    /// or from its only root (several roots: 409 `ambiguous_root`).
+    pub async fn query(&self, tenant: Tenant, req: &QueryRequest) -> Result<QueryResponse> {
+        if self.cfg.funnel {
+            return self.funnel_query(tenant, req).await;
+        }
+        let t_total = Instant::now();
+        validate(req)?;
+        let filter = chunk_filter(req)?;
+        let text = req.query.trim();
+
+        let r = self.readable(tenant, req, None).await?;
+        let targets = match targets(&r, req)? {
+            Some(targets) => targets,
+            // empty tree: 200 with no results (Review Focus #3)
+            None => {
+                let mut empty = no_results(Some(req.route_mode));
+                empty.timings_ms.total = elapsed_ms(t_total);
+                return Ok(empty);
+            }
+        };
+        let stores = targets.stores();
+
+        let (groups, group_of) = self.model_groups(tenant, &r, stores).await?;
+        let inf = self.serving_inference(tenant, &r, stores, &groups).await?;
         // expansion needs a chat provider: none configured (or an unusable registration) is the
         // caller's error, not a silent degrade (a configured provider that fails or is slow still
         // degrades, below)
@@ -897,32 +1243,17 @@ impl Engine {
         }
         let route_ms = elapsed_ms(t);
 
-        // Precedence (spec platform-knowledge §6), only when platform leaves are searched: the
-        // shadow set is the stored `supersedes` of the caller's documents in its searched leaves
-        // plus the request's.
-        let precedence = if leaves.iter().any(|l| r.layer(*l) == Some(Layer::Platform)) {
-            let own_leaves: Vec<Uuid> = leaves
-                .iter()
-                .copied()
-                .filter(|l| r.layer(*l) == Some(Layer::Tenant))
-                .collect();
-            let mut shadow: HashSet<String> =
-                crate::db::documents::shadow_keys(&self.pool, tenant, &own_leaves)
-                    .await?
-                    .into_iter()
-                    .collect();
-            shadow.extend(req.supersedes.iter().flatten().cloned());
-            Some(Precedence {
+        let precedence = self
+            .shadow_topics(tenant, &r, req, &leaves, None)
+            .await?
+            .map(|shadow| Precedence {
                 shadow,
                 opts: PrecedenceOpts {
                     platform_penalty: req.platform_penalty.unwrap_or(self.cfg.platform_penalty),
                     platform_min_score: req.platform_min_score,
                     dedup_jaccard: DEFAULT_DEDUP_JACCARD,
                 },
-            })
-        } else {
-            None
-        };
+            });
 
         // Corpus-vocabulary research: a cheap first pass (the original vector per model, no
         // expansion lists) supplies titles/excerpts; one chat call turns them into extra queries
@@ -1207,26 +1538,7 @@ impl Engine {
             .collect();
         let mut results: Vec<QueryResult> = hits
             .into_iter()
-            .map(|h| QueryResult {
-                chunk_id: h.chunk.chunk_id,
-                document_id: h.chunk.document_id,
-                store_path: r.store_path(h.chunk.store_id),
-                layer: h.layer,
-                pack: (h.layer == Layer::Platform)
-                    .then(|| r.pack(h.chunk.store_id))
-                    .flatten()
-                    .map(|p| format!("{}@{}", p.key, p.version)),
-                ord: h.chunk.ord,
-                text: h.chunk.text,
-                page_start: h.chunk.page_start,
-                page_end: h.chunk.page_end,
-                source: h.chunk.source,
-                title: h.chunk.title,
-                scores: h.scores,
-                source_id: h.chunk.source_id,
-                source_run: h.chunk.source_run,
-                metadata: h.chunk.metadata,
-            })
+            .map(|h| result_row(&r, h.layer, h.chunk, h.scores))
             .collect();
         // Graph augmentation ranks bridge documents by the cross-encoder alone; mixed-layer
         // queries already applied platform precedence to the base results, so skip it there
@@ -1272,6 +1584,8 @@ impl Engine {
             providers,
             timings_by_model,
             expansion,
+            degraded: Vec::new(),
+            trace: None,
         })
     }
 }

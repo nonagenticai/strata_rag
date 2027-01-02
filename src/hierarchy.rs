@@ -1535,6 +1535,7 @@ impl Engine {
                     },
                 )
                 .await?;
+                documents::copy_origin(&mut tx, old_id, new_doc).await?;
                 sqlx::query(
                     "INSERT INTO chunks \
                      (id, document_id, store_id, ord, text, token_count, page_start, page_end, \

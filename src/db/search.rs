@@ -5,13 +5,14 @@
 //! `exact_buckets` and merged by similarity.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use pgvector::Vector;
 use serde_json::{Map, Value};
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{Result, StrataError};
 use crate::precedence::Layer;
 use crate::tenant::Tenant;
 
@@ -645,8 +646,8 @@ pub async fn chunk_documents(
     Ok(rows.into_iter().collect())
 }
 
-pub async fn fetch_chunks(
-    pool: &sqlx::PgPool,
+pub async fn fetch_chunks<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
     owners: impl Into<Owners>,
     ids: &[Uuid],
 ) -> Result<Vec<ChunkText>> {
@@ -656,15 +657,15 @@ pub async fn fetch_chunks(
     let rows: Vec<ChunkText> = sqlx::query_as(FETCH_SQL)
         .bind(ids)
         .bind(owners.into().ids())
-        .fetch_all(pool)
+        .fetch_all(db)
         .await?;
     Ok(rows)
 }
 
 /// Every chunk of `document_ids` in the same owner scope as [`fetch_chunks`], ordered by
 /// document id and `ord`. Used by `/api/ask` document-context expansion (`cfg.ask_expand_documents`).
-pub async fn fetch_document_chunks(
-    pool: &sqlx::PgPool,
+pub async fn fetch_document_chunks<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
     owners: impl Into<Owners>,
     document_ids: &[Uuid],
 ) -> Result<Vec<ChunkText>> {
@@ -682,8 +683,24 @@ pub async fn fetch_document_chunks(
     )
     .bind(document_ids)
     .bind(owners.into().ids())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
+    Ok(rows)
+}
+
+/// [`fetch_document_chunks`], which the database stops after `within`.
+pub async fn fetch_document_chunks_within(
+    pool: &sqlx::PgPool,
+    owners: Owners,
+    document_ids: &[Uuid],
+    within: Duration,
+) -> Result<Vec<ChunkText>> {
+    if document_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = super::begin_within(pool, within).await?;
+    let rows = fetch_document_chunks(&mut *tx, owners, document_ids).await?;
+    tx.commit().await?;
     Ok(rows)
 }
 
@@ -1302,89 +1319,148 @@ pub async fn title_lexical_search(
     Ok(out)
 }
 
-/// Outcome of [`ensure_vector_indexes`]: which HNSW indexes were created and which legacy
-/// IVFFlat chunk indexes were dropped.
+/// Outcome of [`ensure_vector_indexes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorIndexReport {
     pub chunks_hnsw_created: bool,
     pub titles_hnsw_created: bool,
+    /// Indexes an interrupted concurrent build left behind.
+    pub invalid_dropped: Vec<String>,
     pub ivfflat_dropped: Vec<String>,
 }
 
-/// Ensures the dense HNSW indexes the search path is written for exist: `chunks_embedding_hnsw`
+/// Ensures the HNSW indexes the dense statements are written for: `chunks_embedding_hnsw`
 /// (migration 0009) and `documents_title_embedding_hnsw` (migration 0036). A restored or
-/// hand-built database can miss an index a migration is recorded for (the 2026-12-17 EnterpriseRAG
-/// bench store carried `_sqlx_migrations` 0009 while serving dense search from a low-probe IVFFlat
-/// index `chunks_embedding_ivfflat`), and the global dense statement's recall then follows that
-/// index instead of the HNSW the query settings (`hnsw.iterative_scan`, `hnsw.ef_search`) target.
+/// hand-built database can miss one, or hold one that an interrupted `CREATE INDEX CONCURRENTLY`
+/// left invalid: writers keep that up to date, but no search uses it.
 ///
-/// Both indexes are built with `CREATE INDEX CONCURRENTLY` (the caller must run this outside a
-/// transaction, on a connection with no statement timeout); a create is skipped when an HNSW
-/// index on the column already exists. With `drop_ivfflat`, legacy IVFFlat indexes on
-/// `chunks.embedding` are dropped (concurrently) once the chunks HNSW index exists, so the planner
-/// cannot pick a low-probe IVFFlat scan over it.
+/// Only a valid, complete HNSW index on the plain column with the operator class of the statements
+/// counts. An index on an expression such as `embedding::halfvec(1024)` does not answer them.
+///
+/// Indexes are built and dropped `CONCURRENTLY`, so the caller must run this outside a transaction,
+/// on a connection with no statement timeout. With `drop_ivfflat`, IVFFlat indexes on
+/// `chunks.embedding` are dropped, so the planner cannot pick a low-probe scan; never before a valid
+/// HNSW index is seen in the catalog.
 pub async fn ensure_vector_indexes(
     pool: &sqlx::PgPool,
     drop_ivfflat: bool,
 ) -> Result<VectorIndexReport> {
-    let chunks_hnsw: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() \
-         AND tablename = 'chunks' AND indexdef ILIKE '%USING hnsw%' AND indexdef ILIKE '%(embedding%'",
-    )
-    .fetch_one(pool)
-    .await?;
-    let had_chunks_hnsw = chunks_hnsw > 0;
-    let mut chunks_hnsw_created = false;
-    if !had_chunks_hnsw {
-        sqlx::query(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS chunks_embedding_hnsw \
-             ON chunks USING hnsw (embedding vector_cosine_ops)",
-        )
-        .execute(pool)
-        .await?;
-        chunks_hnsw_created = true;
-    }
-    let titles_hnsw: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() \
-         AND tablename = 'documents' AND indexdef ILIKE '%USING hnsw%' \
-         AND indexdef ILIKE '%title_embedding%'",
-    )
-    .fetch_one(pool)
-    .await?;
-    let mut titles_hnsw_created = false;
-    if titles_hnsw == 0 {
-        sqlx::query(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS documents_title_embedding_hnsw \
-             ON documents USING hnsw (title_embedding vector_cosine_ops)",
-        )
-        .execute(pool)
-        .await?;
-        titles_hnsw_created = true;
-    }
+    let mut invalid_dropped = Vec::new();
+    let chunks_hnsw_created =
+        ensure_hnsw(pool, "chunks", "embedding", &mut invalid_dropped).await?;
+    let titles_hnsw_created =
+        ensure_hnsw(pool, "documents", "title_embedding", &mut invalid_dropped).await?;
     let mut ivfflat_dropped = Vec::new();
-    if drop_ivfflat && (had_chunks_hnsw || chunks_hnsw_created) {
-        let legacy: Vec<String> = sqlx::query_scalar(
-            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() \
-             AND tablename = 'chunks' AND indexdef ILIKE '%USING ivfflat%' \
-             AND indexdef ILIKE '%(embedding%'",
-        )
-        .fetch_all(pool)
-        .await?;
-        for name in legacy {
-            let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP INDEX CONCURRENTLY IF EXISTS {quoted}"
-            )))
-            .execute(pool)
-            .await?;
-            ivfflat_dropped.push(name);
+    if drop_ivfflat {
+        for index in vector_indexes(pool, "chunks", "embedding").await? {
+            if index.method == "ivfflat" {
+                drop_index(pool, &index.name).await?;
+                ivfflat_dropped.push(index.name);
+            }
         }
     }
     Ok(VectorIndexReport {
         chunks_hnsw_created,
         titles_hnsw_created,
+        invalid_dropped,
         ivfflat_dropped,
     })
+}
+
+/// Leaves exactly the state [`ensure_vector_indexes`] promises for one column, or fails. True when
+/// it built the index.
+async fn ensure_hnsw(
+    pool: &sqlx::PgPool,
+    table: &str,
+    column: &str,
+    invalid_dropped: &mut Vec<String>,
+) -> Result<bool> {
+    let mut found = false;
+    for index in vector_indexes(pool, table, column).await? {
+        if index.method != "hnsw" || !index.answers {
+            continue;
+        }
+        if index.valid {
+            found = true;
+        } else if index.building {
+            // also invalid, but only until that build ends
+            return Err(StrataError::Conflict {
+                message: format!("another session is building the index {}", index.name),
+                retryable: false,
+            });
+        } else {
+            drop_index(pool, &index.name).await?;
+            invalid_dropped.push(index.name);
+        }
+    }
+    if found {
+        return Ok(false);
+    }
+    // No IF NOT EXISTS: an index of this name that does not answer the statements must be an error
+    // and not pass for the one that is missing.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE INDEX CONCURRENTLY {table}_{column}_hnsw \
+         ON {table} USING hnsw ({column} vector_cosine_ops)"
+    )))
+    .execute(pool)
+    .await?;
+    let ready = vector_indexes(pool, table, column)
+        .await?
+        .iter()
+        .any(|i| i.method == "hnsw" && i.answers && i.valid);
+    if !ready {
+        return Err(StrataError::Model(format!(
+            "the new HNSW index on {table}.{column} is not valid"
+        )));
+    }
+    Ok(true)
+}
+
+/// A vector index over one column, plain or inside an expression.
+#[derive(sqlx::FromRow)]
+struct VectorIndex {
+    name: String,
+    method: String,
+    /// On the plain column, over every row, with `vector_cosine_ops`: it answers
+    /// `ORDER BY column <=> $1`.
+    answers: bool,
+    valid: bool,
+    /// Some session is building it now.
+    building: bool,
+}
+
+async fn vector_indexes(
+    pool: &sqlx::PgPool,
+    table: &str,
+    column: &str,
+) -> Result<Vec<VectorIndex>> {
+    Ok(sqlx::query_as(
+        "SELECT c.relname::text AS name, am.amname::text AS method, \
+                pg_get_indexdef(i.indexrelid, 1, false) = $2 AND i.indpred IS NULL \
+                  AND o.opcname = 'vector_cosine_ops' AS answers, \
+                i.indisvalid AND i.indisready AS valid, \
+                EXISTS (SELECT 1 FROM pg_stat_progress_create_index p \
+                        WHERE p.index_relid = i.indexrelid) AS building \
+         FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+         JOIN pg_am am ON am.oid = c.relam JOIN pg_opclass o ON o.oid = i.indclass[0] \
+         WHERE i.indrelid = to_regclass($1) AND am.amname IN ('hnsw', 'ivfflat') \
+           AND pg_get_indexdef(i.indexrelid, 1, false) ~ ('\\m' || $2 || '\\M') \
+         ORDER BY c.relname",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_all(pool)
+    .await?)
+}
+
+async fn drop_index(pool: &sqlx::PgPool, name: &str) -> Result<()> {
+    let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP INDEX CONCURRENTLY IF EXISTS {quoted}"
+    )))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

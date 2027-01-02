@@ -27,6 +27,12 @@ reimplemented here.
 | `judge_shim.py` | local Anthropic-Messages bridge so ERB's judge runs on the estate's inference-router OpenAI-compatible endpoint with no external key |
 | `devset.py` | freezes the fixed stratified dev set (`data/dev120.jsonl` + `data/dev120.manifest.json`) from the v11 scored run |
 | `paired.py` | paired per-question W/L/T + mean delta of two `score.json` runs, overall and per dev-set bucket |
+| `question_sets.py` | draws `data/sets/*.json`: hard questions, easy controls, development and held-out sets (ids only) |
+| `trace_store.py` | one `traces/<question_id>.json.gz` per question: document ids and scores at every stage; the only text is what the chat model wrote |
+| `ann_recall.py` | whether the half-precision vector scan finds the same documents as float32 on a loaded database, and its time |
+| `funnel_report.py` | the stage that lost each gold document, recall at every cut, time per stage; paired comparison of two runs with confidence intervals |
+| `rebuild_store.py` | rebuilds the 512k-document store from the corpus and the saved leaf manifest, resumable after a kill; `verify` checks any copy of it |
+| `dry_run.py` | `run.py --dry-run`: rehearses a command against a small fake server |
 | `prompts.py` | the server's synthesis system prompt as fixed variants (`v11`, `v16`) for answer-only replays |
 | `snapshot.py` | retrieval snapshot format, the server's prompt rendering (`Sources:` block, labels, global context budget, fair-share/partial/overlap mode), answer post-processing, bench-Postgres gold lookup |
 | `replay_answer.py` | answer-only replay: snapshot (or gold documents) → prompt variant → chat → ERB answers; `--gold-only` measures the answer-stage ceiling |
@@ -155,7 +161,7 @@ uv run python score.py --erb-repo ~/src/EnterpriseRAG-Bench \
 
 Key flags: `--batch-size N` (documents per `POST /documents/batch` request, default 1 = the single-document endpoint), `--top-k 10`, `--route-mode hybrid` (or `hierarchical` with `--max-leaves N`), `--max-tokens 1024`, `--strategy`,
 `--instructions`, `--max-chunks-per-document`, `--rerank-candidates`, `--beam`, `--min-score`,
-`--concurrency 1`, `--limit N`, `--ingest corpus|gold`, `--tree`, `--leaf-char-budget`, `--reuse-store`, `--keep-store`,
+`--concurrency 1`, `--limit N`, `--ids FILE` (only these questions; repeatable), `--dry-run`, `--ingest corpus|gold`, `--tree`, `--leaf-char-budget`, `--reuse-store`, `--keep-store`,
 `--resume`, `--retrieval-only`, `--ingest-only`, `--no-score`, `--erb-args '...'`. `--ingest-only`
 stops after ingest and keeps the store for a later `--reuse-store` run. The four retrieval knobs are
 sent only when given and are recorded in `meta.json`; the server clamps them down to its
@@ -210,6 +216,12 @@ refuses to start if the store already exists unless `--reuse-store`.
   After scoring, each row also carries ERB's per-question numeric scores (`erb_answer_correct`,
   `erb_completeness_pct`, `erb_combined` = completeness if correct else 0, plus recall/extra
   when present) — no judge text.
+- `traces/<question_id>.json.gz` — for every answered question: the document ids of its gold
+  documents, the final list before the citation filter, the documents in the prompt, the cited
+  ones, and the server's stage trace (`trace_store.py`): the lists, the scores of every signal and
+  passage, the judge's verdicts, the rewrites and the replies that could not be read. `run.py` always asks with `trace: true`;
+  a server that predates the field sends none, the row then says `traced: false` and the run
+  goes on.
 - `meta.json` — config, store id/name, ingest stats (created/existing/resumed/collisions/seconds),
   gold-doc coverage for `--ingest gold`, counts, scoring summary.
 - `score.json` — ERB scorer aggregate and question_type_stats (written by `score.py`), plus a
@@ -226,6 +238,93 @@ uv run python judge_controls.py --erb-repo ~/src/EnterpriseRAG-Bench --out runs/
 
 Bounds: positive ≥ n−2 correct, negative ≤ 2, citation-only 0; `--repeat` rescores the positive
 arm and reports per-question agreement (judge drift). Exit 3 if positive or negative fails.
+
+## Rebuilding the full store
+
+A dump is the first line of recovery. `rebuild_store.py` is the second: it makes the 511,794-document
+store again from the corpus parquet and two saved files, `leaf_manifest.jsonl.gz` and
+`ingest_checkpoint.jsonl.gz`. All three are checked against pinned sha256 values and only read.
+
+It needs an empty database with a strata server on it, `psql` access (`PGPASSWORD`), the `strata`
+command with the server's environment, and about 6 GB for `--out`. Tokens come from
+`STRATA_API_TOKEN` and `STRATA_EMBED_API_KEY`.
+
+```bash
+# A small store first: 5 of the 1,772 leaves, checked in the same way
+uv run --extra corpus python rebuild_store.py run --limit 5 --out runs/rebuild-5 \
+  --saved ~/bench/erb_v17_full --corpus ~/data/erb/test.parquet \
+  --embed-url http://127.0.0.1:18011/v1 --lexical-index-dir /var/lib/strata/lexical
+# Then everything, into another empty database: the same without --limit, and another --out.
+# Checks alone, against any copy of the store. Writes verify.json; exit 1 on a mismatch.
+uv run python rebuild_store.py verify --out runs/check --saved ... --embed-url ...
+```
+
+- **After a kill** run the same command again. `state.json` holds the finished steps; the ingest
+  goes on from `ingest_checkpoint.jsonl`, which `run.py --resume --reuse-store` can use afterwards.
+  A `strata` command that outlived the script keeps the lock, so a rerun refuses until it ends.
+- **It refuses** a store that holds anything, another database than the one it started on, changed
+  inputs, and an `--out` beside or under an input, under `strata-bench`, or with foreign files.
+- **Load**: at most `--concurrency` requests at a time. A failure pauses all of them, up to a minute
+  each time; a request that is too slow is repeated with fewer documents. After 30 minutes without
+  any success it stops. Expect embedding to take a day or more; the estimate it prints covers the
+  current step only, at the rate just measured.
+- **Vector indexes** are dropped before the load and built after it. Give that build memory with
+  `PGOPTIONS='-c maintenance_work_mem=8GB'`, or it is several times slower.
+- **Adding a step**: append a `PostIngest` to `POST_INGEST` with the `strata` arguments
+  (`{tenant}` and `{root}` are filled in) and one `Check` per thing to verify, SQL that gives 0 when
+  nothing is missing. It then runs before the indexes are built, its first check is its progress, and
+  `verify` repeats its checks. A new vector column also belongs in `HNSW_COLUMNS`.
+- **Not the same as the original**: ids, the description texts, and the summaries, which are the
+  server's own (`/summaries/generate`), not the topic passages of the published runs. `verify.json`
+  lists as `not_checked` what it could not compare, such as the chunk count with `--limit`.
+
+## Funnel runs: rehearse, run, report
+
+```bash
+# 1. Rehearse the exact command. Takes seconds and contacts nothing but itself.
+uv run python run.py <all the arguments of the real run> --dry-run
+# 2. Tune on the development questions only.
+uv run python run.py ... --ids data/sets/quick_development.json --out runs/funnel_dev
+uv run python funnel_report.py runs/funnel_dev
+# 3. Prove the chosen settings on the held-out questions.
+uv run python run.py ... --ids data/sets/quick_held_out.json --out runs/funnel_held_out
+uv run python funnel_report.py runs/funnel_held_out --baseline runs/baseline_held_out
+```
+
+`--ids` keeps `--data`, and so the store name: a question file of its own would look for another
+store.
+
+**Question sets** (`data/sets/`, lists of question ids). `question_sets.py` draws them from the
+committed `score.json` and `results.jsonl` files with seed 20261231; `--check` and a test compare
+the files with the draw.
+
+| set | n | how it was drawn |
+|---|---:|---|
+| `hard50` | 50 | the v11 run cited no gold document and answered wrong |
+| `easy_controls` | 70 | correct and complete in each of the last five full runs (12-18-final, 12-18-v2, 12-23-v3, 12-24-v8, 12-26-v11), question types drawn in turn |
+| `development` | 139 | the 120 `dev120` questions, already tuned on, plus the development share of the easy controls |
+| `held_out` | 361 | every other question |
+| `quick_development` | 60 | 30 hard + 30 easy, inside `development` |
+| `quick_held_out` | 60 | 20 hard + 40 easy, inside `held_out` |
+
+- All eight earlier full runs together leave no `project_related`, `high_level` or
+  `info_not_found` question that was always perfect; the first three scored 41 to 54. Hence the
+  last five.
+- The hard questions were chosen because v11 failed on them. Any rerun gains there by chance, so
+  never compare them with v11 itself: run the baseline again.
+- The 20 held-out hard questions are not unseen: retrieval replays and the 2026-12-31 loss
+  diagnosis covered all 50. They are held out from here on.
+
+**Reading the report.** A gold document is charged to the first cut it did not pass after the last
+one it did. `unknown id` means the run never learned the document's id; it is not a loss. `search,
+or below the traced depth` means a signal found more than the 2,000 documents a trace keeps. A
+comparison pairs the questions and calls a difference `within noise` when its 95 % interval contains
+zero. Rewriting the same answers alone gives a full 500 a standard error of about 0.9 points; two
+different versions differ by more (v8 to v11: +2.5, standard error 1.6, so within noise).
+
+**What the rehearsal covers.** A clean run, a run killed between two answers and resumed, a server
+restart, and a server that leaves out every optional field. It does not cover the ERB scorer,
+`--snapshot-out` or reading the real corpus.
 
 ## Measurement loop: dev set, replays, paired comparison
 

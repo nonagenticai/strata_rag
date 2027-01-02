@@ -73,6 +73,8 @@ pub struct Engine {
     pub reembed_slots: Arc<tokio::sync::Semaphore>,
     /// Concurrent semantic hierarchy builds this process runs (`STRATA_HIERARCHY_CONCURRENCY`).
     pub(crate) hierarchy_slots: Arc<tokio::sync::Semaphore>,
+    /// The part of `pool` the document funnel may use (`crate::funnel::retrieve`).
+    pub(crate) funnel_connections: crate::funnel::retrieve::Connections,
     /// Concurrent query/ask requests PER TENANT (`STRATA_TENANT_QUERY_CONCURRENCY`): one tenant
     /// at its cap gets a retryable 429 and never delays another tenant.
     pub(crate) query_slots: QuerySlots,
@@ -532,6 +534,7 @@ impl Engine {
         tc: Arc<dyn TokenCounter>,
         cfg: Config,
     ) -> Self {
+        let funnel_connections = crate::funnel::retrieve::Connections::of(&pool);
         Engine {
             pool,
             providers,
@@ -548,6 +551,7 @@ impl Engine {
             ingest_slots: Arc::new(tokio::sync::Semaphore::new(cfg.ingest_concurrency)),
             reembed_slots: Arc::new(tokio::sync::Semaphore::new(cfg.reembed_copy_concurrency)),
             hierarchy_slots: Arc::new(tokio::sync::Semaphore::new(cfg.hierarchy_concurrency)),
+            funnel_connections,
             query_slots: QuerySlots::new(cfg.tenant_query_concurrency),
             cfg,
             eval_slots: EvalSlots::default(),

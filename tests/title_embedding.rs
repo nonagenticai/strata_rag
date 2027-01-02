@@ -377,10 +377,62 @@ async fn backfill_profiles_writes_halfvec_profile_and_refresh_is_idempotent() {
         .backfill_profiles(tn(), Some(leaf), 8, false)
         .await
         .expect("second backfill");
-    assert_eq!(second.documents, 0, "only NULL profiles are touched");
+    assert_eq!(second.documents, 0, "a current profile is not touched");
     let refreshed = engine
         .backfill_profiles(tn(), Some(leaf), 8, true)
         .await
         .expect("refresh profiles");
     assert_eq!(refreshed.documents, 1);
+}
+
+#[tokio::test]
+async fn backfill_profiles_repairs_a_profile_of_an_earlier_title_or_label() {
+    let (engine, db, leaf) = tree().await;
+    for (source, title) in [("a.md", "Alpha"), ("b.md", "Beta"), ("c.md", "Gamma")] {
+        engine
+            .ingest(
+                tn(),
+                leaf,
+                source.to_string(),
+                Some(title.to_string()),
+                &format!("{title} content"),
+            )
+            .await
+            .expect("ingest");
+    }
+    // What a rename left behind before ingest embedded the new title.
+    sqlx::query(
+        "UPDATE documents SET title = CASE source WHEN 'a.md' THEN 'Renamed' ELSE title END, \
+         source = CASE source WHEN 'b.md' THEN 'moved.md' ELSE source END",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("rename behind the ingest's back");
+    let first = engine
+        .backfill_profiles(tn(), None, 2, false)
+        .await
+        .expect("repair");
+    assert_eq!(
+        (first.documents, first.stores),
+        (2, 1),
+        "only the stale two"
+    );
+    let mut texts: Vec<String> = sqlx::query_scalar("SELECT profile_text FROM documents")
+        .fetch_all(&db.pool)
+        .await
+        .expect("profile texts");
+    texts.sort();
+    assert_eq!(
+        texts,
+        [
+            "Beta\nmoved.md\nBeta content",
+            "Gamma\nc.md\nGamma content",
+            "Renamed\na.md\nAlpha content"
+        ]
+    );
+    let again = engine
+        .backfill_profiles(tn(), None, 2, false)
+        .await
+        .expect("second run");
+    assert_eq!(again.documents, 0);
 }
