@@ -1005,8 +1005,9 @@ mod tests {
                 ]
             })
             .collect();
+        let earlier = Arc::new(Server::default());
         let first = score(
-            &handle(&Arc::new(Server::default())),
+            &handle(&earlier),
             "q",
             &candidates(n),
             &passages,
