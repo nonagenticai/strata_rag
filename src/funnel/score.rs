@@ -11,7 +11,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use super::{Candidate, Degraded, Passage, Scored, Stage};
+use super::{Candidate, Degraded, Passage, Scored, Signal, Stage};
 use crate::inference::InferenceHandle;
 
 /// The constant of the reciprocal-rank fusion of the two orders. Far below the usual 60, because
@@ -19,6 +19,15 @@ use crate::inference::InferenceHandle;
 /// When the two orders agree on everything else, a document fifth in one and last in the other
 /// lands around place 20; with 60 it would land past place 50.
 const FUSION_K: f32 = 10.0;
+
+/// The constant of the word search's vote. Words are a sparse signal: unlike the two orders above,
+/// one list's high place is not sure of much next to a vector match, so the vote falls away
+/// slower and weighs less.
+const WORD_K: f32 = 60.0;
+
+/// What a place in the question's own word-search list adds to a document's fused score. On
+/// saved run traces it lifted gold documents into the judge's top without losing one.
+const WORD_WEIGHT: f32 = 0.75;
 
 /// Passages in one provider call. Every call has a fixed cost, and a provider that serves one call
 /// at a time gains nothing from more of them. To be settled on the deployed reranker: passages a
@@ -172,8 +181,9 @@ async fn score_batch(
 ///
 /// A document's score is the highest of its passages. The documents with a score are ordered by
 /// `1 / (FUSION_K + place)` in the cross-encoder order plus the same in the retrieval order, places
-/// counted from 1. On a tie the cross-encoder's order holds, and its own ties (its scores saturate)
-/// follow the retrieval order, which ends in the document id.
+/// counted from 1, plus [`word_vote`] when the question's own word-search list named it. On a tie
+/// the cross-encoder's order holds, and its own ties (its scores saturate) follow the retrieval
+/// order, which ends in the document id.
 ///
 /// A document without a score is not moved: it stays at its retrieval place and the scored ones
 /// fill the places around it. Its `fused` repeats that of the scored document ahead of it, so
@@ -204,7 +214,7 @@ pub fn order(candidates: &[Candidate], scores: &[(&Passage, f32)]) -> Vec<Scored
             document,
             best: Some(best),
             retrieval_rank,
-            fused: vote(place) + vote(retrieval_rank),
+            fused: vote(place) + vote(retrieval_rank) + word_vote(&candidates[retrieval_rank]),
         })
         .collect();
     read.sort_by(|a, b| b.fused.total_cmp(&a.fused));
@@ -237,6 +247,18 @@ fn vote(place: usize) -> f32 {
     1.0 / (FUSION_K + (place + 1) as f32)
 }
 
+/// The word search's vote for one candidate: `WORD_WEIGHT / (WORD_K + place)` at its place (from
+/// 0) in the question's own word-search list (variant 0, not a rewrite), and none when that list
+/// did not name it. The candidate order already fuses every list the document is in; this keeps
+/// the documents the words put high among them when the cross-encoder disagrees with the order.
+fn word_vote(candidate: &Candidate) -> f32 {
+    candidate
+        .ranks
+        .iter()
+        .find(|r| r.signal == Signal::Lexical && r.variant == 0)
+        .map_or(0.0, |r| WORD_WEIGHT / (WORD_K + (r.rank + 1) as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -245,6 +267,7 @@ mod tests {
 
     use super::*;
     use crate::error::{Result, StrataError};
+    use crate::funnel::SignalRank;
     use crate::inference::{EmbedProvider, InputType, Limits, RerankProvider};
     use crate::routing::BoxFut;
 
@@ -366,6 +389,60 @@ mod tests {
     fn saturated_scores_keep_the_retrieval_order() {
         let got = ordered(4, &one_each(&[(3, 0.99), (1, 0.99), (0, 0.99), (2, 0.99)]));
         assert_eq!(documents(&got), vec![id(0), id(1), id(2), id(3)]);
+    }
+
+    #[test]
+    fn the_word_search_lifts_a_document_the_cross_encoder_ties() {
+        let mut candidates = candidates(2);
+        // the cross-encoder prefers document 1 and retrieval prefers document 0: equal fused
+        let scored = [(passage(1, 11, 0.9), 0.9), (passage(0, 10, 0.8), 0.8)];
+        let scores: Vec<(&Passage, f32)> = scored.iter().map(|(p, s)| (p, *s)).collect();
+        let before = order(&candidates, &scores);
+        assert_eq!(
+            documents(&before),
+            vec![id(1), id(0)],
+            "the cross-encoder's order holds the tie"
+        );
+        assert_eq!(before[0].fused, before[1].fused);
+
+        // the question's own word list puts document 0 first
+        candidates[0].ranks.push(SignalRank {
+            signal: Signal::Lexical,
+            variant: 0,
+            rank: 0,
+        });
+        let after = order(&candidates, &scores);
+        assert_eq!(documents(&after), vec![id(0), id(1)]);
+        assert_eq!(
+            after[0].fused,
+            before[1].fused + WORD_WEIGHT / (WORD_K + 1.0)
+        );
+        assert_fused_never_rises(&after);
+    }
+
+    #[test]
+    fn a_rewrites_word_list_and_other_signals_do_not_vote() {
+        let mut candidates = candidates(2);
+        let scored = [(passage(1, 11, 0.9), 0.9), (passage(0, 10, 0.8), 0.8)];
+        let scores: Vec<(&Passage, f32)> = scored.iter().map(|(p, s)| (p, *s)).collect();
+        // document 0 is first in a rewrite's word list and in the chunk list, not the question's
+        candidates[0].ranks.push(SignalRank {
+            signal: Signal::Lexical,
+            variant: 1,
+            rank: 0,
+        });
+        candidates[0].ranks.push(SignalRank {
+            signal: Signal::Chunk,
+            variant: 0,
+            rank: 0,
+        });
+        let after = order(&candidates, &scores);
+        assert_eq!(
+            documents(&after),
+            vec![id(1), id(0)],
+            "the tie is kept as it was"
+        );
+        assert_eq!(after[0].fused, after[1].fused);
     }
 
     #[test]
