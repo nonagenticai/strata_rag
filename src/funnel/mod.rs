@@ -150,10 +150,10 @@ impl Default for Limits {
         Self {
             retrieve: 4_000,
             score: 600,
-            passages: 2,
-            judge: 40,
-            excerpt_chars: 1_200,
-            context_chars: 60_000,
+            passages: 3,
+            judge: 100,
+            excerpt_chars: 2_400,
+            context_chars: 90_000,
         }
     }
 }

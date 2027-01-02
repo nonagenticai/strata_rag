@@ -1185,7 +1185,7 @@ fn the_funnel_is_off_by_default_and_its_cuts_must_narrow() {
     let cfg = Config::from_map(&HashMap::new()).unwrap();
     assert!(!cfg.funnel);
     assert_eq!(cfg.funnel_budget_ms, 90_000);
-    assert_eq!(cfg.funnel_lexical_weight, 1.0);
+    assert_eq!(cfg.funnel_lexical_weight, 3.0);
     assert_eq!(cfg.funnel_limits, crate::funnel::Limits::default());
 
     let cfg = Config::from_map(&map(&[

@@ -501,14 +501,15 @@ pub struct Config {
     pub funnel: bool,
     /// How many documents each stage of the funnel lets through: `STRATA_FUNNEL_RETRIEVE_DOCS`
     /// (default 4000), `STRATA_FUNNEL_SCORE_DOCS` (default 600), `STRATA_FUNNEL_JUDGE_DOCS`
-    /// (default 40), and `STRATA_FUNNEL_CONTEXT_CHARS` (default 60000) of source text in an answer
+    /// (default 100), and `STRATA_FUNNEL_CONTEXT_CHARS` (default 90000) of source text in an answer
     /// prompt; a question that needs several documents gets twice that. `STRATA_FUNNEL_PASSAGES`
-    /// (default 2, 1..=3) is the number of passages scored of each document, and
-    /// `STRATA_FUNNEL_EXCERPT_CHARS` (default 1200, 400..=6000) what the judge is shown of each.
+    /// (default 3, 1..=3) is the number of passages scored of each document, and
+    /// `STRATA_FUNNEL_EXCERPT_CHARS` (default 2400, 400..=6000) what the judge is shown of each.
     pub funnel_limits: crate::funnel::Limits,
-    /// `STRATA_FUNNEL_LEXICAL_WEIGHT` (default 1, within [0, 4]): the weight of the word search
+    /// `STRATA_FUNNEL_LEXICAL_WEIGHT` (default 3, within [0, 4]): the weight of the word search
     /// (BM25) when the funnel fuses its signals. At 1 it counts as much as one of the vector
-    /// signals, which together hold about three quarters of the votes.
+    /// signals, which together hold about three quarters of the votes; at 3 the word search weighs
+    /// three times one vector signal.
     pub funnel_lexical_weight: f32,
     /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
     /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
@@ -927,12 +928,12 @@ impl Config {
             funnel_limits: crate::funnel::Limits {
                 retrieve: parse(env, "STRATA_FUNNEL_RETRIEVE_DOCS", "4000")?,
                 score: parse(env, "STRATA_FUNNEL_SCORE_DOCS", "600")?,
-                passages: parse(env, "STRATA_FUNNEL_PASSAGES", "2")?,
-                judge: parse(env, "STRATA_FUNNEL_JUDGE_DOCS", "40")?,
-                excerpt_chars: parse(env, "STRATA_FUNNEL_EXCERPT_CHARS", "1200")?,
-                context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "60000")?,
+                passages: parse(env, "STRATA_FUNNEL_PASSAGES", "3")?,
+                judge: parse(env, "STRATA_FUNNEL_JUDGE_DOCS", "100")?,
+                excerpt_chars: parse(env, "STRATA_FUNNEL_EXCERPT_CHARS", "2400")?,
+                context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "90000")?,
             },
-            funnel_lexical_weight: parse(env, "STRATA_FUNNEL_LEXICAL_WEIGHT", "1")?,
+            funnel_lexical_weight: parse(env, "STRATA_FUNNEL_LEXICAL_WEIGHT", "3")?,
             funnel_budget_ms: parse(env, "STRATA_FUNNEL_BUDGET_MS", "90000")?,
         };
         cfg.validate()?;
