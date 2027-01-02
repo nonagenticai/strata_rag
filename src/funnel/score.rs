@@ -29,12 +29,23 @@ pub const BATCH: usize = 64;
 /// cuts off are the documents retrieval put last.
 const BLOCK: usize = BATCH * 8;
 
+/// What [`score`] brings back.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scoring {
+    /// In the order of [`order`].
+    pub documents: Vec<Scored>,
+    /// The cross-encoder's score of every passage, in the order the passages were handed in. `None`
+    /// for one without a score.
+    pub passages: Vec<Option<f32>>,
+    /// Everything that went unscored.
+    pub degraded: Vec<Degraded>,
+}
+
 /// Scores every passage of `candidates` in one pass and orders the documents by [`order`].
 /// `concurrency` is the number of provider calls in flight. After `deadline` the scores that came in
 /// are used and the rest is given up.
 ///
-/// Never fails: without any score the documents come back in retrieval order. The second value
-/// names everything that went unscored.
+/// Never fails: without any score the documents come back in retrieval order.
 pub async fn score(
     inf: &InferenceHandle,
     question: &str,
@@ -42,17 +53,19 @@ pub async fn score(
     passages: &[Passage],
     concurrency: usize,
     deadline: Duration,
-) -> (Vec<Scored>, Vec<Degraded>) {
+) -> Scoring {
     let wanted: HashMap<Uuid, usize> = candidates
         .iter()
         .enumerate()
         .map(|(rank, c)| (c.document, rank))
         .collect();
-    let mut passages: Vec<&Passage> = passages
+    let mut by_passage = vec![None; passages.len()];
+    let mut passages: Vec<(usize, &Passage)> = passages
         .iter()
-        .filter(|p| wanted.contains_key(&p.document))
+        .enumerate()
+        .filter(|(_, p)| wanted.contains_key(&p.document))
         .collect();
-    passages.sort_by_key(|p| wanted.get(&p.document));
+    passages.sort_by_key(|(_, p)| wanted.get(&p.document));
     let mut degraded = Vec::new();
     let mut degrade = |reason: String| {
         degraded.push(Degraded {
@@ -61,7 +74,7 @@ pub async fn score(
         });
     };
 
-    let covered: HashSet<Uuid> = passages.iter().map(|p| p.document).collect();
+    let covered: HashSet<Uuid> = passages.iter().map(|(_, p)| p.document).collect();
     if covered.len() < wanted.len() {
         degrade(format!(
             "{} of {} documents had no passage to score",
@@ -70,7 +83,7 @@ pub async fn score(
         ));
     }
 
-    let texts: Vec<&str> = passages.iter().map(|p| p.text.as_str()).collect();
+    let texts: Vec<&str> = passages.iter().map(|(_, p)| p.text.as_str()).collect();
     let (scores, in_time) = score_texts(inf, question, &texts, concurrency, deadline).await;
     let unscored = scores.iter().filter(|s| s.is_none()).count();
     if unscored > 0 {
@@ -89,9 +102,16 @@ pub async fn score(
     let scored: Vec<(&Passage, f32)> = passages
         .into_iter()
         .zip(scores)
-        .filter_map(|(p, s)| Some((p, s?)))
+        .filter_map(|((at, p), s)| {
+            by_passage[at] = s;
+            Some((p, s?))
+        })
         .collect();
-    (order(candidates, &scored), degraded)
+    Scoring {
+        documents: order(candidates, &scored),
+        passages: by_passage,
+        degraded,
+    }
 }
 
 /// One score per text, in input order, and whether all calls ended before the deadline. `None` for
@@ -250,6 +270,7 @@ mod tests {
         Passage {
             document: id(document),
             chunk: id(chunk),
+            at: 0..0,
             text: format!("{score}"),
         }
     }
@@ -453,7 +474,7 @@ mod tests {
             let server = Arc::new(Server::default());
             let passages: Vec<Passage> = (0..BATCH * 6).map(|d| passage(d, d, 0.5)).collect();
             let candidates = candidates(passages.len());
-            let (_, degraded) = score(
+            let scoring = score(
                 &handle(&server),
                 "q",
                 &candidates,
@@ -462,7 +483,7 @@ mod tests {
                 PATIENCE,
             )
             .await;
-            assert!(degraded.is_empty());
+            assert!(scoring.degraded.is_empty());
             assert_eq!(server.max_in_flight.load(Ordering::SeqCst), concurrency);
         }
     }
@@ -477,7 +498,11 @@ mod tests {
         }
         passages[0].text = "FAIL with the very longest text".into();
         let server = Arc::new(Server::default());
-        let (got, degraded) = score(
+        let Scoring {
+            documents: got,
+            passages: scores,
+            degraded,
+        } = score(
             &handle(&server),
             "q",
             &candidates(n),
@@ -491,6 +516,8 @@ mod tests {
             assert_eq!(scored.best, None);
         }
         assert!(got[BATCH..].iter().all(|s| s.best.is_some()));
+        assert!(scores[..BATCH].iter().all(Option::is_none));
+        assert!(scores[BATCH..].iter().all(|s| *s == Some(0.5)));
         assert_eq!(
             degraded,
             vec![Degraded {
@@ -509,7 +536,11 @@ mod tests {
         passages.reverse();
         let server = Arc::new(Server::default());
         let deadline = Duration::from_secs(2);
-        let (got, degraded) = score(
+        let Scoring {
+            documents: got,
+            passages: scores,
+            degraded,
+        } = score(
             &handle(&server),
             "q",
             &candidates(n),
@@ -520,6 +551,9 @@ mod tests {
         .await;
         assert!(got[..BLOCK].iter().all(|s| s.best.is_some()));
         assert_eq!(got[BLOCK].best, None);
+        // the passages were handed in with the last document first
+        assert_eq!(scores[0], None);
+        assert!(scores[1..].iter().all(|s| *s == Some(0.5)));
         assert_eq!(
             degraded[0].reason,
             "the cross-encoder scored 512 of 513 passages in 2 s"
@@ -531,7 +565,11 @@ mod tests {
         let mut passages: Vec<Passage> = (0..3).map(|d| passage(d, d, 0.5)).collect();
         passages[1].text = "FAIL".into();
         let server = Arc::new(Server::default());
-        let (got, degraded) = score(
+        let Scoring {
+            documents: got,
+            passages: scores,
+            degraded,
+        } = score(
             &handle(&server),
             "q",
             &candidates(3),
@@ -542,6 +580,7 @@ mod tests {
         .await;
         assert_eq!(documents(&got), vec![id(0), id(1), id(2)]);
         assert!(got.iter().all(|s| s.best.is_none()));
+        assert_eq!(scores, [None; 3]);
         assert_eq!(degraded.len(), 1);
         assert_eq!(
             degraded[0].reason, "the cross-encoder scored 0 of 3 passages",
@@ -553,11 +592,15 @@ mod tests {
     async fn a_document_without_a_passage_is_reported_and_strangers_are_not_scored() {
         let server = Arc::new(Server::default());
         let passages = [
-            passage(0, 10, 0.1),
             passage(2, 12, 0.9),
             passage(7, 17, 1.0),
+            passage(0, 10, 0.1),
         ];
-        let (got, degraded) = score(
+        let Scoring {
+            documents: got,
+            passages: scores,
+            degraded,
+        } = score(
             &handle(&server),
             "q",
             &candidates(3),
@@ -567,6 +610,7 @@ mod tests {
         )
         .await;
         assert_eq!(got.len(), 3);
+        assert_eq!(scores, [Some(0.9), None, Some(0.1)]);
         assert_eq!(place(&got, 1), 1);
         assert_eq!(server.batches.lock().unwrap().concat().len(), 2);
         assert_eq!(degraded.len(), 1);
@@ -579,8 +623,8 @@ mod tests {
     #[tokio::test]
     async fn nothing_to_score_calls_no_provider() {
         let server = Arc::new(Server::default());
-        let (got, degraded) = score(&handle(&server), "q", &[], &[], 1, PATIENCE).await;
-        assert!(got.is_empty() && degraded.is_empty());
+        let got = score(&handle(&server), "q", &[], &[], 1, PATIENCE).await;
+        assert_eq!(got, Scoring::default());
         assert!(server.batches.lock().unwrap().is_empty());
     }
 }

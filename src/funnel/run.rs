@@ -10,11 +10,12 @@ use uuid::Uuid;
 use super::budget::skipped;
 use super::complete::{self, Before};
 use super::context::{self, Context, Shown};
-use super::judge::{Asked, Judged, Judgement, judge};
+use super::judge::{Asked, Judged, Judgement, Verdict, judge};
 use super::passages::Selection;
 use super::retrieve::{Reader, Searched};
-use super::trace::{Placement, Tracer};
-use super::understand::{Understanding, understand};
+use super::score::Scoring;
+use super::trace::{Answers, Placement, Tracer};
+use super::understand::{Understood, understand};
 use super::{Candidate, Degraded, Intent, Limits, Passage, Scored, Stage, candidates};
 use crate::error::Result;
 use crate::inference::InferenceHandle;
@@ -35,6 +36,8 @@ const SET_CONTEXT: usize = 2;
 #[derive(Debug, Clone)]
 pub struct Options {
     pub limits: Limits,
+    /// The say of the word search among the signals, 1 for as much as one of the others.
+    pub lexical_weight: f32,
     /// Calls to the cross-encoder in flight.
     pub concurrency: usize,
     /// Subtracted from the score of a platform document, so the caller's own win near-ties.
@@ -83,16 +86,23 @@ pub async fn run(
     let (own, (understood, others, embed)) =
         tokio::join!(reader.by_words(&texts, 0, limits.retrieve), async {
             let time = reader.budget.understanding();
-            let (understood, lost) = match time {
+            let understood = match time {
                 Some(time) => understand(inf, question, time).await,
                 None => {
                     tracer.skipped("understand");
                     let lost = skipped(Stage::Understand, "understanding the question");
-                    (Understanding::default(), Some(lost))
+                    Understood {
+                        degraded: Some(lost),
+                        ..Understood::default()
+                    }
                 }
             };
-            found.degraded.extend(lost);
-            tracer.intent(understood.intent);
+            found.degraded.extend(understood.degraded);
+            for reply in &understood.unread {
+                tracer.unread(Stage::Understand, reply);
+            }
+            let understood = understood.understanding;
+            tracer.understood(&understood);
             tracer.lap(Stage::Understand);
             let embed = elapsed_ms(started);
             let rewrites = &understood.rewrites;
@@ -122,10 +132,15 @@ pub async fn run(
         tracer.signal(
             list.signal,
             list.variant,
-            list.hits.iter().map(|h| h.document),
+            list.hits.iter().map(|h| (h.document, h.score)),
         );
     }
-    let (mut candidates, lost) = candidates::fuse(searches, limits.retrieve, &found.platform)?;
+    let (mut candidates, lost) = candidates::fuse(
+        searches,
+        limits.retrieve,
+        &found.platform,
+        options.lexical_weight,
+    )?;
     found.degraded.extend(lost);
     tracer.candidates(candidates.iter().map(|c| c.document));
     candidates::cut(&mut candidates, limits.score, &found.platform);
@@ -136,7 +151,13 @@ pub async fn run(
     tracer.lap(Stage::Candidates);
 
     let selection = reader
-        .passages(question, &understood.rewrites, &vectors, &candidates)
+        .passages(
+            question,
+            &understood.rewrites,
+            &vectors,
+            &candidates,
+            limits.passages,
+        )
         .await
         .unwrap_or_else(|| {
             tracer.skipped("passages");
@@ -144,7 +165,6 @@ pub async fn run(
         });
     found.passages = selection.passages;
     found.degraded.extend(selection.degraded);
-    tracer.passages(found.passages.iter().map(|p| (p.document, p.chunk)));
     tracer.lap(Stage::Passages);
     found.timings.search = elapsed_ms(started).saturating_sub(embed);
 
@@ -152,7 +172,7 @@ pub async fn run(
     if time.is_none() {
         tracer.skipped("score");
     }
-    let (scored, lost) = score(
+    let scoring = score(
         inf,
         question,
         &candidates,
@@ -162,7 +182,9 @@ pub async fn run(
         time,
     )
     .await;
-    found.degraded.extend(lost);
+    found.degraded.extend(scoring.degraded);
+    tracer.passages(found.passages.iter().zip(scoring.passages));
+    let scored = scoring.documents;
     tracer.scored(scored.iter().map(|s| (s.document, s.best, s.fused)));
     tracer.lap(Stage::Score);
 
@@ -171,16 +193,7 @@ pub async fn run(
         intent: understood.intent,
         parts: &understood.parts,
     };
-    let judgement = judged(
-        reader,
-        inf,
-        asked,
-        &scored,
-        &found.passages,
-        limits.judge,
-        tracer,
-    )
-    .await;
+    let judgement = judged(reader, inf, asked, &scored, &found.passages, limits, tracer).await;
     let shown: HashSet<Uuid> = scored
         .iter()
         .take(limits.judge)
@@ -246,7 +259,7 @@ pub(super) async fn judged(
     asked: Asked<'_>,
     scored: &[Scored],
     passages: &[Passage],
-    limit: usize,
+    limits: Limits,
     tracer: &mut Tracer,
 ) -> Judgement {
     let Some(time) = reader.budget.judging() else {
@@ -258,25 +271,39 @@ pub(super) async fn judged(
         };
         return Judgement {
             documents: scored.iter().map(unread).collect(),
-            uncovered: None,
             degraded: Some(skipped(Stage::Judge, "judging the documents")),
+            ..Judgement::default()
         };
     };
     let (pool, owners) = (reader.pool(), reader.owners);
-    let judgement = judge(inf, pool, owners, asked, scored, passages, limit, time).await;
+    let judgement = judge(inf, pool, owners, asked, scored, passages, limits, time).await;
     tracer.judged(
-        scored.iter().take(limit).map(|s| s.document),
+        scored.iter().take(limits.judge).map(|s| {
+            let judged = judgement
+                .documents
+                .iter()
+                .find(|d| d.document == s.document);
+            match judged.and_then(|d| d.verdict) {
+                Some(Verdict::Full) => (s.document, Some(Answers::Full)),
+                Some(Verdict::Part) => (s.document, Some(Answers::Part)),
+                None => (s.document, judgement.complete.then_some(Answers::None)),
+            }
+        }),
         judgement
             .documents
             .iter()
             .filter(|d| d.verdict.is_some())
             .map(|d| d.document),
     );
+    for reply in &judgement.unread {
+        tracer.unread(Stage::Judge, reply);
+    }
     judgement
 }
 
 /// [`super::score::score`], then the platform rules: the caller's own knowledge comes before the
-/// platform's. Without a `deadline` nothing is scored and the retrieval order stays.
+/// platform's. Without a `deadline` nothing is scored and the retrieval order stays. The scores of
+/// the single passages stay as the cross-encoder gave them.
 pub(super) async fn score(
     inf: &InferenceHandle,
     question: &str,
@@ -285,12 +312,16 @@ pub(super) async fn score(
     platform: &HashSet<Uuid>,
     options: &Options,
     deadline: Option<Duration>,
-) -> (Vec<Scored>, Vec<Degraded>) {
+) -> Scoring {
     let Some(deadline) = deadline else {
         let lost = skipped(Stage::Score, "scoring the passages");
-        return (super::score::order(candidates, &[]), vec![lost]);
+        return Scoring {
+            documents: super::score::order(candidates, &[]),
+            passages: vec![None; passages.len()],
+            degraded: vec![lost],
+        };
     };
-    let (scored, degraded) = super::score::score(
+    let mut scoring = super::score::score(
         inf,
         question,
         candidates,
@@ -299,7 +330,8 @@ pub(super) async fn score(
         deadline,
     )
     .await;
-    (apply_rules(candidates, scored, platform, options), degraded)
+    scoring.documents = apply_rules(candidates, scoring.documents, platform, options);
+    scoring
 }
 
 fn apply_rules(
@@ -337,6 +369,7 @@ fn apply_rules(
             let passage = Passage {
                 document: s.document,
                 chunk,
+                at: 0..0,
                 text: String::new(),
             };
             Some((passage, score))
@@ -443,7 +476,6 @@ impl Found {
 
 #[cfg(test)]
 mod tests {
-    use super::super::judge::Verdict;
     use super::*;
 
     fn id(n: usize) -> Uuid {
@@ -478,6 +510,7 @@ mod tests {
     fn options() -> Options {
         Options {
             limits: Limits::default(),
+            lexical_weight: 1.0,
             concurrency: 1,
             platform_penalty: 0.05,
             platform_min_score: None,
@@ -546,8 +579,7 @@ mod tests {
                 judged(4, Some(Verdict::Full)),
                 judged(3, Some(Verdict::Part)),
             ],
-            uncovered: None,
-            degraded: None,
+            ..Judgement::default()
         };
         found.add(Vec::new(), Vec::new(), judgement);
         let order: Vec<Uuid> = found.ranked.iter().map(|d| d.document).collect();

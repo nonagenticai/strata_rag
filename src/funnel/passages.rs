@@ -29,7 +29,7 @@ const CHUNKS_PER_READ: usize = 1_000;
 const READS_AT_ONCE: usize = 4;
 
 /// More passages than this cost the cross-encoder more than they were seen to add.
-const MAX_PER_DOCUMENT: usize = 3;
+pub const MAX_PER_DOCUMENT: usize = 3;
 /// Tokens of a title that head a passage; a longer one would crowd out the passage itself.
 const TITLE_TOKENS: usize = 40;
 
@@ -50,7 +50,7 @@ const LONG_WORD: usize = 24;
 /// How many passages a document gets, and how long they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
-    /// At most this many passages per document (1 to 3).
+    /// At most this many passages per document (1 to [`MAX_PER_DOCUMENT`]).
     pub per_document: usize,
     /// Tokens of a passage besides its title, estimated for the bge-m3 tokenizer.
     pub window_tokens: usize,
@@ -686,32 +686,67 @@ fn heading(title: Option<&str>) -> Option<String> {
 
 /// The chunk text a window is cut from: without page anchors, and without the title a first chunk
 /// often repeats, which the passage already starts with.
-fn body(text: &str, title: Option<&str>) -> String {
+fn body(text: &str, title: Option<&str>) -> Body {
     let title = title.map(one_line);
     let mut opening = true;
-    let kept: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            let line = line.trim();
-            if line.starts_with("<!--") && line.ends_with("-->") {
-                return false;
-            }
-            let first = opening && !line.is_empty();
-            opening &= line.is_empty();
-            !(first && title.as_deref() == Some(line.trim_start_matches('#').trim()))
-        })
-        .collect();
-    let kept = kept.join("\n");
+    let mut kept = String::new();
+    let mut lines = Vec::new();
+    let mut chars = 0;
+    for stored in text.split_inclusive('\n') {
+        let start = chars;
+        chars += stored.chars().count();
+        let line = stored.trim();
+        if line.starts_with("<!--") && line.ends_with("-->") {
+            continue;
+        }
+        let first = opening && !line.is_empty();
+        opening &= line.is_empty();
+        if first && title.as_deref() == Some(line.trim_start_matches('#').trim()) {
+            continue;
+        }
+        lines.push((kept.len(), start));
+        kept.push_str(stored);
+    }
     if kept.trim().is_empty() {
-        text.trim().to_string()
-    } else {
-        kept.trim().to_string()
+        kept = text.to_string();
+        lines = vec![(0, 0)];
+    }
+    let lead = kept.len() - kept.trim_start().len();
+    let opens = lines.partition_point(|(start, _)| *start <= lead) - 1;
+    let (start, stored) = lines[opens];
+    lines[opens].1 = stored + kept[start..lead].chars().count();
+    Body {
+        text: kept.trim().to_string(),
+        lines: lines[opens..]
+            .iter()
+            .map(|&(start, stored)| (start.saturating_sub(lead), stored))
+            .collect(),
+    }
+}
+
+/// What [`body`] kept of a chunk.
+struct Body {
+    text: String,
+    /// Where each line kept starts: the byte in `text` and the character in the stored text.
+    lines: Vec<(usize, usize)>,
+}
+
+impl Body {
+    /// The place in the stored text, in characters, of the bytes `at` of `text`, which neither
+    /// start nor end with whitespace.
+    fn stored(&self, at: Range<usize>) -> Range<usize> {
+        let character = |byte: usize| {
+            let line = self.lines.partition_point(|(start, _)| *start <= byte) - 1;
+            let (start, stored) = self.lines[line];
+            stored + self.text[start..byte].chars().count()
+        };
+        character(at.start)..character(at.end)
     }
 }
 
 /// A chunk text being cut into windows that never overlap. Positions are indexes into `starts`.
 struct Windows {
-    text: String,
+    body: Body,
     hits: Vec<Hit>,
     /// Byte offsets of the pieces, then the end of the text.
     starts: Vec<usize>,
@@ -724,6 +759,8 @@ struct Windows {
 }
 
 struct Window {
+    /// Its place in the stored text, in characters.
+    at: Range<usize>,
     text: String,
     terms: HashSet<usize>,
 }
@@ -737,14 +774,15 @@ struct Worth<'a> {
 }
 
 impl Windows {
-    fn new(text: String, hits: Vec<Hit>) -> Self {
+    fn new(body: Body, hits: Vec<Hit>) -> Self {
+        let text = body.text.as_str();
         let sentences: Vec<usize> = text
             .split_sentence_bound_indices()
             .map(|(at, _)| at)
             .collect();
         let (mut starts, mut before, mut sentence) = (Vec::new(), vec![0], Vec::new());
         let (mut total, mut current) = (0, 0);
-        for (at, tokens) in cuts(&text) {
+        for (at, tokens) in cuts(text) {
             while sentences.get(current + 1).is_some_and(|next| *next <= at) {
                 current += 1;
             }
@@ -756,7 +794,7 @@ impl Windows {
         let pieces = starts.len();
         starts.push(text.len());
         Windows {
-            text,
+            body,
             hits,
             starts,
             before,
@@ -811,8 +849,12 @@ impl Windows {
             })
             .map(|h| h.term)
             .collect();
+        let (start, end) = (self.starts[window.start], self.starts[window.end]);
+        let cut = &self.body.text[start..end];
+        let start = end - cut.trim_start().len();
         Some(Window {
-            text: one_line(&self.text[self.starts[window.start]..self.starts[window.end]]),
+            at: self.body.stored(start..start + cut.trim().len()),
+            text: one_line(cut),
             terms,
         })
     }
@@ -969,7 +1011,7 @@ fn cut(
                 document.shown = terms.hits(title).into_iter().map(|h| h.term).collect();
             }
             let text = body(&chunk.text, chunk.title.as_deref());
-            let hits = terms.hits(&text);
+            let hits = terms.hits(&text.text);
             read += 1;
             for term in hits.iter().map(|h| h.term).collect::<HashSet<_>>() {
                 with[term] += 1;
@@ -989,8 +1031,11 @@ fn cut(
     let mut passages = Vec::new();
     for mut document in documents {
         let mut shown = document.shown;
-        let mut out: Vec<(Uuid, String)> = Vec::new();
-        let mut take = |(pick, windows): &mut (Pick, Windows), fresh: bool| -> bool {
+        let mut out: Vec<(Uuid, Window)> = Vec::new();
+        let mut take = |out: &mut Vec<(Uuid, Window)>,
+                        (pick, windows): &mut (Pick, Windows),
+                        fresh: bool|
+         -> bool {
             if out.len() == limit {
                 return false;
             }
@@ -1003,39 +1048,49 @@ fn cut(
             let Some(window) = windows.take(&worth, fresh) else {
                 return false;
             };
-            shown.extend(window.terms);
+            shown.extend(&window.terms);
             // Neighbouring chunks overlap, so the same sentences can be cut twice.
-            if !window.text.is_empty() && !out.iter().any(|(_, t)| t.contains(&window.text)) {
-                out.push((pick.chunk, window.text));
+            if !window.text.is_empty() && !out.iter().any(|(_, w)| w.text.contains(&window.text)) {
+                out.push((pick.chunk, window));
             }
             true
         };
-        // One window of every chunk a signal pointed at; then other parts of those chunks that
-        // show more of the question; then the spare chunks; then whatever is left of any.
+        // One window of every chunk a signal pointed at. When that is a single one, the second
+        // passage comes from a spare chunk that holds a term of the question or a rewrite: two
+        // parts of one chunk leave the rest of the document unread. Then other parts of the first
+        // chunks that show more of the question; then the spare chunks; then whatever is left.
         for chunk in document.chunks.iter_mut().filter(|(p, _)| !p.spare) {
-            take(chunk, false);
+            take(&mut out, chunk, false);
+        }
+        let worth_reading = |(p, w): &&mut (Pick, Windows)| p.spare && !w.hits.is_empty();
+        for chunk in document.chunks.iter_mut().filter(worth_reading) {
+            if out.len() >= 2 {
+                break;
+            }
+            take(&mut out, chunk, false);
         }
         for chunk in document.chunks.iter_mut().filter(|(p, _)| !p.spare) {
-            while take(chunk, true) {}
+            while take(&mut out, chunk, true) {}
         }
         for chunk in document.chunks.iter_mut().filter(|(p, _)| p.spare) {
-            take(chunk, false);
+            take(&mut out, chunk, false);
         }
         loop {
             let mut any = false;
             for chunk in &mut document.chunks {
-                any |= take(chunk, false);
+                any |= take(&mut out, chunk, false);
             }
             if !any {
                 break;
             }
         }
-        passages.extend(out.into_iter().map(|(chunk, text)| Passage {
+        passages.extend(out.into_iter().map(|(chunk, window)| Passage {
             document: document.id,
             chunk,
+            at: window.at,
             text: match &document.heading {
-                Some(heading) => format!("{heading}\n{text}"),
-                None => text,
+                Some(heading) => format!("{heading}\n{}", window.text),
+                None => window.text,
             },
         }));
     }
@@ -1067,11 +1122,27 @@ mod tests {
         chunks: &[&str],
         shape: Shape,
     ) -> Vec<String> {
+        let all = chunks.len();
+        passages_with_spares(question, rewrites, title, chunks, all, shape)
+            .into_iter()
+            .map(|p| p.text)
+            .collect()
+    }
+
+    /// [`passages`] when a signal pointed at the first `pointed` chunks only.
+    fn passages_with_spares(
+        question: &str,
+        rewrites: &[&str],
+        title: Option<&str>,
+        chunks: &[&str],
+        pointed: usize,
+        shape: Shape,
+    ) -> Vec<Passage> {
         let rewrites: Vec<String> = rewrites.iter().map(|r| r.to_string()).collect();
         let picks = (0..chunks.len())
             .map(|n| Pick {
                 chunk: id(n as u128),
-                spare: false,
+                spare: n >= pointed,
             })
             .collect();
         let bodies = chunks
@@ -1093,9 +1164,6 @@ mod tests {
             bodies,
             shape,
         )
-        .into_iter()
-        .map(|p| p.text)
-        .collect()
     }
 
     fn length(text: &str) -> usize {
@@ -1289,6 +1357,61 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         let all = out.join("|");
         assert!(all.contains("Aurora budget") && all.contains("Borealis deadline"));
+    }
+
+    #[test]
+    fn a_passage_knows_its_place_in_the_stored_text() {
+        let stored = format!(
+            "\n  <!-- page 1 -->\r\n# Größe der Anlage\r\n\r\n  {filler}\n<!-- page 2 -->\n\
+             Die Höhe  beträgt\r\n\t7 ½ Meter – 起重机.\n{filler}",
+            filler = FILLER.repeat(4)
+        );
+        let of = |question: &str, title| {
+            let chunks = [stored.as_str()];
+            passages_with_spares(question, &[], title, &chunks, 1, shape(3, 12))
+        };
+        for title in [Some("Größe der Anlage"), None] {
+            let got = of("Welche Höhe beträgt die Anlage in Meter?", title);
+            assert_eq!(got.len(), 3);
+            for passage in &got {
+                let length = passage.at.end - passage.at.start;
+                let there: String = stored.chars().skip(passage.at.start).take(length).collect();
+                let text = passage.text.trim_start_matches("Größe der Anlage\n");
+                assert_eq!(one_line(&there.replace("<!-- page 2 -->", "")), text);
+                assert_eq!(there.trim(), there);
+            }
+        }
+        // a chunk of nothing but what is left out is read as it is
+        let only = passages_with_spares("x", &[], None, &[" <!-- é -->"], 1, shape(1, 12));
+        assert_eq!(only[0].at, 1..11);
+        assert_eq!(only[0].text, "<!-- é -->");
+    }
+
+    #[test]
+    fn the_second_passage_comes_from_another_chunk_that_says_something() {
+        let first = format!(
+            "The Aurora budget is 40 crates. {}The curfew is nine. {}",
+            FILLER.repeat(15),
+            FILLER.repeat(3)
+        );
+        let question = "What are the deadline and the curfew of the Aurora budget?";
+        let chunks_of = |second: &str, n: usize| -> Vec<Uuid> {
+            let chunks = [first.as_str(), second];
+            passages_with_spares(question, &[], None, &chunks, 1, shape(n, 20))
+                .iter()
+                .map(|p| p.chunk)
+                .collect()
+        };
+        let telling = format!("{}Its deadline moved to May. {FILLER}", FILLER.repeat(9));
+        assert_eq!(chunks_of(&telling, 2), [id(0), id(1)]);
+        // With room for a third, the first chunk still shows what its first window lacks.
+        assert_eq!(chunks_of(&telling, 3), [id(0), id(1), id(0)]);
+        assert_eq!(chunks_of(&telling, 1), [id(0)]);
+        // Nothing of the question in the other chunk: the first one has more to say.
+        assert_eq!(chunks_of(FILLER, 2), [id(0), id(0)]);
+        // Nor does a chunk that only repeats what was read take a place.
+        let repeated = "The Aurora budget is 40 crates.";
+        assert_eq!(chunks_of(repeated, 2), [id(0), id(0)]);
     }
 
     #[test]

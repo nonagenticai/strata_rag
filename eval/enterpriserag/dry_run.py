@@ -187,21 +187,37 @@ class FakeStrata:
             reply["trace"] = {
                 "version": 1,
                 "intent": "single",
+                "rewrites": [],
+                "parts": [],
                 "documents": found,
                 "signals": [
-                    {"signal": "chunk", "variant": 0, "found": len(found), "documents": places}
+                    {
+                        "signal": "chunk",
+                        "variant": 0,
+                        "found": len(found),
+                        "documents": places,
+                        "scores": [0.5] * len(found),
+                    }
                 ],
                 "candidates": places,
-                "passages": [{"document": i, "chunk": chunk[d]} for i, d in enumerate(found)],
+                "passages": [
+                    {"document": i, "chunk": chunk[d], "start": 0, "end": 9, "score": 0.5}
+                    for i, d in enumerate(found)
+                ],
                 "scored": [
                     {"document": i, "chunk": chunk[d], "score": 0.5, "fused": 0.5}
                     for i, d in enumerate(found)
                 ],
-                "judged": {"shown": places, "kept": places[: len(final)]},
+                "judged": {
+                    "shown": places,
+                    "verdicts": ["full" if i < len(final) else "none" for i in places],
+                    "kept": places[: len(final)],
+                },
                 "prompt": [
                     {"document": i, "placement": "whole", "chars": 9} for i in range(len(final))
                 ],
                 "degraded": [],
+                "replies": [],
                 "budget_ms": 90000,
                 "skipped": [],
                 "times": [{"step": "candidates", "us": 2000}, {"step": "answer", "us": 4000}],

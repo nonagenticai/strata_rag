@@ -119,8 +119,9 @@ pub struct QueryRequest {
     pub ef_search: Option<u32>,
     #[serde(default)]
     pub exact_scan_max_chunks: Option<u64>,
-    /// Return what each stage saw and kept, as ids, ranks and scores (`crate::funnel::trace`). Only
-    /// the funnel (`STRATA_FUNNEL`) makes a trace.
+    /// Return what each stage saw and kept, as ids, ranks and scores, with the rewrites of the query
+    /// and any reply of the chat model that could not be read (`crate::funnel::trace`). Only the
+    /// funnel (`STRATA_FUNNEL`) makes a trace.
     #[serde(default)]
     pub trace: bool,
 }

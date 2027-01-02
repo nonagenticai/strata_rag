@@ -83,6 +83,8 @@ pub struct Candidate {
 pub struct Passage {
     pub document: Uuid,
     pub chunk: Uuid,
+    /// Where it was cut from the chunk's stored text, in characters.
+    pub at: std::ops::Range<usize>,
     pub text: String,
 }
 
@@ -126,15 +128,19 @@ pub struct Degraded {
     pub reason: String,
 }
 
-/// How many documents each cut keeps.
+/// How much each cut keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Documents kept from retrieval.
     pub retrieve: usize,
     /// Documents the cross-encoder scores.
     pub score: usize,
+    /// Passages it reads of each, at most.
+    pub passages: usize,
     /// Documents the chat model compares.
     pub judge: usize,
+    /// Characters of each of them that it is shown; 1,200 are about 300 tokens.
+    pub excerpt_chars: usize,
     /// Characters of document text in the answer prompt.
     pub context_chars: usize,
 }
@@ -144,7 +150,9 @@ impl Default for Limits {
         Self {
             retrieve: 4_000,
             score: 600,
+            passages: 2,
             judge: 40,
+            excerpt_chars: 1_200,
             context_chars: 60_000,
         }
     }

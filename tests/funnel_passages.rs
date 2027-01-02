@@ -20,7 +20,7 @@ use strata_rag::funnel::budget::Budget;
 use strata_rag::funnel::judge::{Asked, judge};
 use strata_rag::funnel::passages::{Request, Selection, Shape, select};
 use strata_rag::funnel::retrieve::documents_about;
-use strata_rag::funnel::{Candidate, Intent, Scored, Stage, context};
+use strata_rag::funnel::{Candidate, Intent, Limits, Scored, Stage, context};
 use strata_rag::inference::InferenceHandle;
 use strata_rag::routing::RoutingCache;
 use strata_rag::search::DenseGroup;
@@ -459,7 +459,8 @@ async fn the_database_itself_stops_a_read_that_takes_too_long() {
         fused: 1.0,
     }];
     let inf = InferenceHandle::fake();
-    let judged = judge(&inf, &db.pool, owners, asked, &scored, &[], 40, within).await;
+    let limits = Limits::default();
+    let judged = judge(&inf, &db.pool, owners, asked, &scored, &[], limits, within).await;
     assert_eq!(judged.documents[0].document, doc);
     assert_eq!(
         judged.degraded.expect("the loss is named").reason,

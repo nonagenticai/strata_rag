@@ -44,6 +44,20 @@ def test_each_document_is_charged_to_the_cut_that_lost_it() -> None:
     assert _lost("never seen") == "search"
 
 
+def test_a_trace_of_before_the_scores_and_verdicts_gives_the_same_report() -> None:
+    def without(entry: dict[str, Any], *names: str) -> dict[str, Any]:
+        return {name: value for name, value in entry.items() if name not in names}
+
+    old = without(TRACE, "rewrites", "parts", "replies") | {
+        "signals": [without(signal, "scores") for signal in TRACE["signals"]],
+        "passages": [without(p, "start", "end", "score") for p in TRACE["passages"]],
+        "judged": without(TRACE["judged"], "verdicts"),
+    }
+    assert funnel_report.report_run({"q": _row(trace=old)}) == funnel_report.report_run(
+        {"q": _row()}
+    )
+
+
 def test_a_document_missing_from_a_cut_signal_list_may_still_have_been_found() -> None:
     signals = [{**TRACE["signals"][0], "found": 5000}]
     cut = {**TRACE, "signals": signals}

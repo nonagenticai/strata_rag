@@ -1,6 +1,8 @@
 """One saved trace per question: ``<run>/traces/<question_id>.json.gz``.
 
-A file holds what is needed to say where each gold document was lost, as ids and numbers only::
+A file holds what is needed to say where each gold document was lost, as ids and numbers. The only
+text in it is in ``trace``: the server's rewrites and parts of the question, and replies of its chat
+model that it could not read. Do not publish a trace of questions that are not public::
 
     {"question_id": "qst_0178", "question_type": "basic",
      "gold_documents": {"dsid_…": ["<strata document id>"]},

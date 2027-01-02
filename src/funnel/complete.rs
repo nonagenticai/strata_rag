@@ -67,7 +67,16 @@ pub async fn round(
     tracer: &mut Tracer,
 ) {
     let mut degraded = Vec::new();
-    let lines = search(reader, asked, &before, found, &mut degraded, tracer).await;
+    let lines = search(
+        reader,
+        asked,
+        &before,
+        options.lexical_weight,
+        found,
+        &mut degraded,
+        tracer,
+    )
+    .await;
     tracer.candidates(
         lines
             .iter()
@@ -96,8 +105,8 @@ pub async fn round(
     };
 
     if !scored.is_empty() {
-        let limit = options.limits.judge;
-        let judgement = judged(reader, inf, asked, &scored, &passages, limit, tracer).await;
+        let limits = options.limits;
+        let judgement = judged(reader, inf, asked, &scored, &passages, limits, tracer).await;
         found.add(scored, passages, judgement);
     }
     found.degraded.append(&mut degraded);
@@ -109,6 +118,7 @@ async fn search(
     reader: &Reader<'_>,
     asked: Asked<'_>,
     before: &Before<'_>,
+    lexical_weight: f32,
     found: &mut Found,
     degraded: &mut Vec<Degraded>,
     tracer: &mut Tracer,
@@ -144,7 +154,7 @@ async fn search(
                 tracer.signal(
                     list.signal,
                     list.variant,
-                    list.hits.iter().map(|h| h.document),
+                    list.hits.iter().map(|h| (h.document, h.score)),
                 );
                 lists.push(list);
             }
@@ -163,7 +173,8 @@ async fn search(
                 Ok(list)
             })
             .collect();
-        let Ok((mut candidates, _)) = candidates::fuse(own, depth, &found.platform) else {
+        let Ok((mut candidates, _)) = candidates::fuse(own, depth, &found.platform, lexical_weight)
+        else {
             continue; // every search for it failed and is in `degraded`
         };
         candidates.retain(|c| !before.shown.contains(&c.document));
@@ -239,12 +250,15 @@ async fn score_lines(
     let mut selections = Vec::with_capacity(lines.len());
     for l in lines {
         let selection = reader
-            .passages(&l.question, &[], &l.vectors, &l.candidates)
+            .passages(
+                &l.question,
+                &[],
+                &l.vectors,
+                &l.candidates,
+                options.limits.passages,
+            )
             .await;
         selections.push(selection.unwrap_or_else(out_of_time));
-    }
-    for selection in &selections {
-        tracer.passages(selection.passages.iter().map(|p| (p.document, p.chunk)));
     }
     tracer.lap(Stage::Passages);
 
@@ -261,9 +275,10 @@ async fn score_lines(
     }))
     .await;
     let mut lists = Vec::with_capacity(results.len());
-    for (scored, lost) in results {
-        lists.push(scored);
-        degraded.extend(lost);
+    for (scoring, selection) in results.into_iter().zip(&selections) {
+        tracer.passages(selection.passages.iter().zip(scoring.passages));
+        lists.push(scoring.documents);
+        degraded.extend(scoring.degraded);
     }
     let scored = take_turns(lists, |s| s.document);
     tracer.scored(scored.iter().map(|s| (s.document, s.best, s.fused)));
@@ -322,7 +337,7 @@ mod tests {
                 })
                 .collect(),
             uncovered,
-            degraded: None,
+            ..Judgement::default()
         }
     }
 
