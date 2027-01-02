@@ -790,9 +790,11 @@ impl Engine {
                 .iter()
                 .copied()
                 .find(|s| r.layer(*s) == Some(Layer::Tenant));
-            self.inference_for(tenant, first_own).await
+            self.inference_for(tenant, first_own)
+                .await
+                .map(InferenceHandle::for_one_search)
         } else {
-            Ok(groups[0].inf.clone())
+            Ok(groups[0].inf.clone().for_one_search())
         }
     }
 

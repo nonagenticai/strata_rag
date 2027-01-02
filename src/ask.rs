@@ -456,7 +456,10 @@ fn merge_step_results(
 
 /// Reranks the merged multi-hop evidence against the original question so a document a step query
 /// found competes with the first retrieval for the returned ranking. A platform source keeps the
-/// precedence order its query applied; a rerank failure keeps the merged order.
+/// precedence order its query applied; a rerank failure keeps the merged order. All of one ask's
+/// own merge reranks (aggregation and multi-hop) run on the ask's `for_one_search` handle and
+/// share its one 30 s registered-reranker budget; a focused step query is a separate search with
+/// its own 30 s budget.
 async fn rerank_merged(
     inf: &InferenceHandle,
     question: &str,
@@ -517,7 +520,7 @@ fn apply_rerank_scores(mut results: Vec<QueryResult>, scores: &[f32]) -> Vec<Que
         return results;
     }
     for (r, s) in results.iter_mut().zip(scores) {
-        r.scores.rerank = Some(*s);
+        r.scores.rerank = crate::search::rerank_score(*s);
     }
     results.sort_by(|a, b| {
         b.scores
@@ -5916,7 +5919,9 @@ impl Engine {
         // usable one: 409 provider_not_configured (or the registration's own error) before any
         // retrieval work. An ambiguous, unknown or forbidden target fails here too, as the query would.
         let start = self.query_start(tenant, &req.query).await?;
-        let inf = self.inference_for(tenant, start).await?;
+        // One budget for every rerank stage this ask runs on its own handle (aggregation and
+        // multi-hop merge reranks); the base and focused step queries are searches of their own.
+        let inf = self.inference_for(tenant, start).await?.for_one_search();
         inf.require_chat()?;
         if !(1..=MAX_ANSWER_TOKENS).contains(&req.max_tokens) {
             return Err(StrataError::InvalidInput(format!(
@@ -7207,6 +7212,21 @@ mod tests {
             short[0].scores.rerank,
             Some(0.1),
             "the old scores are untouched"
+        );
+    }
+
+    #[test]
+    fn apply_rerank_scores_maps_the_failed_batch_placeholder_to_absent() {
+        let a = chunk_of(Uuid::now_v7(), "a", 0, &["x"]);
+        let b = chunk_of(Uuid::now_v7(), "b", 0, &["x"]);
+        let (a_id, b_id) = (a.document_id, b.document_id);
+        let out = apply_rerank_scores(vec![a, b], &[0.8, f32::MIN]);
+        assert_eq!(out[0].document_id, a_id);
+        assert_eq!(out[0].scores.rerank, Some(0.8));
+        assert_eq!(out[1].document_id, b_id);
+        assert_eq!(
+            out[1].scores.rerank, None,
+            "the failed-batch placeholder is not a score"
         );
     }
 

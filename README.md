@@ -132,7 +132,7 @@ dims = 1024                   # must be 1024
 api_key = "env:MLX_API_KEY"   # env references only; a literal key is a startup error
 regions = ["eu"]              # must contain `region`
 zdr = true                    # required in an eu deployment
-timeout_ms = 30000            # default 30000 (embed) / 10000 (rerank)
+timeout_ms = 30000            # default 30000 (embed) / 10000 (rerank); a registration: see below
 concurrency = 8               # concurrent query-path calls to this provider
 
 [default.rerank]              # dev only
@@ -269,9 +269,21 @@ class `internal` for a transient fault (retry) or `misconfigured` for a permanen
 fault an operator must fix (do not retry); neither is a 5xx. 422 for an invalid body or a
 refused host. No answer carries the key, the URL, or the service's error text.
 
-A tenant's `timeout_ms` is at most 30000 (embed) / 15000 (rerank). Provider responses are read up
-to a cap (embed: texts × 1024 × 24 bytes + 64 KiB; rerank: 1 MiB); a longer body is an
-`invalid_response` and is never parsed.
+A tenant's `timeout_ms` is at most 30000 (embed, rerank), which is also the default; for rerank a
+stored or sent 10000, the default before 2027, counts as not set. One search spends at most 30 s on
+a registered reranker in all: every batch, the wait for a slot and the retry. Batches of the
+cross-encoder screen (`STRATA_LLM_RERANK_SCREEN_DOCS`) count towards it when a batch times out or
+fails, not when it is answered. When that time is up, batches already scored keep their scores and
+the other passages rank last (reported as `scores.rerank: null`, like any un-reranked row); with no
+batch scored the search answers `502 upstream_unavailable` (the body stays generic, like every 5xx
+body; the log names `rerank`). The cut is logged; a provider call cut by it counts as an error in
+`strata_provider_requests_total`, while a stage cut waiting for a slot or after the budget is spent
+never calls the provider and records no provider request. An `/api/ask` request's own rerank stages
+(aggregation and multi-hop merge reranks) share one such 30 s budget; each focused step query is a
+separate search with its own 30 s budget.
+
+Provider responses are read up to a cap (embed: texts × 1024 × 24 bytes + 64 KiB; rerank: 1 MiB); a
+longer body is an `invalid_response` and is never parsed.
 
 Resolution per request: the tenant's registration, else the dev default, else 409. Built clients are
 cached per (tenant, capability) and checked against the row's `updated_at` on every request, so a PUT

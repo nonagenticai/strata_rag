@@ -58,6 +58,8 @@ impl Capability {
         }
     }
 
+    /// The `timeout_ms` of a `providers.toml` default that names none. A registration's is
+    /// [`registry::registered_timeout_ms`].
     pub fn default_timeout_ms(self) -> u64 {
         match self {
             Capability::Embed => 30_000,
