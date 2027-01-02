@@ -153,6 +153,20 @@ const PRECEDENCE_RULE: &str = " Each source is labelled tenant (the organisation
 (general reference knowledge). When a tenant source and a platform source conflict, the tenant source \
 overrides the platform source.";
 
+/// Appended to the answer prompt only when the document funnel chose the sources
+/// (`prepare_funnel_ask`). The funnel puts every document the judge kept into the prompt whole in
+/// rank order, so several numbered sources often state the same fact from different records (a
+/// summary and the records it lists, or two versions of the same item). The base rule names one
+/// source per statement; this rule asks for every source that supports a stated fact to be cited
+/// together, and for no answer drawn from the sources to go uncited, without citing a source the
+/// answer does not use. The non-funnel prompt never carries it.
+const FUNNEL_CITATION_RULE: &str = " Each numbered source is a separate document, and several numbered sources \
+may state or support the same fact from different records, for example a summary and the documents it \
+summarises or two versions of the same item. For every fact you state, cite every numbered source that \
+states or directly supports it, with all those numbers together like [1][2], rather than only the first \
+source that has it. Every factual statement must carry at least one [n] citation, and an answer drawn from \
+the sources must not be given without citations. Do not cite a source whose text you did not use.";
+
 pub fn d_max_tokens() -> u32 {
     800
 }
@@ -1653,6 +1667,32 @@ fn system_prompt_for(mode: AnswerMode, instructions: Option<&str>, layered: bool
         out.push_str(PRECEDENCE_RULE);
     }
     out
+}
+
+/// The system message of a funnel ask: [`system_prompt_for`] plus [`FUNNEL_CITATION_RULE`].
+fn funnel_system_prompt_for(mode: AnswerMode, instructions: Option<&str>, layered: bool) -> String {
+    let mut out = system_prompt_for(mode, instructions, layered);
+    out.push_str(FUNNEL_CITATION_RULE);
+    out
+}
+
+/// The messages of a funnel ask: [`funnel_system_prompt_for`] and the funnel's own `Sources:`
+/// block followed by the question. Without the funnel rule the system message is byte-identical
+/// to the non-funnel prompt's.
+fn funnel_messages(
+    block: &str,
+    question: &str,
+    answer_mode: AnswerMode,
+    instructions: Option<&str>,
+    layered: bool,
+) -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::new(
+            "system",
+            funnel_system_prompt_for(answer_mode, instructions, layered),
+        ),
+        ChatMessage::new("user", assemble_user(block, None, question)),
+    ]
 }
 
 #[cfg(test)]
@@ -6107,13 +6147,7 @@ impl Engine {
         let instructions = req.instructions.as_deref();
         Ok(PreparedAsk {
             inf,
-            messages: vec![
-                ChatMessage::new(
-                    "system",
-                    system_prompt_for(answer_mode, instructions, layered),
-                ),
-                ChatMessage::new("user", assemble_user(&block, None, &question)),
-            ],
+            messages: funnel_messages(&block, &question, answer_mode, instructions, layered),
             max_tokens: req.max_tokens,
             documents: documents(&run.resp.results),
             resp: run.resp,
@@ -6850,6 +6884,78 @@ mod tests {
             msgs[0].content,
             format!("You are the site host.\n\n{SYSTEM_PROMPT}")
         );
+    }
+
+    #[test]
+    fn funnel_prompt_cites_every_supporting_source_on_top_of_each_answer_mode() {
+        for mode in [AnswerMode::Legacy, AnswerMode::Synthesis, AnswerMode::Span] {
+            let plain = system_prompt_for(mode, None, false);
+            let funnel = funnel_system_prompt_for(mode, None, false);
+            assert_eq!(funnel, format!("{plain}{FUNNEL_CITATION_RULE}"));
+            assert!(
+                !plain.contains(FUNNEL_CITATION_RULE),
+                "the non-funnel prompt must not carry the funnel rule"
+            );
+            assert!(funnel.contains("Cite the source of every statement"));
+            for rule in [
+                "Each numbered source is a separate document",
+                "cite every numbered source that states or directly supports it",
+                "with all those numbers together like [1][2]",
+                "Every factual statement must carry at least one [n] citation",
+                "must not be given without citations",
+                "Do not cite a source whose text you did not use",
+            ] {
+                assert!(
+                    funnel.contains(rule),
+                    "funnel prompt lacks {rule:?}: {funnel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn funnel_messages_wrap_the_funnel_block_and_keep_instructions_first() {
+        let block = "Sources:\n\n[1] (x · src)\na\n\n[2] (x · src)\nb\n\n";
+        let msgs = funnel_messages(block, "q?", AnswerMode::Legacy, None, false);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(
+            msgs[0].content,
+            format!("{SYSTEM_PROMPT}{FUNNEL_CITATION_RULE}")
+        );
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].content, format!("{block}Question: q?"));
+        // The caller's instructions still come first, the platform rule before the funnel rule.
+        let msgs = funnel_messages(
+            block,
+            "q?",
+            AnswerMode::Legacy,
+            Some("You are the site host."),
+            true,
+        );
+        let system = &msgs[0].content;
+        assert!(system.starts_with("You are the site host.\n\n"));
+        assert!(system.contains(PRECEDENCE_RULE));
+        assert!(system.ends_with(FUNNEL_CITATION_RULE));
+        assert_eq!(
+            msgs[1].content,
+            assemble_user(block, None, "q?"),
+            "the funnel source block and question keep the single-pass user layout"
+        );
+    }
+
+    #[test]
+    fn non_funnel_prompts_never_carry_the_funnel_citation_rule() {
+        let rs = vec![result("a", &["x"])];
+        for mode in [AnswerMode::Legacy, AnswerMode::Synthesis, AnswerMode::Span] {
+            let msgs = build_prompt_mode(mode, "q?", &rs, Some("Persona."));
+            assert_eq!(
+                msgs[0].content,
+                system_prompt_for(mode, Some("Persona."), false),
+                "the non-funnel prompt stays byte-identical"
+            );
+            assert!(!msgs[0].content.contains(FUNNEL_CITATION_RULE));
+            assert!(!msgs[0].content.contains("cite every numbered source"));
+        }
     }
 
     #[test]

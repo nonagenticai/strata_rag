@@ -1076,6 +1076,13 @@ The default system prompt requires citations on every statement, evidence-ground
 documents when no single source holds the complete answer, and checking every part of a
 multi-part, counting or comparison question.
 
+With `STRATA_FUNNEL`, the answer prompt appends a citation rule: each numbered source is a
+separate document, and several numbered sources may state or support the same fact from
+different records. For every fact it states, the answer cites every source that states or
+directly supports it, with all their numbers together (like `[1][2]`) rather than only the
+first; every factual statement carries at least one `[n]` citation, and a source the answer
+did not use is not cited. The non-funnel answer prompts stay unchanged.
+
 A caller may also pass `strategy` (`"single"`, the default, `"scaffold"` or `"multi_hop"`) to make
 the answer two-pass. With `"scaffold"`, one planning completion breaks the question into at most three
 ordered steps and answers each strictly from the numbered sources (an ungrounded step is left `null`),
