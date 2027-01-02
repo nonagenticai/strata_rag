@@ -38,6 +38,8 @@ pub struct Options {
     pub limits: Limits,
     /// The say of the word search among the signals, 1 for as much as one of the others.
     pub lexical_weight: f32,
+    /// What all rewrites of the question weigh together in one signal, the question weighing one.
+    pub rewrites_weight: f32,
     /// Calls to the cross-encoder in flight.
     pub concurrency: usize,
     /// Subtracted from the score of a platform document, so the caller's own win near-ties.
@@ -140,6 +142,7 @@ pub async fn run(
         limits.retrieve,
         &found.platform,
         options.lexical_weight,
+        options.rewrites_weight,
     )?;
     found.degraded.extend(lost);
     tracer.candidates(candidates.iter().map(|c| c.document));
@@ -511,6 +514,7 @@ mod tests {
         Options {
             limits: Limits::default(),
             lexical_weight: 1.0,
+            rewrites_weight: crate::funnel::candidates::DEFAULT_REWRITES_WEIGHT,
             concurrency: 1,
             platform_penalty: 0.05,
             platform_min_score: None,

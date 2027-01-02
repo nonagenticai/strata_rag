@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::error::Result;
-use crate::funnel::candidates::MAX_LEXICAL_WEIGHT;
+use crate::funnel::candidates::{MAX_LEXICAL_WEIGHT, MAX_REWRITES_WEIGHT};
 use crate::funnel::passages::MAX_PER_DOCUMENT;
 use crate::tenant::Tenant;
 
@@ -511,6 +511,13 @@ pub struct Config {
     /// signals, which together hold about three quarters of the votes; at 3 the word search weighs
     /// three times one vector signal.
     pub funnel_lexical_weight: f32,
+    /// `STRATA_FUNNEL_REWRITES_WEIGHT` (default 0.25, within [0, 1]): what all rewrites of the
+    /// question weigh together in one signal when the funnel fuses its signals; the question
+    /// itself weighs one. The rewrites share it, so more of them never give a signal more say and
+    /// they cannot outvote the question. At 0 the rewrites add nothing to the candidate order but
+    /// still supply passages to the cross-encoder. Lower values keep the candidate order steadier
+    /// between runs, whose rewordings can differ.
+    pub funnel_rewrites_weight: f32,
     /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
     /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
     /// `/api/query` takes its budget from `STRATA_REQUEST_TIMEOUT_MS` instead.
@@ -584,6 +591,7 @@ impl fmt::Debug for Config {
             .field("funnel", &self.funnel)
             .field("funnel_limits", &self.funnel_limits)
             .field("funnel_lexical_weight", &self.funnel_lexical_weight)
+            .field("funnel_rewrites_weight", &self.funnel_rewrites_weight)
             .field("funnel_budget_ms", &self.funnel_budget_ms)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
@@ -934,6 +942,7 @@ impl Config {
                 context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "90000")?,
             },
             funnel_lexical_weight: parse(env, "STRATA_FUNNEL_LEXICAL_WEIGHT", "3")?,
+            funnel_rewrites_weight: parse(env, "STRATA_FUNNEL_REWRITES_WEIGHT", "0.25")?,
             funnel_budget_ms: parse(env, "STRATA_FUNNEL_BUDGET_MS", "90000")?,
         };
         cfg.validate()?;
@@ -973,6 +982,12 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_FUNNEL_LEXICAL_WEIGHT must be within [0, {MAX_LEXICAL_WEIGHT}], got {}",
                 self.funnel_lexical_weight
+            )));
+        }
+        if !(0.0..=MAX_REWRITES_WEIGHT).contains(&self.funnel_rewrites_weight) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_REWRITES_WEIGHT must be within [0, {MAX_REWRITES_WEIGHT}], got {}",
+                self.funnel_rewrites_weight
             )));
         }
         if self.funnel_budget_ms < 1_000 {

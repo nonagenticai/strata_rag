@@ -13,10 +13,17 @@ use super::{Candidate, Degraded, RankedList, Signal, SignalRank};
 use crate::error::{Result, StrataError};
 use crate::search::RRF_K;
 
-/// What all rewrites of the question weigh together in one signal; the question itself weighs one.
-/// The rewrites share it, so asking more of them never gives a signal more say, and they can
-/// support what the question found but not outvote it.
-const REWRITES_WEIGHT: f32 = 0.5;
+/// What all rewrites of the question weigh together in one signal by default; the question itself
+/// weighs one. The rewrites share it, so asking more of them never gives a signal more say, and
+/// they can support what the question found but not outvote it. The wording of a rewrite can
+/// change between calls, so a smaller share keeps the candidate order steadier: replayed on saved
+/// traces, a quarter left every gold document at the same cuts while far fewer candidate places
+/// moved between runs.
+pub const DEFAULT_REWRITES_WEIGHT: f32 = 0.25;
+
+/// The largest rewrite weight [`fuse`] takes: above it, the rewrites together would outweigh the
+/// question itself.
+pub const MAX_REWRITES_WEIGHT: f32 = 1.0;
 
 /// The platform's packs together are sure of one place in this many, and get more only where the
 /// caller has too few documents. No score says beforehand which group holds the answer, so every
@@ -46,6 +53,9 @@ fn signal_weight(signal: Signal, lexical: f32) -> f32 {
 /// the loss. It comes back in the second value next to the candidates. An error when no search
 /// answered; a search that answered with no hits did answer.
 ///
+/// `rewrites_weight` is what all rewrites of one signal weigh together; one rewrite list gets an
+/// equal share of it, and the question's own list always weighs one.
+///
 /// The result does not depend on the order of `searches`. A document counts once per signal and
 /// variant, at its best place.
 ///
@@ -55,15 +65,16 @@ fn signal_weight(signal: Signal, lexical: f32) -> f32 {
 /// group its share; `platform` holds the documents of the platform's packs.
 ///
 /// `keep` needs no share per signal. The places of a list add up slowly (at most about 5.3 for
-/// 12,000 hits), and the weights of all lists add up to at most 6.75, so fewer than 2,400 documents
-/// can ever stand above one that a single content signal put fifth for the question itself. With
-/// `lexical_weight` at [`MAX_LEXICAL_WEIGHT`] the weights add up to 11.25 and it is fewer than
-/// 3,900.
+/// 12,000 hits), and at the default weights (`lexical_weight` 3, `rewrites_weight` 0.25) all lists
+/// weigh 8.0 together, so fewer than 2,800 documents can ever stand above one that a single
+/// content signal put fifth for the question itself. At [`MAX_LEXICAL_WEIGHT`] and
+/// [`MAX_REWRITES_WEIGHT`] they weigh 14.5 and it is fewer than 5,000.
 pub fn fuse(
     searches: Vec<std::result::Result<RankedList, Degraded>>,
     keep: usize,
     platform: &HashSet<Uuid>,
     lexical_weight: f32,
+    rewrites_weight: f32,
 ) -> Result<(Vec<Candidate>, Vec<Degraded>)> {
     let mut lists = Vec::new();
     let mut degraded = Vec::new();
@@ -88,21 +99,26 @@ pub fn fuse(
     }
     let mut candidates = Vec::new();
     for (group, lists) in groups {
-        candidates.extend(fuse_group(group, &lists, lexical_weight));
+        candidates.extend(fuse_group(group, &lists, lexical_weight, rewrites_weight));
     }
     cut(&mut candidates, keep, platform);
     Ok((candidates, degraded))
 }
 
 /// The documents of one group's lists, best first.
-fn fuse_group(group: usize, lists: &[RankedList], lexical_weight: f32) -> Vec<Candidate> {
+fn fuse_group(
+    group: usize,
+    lists: &[RankedList],
+    lexical_weight: f32,
+    rewrites_weight: f32,
+) -> Vec<Candidate> {
     let variants: BTreeSet<(Signal, usize)> = lists.iter().map(|l| (l.signal, l.variant)).collect();
     let weight = |signal: Signal, variant: usize| {
         let share = if variant == 0 {
             1.0
         } else {
             let rewrites = variants.iter().filter(|v| v.0 == signal && v.1 > 0).count();
-            REWRITES_WEIGHT / rewrites as f32
+            rewrites_weight / rewrites as f32
         };
         signal_weight(signal, lexical_weight) * share
     };
@@ -275,6 +291,7 @@ mod tests {
             usize::MAX,
             &none(),
             1.0,
+            DEFAULT_REWRITES_WEIGHT,
         )
         .unwrap();
         assert!(degraded.is_empty());
@@ -318,7 +335,7 @@ mod tests {
             Ok(docs(Signal::Leaf, 0, &agreed)),
             Ok(docs(Signal::Lexical, 0, &lexical)),
         ];
-        let (kept, _) = fuse(lists, 600, &none(), 1.0).unwrap();
+        let (kept, _) = fuse(lists, 600, &none(), 1.0, DEFAULT_REWRITES_WEIGHT).unwrap();
         assert_eq!(kept.len(), 600);
         assert!(order(&kept).contains(&id(9_999)));
     }
@@ -339,6 +356,33 @@ mod tests {
     }
 
     #[test]
+    fn the_rewrite_weight_scales_what_the_rewrites_together_say() {
+        // two signals' rewrites hold document 1 at their first place; document 2 is first for the
+        // question in the title signal
+        let ranked = |rewrites_weight: f32| {
+            let lists: Vec<std::result::Result<RankedList, Degraded>> = (1..=2)
+                .flat_map(|variant| {
+                    [
+                        docs(Signal::Chunk, variant, &[1]),
+                        docs(Signal::Title, variant, &[1]),
+                    ]
+                })
+                .chain([docs(Signal::Title, 0, &[2])])
+                .map(Ok)
+                .collect();
+            let (got, _) = fuse(lists, 10, &none(), 1.0, rewrites_weight).unwrap();
+            order(&got)
+        };
+        // at the default the two signals' rewrites together weigh half of the question's single
+        // first place, so its own place wins; at three quarters they would weigh half as much
+        // again as that place
+        assert_eq!(ranked(DEFAULT_REWRITES_WEIGHT), vec![id(2), id(1)]);
+        assert_eq!(ranked(0.75), vec![id(1), id(2)]);
+        // with no weight the rewrites add nothing, but keep their documents at the end
+        assert_eq!(ranked(0.0), vec![id(2), id(1)]);
+    }
+
+    #[test]
     fn the_weight_of_the_word_search_counts_for_the_question_and_its_rewrites() {
         // two vector signals agree on document 1, only the words find document 2
         let lists = |variant: usize| -> Vec<std::result::Result<RankedList, Degraded>> {
@@ -350,7 +394,8 @@ mod tests {
         };
         for variant in [0, 1] {
             let first = |weight: f32| {
-                let (got, _) = fuse(lists(variant), 10, &none(), weight).unwrap();
+                let (got, _) =
+                    fuse(lists(variant), 10, &none(), weight, DEFAULT_REWRITES_WEIGHT).unwrap();
                 assert_eq!(got.len(), 2, "no weight drops a document");
                 got[0].document
             };
@@ -479,7 +524,8 @@ mod tests {
         }
         lists.extend(group(packs.len(), 0..own, 1.0));
         let lists = lists.into_iter().map(Ok).collect();
-        let (mut candidates, _) = fuse(lists, 4_000, &platform, 1.0).unwrap();
+        let (mut candidates, _) =
+            fuse(lists, 4_000, &platform, 1.0, DEFAULT_REWRITES_WEIGHT).unwrap();
         cut(&mut candidates, 600, &platform);
         let of = |at: usize, first: usize| {
             let documents: Vec<Uuid> = candidates
@@ -581,13 +627,19 @@ mod tests {
             let documents: Vec<usize> = (0..50).map(|n| n * (3 + 10 * i) % 50).collect();
             lists.push(Ok(docs(signal, 0, &documents)));
         }
-        let expected = fuse(lists.clone(), 30, &none(), 1.0).unwrap();
+        let expected = fuse(lists.clone(), 30, &none(), 1.0, DEFAULT_REWRITES_WEIGHT).unwrap();
         for _ in 0..lists.len() {
             lists.rotate_left(1);
-            assert_eq!(fuse(lists.clone(), 30, &none(), 1.0).unwrap(), expected);
+            assert_eq!(
+                fuse(lists.clone(), 30, &none(), 1.0, DEFAULT_REWRITES_WEIGHT).unwrap(),
+                expected
+            );
         }
         lists.reverse();
-        assert_eq!(fuse(lists, 30, &none(), 1.0).unwrap(), expected);
+        assert_eq!(
+            fuse(lists, 30, &none(), 1.0, DEFAULT_REWRITES_WEIGHT).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -610,6 +662,7 @@ mod tests {
             10,
             &none(),
             1.0,
+            DEFAULT_REWRITES_WEIGHT,
         )
         .unwrap();
         assert_eq!(order(&got), vec![id(1)]);
@@ -623,14 +676,22 @@ mod tests {
             10,
             &none(),
             1.0,
+            DEFAULT_REWRITES_WEIGHT,
         )
         .unwrap_err();
         assert!(
             err.to_string().contains("[a refused; b timed out]"),
             "{err}"
         );
-        assert!(fuse(Vec::new(), 10, &none(), 1.0).is_err());
-        let (got, _) = fuse(vec![Ok(docs(Signal::Chunk, 0, &[]))], 10, &none(), 1.0).unwrap();
+        assert!(fuse(Vec::new(), 10, &none(), 1.0, DEFAULT_REWRITES_WEIGHT).is_err());
+        let (got, _) = fuse(
+            vec![Ok(docs(Signal::Chunk, 0, &[]))],
+            10,
+            &none(),
+            1.0,
+            DEFAULT_REWRITES_WEIGHT,
+        )
+        .unwrap();
         assert!(got.is_empty());
     }
 }

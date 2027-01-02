@@ -72,6 +72,7 @@ pub async fn round(
         asked,
         &before,
         options.lexical_weight,
+        options.rewrites_weight,
         found,
         &mut degraded,
         tracer,
@@ -119,6 +120,7 @@ async fn search(
     asked: Asked<'_>,
     before: &Before<'_>,
     lexical_weight: f32,
+    rewrites_weight: f32,
     found: &mut Found,
     degraded: &mut Vec<Degraded>,
     tracer: &mut Tracer,
@@ -173,7 +175,8 @@ async fn search(
                 Ok(list)
             })
             .collect();
-        let Ok((mut candidates, _)) = candidates::fuse(own, depth, &found.platform, lexical_weight)
+        let Ok((mut candidates, _)) =
+            candidates::fuse(own, depth, &found.platform, lexical_weight, rewrites_weight)
         else {
             continue; // every search for it failed and is in `degraded`
         };
