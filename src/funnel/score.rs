@@ -50,9 +50,13 @@ pub struct Scoring {
     pub degraded: Vec<Degraded>,
 }
 
-/// Scores every passage of `candidates` in one pass and orders the documents by [`order`].
-/// `concurrency` is the number of provider calls in flight. After `deadline` the scores that came in
-/// are used and the rest is given up.
+/// Scores `candidates`' passages and orders the documents by [`order`].
+///
+/// Passages are read in rounds: first the first passage of every document, then each further
+/// passage only for the leading `rescore_share` of the documents the order so far puts first
+/// ([`reach_after`]). The order is rebuilt from the cross-encoder scores that came in before each
+/// round and no other signal takes part in the choice. `concurrency` is the number of provider
+/// calls in flight. After `deadline` the scores that came in are used and the rest is given up.
 ///
 /// Never fails: without any score the documents come back in retrieval order.
 pub async fn score(
@@ -61,6 +65,7 @@ pub async fn score(
     candidates: &[Candidate],
     passages: &[Passage],
     concurrency: usize,
+    rescore_share: f32,
     deadline: Duration,
 ) -> Scoring {
     let wanted: HashMap<Uuid, usize> = candidates
@@ -69,12 +74,13 @@ pub async fn score(
         .map(|(rank, c)| (c.document, rank))
         .collect();
     let mut by_passage = vec![None; passages.len()];
-    let mut passages: Vec<(usize, &Passage)> = passages
+    // the candidates' passages, by candidate rank; within a document the order handed in
+    let mut ordered: Vec<(usize, &Passage)> = passages
         .iter()
         .enumerate()
         .filter(|(_, p)| wanted.contains_key(&p.document))
         .collect();
-    passages.sort_by_key(|(_, p)| wanted.get(&p.document));
+    ordered.sort_by_key(|(_, p)| wanted.get(&p.document));
     let mut degraded = Vec::new();
     let mut degrade = |reason: String| {
         degraded.push(Degraded {
@@ -83,7 +89,7 @@ pub async fn score(
         });
     };
 
-    let covered: HashSet<Uuid> = passages.iter().map(|(_, p)| p.document).collect();
+    let covered: HashSet<Uuid> = ordered.iter().map(|(_, p)| p.document).collect();
     if covered.len() < wanted.len() {
         degrade(format!(
             "{} of {} documents had no passage to score",
@@ -92,35 +98,128 @@ pub async fn score(
         ));
     }
 
-    let texts: Vec<&str> = passages.iter().map(|(_, p)| p.text.as_str()).collect();
-    let (scores, in_time) = score_texts(inf, question, &texts, concurrency, deadline).await;
-    let unscored = scores.iter().filter(|s| s.is_none()).count();
-    if unscored > 0 {
-        let limit = if in_time {
-            String::new()
+    // each candidate's passages as positions in `ordered`
+    let mut by_rank: Vec<Vec<usize>> = vec![Vec::new(); candidates.len()];
+    for (at, (_, p)) in ordered.iter().enumerate() {
+        if let Some(rank) = wanted.get(&p.document) {
+            by_rank[*rank].push(at);
+        }
+    }
+    let deepest = by_rank.iter().map(Vec::len).max().unwrap_or(0);
+
+    // The passages round `phase` reads: every document's first passage, then the `phase`th passage
+    // of the leading `reach` documents of the order built from the scores so far. They are taken in
+    // candidate order, so a deadline still cuts off the documents retrieval put last.
+    let picks = |phase: usize, reach: usize, scores: &[Option<f32>]| -> Vec<usize> {
+        let ranks: Vec<usize> = if phase == 0 {
+            (0..candidates.len()).collect()
         } else {
-            format!(" in {} s", deadline.as_secs())
+            let scored: Vec<(&Passage, f32)> = ordered
+                .iter()
+                .enumerate()
+                .filter_map(|(at, (_, p))| Some((*p, scores[at]?)))
+                .collect();
+            let mut ranks: Vec<usize> = order(candidates, &scored)
+                .into_iter()
+                .take(reach)
+                .map(|s| s.retrieval_rank)
+                .collect();
+            ranks.sort_unstable();
+            ranks
         };
+        ranks
+            .into_iter()
+            .filter_map(|rank| by_rank.get(rank)?.get(phase).copied())
+            .collect()
+    };
+
+    let started = Instant::now();
+    let mut scores: Vec<Option<f32>> = vec![None; ordered.len()];
+    let mut attempted = 0usize;
+    let mut reach = candidates.len();
+    let mut phase = 0usize;
+    let mut timed_out = false;
+    let mut cut_short = false;
+    while phase < deepest {
+        let chosen = picks(phase, reach, &scores);
+        if chosen.is_empty() {
+            break;
+        }
+        let left = deadline.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            cut_short = true;
+            break;
+        }
+        let texts: Vec<&str> = chosen
+            .iter()
+            .map(|&at| ordered[at].1.text.as_str())
+            .collect();
+        let (got, in_time) = score_texts(inf, question, &texts, concurrency, left).await;
+        attempted += chosen.len();
+        for (&at, score) in chosen.iter().zip(got) {
+            scores[at] = score;
+        }
+        if !in_time {
+            timed_out = true;
+            cut_short = true;
+            break;
+        }
+        reach = reach_after(reach, rescore_share);
+        phase += 1;
+    }
+
+    let scored_count = scores.iter().filter(|s| s.is_some()).count();
+    if cut_short {
+        // the passages the rounds that did not run would have read, from the scores that did come in
+        let mut planned = attempted;
+        let mut next = phase + usize::from(timed_out);
+        let mut next_reach = if timed_out {
+            reach_after(reach, rescore_share)
+        } else {
+            reach
+        };
+        while next < deepest {
+            planned += picks(next, next_reach, &scores).len();
+            next_reach = reach_after(next_reach, rescore_share);
+            next += 1;
+        }
         degrade(format!(
-            "the cross-encoder scored {} of {} passages{limit}",
-            scores.len() - unscored,
-            scores.len()
+            "the cross-encoder scored {scored_count} of {planned} passages in {} s",
+            deadline.as_secs()
+        ));
+    } else if scored_count < attempted {
+        degrade(format!(
+            "the cross-encoder scored {scored_count} of {attempted} passages"
         ));
     }
 
-    let scored: Vec<(&Passage, f32)> = passages
-        .into_iter()
-        .zip(scores)
-        .filter_map(|((at, p), s)| {
-            by_passage[at] = s;
-            Some((p, s?))
-        })
+    let scored: Vec<(&Passage, f32)> = ordered
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, p))| Some((*p, scores[at]?)))
         .collect();
+    for ((at, _), score) in ordered.iter().zip(&scores) {
+        by_passage[*at] = *score;
+    }
     Scoring {
         documents: order(candidates, &scored),
         passages: by_passage,
         degraded,
     }
+}
+
+/// How many documents read their next passage: the leading `share` of `reach` documents.
+///
+/// A share of 0.7 takes the default 600 scored documents from 600 first passages to 420 second
+/// and 294 third passages (1244 instead of 1800). A share of 1 reads every passage of every
+/// document, 0 only one passage of each.
+fn reach_after(reach: usize, share: f32) -> usize {
+    let share = if share.is_finite() {
+        f64::from(share.clamp(0.0, 1.0))
+    } else {
+        1.0
+    };
+    ((reach as f64 * share).ceil() as usize).min(reach)
 }
 
 /// One score per text, in input order, and whether all calls ended before the deadline. `None` for
@@ -557,6 +656,7 @@ mod tests {
                 &candidates,
                 &passages,
                 concurrency,
+                1.0,
                 PATIENCE,
             )
             .await;
@@ -585,6 +685,7 @@ mod tests {
             &candidates(n),
             &passages,
             1,
+            1.0,
             PATIENCE,
         )
         .await;
@@ -623,6 +724,7 @@ mod tests {
             &candidates(n),
             &passages,
             1,
+            1.0,
             deadline,
         )
         .await;
@@ -652,6 +754,7 @@ mod tests {
             &candidates(3),
             &passages,
             1,
+            1.0,
             PATIENCE,
         )
         .await;
@@ -683,6 +786,7 @@ mod tests {
             &candidates(3),
             &passages,
             1,
+            1.0,
             PATIENCE,
         )
         .await;
@@ -700,8 +804,344 @@ mod tests {
     #[tokio::test]
     async fn nothing_to_score_calls_no_provider() {
         let server = Arc::new(Server::default());
-        let got = score(&handle(&server), "q", &[], &[], 1, PATIENCE).await;
+        let got = score(&handle(&server), "q", &[], &[], 1, 1.0, PATIENCE).await;
         assert_eq!(got, Scoring::default());
         assert!(server.batches.lock().unwrap().is_empty());
+    }
+
+    /// A passage whose text names its document and passage number after its own score.
+    fn named_passage(document: usize, which: usize, score: f32) -> Passage {
+        Passage {
+            document: id(document),
+            chunk: id(1_000 + 10 * document + which),
+            at: 0..0,
+            text: format!("{score:.2} d{document:02} p{which}"),
+        }
+    }
+
+    fn text_score(text: &str) -> f32 {
+        text.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    fn text_document(text: &str) -> usize {
+        text.split(' ')
+            .nth(1)
+            .unwrap()
+            .trim_start_matches('d')
+            .parse()
+            .unwrap()
+    }
+
+    fn text_passage(text: &str) -> usize {
+        text.split(' ')
+            .nth(2)
+            .unwrap()
+            .trim_start_matches('p')
+            .parse()
+            .unwrap()
+    }
+
+    /// `n` documents of three passages each: first passages rise with the document, second and
+    /// third carry the given scores.
+    fn three_passages(n: usize, second: f32, third: f32) -> Vec<Passage> {
+        (0..n)
+            .flat_map(|d| {
+                [
+                    named_passage(d, 1, 0.10 + d as f32 / 100.0),
+                    named_passage(d, 2, second),
+                    named_passage(d, 3, third),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_reach_shrinks_by_the_share_each_passage() {
+        assert_eq!(reach_after(600, 0.7), 420);
+        assert_eq!(reach_after(420, 0.7), 294);
+        assert_eq!(reach_after(10, 0.7), 7);
+        assert_eq!(reach_after(3, 0.7), 3);
+        assert_eq!(reach_after(600, 1.0), 600);
+        assert_eq!(reach_after(600, 0.0), 0);
+        assert_eq!(reach_after(600, f32::NAN), 600, "a missing share reads all");
+        assert_eq!(reach_after(600, 2.0), 600, "a share above one reads all");
+    }
+
+    #[tokio::test]
+    async fn each_further_passage_is_read_for_the_leading_share_in_rounds() {
+        let n = 10;
+        // every document's second passage would beat its first if it were read
+        let passages = three_passages(n, 0.90, 0.40);
+        let candidates = candidates(n);
+        let server = Arc::new(Server::default());
+        let scoring = score(
+            &handle(&server),
+            "q",
+            &candidates,
+            &passages,
+            1,
+            0.7,
+            PATIENCE,
+        )
+        .await;
+        assert!(scoring.degraded.is_empty());
+
+        // round one: the first passage of every document
+        let first: Vec<(&Passage, f32)> = (0..n)
+            .map(|d| (&passages[3 * d], text_score(&passages[3 * d].text)))
+            .collect();
+        let order1 = order(&candidates, &first);
+        let reach1 = reach_after(n, 0.7);
+        let docs2: HashSet<Uuid> = order1.iter().take(reach1).map(|s| s.document).collect();
+        // round two: the second passage of those documents; then the third of their leading share
+        let second: Vec<(&Passage, f32)> = passages
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == 1 && docs2.contains(&id(i / 3)))
+            .map(|(_, p)| (p, text_score(&p.text)))
+            .collect();
+        let mut so_far = first.clone();
+        // the first list holds the first passage of every document; add the second passages
+        so_far.extend(second.iter().copied());
+        let order2 = order(&candidates, &so_far);
+        let reach2 = reach_after(reach1, 0.7);
+        let docs3: HashSet<Uuid> = order2.iter().take(reach2).map(|s| s.document).collect();
+
+        let batches = server.batches.lock().unwrap();
+        assert_eq!(batches.len(), 3, "one round per passage");
+        let mut sent: Vec<Vec<usize>> = batches
+            .iter()
+            .map(|batch| {
+                let mut docs: Vec<usize> = batch.iter().map(|t| text_document(t)).collect();
+                docs.sort_unstable();
+                docs
+            })
+            .collect();
+        let mut expected2: Vec<usize> = docs2.iter().map(|d| d.as_u128() as usize).collect();
+        expected2.sort_unstable();
+        let mut expected3: Vec<usize> = docs3.iter().map(|d| d.as_u128() as usize).collect();
+        expected3.sort_unstable();
+        assert_eq!(sent.remove(0), (0..n).collect::<Vec<_>>());
+        assert!(batches[0].iter().all(|t| text_passage(t) == 1));
+        assert_eq!(sent.remove(0), expected2);
+        assert!(batches[1].iter().all(|t| text_passage(t) == 2));
+        assert_eq!(sent.remove(0), expected3);
+        assert!(batches[2].iter().all(|t| text_passage(t) == 3));
+        assert_eq!(reach1, 7);
+        assert_eq!(reach2, 5);
+        drop(batches);
+
+        // only the scored passages carry a score; the rest are left unread
+        for (i, text) in passages.iter().enumerate() {
+            let (d, which) = (i / 3, i % 3 + 1);
+            let read = which == 1
+                || (which == 2 && docs2.contains(&id(d)))
+                || (which == 3 && docs3.contains(&id(d)));
+            assert_eq!(scoring.passages[i].is_some(), read, "passage {i}");
+            if read {
+                assert_eq!(scoring.passages[i], Some(text_score(&text.text)));
+            }
+        }
+        // a document outside the share keeps its first-passage best, not the unread 0.90
+        let left_out = (0..n)
+            .find(|d| !docs2.contains(&id(*d)))
+            .expect("a document was left out");
+        let scored = scoring
+            .documents
+            .iter()
+            .find(|s| s.document == id(left_out))
+            .unwrap();
+        assert_eq!(
+            scored.best,
+            Some((
+                passages[3 * left_out].chunk,
+                text_score(&passages[3 * left_out].text)
+            ))
+        );
+        // the order is the one rule over the passages that were read
+        let read: Vec<(&Passage, f32)> = passages
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scoring.passages[*i].is_some())
+            .map(|(_, p)| (p, text_score(&p.text)))
+            .collect();
+        assert_eq!(scoring.documents, order(&candidates, &read));
+    }
+
+    #[tokio::test]
+    async fn a_share_of_one_reads_every_passage_and_zero_reads_only_the_first() {
+        let n = 10;
+        let passages = three_passages(n, 0.50, 0.40);
+        for (share, texts) in [(1.0, 30), (0.0, 10)] {
+            let server = Arc::new(Server::default());
+            let scoring = score(
+                &handle(&server),
+                "q",
+                &candidates(n),
+                &passages,
+                1,
+                share,
+                PATIENCE,
+            )
+            .await;
+            assert!(scoring.degraded.is_empty(), "{share}");
+            assert_eq!(server.batches.lock().unwrap().concat().len(), texts);
+            assert_eq!(
+                scoring.passages.iter().filter(|s| s.is_some()).count(),
+                texts
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_first_passages_break_by_candidate_order_and_a_second_run_is_the_same() {
+        let n = 4;
+        let passages: Vec<Passage> = (0..n)
+            .flat_map(|d| {
+                [
+                    named_passage(d, 1, 0.50),
+                    named_passage(d, 2, 0.90),
+                    named_passage(d, 3, 0.40),
+                ]
+            })
+            .collect();
+        let first = score(
+            &handle(&Arc::new(Server::default())),
+            "q",
+            &candidates(n),
+            &passages,
+            1,
+            0.5,
+            PATIENCE,
+        )
+        .await;
+        let server = Arc::new(Server::default());
+        let second = score(
+            &handle(&server),
+            "q",
+            &candidates(n),
+            &passages,
+            1,
+            0.5,
+            PATIENCE,
+        )
+        .await;
+        assert_eq!(first, second, "equal input gives equal output");
+        // reach_after(4, 0.5) = 2: the two earlier candidates read their second passage
+        assert!(first.passages[1].is_some() && first.passages[4].is_some());
+        assert!(first.passages[7].is_none() && first.passages[10].is_none());
+        // reach_after(2, 0.5) = 1: only the first candidate reads its third passage
+        assert!(first.passages[2].is_some());
+        assert!(first.passages[5].is_none());
+        let batches = server.batches.lock().unwrap();
+        let mut sent2: Vec<usize> = batches[1].iter().map(|t| text_document(t)).collect();
+        sent2.sort_unstable();
+        assert_eq!(sent2, [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_deadline_that_stops_a_later_round_is_reported() {
+        // 20 documents, share 0.7: 20 first, 14 second and 10 third passages would be read
+        let n = 20;
+        let mut passages: Vec<Passage> = (0..n)
+            .flat_map(|d| {
+                [
+                    named_passage(d, 1, 0.99 - d as f32 / 100.0),
+                    named_passage(d, 2, 0.50),
+                    named_passage(d, 3, 0.40),
+                ]
+            })
+            .collect();
+        // the first selected document's second passage hangs, so the second round never ends
+        passages[1].text = "HANG".into();
+        let server = Arc::new(Server::default());
+        let deadline = Duration::from_secs(1);
+        let scoring = score(
+            &handle(&server),
+            "q",
+            &candidates(n),
+            &passages,
+            1,
+            0.7,
+            deadline,
+        )
+        .await;
+        assert_eq!(
+            scoring.degraded,
+            vec![Degraded {
+                stage: Stage::Score,
+                reason: "the cross-encoder scored 20 of 44 passages in 1 s".into(),
+            }]
+        );
+        // the first round was scored; nothing after it
+        for d in 0..n {
+            assert!(scoring.passages[3 * d].is_some(), "document {d}");
+            assert!(scoring.passages[3 * d + 1].is_none(), "document {d}");
+            assert!(scoring.passages[3 * d + 2].is_none(), "document {d}");
+        }
+        let sent = server.batches.lock().unwrap().concat();
+        assert_eq!(sent.len(), 20 + 14, "the third round was never sent");
+        assert!(sent.iter().all(|t| !t.ends_with(" p3")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_later_round_is_reported_and_the_last_round_still_runs() {
+        // 10 documents, share 0.7: 10 first, 7 second and 5 third passages are tried
+        let n = 10;
+        let mut passages: Vec<Passage> = (0..n)
+            .flat_map(|d| {
+                [
+                    named_passage(d, 1, 0.90 - d as f32 / 100.0),
+                    named_passage(d, 2, 0.50),
+                    named_passage(d, 3, 0.40),
+                ]
+            })
+            .collect();
+        // the second round fails as a batch; the third round still runs on the first round's order
+        passages[1].text = "FAIL".into();
+        let server = Arc::new(Server::default());
+        let scoring = score(
+            &handle(&server),
+            "q",
+            &candidates(n),
+            &passages,
+            1,
+            0.7,
+            PATIENCE,
+        )
+        .await;
+        assert_eq!(
+            scoring.degraded,
+            vec![Degraded {
+                stage: Stage::Score,
+                reason: "the cross-encoder scored 15 of 22 passages".into(),
+            }]
+        );
+        assert!(
+            scoring.passages[1].is_none(),
+            "the failed passage stays unscored"
+        );
+        let first = scoring
+            .documents
+            .iter()
+            .find(|s| s.document == id(0))
+            .unwrap();
+        assert_eq!(
+            first.best,
+            Some((passages[0].chunk, text_score(&passages[0].text)))
+        );
+        for d in 0..5 {
+            assert!(
+                scoring.passages[3 * d + 2].is_some(),
+                "round three, document {d}"
+            );
+        }
+        for d in 5..n {
+            assert!(scoring.passages[3 * d + 2].is_none(), "document {d}");
+        }
+        assert_eq!(
+            documents(&scoring.documents),
+            (0..n).map(id).collect::<Vec<_>>()
+        );
     }
 }

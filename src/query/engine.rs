@@ -884,6 +884,7 @@ impl Engine {
             limits: self.cfg.funnel_limits,
             lexical_weight: self.cfg.funnel_lexical_weight,
             concurrency: self.cfg.rerank_batch_concurrency,
+            rescore_share: self.cfg.funnel_rescore_share,
             platform_penalty: req.platform_penalty.unwrap_or(self.cfg.platform_penalty),
             platform_min_score: req.platform_min_score,
         };

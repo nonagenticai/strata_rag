@@ -511,6 +511,12 @@ pub struct Config {
     /// signals, which together hold about three quarters of the votes; at 3 the word search weighs
     /// three times one vector signal.
     pub funnel_lexical_weight: f32,
+    /// `STRATA_FUNNEL_RESCORE_SHARE` (default 0.7, within [0, 1]): the share of the scored
+    /// documents that read another passage after their first. Every document's first passage is
+    /// read; each further passage only for the leading share of the documents the funnel's order
+    /// over the scores so far puts first (600 documents read 600 first passages, 420 second and
+    /// 294 third at the default). 1 reads every passage of every document, 0 one passage each.
+    pub funnel_rescore_share: f32,
     /// `STRATA_FUNNEL_BUDGET_MS` (default 90000, at least 1000): how long the funnel may look for
     /// the sources of an answer. What is found by then is used and `degraded` says what was cut.
     /// `/api/query` takes its budget from `STRATA_REQUEST_TIMEOUT_MS` instead.
@@ -584,6 +590,7 @@ impl fmt::Debug for Config {
             .field("funnel", &self.funnel)
             .field("funnel_limits", &self.funnel_limits)
             .field("funnel_lexical_weight", &self.funnel_lexical_weight)
+            .field("funnel_rescore_share", &self.funnel_rescore_share)
             .field("funnel_budget_ms", &self.funnel_budget_ms)
             .field("doc_rerank", &self.doc_rerank)
             .field("doc_rerank_docs", &self.doc_rerank_docs)
@@ -934,6 +941,7 @@ impl Config {
                 context_chars: parse(env, "STRATA_FUNNEL_CONTEXT_CHARS", "90000")?,
             },
             funnel_lexical_weight: parse(env, "STRATA_FUNNEL_LEXICAL_WEIGHT", "3")?,
+            funnel_rescore_share: parse(env, "STRATA_FUNNEL_RESCORE_SHARE", "0.7")?,
             funnel_budget_ms: parse(env, "STRATA_FUNNEL_BUDGET_MS", "90000")?,
         };
         cfg.validate()?;
@@ -979,6 +987,13 @@ impl Config {
             return Err(config_err(format!(
                 "STRATA_FUNNEL_BUDGET_MS must be >= 1000, got {}",
                 self.funnel_budget_ms
+            )));
+        }
+        // NaN is in no range
+        if !(0.0..=1.0).contains(&self.funnel_rescore_share) {
+            return Err(config_err(format!(
+                "STRATA_FUNNEL_RESCORE_SHARE must be within [0, 1], got {}",
+                self.funnel_rescore_share
             )));
         }
         if !(MIN_FUNNEL_CONTEXT..=MAX_FUNNEL_CONTEXT).contains(&funnel.context_chars) {

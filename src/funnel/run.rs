@@ -40,6 +40,9 @@ pub struct Options {
     pub lexical_weight: f32,
     /// Calls to the cross-encoder in flight.
     pub concurrency: usize,
+    /// The share of the documents that read another passage after their first: each further
+    /// passage is read only for the leading share of the order the earlier passages gave.
+    pub rescore_share: f32,
     /// Subtracted from the score of a platform document, so the caller's own win near-ties.
     pub platform_penalty: f32,
     /// Platform documents below this after the penalty are dropped.
@@ -327,6 +330,7 @@ pub(super) async fn score(
         candidates,
         passages,
         options.concurrency,
+        options.rescore_share,
         deadline,
     )
     .await;
@@ -512,6 +516,7 @@ mod tests {
             limits: Limits::default(),
             lexical_weight: 1.0,
             concurrency: 1,
+            rescore_share: 1.0,
             platform_penalty: 0.05,
             platform_min_score: None,
         }
