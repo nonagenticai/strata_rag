@@ -211,7 +211,7 @@ pub async fn score(
 /// How many documents read their next passage: the leading `share` of `reach` documents.
 ///
 /// A share of 0.7 takes the default 600 scored documents from 600 first passages to 420 second
-/// and 294 third passages (1244 instead of 1800). A share of 1 reads every passage of every
+/// and 294 third passages (1314 instead of 1800). A share of 1 reads every passage of every
 /// document, 0 only one passage of each.
 fn reach_after(reach: usize, share: f32) -> usize {
     let share = if share.is_finite() {
