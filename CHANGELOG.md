@@ -47,6 +47,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Document funnel: the fused score adds a vote from the word search of the question itself (`0.75 / (60 + place)` at the document's place in that list), so a document the words put high stays near the judge when the cross-encoder disagrees; on saved traces it lifted gold documents into the judge's top without losing one.
 - Document funnel: a passage that spans a line break is found in its chunk, so the judge's excerpt and a shortened source are built around it and not from the start of the chunk. A document's second passage comes from another chunk when that one holds a term of the question or a rewrite. A reply to the understanding call is read with text around its JSON, and asked for once more when it cannot be read.
 - The HotpotQA judge treats an answer that states no fact of its own — a bare citation marker, an option letter, a number with no stated fact, or a restatement of the question — as incorrect, so the citation-only control no longer passes on a hallucinated reading (it was 7–9 of 50 against a bound of 0).
 - The `thinking` switch's spelling now follows the lane's configured `routed` flag instead of the per-call router identity, which is absent when metering is off: a router lane without metering sent vLLM's `enable_thinking`, the router added its own forced `reasoning_effort`, and vLLM rejected the pair with `400 conflict thinking settings`, turning every `/api/ask` into a 503.
