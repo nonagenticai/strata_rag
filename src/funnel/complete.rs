@@ -71,8 +71,7 @@ pub async fn round(
         reader,
         asked,
         &before,
-        options.lexical_weight,
-        options.rewrites_weight,
+        options,
         found,
         &mut degraded,
         tracer,
@@ -119,8 +118,7 @@ async fn search(
     reader: &Reader<'_>,
     asked: Asked<'_>,
     before: &Before<'_>,
-    lexical_weight: f32,
-    rewrites_weight: f32,
+    options: &Options,
     found: &mut Found,
     degraded: &mut Vec<Degraded>,
     tracer: &mut Tracer,
@@ -175,9 +173,13 @@ async fn search(
                 Ok(list)
             })
             .collect();
-        let Ok((mut candidates, _)) =
-            candidates::fuse(own, depth, &found.platform, lexical_weight, rewrites_weight)
-        else {
+        let Ok((mut candidates, _)) = candidates::fuse(
+            own,
+            depth,
+            &found.platform,
+            options.lexical_weight,
+            options.rewrites_weight,
+        ) else {
             continue; // every search for it failed and is in `degraded`
         };
         candidates.retain(|c| !before.shown.contains(&c.document));
